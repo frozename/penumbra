@@ -291,6 +291,7 @@ export interface Services {
     agents?: {
       name: string;
       roles: string[];
+      tags?: string[];
       adapter?: string;
       options?: Record<string, unknown>;
       subscription_provider?: string;

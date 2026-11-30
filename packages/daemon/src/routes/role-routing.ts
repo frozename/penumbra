@@ -107,6 +107,7 @@ export interface RouterDecisionSink {
  * computes promptChars/role/availableAgents from its existing parameters.
  */
 export interface RouterRoutingHints {
+  codingSeatTaskType?: AgentTaskType;
   taskClass?: string;
   projectId?: string;
   dispatchKind?: string;
@@ -159,6 +160,37 @@ function readRouterAaSnapshot(services: Services): RouterAaSnapshot | undefined 
   };
 }
 
+function unavailableCodingSeats(
+  services: Services,
+  preferred: readonly string[],
+  sharedTags: readonly string[],
+): ReadonlySet<string> {
+  if (preferred.length === 0) return new Set();
+  const seats = services.agentchatConfig?.agents ?? [];
+  const preferredSeats = seats.filter((seat) => preferred.includes(seat.name));
+  if (preferredSeats.length === 0) return new Set();
+
+  const rows = services.db
+    .query<{ seat: string; count: number }, []>(
+      `SELECT COALESCE(redirected_to, to_agent) AS seat, COUNT(*) AS count
+       FROM handoffs WHERE status = 'dispatched' GROUP BY 1`,
+    )
+    .all();
+  const inFlight = new Map(rows.map((row) => [row.seat, row.count]));
+  const activeSeats = seats.filter((seat) => inFlight.has(seat.name));
+  const unavailable = preferredSeats.filter((seat) => {
+    if (seat.max_in_flight !== undefined && (inFlight.get(seat.name) ?? 0) >= seat.max_in_flight) {
+      return true;
+    }
+    return sharedTags.some(
+      (tag) =>
+        seat.tags?.includes(tag) &&
+        activeSeats.some((active) => active.name !== seat.name && active.tags?.includes(tag)),
+    );
+  });
+  return new Set(unavailable.map((seat) => seat.name));
+}
+
 function computeRouterDecision(opts: {
   services: Services;
   mode: "recommend" | "shadow" | "auto";
@@ -191,6 +223,7 @@ function computeRouterDecision(opts: {
         role,
         message,
         taskType,
+        codingSeatTaskType: hints?.codingSeatTaskType,
         taskProfile,
         harnessContext,
         routerConfig,
@@ -202,7 +235,11 @@ function computeRouterDecision(opts: {
         applyPressure: opts.pressure,
         unhealthyAgents: opts.unhealthyAgents,
       },
-      { now: () => services.clock() },
+      {
+        now: () => services.clock(),
+        unavailableCodingSeats: (agents) =>
+          unavailableCodingSeats(services, agents, routerConfig.coding_seat_shared_tags ?? []),
+      },
     );
   } catch (err) {
     // Degrade to legacy routing on any router failure (bad snapshot, config

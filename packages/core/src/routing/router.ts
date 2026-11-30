@@ -4,10 +4,8 @@ import type { Database } from "bun:sqlite";
 import type { RoutingBias } from "../readers/routing-bias.js";
 import type { AgentTaskType } from "../schemas/agent-performance.js";
 
-import { agentEnforcesPermissionProfile } from "../permissions/review-readonly.js";
 import {
   buildPressureExcludedKeys,
-  isTextOnlyAdapter,
   pressureSnapshotKey,
   resolveBiasEffect,
   resolveProvider,
@@ -16,8 +14,10 @@ import {
   type RouteAgentOutput,
 } from "../services/agent-routing.js";
 import { type AliasReconciliationResult, buildAliasIndex, reconcileAliases } from "./alias-map.js";
+import { applyCodingSeatAvailability, codingSeatPreferences } from "./coding-preferences.js";
 import {
   applyHardConstraints,
+  buildCandidateFacts,
   type CandidateConstraintFacts,
   type HardConstraintFilterResult,
 } from "./constraint-filter.js";
@@ -56,6 +56,7 @@ export interface DecideInput {
   role: string;
   message: string;
   taskType?: AgentTaskType;
+  codingSeatTaskType?: AgentTaskType;
   taskProfile: TaskProfile;
   harnessContext: HarnessContext;
   routerConfig: TaskRouterConfig;
@@ -88,6 +89,7 @@ export interface RouterDependencies {
   routeAgent?: (input: RouteAgentInput) => RouteAgentOutput;
   applyHardConstraints?: typeof applyHardConstraints;
   computePriors?: (input: ComputePriorsInput) => ComputePriorsResult;
+  unavailableCodingSeats?: (agents: readonly string[]) => ReadonlySet<string>;
 }
 
 type MetricSpec = {
@@ -138,7 +140,11 @@ export function decide(input: DecideInput, deps: RouterDependencies): RoutingDec
     taskProfile: input.taskProfile,
     routerConfig: input.routerConfig,
   });
-  const facts = buildCandidateFacts(input, priorResult.matchedModels);
+  const preferred = codingSeatPreferences(input);
+  const facts = buildCandidateFacts(input, preferred, (agent) => {
+    const model = priorResult.matchedModels[agent];
+    return model ? predictedCostUsd(model, input.taskProfile) : undefined;
+  });
   const constraintResult = constraints(
     input.agentRegistry,
     input.taskProfile,
@@ -154,12 +160,17 @@ export function decide(input: DecideInput, deps: RouterDependencies): RoutingDec
     return noSelectionDecision(input, priorResult, constraintResult);
   }
   const biasConstraintResult = applyRoutingBiasExclusions(input, constraintResult.admitted);
-  const combinedConstraintResult: HardConstraintFilterResult = {
-    admitted: biasConstraintResult.admitted,
-    excluded: [...constraintResult.excluded, ...biasConstraintResult.excluded],
-  };
-  if (combinedConstraintResult.admitted.length === 0) {
-    return noSelectionDecision(input, priorResult, combinedConstraintResult);
+  const coding = applyCodingSeatAvailability(
+    preferred,
+    {
+      admitted: biasConstraintResult.admitted,
+      excluded: [...constraintResult.excluded, ...biasConstraintResult.excluded],
+    },
+    (agent) => passesPressure(input, agent),
+    deps.unavailableCodingSeats,
+  );
+  if (coding.constraints.admitted.length === 0) {
+    return noSelectionDecision(input, priorResult, coding.constraints, coding.factors);
   }
 
   const now = deps.now();
@@ -174,9 +185,7 @@ export function decide(input: DecideInput, deps: RouterDependencies): RoutingDec
     activeBiases: input.activeBiases,
     applyPressure: input.applyPressure,
     unhealthyAgents: input.unhealthyAgents,
-    hardExcludedAgents: new Set(
-      combinedConstraintResult.excluded.map((candidate) => candidate.agent),
-    ),
+    hardExcludedAgents: new Set(coding.constraints.excluded.map((candidate) => candidate.agent)),
     priors: priorResult.priors,
     roleExplorationPolicy: "ranked-first" as const,
     tool_free: input.harnessContext.toolFree,
@@ -192,11 +201,13 @@ export function decide(input: DecideInput, deps: RouterDependencies): RoutingDec
   }
 
   const ranked = rankOutput.candidates.candidates;
-  const selectedAgent = singleOutput.route?.agent ?? null;
+  const configuredAgent = coding.agents[0];
+  const selectedAgent = configuredAgent ?? singleOutput.route?.agent ?? null;
   const selectedRank = ranked.find((candidate) => candidate.agent_name === selectedAgent);
   let selectedHasLocalHistory = selectedRank !== undefined;
   if (
     !selectedHasLocalHistory &&
+    configuredAgent === undefined &&
     selectedAgent !== null &&
     input.activeBiases !== undefined &&
     input.activeBiases.length > 0
@@ -225,13 +236,14 @@ export function decide(input: DecideInput, deps: RouterDependencies): RoutingDec
     }));
   const admittedUnrankedAlternatives = admittedUnrankedToAlternatives(
     input,
-    combinedConstraintResult,
+    coding.constraints,
     ranked.map((candidate) => candidate.agent_name),
     selectedAgent,
   );
-  const excludedAlternatives = excludedToAlternatives(input, combinedConstraintResult);
-  const fallbackChain = ranked
-    .map((candidate) => candidate.agent_name)
+  const excludedAlternatives = excludedToAlternatives(input, coding.constraints);
+  const fallbackChain = [
+    ...new Set([...coding.agents, ...ranked.map((candidate) => candidate.agent_name)]),
+  ]
     .filter((agent) => agent !== selectedAgent)
     .filter((agent) => passesPressure(input, agent))
     .slice(0, input.routerConfig.thresholds.max_fallbacks);
@@ -241,6 +253,7 @@ export function decide(input: DecideInput, deps: RouterDependencies): RoutingDec
     ...historyFactors(ranked, input.routerConfig),
     ...pressureFactors(input),
     { name: "router_mode", rawValue: input.mode, source: "config" as const },
+    ...coding.factors,
   ];
 
   return RoutingDecisionSchema.parse({
@@ -256,11 +269,13 @@ export function decide(input: DecideInput, deps: RouterDependencies): RoutingDec
       selected === null
         ? ["The routing engine returned no eligible selection."]
         : [
-            `Selected ${selected.agent} from ${String(combinedConstraintResult.admitted.length)} admitted candidates.`,
+            configuredAgent
+              ? `Selected ${configuredAgent} by configured coding seat order.`
+              : `Selected ${selected.agent} from ${String(coding.constraints.admitted.length)} admitted candidates.`,
             input.aaSnapshot
               ? `Artificial Analysis priors were ${input.aaSnapshot.stale ? "stale and discounted" : "fresh"}.`
               : "Artificial Analysis priors were absent; routing used local history and configuration.",
-            ...(selectedRank
+            ...(selectedRank || configuredAgent
               ? []
               : selectedHasLocalHistory
                 ? [
@@ -496,39 +511,6 @@ function normalizeCandidateMetrics(
   return result;
 }
 
-function buildCandidateFacts(
-  input: DecideInput,
-  models: Readonly<Record<string, AaModel>>,
-): Record<string, CandidateConstraintFacts> {
-  const facts = nullRecord<CandidateConstraintFacts>();
-  for (const agent of input.agentRegistry) {
-    const supplied = Object.hasOwn(input.perCandidateFacts ?? {}, agent)
-      ? (input.perCandidateFacts?.[agent] ?? {})
-      : {};
-    const agentConfig = input.agentchatConfig.agents.find((candidate) => candidate.name === agent);
-    const predictedCost = models[agent]
-      ? predictedCostUsd(models[agent], input.taskProfile)
-      : undefined;
-    facts[agent] = {
-      ...supplied,
-      // healthy undefined means not probed and intentionally remains fail-open.
-      healthy: input.unhealthyAgents?.has(agent) ? false : supplied.healthy,
-      // Unknown predicted cost intentionally passes the budget cap; unknown is never zero.
-      predictedCostUsd: supplied.predictedCostUsd ?? predictedCost,
-      roleRoutingRolesEmpty:
-        supplied.roleRoutingRolesEmpty ??
-        (input.role ? agentConfig === undefined || agentConfig.roles.length === 0 : false),
-      textOnlyAdapter: supplied.textOnlyAdapter ?? isTextOnlyAdapter(agentConfig?.adapter),
-      enforcesProfile:
-        supplied.enforcesProfile ??
-        (input.harnessContext.permissionProfile === undefined
-          ? undefined
-          : agentEnforcesPermissionProfile(agentConfig, input.harnessContext.permissionProfile)),
-    };
-  }
-  return facts;
-}
-
 function predictedCostUsd(model: AaModel, profile: TaskProfile): number | undefined {
   const inputTokens = profile.expectedInputTokens;
   const outputTokens = profile.expectedOutputTokens;
@@ -551,6 +533,7 @@ function noSelectionDecision(
   input: DecideInput,
   priorResult: ComputePriorsResult,
   constraintResult: HardConstraintFilterResult,
+  codingFactors: RoutingDecision["factors"] = [],
 ): RoutingDecision {
   return RoutingDecisionSchema.parse({
     selected: null,
@@ -562,6 +545,7 @@ function noSelectionDecision(
       ...priorResult.factors,
       ...pressureFactors(input),
       { name: "router_mode", rawValue: input.mode, source: "config" as const },
+      ...codingFactors,
     ],
     fallbackChain: [],
     dataFreshness: dataFreshness(input.aaSnapshot),

@@ -1,4 +1,8 @@
+import type { DecideInput } from "./router.js";
 import type { HarnessContext, TaskProfile } from "./schemas.js";
+
+import { agentEnforcesPermissionProfile } from "../permissions/review-readonly.js";
+import { isTextOnlyAdapter } from "../services/agent-routing.js";
 
 export type CandidateConstraintFacts = {
   healthy?: boolean;
@@ -12,6 +16,40 @@ export type CandidateConstraintFacts = {
   textOnlyAdapter?: boolean;
   enforcesProfile?: boolean;
 };
+
+export function buildCandidateFacts(
+  input: DecideInput,
+  preferred: readonly string[] | undefined,
+  predictedCostFor: (agent: string) => number | undefined,
+): Record<string, CandidateConstraintFacts> {
+  const facts = Object.create(null) as Record<string, CandidateConstraintFacts>;
+  for (const agent of input.agentRegistry) {
+    const supplied = Object.hasOwn(input.perCandidateFacts ?? {}, agent)
+      ? (input.perCandidateFacts?.[agent] ?? {})
+      : {};
+    const agentConfig = input.agentchatConfig.agents.find((candidate) => candidate.name === agent);
+    facts[agent] = {
+      ...supplied,
+      // healthy undefined means not probed and intentionally remains fail-open.
+      healthy: input.unhealthyAgents?.has(agent) ? false : supplied.healthy,
+      // Unknown predicted cost intentionally passes the budget cap; unknown is never zero.
+      predictedCostUsd: supplied.predictedCostUsd ?? predictedCostFor(agent),
+      roleRoutingRolesEmpty:
+        supplied.roleRoutingRolesEmpty ??
+        (input.role
+          ? agentConfig === undefined ||
+            (agentConfig.roles.length === 0 && !preferred?.includes(agent))
+          : false),
+      textOnlyAdapter: supplied.textOnlyAdapter ?? isTextOnlyAdapter(agentConfig?.adapter),
+      enforcesProfile:
+        supplied.enforcesProfile ??
+        (input.harnessContext.permissionProfile === undefined
+          ? undefined
+          : agentEnforcesPermissionProfile(agentConfig, input.harnessContext.permissionProfile)),
+    };
+  }
+  return facts;
+}
 
 export type HardConstraintConfig = {
   context_safety_margin_tokens?: number;

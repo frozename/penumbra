@@ -15,6 +15,7 @@ import {
   checkPressureCap,
   deriveBranchNameFromMessage,
   HandoffStatusSchema,
+  inferAgentTaskType,
   inferAgentTaskTypeForRole,
   insertLane,
   inspectPromptVsProject,
@@ -3029,6 +3030,7 @@ function resolveRoleRoute(
   const decisionSink: RouterDecisionSink = { decision: null };
   const route = resolveSingleRoute(opts.services, opts.initialAgent, opts.message, taskType, {
     ...opts.harness,
+    codingSeatTaskType: opts.taskType ?? inferAgentTaskType(opts.message),
     decisionSink,
   });
   if (!route && roleAgents.length === 0) {

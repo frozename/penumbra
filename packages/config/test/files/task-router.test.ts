@@ -106,6 +106,26 @@ executor-fast:
 });
 
 describe("loadTaskRouterConfigFromDir", () => {
+  test("loads ordered coding seat preferences from router.yaml", () => {
+    const dir = makeTempDir();
+    writeUtf8(
+      join(dir, "router.yaml"),
+      `mode: auto
+coding_seat_preferences:
+  BOUNDARY:
+    implement_substantial: [deep-local, fast-local]
+  STANDARD:
+    implement_small: [fast-local]
+`,
+    );
+    expect(loadTaskRouterConfigFromDir(dir)).toMatchObject({
+      coding_seat_preferences: {
+        BOUNDARY: { implement_substantial: ["deep-local", "fast-local"] },
+        STANDARD: { implement_small: ["fast-local"] },
+      },
+    });
+  });
+
   test("returns mode off and never throws when router.yaml is absent", () => {
     const loaded = loadTaskRouterConfigFromDir(makeTempDir());
 
