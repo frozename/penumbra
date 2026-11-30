@@ -4298,6 +4298,166 @@ test("chain_start with taskRouterConfig mode:'auto' applies the router's own sel
   expect(decisions[0]?.selectedAgent).toBe("codex-mini");
 });
 
+test.each([
+  { taskClass: "BOUNDARY", workload: "implement_substantial", expected: "deep-local" },
+  {
+    taskClass: "BOUNDARY",
+    workload: "implement_substantial",
+    excluded: "deep-local",
+    expected: "fast-local",
+  },
+  {
+    taskClass: "BOUNDARY",
+    workload: "implement_substantial",
+    excluded: "all-local",
+    expected: "codex-mini",
+  },
+  { taskClass: "STANDARD", workload: "implement_small", expected: "fast-local" },
+  { taskClass: "STANDARD", workload: "implement_substantial", expected: "codex-mini" },
+  { workload: "implement_substantial", expected: "deep-local" },
+  { workload: "implement_small", expected: "fast-local" },
+  { taskMessage: "Task type: implement_small\nImplement the change", expected: "fast-local" },
+  { expected: "codex-mini" },
+  { taskClass: "BOUNDARY", workload: "docs_mechanical", expected: "gemini" },
+  {
+    taskClass: "BOUNDARY",
+    workload: "implement_substantial",
+    toolFree: true,
+    expected: "codex-mini",
+  },
+  { taskClass: "BOUNDARY", workload: "implement_substantial", exact: true, expected: "fast-local" },
+])(
+  "chain_start applies scoped coding seat preferences: %j",
+  async ({ taskClass, workload, excluded, exact, expected, toolFree, taskMessage }) => {
+    const services = tempServices({
+      agentRegistry: ["gemini", "codex-mini", "deep-local", "fast-local"],
+      agentRouting: {
+        ...executorRouting(),
+        agents: [
+          ...executorRouting().agents.map((agent) => ({ ...agent, api_provider: "openai" })),
+          { name: "deep-local", roles: [], api_provider: "local", adapter: "stdio-acp" },
+          { name: "fast-local", roles: [], api_provider: "local", adapter: "stdio-acp" },
+        ],
+      },
+    });
+    seedExecutorLedger(services);
+    const config = {
+      ...TaskRouterConfigSchema.parse({ mode: "auto" }),
+      coding_seat_preferences: {
+        BOUNDARY: { implement_substantial: ["deep-local", "fast-local"] },
+        STANDARD: { implement_small: ["fast-local"], implement_substantial: ["codex-mini"] },
+        default: {
+          implement_small: ["fast-local"],
+          implement_substantial: ["deep-local", "fast-local"],
+        },
+      },
+    };
+    services.taskRouterConfig = config;
+    if (excluded === "deep-local") {
+      setRoutingBias(services.db, {
+        scope: "agent",
+        value: "deep-local",
+        mode: "exclude",
+        weight: null,
+        reason: "test",
+        ttl_seconds: 3600,
+        now: services.clock(),
+      });
+    } else if (excluded === "all-local") {
+      excludeProvider(services, "local");
+    }
+
+    const res = await chainsStartRoute(
+      new Request("http://x/chains/start", {
+        method: "POST",
+        body: JSON.stringify({
+          initial_agent: exact ? "agent:fast-local" : "executor",
+          workload,
+          task_class: taskClass,
+          tool_free: toolFree,
+          message: taskMessage ?? "Implement the change",
+        }),
+      }),
+      services,
+    );
+    expect(res.status).toBe(200);
+    const body = await readJsonBody<ChainResponseBody>(res);
+    expect(selectHandoff(services, body.handoff_id!).to_agent).toBe(expected);
+    const decisions = readRoutingDecisions(services.db, { handoffId: body.handoff_id! });
+    if (exact) {
+      expect(decisions).toHaveLength(0);
+      return;
+    }
+    expect(decisions[0]?.applied).toBe(true);
+    expect(decisions[0]?.selectedAgent).toBe(expected);
+    if (expected === "deep-local") {
+      expect(decisions[0]?.fallbackChain).toEqual(["fast-local", "codex-mini"]);
+      expect(decisions[0]?.factors).toContainEqual({
+        name: "coding_seat_preference",
+        rawValue: "deep-local",
+        source: "config",
+      });
+    }
+  },
+);
+
+test.each([
+  { activeSeat: "incumbent-z13", cap: 2, expected: "cross-device" },
+  { activeSeat: "preferred-z13", cap: 1, expected: "cross-device" },
+  { activeSeat: "preferred-z13", cap: 2, expected: "preferred-z13" },
+])(
+  "coding seat preferences honor shared runtime availability: %j",
+  async ({ activeSeat, cap, expected }) => {
+    const seats = [
+      { name: "preferred-z13", roles: [], tags: ["z13"], max_in_flight: cap },
+      { name: "incumbent-z13", roles: [], tags: ["z13"] },
+      { name: "cross-device", roles: [], tags: ["macbook"] },
+    ];
+    const services = tempServices({
+      agentRegistry: ["gemini", ...seats.map((seat) => seat.name)],
+      agentRouting: { ...executorRouting(), agents: [...executorRouting().agents, ...seats] },
+    });
+    services.agentchatConfig = { agents: seats };
+    const config = {
+      ...TaskRouterConfigSchema.parse({ mode: "auto" }),
+      coding_seat_preferences: {
+        default: { implement_substantial: ["preferred-z13", "cross-device"] },
+      },
+      coding_seat_shared_tags: ["z13"],
+    };
+    services.taskRouterConfig = config;
+    services.db.run(
+      `INSERT INTO handoffs (handoff_id, ts, conversation_id, from_agent, to_agent, message, status, redirected_to)
+     VALUES ('existing', ?, 'existing-conv', 'caller', 'gemini', 'ongoing', 'dispatched', ?)`,
+      [services.clock().toISOString(), activeSeat],
+    );
+
+    const res = await chainsStartRoute(
+      new Request("http://x/chains/start", {
+        method: "POST",
+        body: JSON.stringify({
+          initial_agent: "executor",
+          workload: "implement_substantial",
+          message: "Implement a cross-package change",
+        }),
+      }),
+      services,
+    );
+    expect(res.status).toBe(200);
+    const body = await readJsonBody<ChainResponseBody>(res);
+    expect(body.routed_agent).toBe(expected);
+    const decisions = readRoutingDecisions(services.db, { handoffId: body.handoff_id! });
+    if (expected === "cross-device") {
+      expect(decisions[0]?.fallbackChain).not.toContain("preferred-z13");
+      expect(decisions[0]?.factors).toContainEqual({
+        name: "coding_seat_unavailable",
+        rawValue: "preferred-z13",
+        source: "harness",
+      });
+    }
+  },
+);
+
 test("chain_start auto routing fails closed when provider-scoped biases exist but provider facts are unavailable", async () => {
   const services = tempServices({
     agentRegistry: ["anthropic-seat"],

@@ -86,6 +86,7 @@ export {
 } from "./files/quotas.js";
 export { type RoutingConfig, RoutingConfigSchema } from "./files/routing.js";
 export {
+  CodingSeatTaskTypeSchema,
   loadTaskRouterConfigFromDir,
   type TaskRouterConfig,
   TaskRouterConfigSchema,

@@ -1,3 +1,4 @@
+import { AgentTaskTypeSchema, TaskClassSchema } from "@penumbra/api-contract";
 import { join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
@@ -59,9 +60,32 @@ const TaskRouterThresholdsSchema = z
   .strict()
   .default(DEFAULT_THRESHOLDS);
 
+export const CodingSeatTaskTypeSchema = AgentTaskTypeSchema.extract([
+  "implement_small",
+  "implement_substantial",
+  "debug_diagnose",
+  "smoke_test",
+]);
+
+const CodingSeatPreferencesSchema = z.partialRecord(
+  z.union([TaskClassSchema, z.literal("default")]),
+  z.partialRecord(
+    CodingSeatTaskTypeSchema,
+    z
+      .array(z.string().trim().min(1))
+      .min(1)
+      .refine(
+        (agents) => new Set(agents).size === agents.length,
+        "coding seat preferences must contain distinct seat names",
+      ),
+  ),
+);
+
 export const TaskRouterConfigSchema = z
   .object({
     mode: z.enum(["off", "recommend", "shadow", "auto"]).default("off"),
+    coding_seat_preferences: CodingSeatPreferencesSchema.optional(),
+    coding_seat_shared_tags: z.array(z.string().trim().min(1)).min(1).optional(),
     weights: TaskRouterWeightsSchema,
     thresholds: TaskRouterThresholdsSchema,
     snapshot_ttl_seconds: z.number().int().positive().default(86400),

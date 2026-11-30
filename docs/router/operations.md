@@ -121,6 +121,43 @@ that soak exists.
   dispatch out of the router. The only knobs are the global `mode` and, for
   the live-selection path, `auto` mode's hard-constraint behavior (below).
 
+## Coding seat preferences
+
+In `mode: auto`, `coding_seat_preferences` can set an ordered list of
+exact seat names for a role-routed `executor` request. Supported workloads
+are `implement_small`, `implement_substantial`, `debug_diagnose`, and
+`smoke_test`. A caller can supply `workload` or the equivalent `task_type`.
+The existing prompt classifier can also recognize a `Task type:` line or
+an implementation plan. Class-specific lists take precedence over the
+`default` list for the same workload.
+
+```yaml
+mode: auto
+coding_seat_preferences:
+  default:
+    implement_small: [fast-coding-seat]
+  BOUNDARY:
+    implement_substantial: [deep-coding-seat, fast-coding-seat]
+coding_seat_shared_tags: [shared-gpu]
+```
+
+A matching list admits its named seats even when they have empty role
+lists. Normal health, permission, tool, budget, and provider constraints
+still apply. Exact agent pins, internal dispatch kinds, permission-profile
+requests, and tool-free requests use their existing paths.
+
+Routing skips a preferred seat at its seat cap. When a different seat
+with a configured shared tag has a dispatched handoff, routing skips the
+preferred seat so it can try another host. The snapshot covers dispatched
+Penumbra handoffs. Worker and gateway admission still handle concurrent or
+external activity. If no preferred seat is available, the router uses its
+usual ranking. The recorded fallback chain describes eligible candidates
+at selection time. It does not retry inference.
+
+Inspect the `coding_seat_preference` and `coding_seat_unavailable` factors
+in the routing decision ledger. Remove both preference keys and reload
+the configuration to return to history-based selection.
+
 ## Extension points
 
 - **New provider.** Add it to the canonical provider list
