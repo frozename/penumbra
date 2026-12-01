@@ -11,6 +11,11 @@ import {
 } from "@penumbra/core";
 import { z } from "zod";
 
+import type {
+  FleetReceiptAuthority,
+  FleetReceiptPrincipal,
+} from "@src/services/fleet-request-receipts.js";
+
 import type { DaemonServices } from "../serve.js";
 import type { ExtraWorkerConfig } from "../workers/config.js";
 
@@ -1200,10 +1205,26 @@ function claimCapabilityGateResponse(
   return null;
 }
 
+function noteFleetReceiptClaim(
+  services: DaemonServices,
+  authority: FleetReceiptAuthority | undefined,
+  principal: FleetReceiptPrincipal,
+  handoff_id: string,
+  attempt: number,
+): void {
+  try {
+    authority?.noteClaim(principal, handoff_id, attempt);
+  } catch {
+    // Receipt evidence cannot change the outcome of a committed dispatch claim.
+    services.log.warn({ handoff_id }, "failed to record fleet receipt claim");
+  }
+}
+
 export async function handoffsClaimRoute(
   req: Request,
   handoff_id: string,
   services: DaemonServices,
+  fleetReceiptAuthority?: FleetReceiptAuthority,
 ): Promise<Response> {
   const raw = await safeJson(req);
   if (raw === null)
@@ -1305,6 +1326,13 @@ export async function handoffsClaimRoute(
   }
 
   recordClaimDispatchEvent(services, handoff_id, body.data.worker_id);
+  noteFleetReceiptClaim(
+    services,
+    fleetReceiptAuthority,
+    { workerId: principal.worker_id, tokenHash: principal.token_hash },
+    handoff_id,
+    cur.dispatch_attempts + 1,
+  );
   return json({ handoff_id, status: "dispatched" });
 }
 

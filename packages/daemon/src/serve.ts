@@ -56,6 +56,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
+import type { FleetReceiptAuthority } from "./services/fleet-request-receipts.js";
 import type { GhClient } from "./services/gh-client.js";
 
 import { resolveAgentChatConfigPath } from "./agentchat-config.js";
@@ -128,6 +129,7 @@ import {
   dreamingPendingActionsRoute,
   dreamingRevertRoute,
 } from "./routes/dreaming.js";
+import { fleetRequestReceiptRoute } from "./routes/fleet-request-receipts.js";
 import {
   worktreesEditRoute,
   worktreesExecRoute,
@@ -358,6 +360,7 @@ const CLAIM_SPREAD_REOFFER_SWEEP_INTERVAL_MS = 30_000;
 
 export interface ServeOpts {
   services: Services;
+  fleetReceiptAuthority?: FleetReceiptAuthority;
   token: string;
   port: number;
   hostname?: string;
@@ -670,6 +673,7 @@ async function cancelChainByHandoffId(services: Services, chain_handoff_id: stri
 // per createDaemonFetchHandler invocation and passed by reference to dispatch.
 interface RouteCtx {
   services: Services;
+  fleetReceiptAuthority: FleetReceiptAuthority | undefined;
   daemonServices: DaemonServices;
   taskWriter: TaskWriter;
   taskEvents: TaskEventBus;
@@ -1035,7 +1039,12 @@ const ROUTES: Route[] = [
     handoffsApproveRoute(req, id, ctx.services),
   ),
   regexRoute("POST", /^\/handoffs\/([^/]+)\/claim$/, (req, ctx, id) =>
-    handoffsClaimRoute(req, id, ctx.daemonServices),
+    handoffsClaimRoute(req, id, ctx.daemonServices, ctx.fleetReceiptAuthority),
+  ),
+  regexRoute("POST", /^\/handoffs\/([^/]+)\/fleet-request-receipt$/, (req, ctx, id) =>
+    fleetRequestReceiptRoute(req, id, ctx.fleetReceiptAuthority, () =>
+      ctx.services.clock().getTime(),
+    ),
   ),
   regexRoute("POST", /^\/handoffs\/([^/]+)\/branch$/, (req, ctx, id) =>
     handoffsRecordBranchRoute(req, id, ctx.daemonServices),
@@ -1193,6 +1202,7 @@ async function dispatchRoute(
 // eslint-disable-next-line max-lines-per-function -- Preserve daemon request dispatch while grandfathering its pre-existing size.
 export function createDaemonFetchHandler(opts: {
   services: Services;
+  fleetReceiptAuthority?: FleetReceiptAuthority;
   token: string;
   taskEvents?: TaskEventBus;
   taskWriter?: TaskWriter;
@@ -1305,6 +1315,7 @@ export function createDaemonFetchHandler(opts: {
   })();
   const ctx: RouteCtx = {
     services: opts.services,
+    fleetReceiptAuthority: opts.fleetReceiptAuthority,
     daemonServices,
     taskWriter,
     taskEvents,
@@ -1562,6 +1573,7 @@ function startHttpServer(args: {
   const hostname = resolveDaemonBindHost(opts.hostname);
   const fetchHandler = createDaemonFetchHandler({
     services: opts.services,
+    ...(opts.fleetReceiptAuthority ? { fleetReceiptAuthority: opts.fleetReceiptAuthority } : {}),
     token: opts.token,
     orphanHandoffRecovery,
     taskEvents,
