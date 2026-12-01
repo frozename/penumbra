@@ -3,6 +3,7 @@ import type { Database } from "bun:sqlite";
 
 import type { RoutingBias } from "../readers/routing-bias.js";
 import type { AgentTaskType } from "../schemas/agent-performance.js";
+import type { FleetPolicySnapshot } from "./fleet-evidence.js";
 
 import {
   buildPressureExcludedKeys,
@@ -16,11 +17,12 @@ import {
 import { type AliasReconciliationResult, buildAliasIndex, reconcileAliases } from "./alias-map.js";
 import { applyCodingSeatAvailability, codingSeatPreferences } from "./coding-preferences.js";
 import {
-  applyHardConstraints,
-  buildCandidateFacts,
+  type applyHardConstraints,
   type CandidateConstraintFacts,
+  constrainRoutingSeats,
   type HardConstraintFilterResult,
 } from "./constraint-filter.js";
+import { refineFleetOrdering, workflowShadowFactors } from "./fleet-routing.js";
 import {
   type AaModel,
   type AaModelSnapshot,
@@ -90,6 +92,8 @@ export interface RouterDependencies {
   applyHardConstraints?: typeof applyHardConstraints;
   computePriors?: (input: ComputePriorsInput) => ComputePriorsResult;
   unavailableCodingSeats?: (agents: readonly string[]) => ReadonlySet<string>;
+  fleetPolicySnapshot?: () => FleetPolicySnapshot | undefined;
+  expectedFleetModel?: (seat: string) => string | undefined;
 }
 
 type MetricSpec = {
@@ -131,7 +135,6 @@ export function decide(input: DecideInput, deps: RouterDependencies): RoutingDec
   }
 
   const compute = deps.computePriors ?? computePriors;
-  const constraints = deps.applyHardConstraints ?? applyHardConstraints;
   const route = deps.routeAgent ?? routeAgent;
   const priorResult = compute({
     agentRegistry: input.agentRegistry,
@@ -140,40 +143,37 @@ export function decide(input: DecideInput, deps: RouterDependencies): RoutingDec
     taskProfile: input.taskProfile,
     routerConfig: input.routerConfig,
   });
+  const constrain = (preferred: readonly string[] | undefined): HardConstraintFilterResult =>
+    constrainRoutingSeats(
+      input,
+      preferred,
+      (agent) => {
+        const model = priorResult.matchedModels[agent];
+        return model ? predictedCostUsd(model, input.taskProfile) : undefined;
+      },
+      deps.applyHardConstraints,
+    );
   const preferred = codingSeatPreferences(input);
-  const facts = buildCandidateFacts(input, preferred, (agent) => {
-    const model = priorResult.matchedModels[agent];
-    return model ? predictedCostUsd(model, input.taskProfile) : undefined;
-  });
-  const constraintResult = constraints(
-    input.agentRegistry,
-    input.taskProfile,
-    input.harnessContext,
-    facts,
-    {
-      context_safety_margin_tokens: input.routerConfig.thresholds.context_safety_margin_tokens,
-      max_predicted_cost_usd_per_dispatch: input.routerConfig.max_predicted_cost_usd_per_dispatch,
-    },
-  );
-
+  const constraintResult = constrain(preferred);
   if (constraintResult.admitted.length === 0) {
     return noSelectionDecision(input, priorResult, constraintResult);
   }
-  const biasConstraintResult = applyRoutingBiasExclusions(input, constraintResult.admitted);
-  const coding = applyCodingSeatAvailability(
-    preferred,
-    {
-      admitted: biasConstraintResult.admitted,
-      excluded: [...constraintResult.excluded, ...biasConstraintResult.excluded],
-    },
-    (agent) => passesPressure(input, agent),
-    deps.unavailableCodingSeats,
-  );
-  if (coding.constraints.admitted.length === 0) {
-    return noSelectionDecision(input, priorResult, coding.constraints, coding.factors);
+  const availableCoding = codingAvailability(input, preferred, constraintResult, deps);
+  if (availableCoding.constraints.admitted.length === 0) {
+    return noSelectionDecision(
+      input,
+      priorResult,
+      availableCoding.constraints,
+      availableCoding.factors,
+    );
   }
 
   const now = deps.now();
+  const coding = refineFleetOrdering(input, availableCoding, now, deps);
+  if (coding.defer || coding.constraints.admitted.length === 0) {
+    return noSelectionDecision(input, priorResult, coding.constraints, coding.factors);
+  }
+
   const commonRouteInput = {
     db: input.db,
     taskType: input.taskType,
@@ -254,6 +254,9 @@ export function decide(input: DecideInput, deps: RouterDependencies): RoutingDec
     ...pressureFactors(input),
     { name: "router_mode", rawValue: input.mode, source: "config" as const },
     ...coding.factors,
+    ...workflowShadowFactors(input, now, deps, selectedAgent, (preferred) =>
+      codingAvailability(input, preferred, constrain(preferred), deps),
+    ),
   ];
 
   return RoutingDecisionSchema.parse({
@@ -270,7 +273,7 @@ export function decide(input: DecideInput, deps: RouterDependencies): RoutingDec
         ? ["The routing engine returned no eligible selection."]
         : [
             configuredAgent
-              ? `Selected ${configuredAgent} by configured coding seat order.`
+              ? `Selected ${configuredAgent} by ${coding.applied ? "experimental fleet policy" : "configured coding seat order"}.`
               : `Selected ${selected.agent} from ${String(coding.constraints.admitted.length)} admitted candidates.`,
             input.aaSnapshot
               ? `Artificial Analysis priors were ${input.aaSnapshot.stale ? "stale and discounted" : "fresh"}.`
@@ -285,6 +288,21 @@ export function decide(input: DecideInput, deps: RouterDependencies): RoutingDec
           ],
     routerSchemaVersion: ROUTER_SCHEMA_VERSION,
   });
+}
+
+function codingAvailability(
+  input: DecideInput,
+  preferred: readonly string[] | undefined,
+  constraints: HardConstraintFilterResult,
+  deps: RouterDependencies,
+): ReturnType<typeof applyCodingSeatAvailability> {
+  const bias = applyRoutingBiasExclusions(input, constraints.admitted);
+  return applyCodingSeatAvailability(
+    preferred,
+    { admitted: bias.admitted, excluded: [...constraints.excluded, ...bias.excluded] },
+    (agent) => passesPressure(input, agent),
+    deps.unavailableCodingSeats,
+  );
 }
 
 // reconcileAliases is total over the seat list it's given, so `reconciliation`

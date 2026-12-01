@@ -106,6 +106,29 @@ executor-fast:
 });
 
 describe("loadTaskRouterConfigFromDir", () => {
+  test("loads an exact managed ACP seat binding for the experimental router", () => {
+    const dir = makeTempDir();
+    const digest = "a".repeat(64);
+    writeUtf8(
+      join(dir, "router.yaml"),
+      `mode: auto
+experimental_fleet:
+  mode: shadow
+  snapshot_path: /tmp/isolated-owner-evidence.json
+  seat_bindings:
+    test-owner-acp:
+      dispatch_model: test-provider/model.gguf
+      owner: test-owner
+      model: model.gguf
+      runtime_revision: test-runtime
+      profile_digest: ${digest}
+`,
+    );
+    expect(
+      loadTaskRouterConfigFromDir(dir).experimental_fleet?.seat_bindings?.["test-owner-acp"],
+    ).toMatchObject({ dispatch_model: "test-provider/model.gguf", profile_digest: digest });
+  });
+
   test("loads ordered coding seat preferences from router.yaml", () => {
     const dir = makeTempDir();
     writeUtf8(
@@ -187,4 +210,22 @@ coding_seat_preferences:
 
     expect(loadTaskRouterConfigFromDir(dir).mode).toBe("recommend");
   });
+});
+
+test("accepts an explicitly disabled experimental fleet policy without requiring a snapshot", () => {
+  const dir = makeTempDir();
+  writeUtf8(
+    join(dir, "router.yaml"),
+    "mode: auto\nexperimental_fleet:\n  mode: off\n  policy: resident_first\n",
+  );
+  expect(loadTaskRouterConfigFromDir(dir).experimental_fleet).toMatchObject({
+    mode: "off",
+    policy: "resident_first",
+  });
+});
+
+test("requires an explicit evidence file to configure an enabled fleet experiment", () => {
+  const dir = makeTempDir();
+  writeUtf8(join(dir, "router.yaml"), "mode: auto\nexperimental_fleet:\n  mode: apply\n");
+  expect(() => loadTaskRouterConfigFromDir(dir)).toThrow(/snapshot_path/);
 });

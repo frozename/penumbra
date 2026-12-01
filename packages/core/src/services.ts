@@ -294,6 +294,7 @@ export interface Services {
       tags?: string[];
       adapter?: string;
       options?: Record<string, unknown>;
+      health?: { url: string; bearer_file?: string; ca_file?: string; expect_model?: string };
       subscription_provider?: string;
       subscription_model?: string;
       api_provider?: string;
