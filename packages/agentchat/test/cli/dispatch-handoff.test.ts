@@ -1554,6 +1554,48 @@ test("a quota failure records no agent.turn_retry (#322)", async () => {
   expect(turnRetries(onEvent)).toEqual([]);
 });
 
+test.each([
+  ["managed_profile_not_resident", 1],
+  ["managed_profile_warming", 2],
+] as const)("managed refusal %s uses %i attempts", async (code, attempts) => {
+  const message = `stdio-acp-client: Internal error: 503 {"type":"managed_profile_demand","code":"${code}"} (code: -32603)`;
+  const runChatTurn = mock<ChatTurnMockFn>()
+    .mockResolvedValueOnce(failedTurn(message))
+    .mockResolvedValueOnce(okTurn());
+  const markFailed = mock().mockResolvedValue({ handoff_id: "h0", status: "failed" });
+  const delay = mock<DelayMockFn>().mockResolvedValue(undefined);
+  const onEvent = mock<OnEventMockFn>();
+
+  const result = await dispatchHandoff({
+    handoff: baseHandoff,
+    config: cfg,
+    conversation: mockConv,
+    transcript: [],
+    transcriptBudget: 1000,
+    hopsSoFar: 0,
+    maxHops: 5,
+    trustMode: "all",
+    observe: observeStub,
+    createHandoff: mock(),
+    approve: mock(),
+    runChatTurn,
+    markFailed,
+    delay,
+    onEvent,
+  });
+
+  expect(runChatTurn).toHaveBeenCalledTimes(attempts);
+  expect(delay).toHaveBeenCalledTimes(attempts - 1);
+  expect(turnRetries(onEvent)).toHaveLength(attempts - 1);
+  if (attempts === 1) {
+    expect(result.terminatedReason).toBe("error");
+    expect(markFailed).toHaveBeenCalledWith("h0", message);
+  } else {
+    expect(result.terminatedReason).toBe("no_mention");
+    expect(markFailed).not.toHaveBeenCalled();
+  }
+});
+
 test("no agent.turn_retry without a handoff id (#322)", async () => {
   const runChatTurn = mock<ChatTurnMockFn>()
     .mockRejectedValueOnce(new Error(STALL_MESSAGE))
