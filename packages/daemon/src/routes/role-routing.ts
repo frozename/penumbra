@@ -2,6 +2,7 @@ import {
   type AgentRoutingConfig,
   type AgentTaskType,
   decide,
+  type FleetPolicySnapshot,
   type HarnessContext,
   inferAgentTaskTypeForRole,
   isUnderCooldown,
@@ -17,6 +18,8 @@ import {
   type RoutingDecision,
   type Services,
 } from "@penumbra/core";
+
+import { readFleetPolicySnapshot } from "./fleet-evidence-reader.js";
 
 /**
  * Shared read for user-driven routing biases ("usage steering"). Degrades to
@@ -191,6 +194,17 @@ function unavailableCodingSeats(
   return new Set(unavailable.map((seat) => seat.name));
 }
 
+function expectedFleetModel(services: Services, name: string): string | undefined {
+  const agent = services.agentchatConfig?.agents?.find((entry) => entry.name === name);
+  const model = agent?.options?.model;
+  const binding = services.taskRouterConfig?.experimental_fleet?.seat_bindings?.[name];
+  if (binding) {
+    return model === binding.dispatch_model ? binding.model : undefined;
+  }
+  if (agent?.adapter === "openai-compat-http" && typeof model === "string") return model;
+  return agent?.health?.expect_model;
+}
+
 function computeRouterDecision(opts: {
   services: Services;
   mode: "recommend" | "shadow" | "auto";
@@ -216,6 +230,7 @@ function computeRouterDecision(opts: {
       taskClass: hints?.taskClass,
     });
     const aaSnapshot = readRouterAaSnapshot(services);
+    const snapshotPath = routerConfig.experimental_fleet?.snapshot_path;
     return decide(
       {
         mode,
@@ -239,6 +254,10 @@ function computeRouterDecision(opts: {
         now: () => services.clock(),
         unavailableCodingSeats: (agents) =>
           unavailableCodingSeats(services, agents, routerConfig.coding_seat_shared_tags ?? []),
+        fleetPolicySnapshot: snapshotPath
+          ? (): FleetPolicySnapshot | undefined => readFleetPolicySnapshot(snapshotPath)
+          : undefined,
+        expectedFleetModel: (name) => expectedFleetModel(services, name),
       },
     );
   } catch (err) {

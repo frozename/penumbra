@@ -14,6 +14,8 @@ export * from "./bias-schemas.js";
 export * from "./calibration.js";
 export * from "./constraint-filter.js";
 export * from "./decision-log.js";
+export * from "./fleet-evidence.js";
+export * from "./fleet-policy.js";
 export * from "./replay.js";
 export * from "./router.js";
 export * from "./schemas.js";

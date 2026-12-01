@@ -3,6 +3,7 @@ import type { Database } from "bun:sqlite";
 
 import type { RoutingBias } from "../readers/routing-bias.js";
 import type { AgentTaskType } from "../schemas/agent-performance.js";
+import type { FleetPolicySnapshot } from "./fleet-evidence.js";
 
 import {
   buildPressureExcludedKeys,
@@ -21,6 +22,7 @@ import {
   type CandidateConstraintFacts,
   type HardConstraintFilterResult,
 } from "./constraint-filter.js";
+import { refineFleetOrdering } from "./fleet-routing.js";
 import {
   type AaModel,
   type AaModelSnapshot,
@@ -90,6 +92,8 @@ export interface RouterDependencies {
   applyHardConstraints?: typeof applyHardConstraints;
   computePriors?: (input: ComputePriorsInput) => ComputePriorsResult;
   unavailableCodingSeats?: (agents: readonly string[]) => ReadonlySet<string>;
+  fleetPolicySnapshot?: () => FleetPolicySnapshot | undefined;
+  expectedFleetModel?: (seat: string) => string | undefined;
 }
 
 type MetricSpec = {
@@ -160,7 +164,7 @@ export function decide(input: DecideInput, deps: RouterDependencies): RoutingDec
     return noSelectionDecision(input, priorResult, constraintResult);
   }
   const biasConstraintResult = applyRoutingBiasExclusions(input, constraintResult.admitted);
-  const coding = applyCodingSeatAvailability(
+  const availableCoding = applyCodingSeatAvailability(
     preferred,
     {
       admitted: biasConstraintResult.admitted,
@@ -169,11 +173,21 @@ export function decide(input: DecideInput, deps: RouterDependencies): RoutingDec
     (agent) => passesPressure(input, agent),
     deps.unavailableCodingSeats,
   );
-  if (coding.constraints.admitted.length === 0) {
-    return noSelectionDecision(input, priorResult, coding.constraints, coding.factors);
+  if (availableCoding.constraints.admitted.length === 0) {
+    return noSelectionDecision(
+      input,
+      priorResult,
+      availableCoding.constraints,
+      availableCoding.factors,
+    );
   }
 
   const now = deps.now();
+  const coding = refineFleetOrdering(input, availableCoding, now, deps);
+  if (coding.defer || coding.constraints.admitted.length === 0) {
+    return noSelectionDecision(input, priorResult, coding.constraints, coding.factors);
+  }
+
   const commonRouteInput = {
     db: input.db,
     taskType: input.taskType,
@@ -270,7 +284,7 @@ export function decide(input: DecideInput, deps: RouterDependencies): RoutingDec
         ? ["The routing engine returned no eligible selection."]
         : [
             configuredAgent
-              ? `Selected ${configuredAgent} by configured coding seat order.`
+              ? `Selected ${configuredAgent} by ${coding.applied ? "experimental fleet policy" : "configured coding seat order"}.`
               : `Selected ${selected.agent} from ${String(coding.constraints.admitted.length)} admitted candidates.`,
             input.aaSnapshot
               ? `Artificial Analysis priors were ${input.aaSnapshot.stale ? "stale and discounted" : "fresh"}.`

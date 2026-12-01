@@ -8,6 +8,9 @@ import {
   type AgentRoutingConfig,
   buildServices,
   ChainStartRequestSchema,
+  type FleetMeasurement,
+  type FleetOwnerObservation,
+  type FleetPolicySnapshot,
   loadSqliteVec,
   migrate,
   ProjectRegistry,
@@ -43,6 +46,7 @@ import {
   handoffsStatusRoute,
 } from "@src/routes/handoffs.js";
 import type { WorkerAuthzMap } from "@src/routes/worker-profile-gate.js";
+import { publishFleetEvidence } from "@src/services/fleet-evidence-publisher.js";
 import {
   createLocalSeatHealthService,
   LOCAL_SEAT_HEALTH_TTL_MS,
@@ -5884,3 +5888,319 @@ test("chain_start admits a profiled dispatch when a worker's newest fresh token 
   const body = await readJsonBody<ChainResponseBody & PermissionProfileBody>(res);
   expect(body.permission_profile).toBe("review_readonly");
 });
+
+const FLEET_DEEP = "deep-z13";
+const FLEET_FAST = "fast-macbook";
+function fleetIdentity(
+  seat: string,
+): Pick<FleetMeasurement, "seat" | "owner" | "model" | "runtimeRevision" | "profileDigest"> {
+  return {
+    seat,
+    owner: seat === FLEET_DEEP ? "z13" : "macbook",
+    model: seat + "-model",
+    runtimeRevision: "fixture-runtime",
+    profileDigest: "a".repeat(64),
+  };
+}
+
+function fleetMeasurement(seat: string): FleetMeasurement {
+  return {
+    ...fleetIdentity(seat),
+    queueMs: 0,
+    switchMs: seat === FLEET_DEEP ? 80_000 : 0,
+    prefillMs: 1000,
+    executionMs: 8000,
+    validationMs: 1000,
+    retryMs: 0,
+    quality: { accepted: 8, attempted: 10 },
+    artifact: "matched-workload.json",
+  };
+}
+
+function fleetObservation(
+  seat: string,
+  observedAtMs: number,
+  overrides: Partial<FleetOwnerObservation> = {},
+): FleetOwnerObservation {
+  const identity = fleetIdentity(seat);
+  const verification = {
+    owner: identity.owner,
+    model: identity.model,
+    runtimeRevision: identity.runtimeRevision,
+    profileDigest: identity.profileDigest,
+    observedAtMs,
+    outcome: "passed" as const,
+    artifact: "generation-verification.json",
+  };
+  return {
+    ...identity,
+    generation: { ...verification, generationId: "fixture-generation" },
+    qualification: verification,
+    generationId: "fixture-generation",
+    resourceGroup: identity.owner,
+    residency: "resident",
+    contextWindowTokens: 131072,
+    maxOutputTokens: 8192,
+    capabilities: ["tool_use", "coding"],
+    observedAtMs,
+    admission: "available",
+    artifact: "owner-observation.json",
+    ...overrides,
+  };
+}
+
+function failedFleetGeneration(
+  seat: string,
+  observedAtMs: number,
+): FleetOwnerObservation["generation"] {
+  const { generation } = fleetObservation(seat, observedAtMs);
+  return generation ? { ...generation, outcome: "failed" } : undefined;
+}
+
+type FleetScenario = {
+  mode: "off" | "shadow" | "apply";
+  proposed: string | null;
+  exact?: boolean;
+  stale?: boolean;
+  unhealthy?: boolean;
+  unverified?: boolean;
+  insecure?: boolean;
+  shortOutput?: boolean;
+  shortContext?: boolean;
+  noTools?: boolean;
+  modelMismatch?: boolean;
+  noModelIdentity?: boolean;
+  directWireModel?: boolean;
+  managedBinding?: "matching" | "different-runtime" | "different-dispatch";
+  futureSource?: "owner" | "generation";
+  existingFast?: boolean;
+  malformed?: boolean;
+  duplicate?: boolean;
+} & ({ bothDenied: true; expected: null } | { bothDenied?: false; expected: string });
+
+function alterFleetEvidence(
+  snapshot: FleetPolicySnapshot,
+  outputPath: string,
+  nowMs: number,
+  scenario: FleetScenario,
+): void {
+  const candidates = snapshot.workloads.implement_substantial?.candidates ?? [];
+  const fast = candidates.find(({ seat }) => seat === FLEET_FAST);
+  if (scenario.futureSource === "owner" && fast) fast.provenance.ownerObservedAtMs = nowMs + 1;
+  if (scenario.futureSource === "generation" && fast)
+    fast.provenance.verificationObservedAtMs = nowMs + 1;
+  if (scenario.duplicate && candidates[0]) candidates.push(candidates[0]);
+  fs.writeFileSync(outputPath, JSON.stringify(snapshot));
+}
+
+async function writeFleetEvidence(
+  outputPath: string,
+  nowMs: number,
+  scenario: FleetScenario,
+): Promise<void> {
+  if (scenario.malformed) {
+    fs.writeFileSync(outputPath, "invalid-json");
+    return;
+  }
+  const observedAtMs = nowMs - (scenario.stale ? 40_000 : 0);
+  const ownerPath = path.join(path.dirname(outputPath), "owner.json");
+  const measurementsPath = path.join(path.dirname(outputPath), "measurements.json");
+  fs.writeFileSync(
+    ownerPath,
+    JSON.stringify({
+      schemaVersion: 1,
+      candidates: [
+        fleetObservation(FLEET_DEEP, observedAtMs, {
+          residency: scenario.bothDenied ? "resident" : "cold",
+          admission: scenario.bothDenied ? "blocked" : "available",
+          ...(scenario.unverified ? { qualification: undefined } : {}),
+        }),
+        fleetObservation(FLEET_FAST, observedAtMs, {
+          admission: scenario.insecure || scenario.bothDenied ? "blocked" : "available",
+          capabilities: scenario.noTools ? [] : ["coding", "tool_use"],
+          maxOutputTokens: scenario.shortOutput ? 1 : 8192,
+          contextWindowTokens: scenario.shortContext ? 1 : 131072,
+          ...(scenario.unverified ? { generation: undefined } : {}),
+          ...(scenario.unhealthy
+            ? { generation: failedFleetGeneration(FLEET_FAST, observedAtMs) }
+            : {}),
+        }),
+      ],
+    }),
+  );
+  fs.writeFileSync(
+    measurementsPath,
+    JSON.stringify({
+      schemaVersion: 1,
+      workloads: {
+        implement_substantial: {
+          candidates: [fleetMeasurement(FLEET_DEEP), fleetMeasurement(FLEET_FAST)],
+        },
+      },
+    }),
+  );
+  const { snapshot } = await publishFleetEvidence({
+    ownerPath,
+    measurementsPath,
+    outputPath,
+    nowMs: observedAtMs,
+    maxAgeMs: 30_000,
+  });
+  if (scenario.duplicate || scenario.futureSource)
+    alterFleetEvidence(snapshot, outputPath, nowMs, scenario);
+}
+
+const fleetScenarios: FleetScenario[] = [
+  { mode: "off", expected: FLEET_DEEP, proposed: null },
+  { mode: "shadow", expected: FLEET_DEEP, proposed: FLEET_FAST },
+  { mode: "apply", expected: FLEET_FAST, proposed: FLEET_FAST },
+  { mode: "apply", exact: true, expected: FLEET_DEEP, proposed: null },
+  { mode: "apply", stale: true, expected: FLEET_DEEP, proposed: null },
+  { mode: "apply", unhealthy: true, expected: FLEET_DEEP, proposed: FLEET_DEEP },
+  { mode: "apply", unverified: true, expected: FLEET_DEEP, proposed: null },
+  { mode: "apply", insecure: true, expected: FLEET_DEEP, proposed: FLEET_DEEP },
+  { mode: "apply", shortOutput: true, expected: FLEET_DEEP, proposed: FLEET_DEEP },
+  { mode: "apply", shortContext: true, expected: FLEET_DEEP, proposed: FLEET_DEEP },
+  { mode: "apply", noTools: true, expected: FLEET_DEEP, proposed: FLEET_DEEP },
+  { mode: "apply", modelMismatch: true, expected: FLEET_DEEP, proposed: FLEET_DEEP },
+  { mode: "apply", noModelIdentity: true, expected: FLEET_DEEP, proposed: null },
+  { mode: "apply", managedBinding: "matching", expected: FLEET_FAST, proposed: FLEET_FAST },
+  {
+    mode: "apply",
+    managedBinding: "different-runtime",
+    expected: FLEET_DEEP,
+    proposed: FLEET_DEEP,
+  },
+  { mode: "apply", managedBinding: "different-dispatch", expected: FLEET_DEEP, proposed: null },
+  { mode: "shadow", noModelIdentity: true, expected: FLEET_DEEP, proposed: FLEET_DEEP },
+  {
+    mode: "apply",
+    modelMismatch: true,
+    directWireModel: true,
+    expected: FLEET_FAST,
+    proposed: FLEET_FAST,
+  },
+  { mode: "apply", futureSource: "owner", expected: FLEET_DEEP, proposed: null },
+  { mode: "apply", futureSource: "generation", expected: FLEET_DEEP, proposed: null },
+  { mode: "apply", existingFast: true, expected: FLEET_DEEP, proposed: FLEET_DEEP },
+  { mode: "apply", bothDenied: true, expected: null, proposed: null },
+  { mode: "apply", malformed: true, expected: FLEET_DEEP, proposed: null },
+  { mode: "apply", duplicate: true, expected: FLEET_DEEP, proposed: null },
+];
+
+test.each(fleetScenarios)(
+  "runs the experimental fleet policy through the existing executor route %j",
+  async (scenario) => {
+    const services = tempServices({
+      agentRegistry: [FLEET_DEEP, FLEET_FAST],
+      agentRouting: {
+        default_roles: { executor: FLEET_DEEP },
+        agents: [FLEET_DEEP, FLEET_FAST].map((name) => ({
+          name,
+          roles: [],
+          api_provider: "local",
+          adapter: "stdio-acp",
+        })),
+      },
+    });
+    services.agentchatConfig = {
+      agents: [FLEET_DEEP, FLEET_FAST].map((name) => ({
+        name,
+        roles: [],
+        max_in_flight: 1,
+        ...(scenario.directWireModel && name === FLEET_FAST
+          ? {
+              adapter: "openai-compat-http",
+              options: { model: fleetIdentity(name).model },
+            }
+          : {}),
+        ...(scenario.managedBinding && name === FLEET_FAST
+          ? { adapter: "stdio-acp", options: { model: "test-provider/fixture-fast-model" } }
+          : {}),
+        health: {
+          url: "http://fixture.invalid/v1/models",
+          expect_model:
+            name === FLEET_FAST && (scenario.noModelIdentity || scenario.managedBinding)
+              ? undefined
+              : name === FLEET_FAST && scenario.modelMismatch
+                ? "another-model"
+                : fleetIdentity(name).model,
+        },
+      })),
+    };
+    if (scenario.existingFast) {
+      services.db.run(
+        `INSERT INTO handoffs (handoff_id, ts, conversation_id, from_agent, to_agent, message, status)
+        VALUES ('already-dispatched', ?, 'existing-conv', 'caller', ?, 'ongoing', 'dispatched')`,
+        [services.clock().toISOString(), FLEET_FAST],
+      );
+    }
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-routing-evidence-"));
+    const snapshotPath = path.join(dir, "snapshot.json");
+    try {
+      await writeFleetEvidence(snapshotPath, services.clock().getTime(), scenario);
+      services.taskRouterConfig = TaskRouterConfigSchema.parse({
+        mode: "auto",
+        coding_seat_preferences: { default: { implement_substantial: [FLEET_DEEP, FLEET_FAST] } },
+        experimental_fleet: {
+          mode: scenario.mode,
+          policy: "resident_first",
+          snapshot_path: snapshotPath,
+          ...(scenario.managedBinding
+            ? {
+                seat_bindings: {
+                  [FLEET_FAST]: {
+                    dispatch_model:
+                      scenario.managedBinding === "different-dispatch"
+                        ? "test-provider/old-model"
+                        : "test-provider/fixture-fast-model",
+                    owner: fleetIdentity(FLEET_FAST).owner,
+                    model: fleetIdentity(FLEET_FAST).model,
+                    runtime_revision:
+                      scenario.managedBinding === "different-runtime"
+                        ? "old-runtime"
+                        : fleetIdentity(FLEET_FAST).runtimeRevision,
+                    profile_digest: fleetIdentity(FLEET_FAST).profileDigest,
+                  },
+                },
+              }
+            : {}),
+        },
+      });
+      const response = await chainsStartRoute(
+        new Request("http://x/chains/start", {
+          method: "POST",
+          body: JSON.stringify({
+            initial_agent: scenario.exact ? `agent:${FLEET_DEEP}` : "executor",
+            workload: "implement_substantial",
+            message: "Implement the cross-package change",
+          }),
+        }),
+        services,
+      );
+      const body = await readJsonBody<ChainResponseBody>(response);
+      if (scenario.bothDenied) {
+        expect(response.status).toBe(422);
+        expect(body.error?.code).toBe("router_hard_constraint_exhausted");
+        expect(
+          body.error?.reasons?.map(({ reasons }) =>
+            reasons.includes("physical_admission_unavailable"),
+          ),
+        ).toEqual([true, true]);
+        expect(services.db.query("SELECT count(*) AS count FROM handoffs").get()).toEqual({
+          count: 0,
+        });
+        return;
+      }
+      expect(response.status).toBe(200);
+      expect(selectHandoff(services, body.handoff_id!).to_agent).toBe(scenario.expected);
+      const [decision] = readRoutingDecisions(services.db, { handoffId: body.handoff_id! });
+      const proposal = decision?.factors.find(
+        (factor) => factor.name === "experimental_fleet_proposed",
+      );
+      expect(proposal?.rawValue ?? null).toBe(scenario.proposed);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);

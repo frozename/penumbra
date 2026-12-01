@@ -1,5 +1,5 @@
 import { AgentTaskTypeSchema, TaskClassSchema } from "@penumbra/api-contract";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 
@@ -81,11 +81,34 @@ const CodingSeatPreferencesSchema = z.partialRecord(
   ),
 );
 
+const FleetSeatBindingSchema = z.strictObject({
+  dispatch_model: z.string().min(1).max(512),
+  owner: z.string().min(1).max(128),
+  model: z.string().min(1).max(512),
+  runtime_revision: z.string().min(1).max(256),
+  profile_digest: z.string().regex(/^[a-f0-9]{64}$/u),
+});
+
+const ExperimentalFleetConfigSchema = z
+  .object({
+    mode: z.enum(["off", "shadow", "apply"]).default("off"),
+    policy: z.enum(["resident_first", "quality_adjusted"]).default("resident_first"),
+    snapshot_path: z.string().refine(isAbsolute, "snapshot_path must be absolute").optional(),
+    max_age_seconds: z.number().int().positive().max(600).default(30),
+    seat_bindings: z.record(z.string().min(1).max(128), FleetSeatBindingSchema).optional(),
+  })
+  .strict()
+  .refine((value) => value.mode === "off" || value.snapshot_path !== undefined, {
+    path: ["snapshot_path"],
+    message: "snapshot_path is required for an enabled fleet experiment",
+  });
+
 export const TaskRouterConfigSchema = z
   .object({
     mode: z.enum(["off", "recommend", "shadow", "auto"]).default("off"),
     coding_seat_preferences: CodingSeatPreferencesSchema.optional(),
     coding_seat_shared_tags: z.array(z.string().trim().min(1)).min(1).optional(),
+    experimental_fleet: ExperimentalFleetConfigSchema.optional(),
     weights: TaskRouterWeightsSchema,
     thresholds: TaskRouterThresholdsSchema,
     snapshot_ttl_seconds: z.number().int().positive().default(86400),
