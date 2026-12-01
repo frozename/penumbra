@@ -129,7 +129,12 @@ import {
   dreamingPendingActionsRoute,
   dreamingRevertRoute,
 } from "./routes/dreaming.js";
-import { fleetRequestReceiptRoute } from "./routes/fleet-request-receipts.js";
+import {
+  createFleetReceiptReadback,
+  FLEET_RECEIPT_READBACK_PATH,
+  type FleetReceiptReadbackOptions,
+  fleetRequestReceiptRoute,
+} from "./routes/fleet-request-receipts.js";
 import {
   worktreesEditRoute,
   worktreesExecRoute,
@@ -361,6 +366,7 @@ const CLAIM_SPREAD_REOFFER_SWEEP_INTERVAL_MS = 30_000;
 export interface ServeOpts {
   services: Services;
   fleetReceiptAuthority?: FleetReceiptAuthority;
+  fleetReceiptReadback?: FleetReceiptReadbackOptions;
   token: string;
   port: number;
   hostname?: string;
@@ -1203,6 +1209,7 @@ async function dispatchRoute(
 export function createDaemonFetchHandler(opts: {
   services: Services;
   fleetReceiptAuthority?: FleetReceiptAuthority;
+  fleetReceiptReadback?: FleetReceiptReadbackOptions;
   token: string;
   taskEvents?: TaskEventBus;
   taskWriter?: TaskWriter;
@@ -1243,6 +1250,14 @@ export function createDaemonFetchHandler(opts: {
       (process.env.PENUMBRA_ALLOW_REMOTE === "1" || process.env.NODE_ENV === "test"),
   });
   const otlpRequiresAuth = !isLoopbackBindHost(resolveDaemonBindHost(opts.hostname));
+  const fleetReceiptReadback =
+    !otlpRequiresAuth && opts.fleetReceiptAuthority && opts.fleetReceiptReadback
+      ? createFleetReceiptReadback({
+          authority: opts.fleetReceiptAuthority,
+          config: opts.fleetReceiptReadback,
+          sharedDaemonToken: opts.token,
+        })
+      : undefined;
   const taskEvents = opts.taskEvents ?? new TaskEventBus();
   const taskWriter =
     opts.taskWriter ??
@@ -1335,6 +1350,10 @@ export function createDaemonFetchHandler(opts: {
       const originDenied = originHostGuard(req, origin);
       if (originDenied) return originDenied;
       const url = new URL(req.url);
+      if (url.pathname === FLEET_RECEIPT_READBACK_PATH)
+        return fleetReceiptReadback
+          ? await fleetReceiptReadback(req)
+          : new Response(null, { status: 404 });
       if (url.pathname === "/health") {
         return healthRoute({
           sampler: opts.lagSampler,
@@ -1574,6 +1593,7 @@ function startHttpServer(args: {
   const fetchHandler = createDaemonFetchHandler({
     services: opts.services,
     ...(opts.fleetReceiptAuthority ? { fleetReceiptAuthority: opts.fleetReceiptAuthority } : {}),
+    ...(opts.fleetReceiptReadback ? { fleetReceiptReadback: opts.fleetReceiptReadback } : {}),
     token: opts.token,
     orphanHandoffRecovery,
     taskEvents,
