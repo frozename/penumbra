@@ -307,6 +307,18 @@ function foldAttempt(
   return { ok: true, turn: result.turn };
 }
 
+function isManagedStandbyRefusal(message: string): boolean {
+  const frame =
+    /^stdio-acp-client: Internal error: 503 (\{[^\r\n]{1,512}\}) \(code: -32603\)$/.exec(message);
+  if (!frame?.[1]) return false;
+  try {
+    const error = JSON.parse(frame[1]) as { type?: unknown; code?: unknown };
+    return error.type === "managed_profile_demand" && error.code === "managed_profile_not_resident";
+  } catch {
+    return false;
+  }
+}
+
 /** #298: no further attempt once an attempt failed on a provider quota; the seat stays exhausted until its reset.
  *  #322: likewise once a turn has stalled more than MAX_STALL_RETRIES times — each stall costs a full
  *  requestTimeoutMs, so a repeating stall must not run out the whole 4-attempt budget. */
@@ -316,7 +328,11 @@ function nextBackoffMs(
   stallFailures: number,
 ): number | undefined {
   if (stallFailures > MAX_STALL_RETRIES) return undefined;
-  if (result.errMsg !== null && detectQuotaExhaustion(result.errMsg) !== null) return undefined;
+  if (
+    result.errMsg !== null &&
+    (detectQuotaExhaustion(result.errMsg) !== null || isManagedStandbyRefusal(result.errMsg))
+  )
+    return undefined;
   return RETRY_BACKOFF_MS[attempt];
 }
 

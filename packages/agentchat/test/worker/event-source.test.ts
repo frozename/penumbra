@@ -259,6 +259,69 @@ test("hard isolation drops SSE handoff events from other projects", async () => 
   await handle.stop();
 });
 
+test("a pending SSE row cannot consume the approved offer or queue a terminal row", async () => {
+  const seen: HandoffRow[] = [];
+  const received = Promise.withResolvers<undefined>();
+  const handle = startEventSource({
+    client: {
+      listHandoffs: () => Promise.resolve({ handoffs: [] }),
+      subscribeHandoffEvents: (opts) =>
+        yieldHandoffsThenHang(
+          [
+            { handoff_id: "one", status: "pending" },
+            { handoff_id: "two", status: "completed" },
+            { handoff_id: "one", status: "approved" },
+            { handoff_id: "barrier", status: "approved" },
+          ],
+          opts,
+        ),
+    },
+    statuses: ["approved", "redirected"],
+    pollIntervalMs: 1000,
+    onEvent(row) {
+      const item = row as HandoffRow;
+      seen.push({ handoff_id: item.handoff_id, status: item.status });
+      if (item.handoff_id === "barrier") received.resolve(undefined);
+    },
+  });
+  try {
+    await received.promise;
+    expect(seen).toEqual([
+      { handoff_id: "one", status: "approved" },
+      { handoff_id: "barrier", status: "approved" },
+    ]);
+  } finally {
+    await handle.stop();
+  }
+});
+
+test("reconciles an approved row missed by an open SSE stream", async () => {
+  let offered = false;
+  const handler = mock((_row: EventSourceRow) => undefined);
+  const handle = startEventSource({
+    client: {
+      listHandoffs: () =>
+        Promise.resolve({
+          handoffs: offered ? [{ handoff_id: "missed", status: "approved" }] : [],
+        }),
+      subscribeHandoffEvents: hangHandoffs,
+    },
+    statuses: ["approved"],
+    onEvent: handler,
+    pollIntervalMs: 5,
+    sseReconcileIntervalMs: 20,
+  });
+  try {
+    await Bun.sleep(1);
+    offered = true;
+    await Bun.sleep(85);
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(handler).toHaveBeenCalledWith({ handoff_id: "missed", status: "approved" });
+  } finally {
+    await handle.stop();
+  }
+});
+
 test("dedupes by handoff_id across SSE + poll", async () => {
   const handler = mock((_row: EventSourceRow) => undefined);
   let pollCount = 0;
