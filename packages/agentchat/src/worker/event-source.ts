@@ -10,6 +10,7 @@ export interface EventSourceLogger {
 export interface EventSourceRow {
   handoff_id?: string;
   project_id?: string | null;
+  status?: unknown;
 }
 
 export interface EventSourceListResult {
@@ -32,6 +33,8 @@ export interface EventSourceOpts {
   statuses: string[];
   onEvent: (row: EventSourceRow) => void;
   pollIntervalMs: number;
+  /** Reconcile missed offers even while SSE is open. Default 15 seconds. */
+  sseReconcileIntervalMs?: number;
   project_id?: string;
   isolation?: IsolationMode;
   /** Initial SSE reconnect delay; doubles up to a 5s cap. Default 500ms. */
@@ -122,6 +125,7 @@ export function startEventSource(opts: EventSourceOpts): EventSourceHandle {
   const startMs = opts.sseBackoffStartMs ?? 500;
   const capMs = opts.sseBackoffCapMs ?? 5000;
   const throttleMs = opts.unreachableLogThrottleMs ?? 60_000;
+  const reconcileMs = Math.max(opts.pollIntervalMs, opts.sseReconcileIntervalMs ?? 15_000);
 
   // Mutable flags routed through getter/setter functions so control-flow
   // analysis can't narrow them into impossible-to-flip literals across the
@@ -134,6 +138,7 @@ export function startEventSource(opts: EventSourceOpts): EventSourceHandle {
   const abort = new AbortController();
   let pollTimer: ReturnType<typeof setTimeout> | undefined;
   let lastUnreachableLogAt = 0;
+  let reconcileAfter = 0;
 
   const logUnreachable = (source: "poll" | "sse", err: unknown): void => {
     if (!opts.log) return;
@@ -144,6 +149,7 @@ export function startEventSource(opts: EventSourceOpts): EventSourceHandle {
   };
 
   const fanOut = (row: EventSourceRow): void => {
+    if (typeof row.status !== "string" || !opts.statuses.includes(row.status)) return;
     const id = row.handoff_id;
     if (!id) return;
     if (seen.has(id)) return;
@@ -157,7 +163,8 @@ export function startEventSource(opts: EventSourceOpts): EventSourceHandle {
 
   const poll = async (): Promise<void> => {
     if (isStopped()) return;
-    if (!isSseAlive()) {
+    if (!isSseAlive() || Date.now() >= reconcileAfter) {
+      reconcileAfter = Date.now() + reconcileMs;
       try {
         const handoffs = await fetchPollHandoffs(
           opts.client,
@@ -165,7 +172,7 @@ export function startEventSource(opts: EventSourceOpts): EventSourceHandle {
           opts.isolation,
           opts.project_id,
         );
-        for (const h of handoffs) fanOut(h);
+        if (!isStopped()) for (const h of handoffs) fanOut(h);
       } catch (err) {
         logUnreachable("poll", err);
       }
