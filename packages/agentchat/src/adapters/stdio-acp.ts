@@ -33,6 +33,10 @@ import {
 } from "./acp-warm-pool.js";
 import { StdioAcpClient } from "./stdio-acp-client.js";
 import {
+  bindStdioAcpFleetReceiptBroker,
+  type StdioAcpFleetReceiptBroker,
+} from "./stdio-acp-fleet-receipts.js";
+import {
   type AcpPermissionRequest,
   handleStdioAcpPermissionRequest,
   StdioAcpPermissionContext,
@@ -529,6 +533,7 @@ interface StdioAcpAdapterDeps {
   pool?: AcpWarmPool;
   totalPoolEntryCount?: () => number;
   thoughtCapture?: StdioAcpThoughtCapture;
+  fleetReceiptBroker?: StdioAcpFleetReceiptBroker;
 }
 
 interface StdioAcpBootDeadline {
@@ -1527,7 +1532,14 @@ export class StdioAcpAdapter implements Adapter {
       createClient: (h: StdioAcpHandle): StdioAcpClient =>
         new StdioAcpClient({ stdin: h.stdin, stdout: h.stdout, framing: opts.framing }),
     },
-  ) {}
+  ) {
+    if (
+      deps.fleetReceiptBroker &&
+      (opts.warmPool === true || opts.modelWarmupPrompt !== undefined)
+    ) {
+      throw new Error("fleet receipts require a fresh ACP process without model warmup");
+    }
+  }
 
   async dispatch(input: DispatchInput): Promise<DispatchOutput> {
     let result: DispatchOutput | null = null;
@@ -1546,6 +1558,7 @@ export class StdioAcpAdapter implements Adapter {
    * minus unsetEnv.
    */
   private buildMergedEnv(projectId?: string | null): Record<string, string> {
+    if (this.deps.fleetReceiptBroker) return { ...this.deps.fleetReceiptBroker.launchEnv };
     const hostEnvPolicy = resolveHostEnvPolicy(this.opts);
     const hasScrubPolicy = Object.values(hostEnvPolicy).some(Boolean);
     const inheritedEnv: Record<string, string> = {};
@@ -2029,6 +2042,18 @@ export class StdioAcpAdapter implements Adapter {
   }): Promise<AcpPromptResponse | null> {
     // #297: write thought text left over from an earlier turn (the model warmup) as its own row.
     flushThoughtCapture(this.deps.thoughtCapture, args.input.handoff_id);
+    const broker = this.deps.fleetReceiptBroker;
+    const handoff = args.input.handoff_id;
+    const closeReceiptScope =
+      broker && handoff
+        ? bindStdioAcpFleetReceiptBroker({
+            broker,
+            client: args.client,
+            sessionId: args.sessionId,
+            handoff,
+            signal: args.input.signal,
+          })
+        : undefined;
     const promptPromise = args.client.request(
       "session/prompt",
       this.buildPromptParams(args.sessionId, args.input),
@@ -2058,6 +2083,7 @@ export class StdioAcpAdapter implements Adapter {
       });
       return response;
     } finally {
+      closeReceiptScope?.();
       flushThoughtCapture(this.deps.thoughtCapture, args.input.handoff_id);
       args.state.promptTimeoutRejector = null;
       clearPromptTimer(args.state);

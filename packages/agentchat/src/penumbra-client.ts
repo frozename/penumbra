@@ -13,6 +13,12 @@ import { resolveDaemonStorageRoot } from "@penumbra/core";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
+export interface FleetReceiptIssuerRequest {
+  requestId: string;
+  url: string;
+  body: Uint8Array<ArrayBuffer>;
+}
+
 export interface PenumbraClientOpts {
   storageRoot?: string;
   fetch?: typeof fetch;
@@ -355,6 +361,39 @@ export class PenumbraClient {
   ): Promise<{ handoff_id: string; status: string }> {
     return await this.postWorker(`/handoffs/${id}/claim`, { worker_id });
   }
+  async fleetRequestReceipt(
+    handoff: string,
+    request: FleetReceiptIssuerRequest,
+    signal: AbortSignal,
+  ): Promise<string | null> {
+    // A receipt must be minted by the credential that won the claim. Re-registering
+    // on 401 would create a different credential and cannot restore that authority.
+    const path = `/handoffs/${encodeURIComponent(handoff)}/fleet-request-receipt`;
+    const { baseUrl } = this.resolve();
+    const token = this.requireWorkerToken(path);
+    const response = await this.fetcher(`${baseUrl}${path}`, {
+      method: "POST",
+      redirect: "error",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "x-penumbra-fleet-request-id": request.requestId,
+        "x-penumbra-fleet-request-url": request.url,
+      },
+      body: request.body,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return null;
+    }
+    const payload = await readJsonOrNull(response);
+    const receipt = isJsonObject(payload) ? payload["receipt"] : undefined;
+    return typeof receipt === "string" && receipt.length > 0 && receipt.length <= 4096
+      ? receipt
+      : null;
+  }
+
   async recordHandoffBranchName(
     id: string,
     branch_name: string,
