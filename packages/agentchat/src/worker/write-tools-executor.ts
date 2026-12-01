@@ -57,6 +57,8 @@ export interface WriteToolsExecutorOpts {
    * outside the worktree just because terminal cwd resolution differs.
    */
   sandboxDenyRoots?: readonly string[];
+  /** Operator-owned opt-in. Protect every root holding private parent state. */
+  privateTerminal?: { protectedRoots: readonly string[] };
   /**
    * Host-wide heavy-job gate (lock + memory floor) applied to terminal spawns
    * whose command classifies as lint / typecheck / test / build, so agent-run
@@ -147,6 +149,22 @@ export function normalizeWriteTextContent(content: unknown): string {
   );
 }
 
+async function resolvePrivateTerminalRoots(roots: readonly string[]): Promise<string[]> {
+  const invalid = "private terminal requires existing absolute protected directories";
+  if (roots.length === 0) throw new Error(invalid);
+  const resolved = await Promise.all(
+    roots.map(async (root) => {
+      if (!isAbsolute(root)) throw new Error(invalid);
+      const canonical = await realpath(root).catch(() => undefined);
+      if (!canonical || dirname(canonical) === canonical) throw new Error(invalid);
+      const info = await stat(canonical).catch(() => undefined);
+      if (!info?.isDirectory()) throw new Error(invalid);
+      return canonical;
+    }),
+  );
+  return [...new Set(resolved)].sort();
+}
+
 export class WriteToolsExecutor {
   private readonly oneShots = new Map<string, TerminalHandle>();
   private pendingReservations = 0;
@@ -156,23 +174,32 @@ export class WriteToolsExecutor {
 
   constructor(private readonly opts: WriteToolsExecutorOpts) {}
 
-  private renderTerminalSandboxProfile(): Promise<string | undefined> {
-    if (this.opts.permissionProfile === undefined || this.opts.permissionProfile === null) {
-      return Promise.resolve(undefined);
+  async assertPrivateTerminalReady(): Promise<void> {
+    if (this.opts.privateTerminal === undefined) {
+      throw new Error("fleet receipts require a private executor for delegated terminals");
     }
-    // Assert here (not inside spawnSandboxed) so sandbox-exec unavailability
-    // rejects terminal/create itself instead of surfacing as a deferred
-    // terminal failure on the first wait/output read.
+    await this.renderTerminalSandboxProfile();
+  }
+
+  private async renderTerminalSandboxProfile(): Promise<string | undefined> {
+    const { permissionProfile, privateTerminal, worktreeRoot, sandboxDenyRoots } = this.opts;
+    const hasWriteProfile = permissionProfile !== undefined && permissionProfile !== null;
+    if (!hasWriteProfile && privateTerminal === undefined) return undefined;
     assertSandboxExecAvailable();
-    // SBPL subpath rules match resolved paths; every root (worktreeRoot under
-    // /var or any symlinked parent, plus caller/project extra roots) must be
-    // realpath'd or the deny rules silently miss.
+    if (privateTerminal !== undefined) {
+      // Revalidate required roots before each spawn so missing storage fails closed.
+      const privateTerminalRoots = await resolvePrivateTerminalRoots(
+        privateTerminal.protectedRoots,
+      );
+      const writeRoots = hasWriteProfile
+        ? resolveSandboxDenyRoots(worktreeRoot, sandboxDenyRoots)
+        : [];
+      return renderSandboxExecProfile(writeRoots, { privateTerminalRoots });
+    }
     this.terminalSandboxProfile ??= Promise.resolve(
-      renderSandboxExecProfile(
-        resolveSandboxDenyRoots(this.opts.worktreeRoot, this.opts.sandboxDenyRoots),
-      ),
+      renderSandboxExecProfile(resolveSandboxDenyRoots(worktreeRoot, sandboxDenyRoots)),
     );
-    return this.terminalSandboxProfile;
+    return await this.terminalSandboxProfile;
   }
 
   async writeTextFile(

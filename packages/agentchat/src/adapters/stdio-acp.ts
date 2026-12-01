@@ -1539,6 +1539,9 @@ export class StdioAcpAdapter implements Adapter {
     ) {
       throw new Error("fleet receipts require a fresh ACP process without model warmup");
     }
+    if (deps.fleetReceiptBroker && (opts.mcpServers?.length ?? 0) > 0) {
+      throw new Error("fleet receipts require an ACP seat without MCP servers");
+    }
   }
 
   async dispatch(input: DispatchInput): Promise<DispatchOutput> {
@@ -1579,15 +1582,21 @@ export class StdioAcpAdapter implements Adapter {
     cwd: string,
     mergedEnv: Record<string, string>,
     signal: AbortSignal | undefined,
-    sandboxProfile?: string,
+    sandbox?: { sbpl: string | undefined; executor: DispatchInput["executor"] },
   ): Promise<{ server: StdioAcpHandle; client: StdioAcpClient }> {
+    if (this.deps.fleetReceiptBroker && this.opts.terminal === true) {
+      if (sandbox?.executor === undefined) {
+        throw new Error("fleet receipts require a private executor for delegated terminals");
+      }
+      await sandbox.executor.assertPrivateTerminalReady();
+    }
     const server = await this.deps.startServer({
       binary: this.opts.binary,
       args: this.opts.args,
       cwd,
       env: mergedEnv,
       signal,
-      sandboxProfile,
+      sandboxProfile: sandbox?.sbpl,
     });
     // Begin tracking process liveness as soon as the handle exists. The
     // registry installs the sole `exited` handler, and deferring it until
@@ -2138,7 +2147,7 @@ export class StdioAcpAdapter implements Adapter {
   async *dispatchStream(input: DispatchInput): AsyncIterable<DispatchEvent> {
     const { dispatchStartTs, cwd, requestTimeoutMs, warmPoolEnabled, poolKey, specHash, holderId } =
       computeDispatchConstants(this.opts, this.deps.pool, input);
-    const sandboxProfile = resolveDispatchSandboxProfile(input, cwd);
+    const sandbox = { sbpl: resolveDispatchSandboxProfile(input, cwd), executor: input.executor };
     const state = createDispatchState();
     let detachAbort: (() => void) | undefined;
     try {
@@ -2153,7 +2162,7 @@ export class StdioAcpAdapter implements Adapter {
       const acquired: AcquireOrSpawnResult = warm.entry
         ? acquireReuseResult(warm.entry, input, this.kind, poolKey, dispatchStartTs)
         : buildSpawnResult({
-            spawned: await this.spawnAcpServer(cwd, mergedEnv, signal, sandboxProfile),
+            spawned: await this.spawnAcpServer(cwd, mergedEnv, signal, sandbox),
             input,
             adapterKind: this.kind,
             binary: this.opts.binary,

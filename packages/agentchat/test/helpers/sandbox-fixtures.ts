@@ -6,7 +6,10 @@ import { join } from "node:path";
 
 import type { PermissionDecision } from "@src/sdk/adapter.js";
 import { DEFAULT_SANDBOX_CONFIG } from "@src/worker/sandbox-config.js";
-import { WriteToolsExecutor } from "@src/worker/write-tools-executor.js";
+import {
+  WriteToolsExecutor,
+  type WriteToolsExecutorOpts,
+} from "@src/worker/write-tools-executor.js";
 
 export interface CapturedEvent {
   type: string;
@@ -25,6 +28,7 @@ export async function withSandboxedExecutor(
     permissionDefault?: PermissionDecision;
     permissionProfile?: PermissionProfile | null;
     sandboxDenyRoots?: readonly string[];
+    privateTerminal?: WriteToolsExecutorOpts["privateTerminal"];
   },
 ): Promise<void> {
   const worktreeRoot = await mkdtemp(join(tmpdir(), "phase1d-x-"));
@@ -58,6 +62,7 @@ export async function withSandboxedExecutor(
     dispatchId: "d-test",
     permissionProfile: opts?.permissionProfile ?? null,
     sandboxDenyRoots: opts?.sandboxDenyRoots,
+    privateTerminal: opts?.privateTerminal,
   });
 
   try {

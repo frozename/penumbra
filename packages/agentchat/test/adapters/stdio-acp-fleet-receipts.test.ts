@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, vi } from "bun:test";
 import { Buffer } from "node:buffer";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,6 +11,8 @@ import type { StartStdioAcpServerOptions, StdioAcpHandle } from "@src/adapters/s
 import { StdioAcpAdapter } from "@src/adapters/stdio-acp.js";
 import { PenumbraClient } from "@src/penumbra-client.js";
 import type { DispatchInput } from "@src/sdk/adapter.js";
+
+import { withSandboxedExecutor } from "../helpers/sandbox-fixtures.js";
 
 const method = "_penumbra/fleet_request_receipt";
 const route = "http://127.0.0.1:7947/v1/chat/completions";
@@ -313,3 +315,95 @@ test("a cancelled prompt never releases an in-flight receipt", async () => {
     fixture.dispose();
   }
 });
+
+test("a receipt broker refuses to start ACP with MCP endpoints", () => {
+  const startServer = vi.fn((): Promise<never> => Promise.reject(new Error("must not start")));
+  expect(
+    () =>
+      new StdioAcpAdapter(
+        {
+          binary: "owned-pi",
+          mcpServers: [
+            { type: "http", name: "fixture-mcp", url: "http://127.0.0.1:13757/mcp", headers: [] },
+          ],
+        },
+        {
+          startServer,
+          createClient: (handle): StdioAcpClient => new StdioAcpClient(handle),
+          fleetReceiptBroker: {
+            url: route,
+            launchEnv: {},
+            issue: (): Promise<string> => Promise.resolve(receipt),
+          },
+        },
+      ),
+  ).toThrow("fleet receipts require an ACP seat without MCP servers");
+  expect(startServer).not.toHaveBeenCalled();
+});
+
+test("a receipt broker refuses delegated terminals without a private executor", async () => {
+  const startServer = vi.fn((): Promise<never> => Promise.reject(new Error("must not start")));
+  const adapter = new StdioAcpAdapter(
+    { binary: "owned-pi", terminal: true },
+    {
+      startServer,
+      createClient: (handle): StdioAcpClient => new StdioAcpClient(handle),
+      fleetReceiptBroker: {
+        url: route,
+        launchEnv: {},
+        issue: (): Promise<string> => Promise.resolve(receipt),
+      },
+    },
+  );
+  const outcome: unknown = await adapter
+    .dispatch({
+      prompt: "fixture",
+      conversation: { id: "conversation", project_id: null },
+      config: {},
+      signal: new AbortController().signal,
+      handoff_id: "claimed-handoff",
+    })
+    .catch((err: unknown) => err);
+  expect(outcome).toEqual(
+    new Error("fleet receipts require a private executor for delegated terminals"),
+  );
+  expect(startServer).not.toHaveBeenCalled();
+});
+
+test.skipIf(process.platform !== "darwin")(
+  "broker verifies the private terminal roots before starting the producer",
+  async () => {
+    const startServer = vi.fn((): Promise<never> => Promise.reject(new Error("must not start")));
+    const adapter = new StdioAcpAdapter(
+      { binary: "owned-pi", terminal: true },
+      {
+        startServer,
+        createClient: (handle): StdioAcpClient => new StdioAcpClient(handle),
+        fleetReceiptBroker: {
+          url: route,
+          launchEnv: {},
+          issue: (): Promise<string> => Promise.resolve(receipt),
+        },
+      },
+    );
+    await withSandboxedExecutor(
+      async ({ executor }) => {
+        const outcome: unknown = await adapter
+          .dispatch({
+            prompt: "fixture",
+            conversation: { id: "conversation", project_id: null },
+            config: {},
+            signal: new AbortController().signal,
+            handoff_id: "claimed-handoff",
+            executor,
+          })
+          .catch((err: unknown) => err);
+        expect(outcome).toEqual(
+          new Error("private terminal requires existing absolute protected directories"),
+        );
+        expect(startServer).not.toHaveBeenCalled();
+      },
+      { privateTerminal: { protectedRoots: [] } },
+    );
+  },
+);
