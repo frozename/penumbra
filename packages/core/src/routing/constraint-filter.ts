@@ -61,6 +61,24 @@ export type HardConstraintFilterResult = {
   excluded: { agent: string; reasons: string[] }[];
 };
 
+export function constrainRoutingSeats(
+  input: DecideInput,
+  preferred: readonly string[] | undefined,
+  predictedCostFor: (agent: string) => number | undefined,
+  constrain = applyHardConstraints,
+): HardConstraintFilterResult {
+  return constrain(
+    input.agentRegistry,
+    input.taskProfile,
+    input.harnessContext,
+    buildCandidateFacts(input, preferred, predictedCostFor),
+    {
+      context_safety_margin_tokens: input.routerConfig.thresholds.context_safety_margin_tokens,
+      max_predicted_cost_usd_per_dispatch: input.routerConfig.max_predicted_cost_usd_per_dispatch,
+    },
+  );
+}
+
 /**
  * Applies non-re-admitting eligibility constraints. An empty result is intentional
  * and must never be refilled with excluded candidates.

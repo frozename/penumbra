@@ -120,7 +120,7 @@ test("joins pinned work and observed owner state into the exact daemon snapshot 
     expect(snapshot?.workloads.implement_small?.candidates[0]).toMatchObject({
       seat: identity.seat,
       generationHealthy: true,
-      admissibleNow: true,
+      admission: "available",
       executionMs: 5_000,
       switchMs: 0,
       quality: { accepted: 1, attempted: 1 },

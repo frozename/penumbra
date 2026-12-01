@@ -73,7 +73,7 @@ test("joins exact owner generation and measured quality with provenance and the 
   expect(result.snapshot.workloads.implement_substantial?.candidates[0]).toMatchObject({
     seat: IDENTITY.seat,
     generationHealthy: true,
-    admissibleNow: true,
+    admission: "available",
     switchMs: 0,
     quality: MEASUREMENT.quality,
     provenance: {
@@ -94,6 +94,7 @@ test.each([
   ["mismatched runtime", { ...GENERATION, runtimeRevision: "old-engine" }],
   ["stale", { ...GENERATION, observedAtMs: NOW - 31_000 }],
   ["future", { ...GENERATION, observedAtMs: NOW + 1 }],
+  ["newer than owner capture", { ...GENERATION, observedAtMs: OWNER.observedAtMs + 1 }],
 ])(
   "treats %s readiness receipt as unverified even if owner claims available",
   (_name, generation) => {
@@ -121,7 +122,7 @@ test.each(["blocked", "unknown"])(
     );
     const candidate = result.snapshot.workloads.implement_substantial?.candidates[0];
     expect(candidate?.generationHealthy).toBe(true);
-    expect(candidate?.admissibleNow).toBe(false);
+    expect(candidate?.admission).toBe(admission);
   },
 );
 
@@ -145,11 +146,11 @@ test("a cold observation requires exact prior qualification and a current owner 
       ?.generationHealthy,
   ).toBe(false);
   expect(from({ ...cold, qualification, admission: "unknown" })?.generationHealthy).toBe(false);
-  expect(from({ ...cold, qualification }, 0)?.admissibleNow).toBe(false);
+  expect(from({ ...cold, qualification }, 0)?.admission).toBe("unknown");
   expect(from({ ...cold, qualification })).toMatchObject({
     residency: "cold",
     generationHealthy: true,
-    admissibleNow: true,
+    admission: "available",
     switchMs: 90_000,
     provenance: { qualificationArtifact: qualification.artifact },
   });

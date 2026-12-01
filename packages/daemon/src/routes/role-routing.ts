@@ -201,8 +201,7 @@ function expectedFleetModel(services: Services, name: string): string | undefine
   if (binding) {
     return model === binding.dispatch_model ? binding.model : undefined;
   }
-  if (agent?.adapter === "openai-compat-http" && typeof model === "string") return model;
-  return agent?.health?.expect_model;
+  return agent?.adapter === "openai-compat-http" && typeof model === "string" ? model : undefined;
 }
 
 function computeRouterDecision(opts: {

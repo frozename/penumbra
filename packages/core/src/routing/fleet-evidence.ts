@@ -22,6 +22,8 @@ const QualitySchema = z
   .strict()
   .refine((quality) => quality.accepted <= quality.attempted);
 
+const FleetAdmissionSchema = z.enum(["available", "blocked", "unknown"]);
+
 const FleetLimitsSchema = z.strictObject({
   contextWindowTokens: TokensSchema,
   maxOutputTokens: TokensSchema,
@@ -58,7 +60,7 @@ const FleetSeatEvidenceSchema = z
     ...FleetTimingsSchema.shape,
     ...FleetLimitsSchema.shape,
     generationHealthy: z.boolean(),
-    admissibleNow: z.boolean(),
+    admission: FleetAdmissionSchema,
     provenance: FleetProvenanceSchema,
   })
   .refine(({ seat, residency, generationHealthy, provenance }) => {
@@ -69,7 +71,8 @@ const FleetSeatEvidenceSchema = z
     }
     if (generationHealthy !== (verificationOutcome === "passed")) return false;
     return (
-      provenance.verificationObservedAtMs !== undefined &&
+      verificationObservedAtMs !== undefined &&
+      verificationObservedAtMs <= provenance.ownerObservedAtMs &&
       (residency === "resident"
         ? provenance.generationId !== undefined && provenance.generationArtifact !== undefined
         : provenance.qualificationArtifact !== undefined)
@@ -123,7 +126,7 @@ const FleetOwnerObservationSchema = FleetIdentitySchema.extend({
   resourceGroup: SeatSchema,
   residency: z.enum(["resident", "cold"]),
   observedAtMs: TimestampSchema,
-  admission: z.enum(["available", "blocked", "unknown"]),
+  admission: FleetAdmissionSchema,
   ...FleetLimitsSchema.shape,
   artifact: ArtifactSchema,
   generation: FleetVerificationSchema.extend({ generationId: SeatSchema }).optional(),

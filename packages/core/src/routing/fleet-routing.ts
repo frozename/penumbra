@@ -1,10 +1,10 @@
-import type { applyCodingSeatAvailability } from "./coding-preferences.js";
 import type { FleetSeatEvidence } from "./fleet-evidence.js";
 import type { FleetPolicyDecision } from "./fleet-policy.js";
 import type { DecideInput, RouterDependencies } from "./router.js";
 import type { RoutingDecision } from "./schemas.js";
 
 import { resolveProvider } from "../services/agent-routing.js";
+import { type applyCodingSeatAvailability, codingSeatPreferences } from "./coding-preferences.js";
 import { selectFleetPolicy } from "./fleet-policy.js";
 
 type CodingAvailability = ReturnType<typeof applyCodingSeatAvailability>;
@@ -12,6 +12,7 @@ type FleetOrdering = CodingAvailability & { defer?: true; applied?: true };
 type Factors = RoutingDecision["factors"];
 type FleetConfig = NonNullable<DecideInput["routerConfig"]["experimental_fleet"]>;
 type SeatBinding = NonNullable<FleetConfig["seat_bindings"]>[string];
+type EvidenceAssessment = { evidence: FleetSeatEvidence; unavailableReason: string | undefined };
 
 function requestedOutput(input: DecideInput): number {
   return input.harnessContext.estimatedOutputTokens ?? input.taskProfile.expectedOutputTokens ?? 0;
@@ -31,8 +32,7 @@ function fitFailure(input: DecideInput, evidence: FleetSeatEvidence): string | u
   return undefined;
 }
 
-function liveExclusion(
-  input: DecideInput,
+function unavailableEvidence(
   evidence: FleetSeatEvidence,
   expectedModel: string | undefined,
   binding: SeatBinding | undefined,
@@ -50,8 +50,19 @@ function liveExclusion(
     return "profile_identity_mismatch";
   }
   if (evidence.provenance.verificationOutcome === undefined) return "generation_unverified";
+  if (evidence.generationHealthy && evidence.admission === "unknown") {
+    return "physical_admission_unverified";
+  }
+  return undefined;
+}
+
+function liveExclusion(input: DecideInput, assessment: EvidenceAssessment): string | undefined {
+  const { evidence, unavailableReason } = assessment;
+  if (unavailableReason) return unavailableReason;
   if (!evidence.generationHealthy) return "generation_unhealthy";
-  if (!evidence.admissibleNow || evidence.queueMs > 0) return "physical_admission_unavailable";
+  if (evidence.admission !== "available" || evidence.queueMs > 0) {
+    return "physical_admission_unavailable";
+  }
   return fitFailure(input, evidence);
 }
 
@@ -118,6 +129,7 @@ export function refineFleetOrdering(
   coding: CodingAvailability,
   now: Date,
   deps: Pick<RouterDependencies, "fleetPolicySnapshot" | "expectedFleetModel">,
+  baseline = coding.agents[0] ?? null,
 ): FleetOrdering {
   const config = input.routerConfig.experimental_fleet;
   const task = input.codingSeatTaskType;
@@ -136,11 +148,24 @@ export function refineFleetOrdering(
   );
   const bySeat = new Map(workload.candidates.map((candidate) => [candidate.seat, candidate]));
   const cohort = coding.agents.filter((seat) => locals.has(seat));
-  const candidates = cohort.flatMap((seat) => {
+  const missingSeats = cohort.filter((seat) => !bySeat.has(seat));
+  if (cohort.length === 0 || (config.mode === "apply" && missingSeats.length > 0)) {
+    return unavailable(coding);
+  }
+  const candidates = cohort.flatMap((seat): EvidenceAssessment[] => {
     const evidence = bySeat.get(seat);
-    return evidence ? [{ evidence, expectedModel: deps.expectedFleetModel?.(seat) }] : [];
+    if (!evidence) return [];
+    return [
+      {
+        evidence,
+        unavailableReason: unavailableEvidence(
+          evidence,
+          deps.expectedFleetModel?.(seat),
+          config.seat_bindings?.[seat],
+        ),
+      },
+    ];
   });
-  if (cohort.length === 0 || candidates.length !== cohort.length) return unavailable(coding);
   if (
     candidates.some(
       ({ evidence: { provenance } }) =>
@@ -148,36 +173,68 @@ export function refineFleetOrdering(
     )
   )
     return unavailable(coding, "future_observation");
-  if (
-    config.mode === "apply" &&
-    candidates.some(({ expectedModel }) => expectedModel === undefined)
-  ) {
-    return unavailable(coding, "model_identity_unavailable");
-  }
-  if (
-    config.mode === "apply" &&
-    candidates.some(({ evidence }) => evidence.provenance.verificationOutcome === undefined)
-  ) {
-    return unavailable(coding, "generation_unverified");
-  }
+  const incomplete = candidates.find(({ unavailableReason }) => unavailableReason !== undefined);
+  if (config.mode === "apply" && incomplete)
+    return unavailable(coding, incomplete.unavailableReason);
 
   const decision = selectFleetPolicy({
     mode: config.policy,
-    baseline: coding.agents[0] ?? null,
+    baseline,
     fresh: true,
     deadlineMs: workload.deadlineMs,
-    candidates: candidates.map(({ evidence, expectedModel }) => ({
-      ...evidence,
-      excluded: liveExclusion(
-        input,
-        evidence,
-        expectedModel,
-        config.seat_bindings?.[evidence.seat],
-      ),
+    candidates: candidates.map((assessment) => ({
+      ...assessment.evidence,
+      excluded: liveExclusion(input, assessment),
     })),
   });
-  const factors = [...coding.factors, ...selectedFactors(config.mode, decision)];
+  const factors: Factors = [
+    ...coding.factors,
+    ...selectedFactors(config.mode, decision),
+    ...missingSeats.map((seat) => ({
+      name: "experimental_fleet_missing_seat",
+      rawValue: seat,
+      source: "local_history" as const,
+    })),
+  ];
   return config.mode === "shadow"
     ? { ...coding, factors }
     : appliedOrdering(coding, decision, factors);
+}
+
+export function workflowShadowFactors(
+  input: DecideInput,
+  now: Date,
+  deps: Pick<RouterDependencies, "fleetPolicySnapshot" | "expectedFleetModel">,
+  baseline: string | null,
+  availableCoding: (preferred: readonly string[]) => CodingAvailability,
+): Factors {
+  if (
+    input.routerConfig.experimental_fleet?.mode !== "shadow" ||
+    input.harnessContext.dispatchKind !== "workflow"
+  ) {
+    return [];
+  }
+  const preferred = codingSeatPreferences({
+    ...input,
+    harnessContext: { ...input.harnessContext, dispatchKind: undefined },
+  });
+  if (!preferred) return [];
+
+  try {
+    return refineFleetOrdering(
+      input,
+      { ...availableCoding(preferred), factors: [] },
+      now,
+      deps,
+      baseline,
+    ).factors;
+  } catch {
+    return [
+      {
+        name: "experimental_fleet_evidence_unavailable",
+        rawValue: "workflow_shadow_evaluation_failed",
+        source: "local_history",
+      },
+    ];
+  }
 }

@@ -66,7 +66,12 @@ function proofFor(
   | Pick<NonNullable<FleetOwnerObservation["generation"]>, "artifact" | "observedAtMs" | "outcome">
   | undefined {
   const proof = owner.residency === "resident" ? owner.generation : owner.qualification;
-  if (!proof || !withinAge(proof.observedAtMs, nowMs, maxAgeMs) || !sameIdentity(owner, proof)) {
+  if (
+    !proof ||
+    !withinAge(proof.observedAtMs, nowMs, maxAgeMs) ||
+    proof.observedAtMs > owner.observedAtMs ||
+    !sameIdentity(owner, proof)
+  ) {
     return undefined;
   }
   if (owner.residency === "resident") {
@@ -102,7 +107,10 @@ function toCandidate(
     maxOutputTokens,
     capabilities,
     generationHealthy: proof?.outcome === "passed",
-    admissibleNow: owner.admission === "available" && (residency === "resident" || switchMs > 0),
+    admission:
+      residency === "cold" && switchMs === 0 && owner.admission === "available"
+        ? "unknown"
+        : owner.admission,
     provenance: {
       seat,
       owner: ownerId,

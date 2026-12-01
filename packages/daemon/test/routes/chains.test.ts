@@ -5965,13 +5965,18 @@ type FleetScenario = {
   unhealthy?: boolean;
   unverified?: boolean;
   insecure?: boolean;
+  unknownAdmission?: boolean;
+  missingFast?: boolean;
+  workflow?: boolean;
   shortOutput?: boolean;
   shortContext?: boolean;
   noTools?: boolean;
   modelMismatch?: boolean;
   noModelIdentity?: boolean;
+  unboundAcp?: boolean;
   directWireModel?: boolean;
   managedBinding?: "matching" | "different-runtime" | "different-dispatch";
+  staleBaselineBinding?: boolean;
   futureSource?: "owner" | "generation";
   existingFast?: boolean;
   malformed?: boolean;
@@ -5991,6 +5996,21 @@ function alterFleetEvidence(
     fast.provenance.verificationObservedAtMs = nowMs + 1;
   if (scenario.duplicate && candidates[0]) candidates.push(candidates[0]);
   fs.writeFileSync(outputPath, JSON.stringify(snapshot));
+}
+
+function fastFleetObservation(
+  observedAtMs: number,
+  scenario: FleetScenario,
+): FleetOwnerObservation {
+  const admission = scenario.insecure || scenario.bothDenied ? "blocked" : "available";
+  return fleetObservation(FLEET_FAST, observedAtMs, {
+    admission: scenario.unknownAdmission ? "unknown" : admission,
+    capabilities: scenario.noTools ? [] : ["coding", "tool_use"],
+    maxOutputTokens: scenario.shortOutput ? 1 : 8192,
+    contextWindowTokens: scenario.shortContext ? 1 : 131072,
+    ...(scenario.unverified ? { generation: undefined } : {}),
+    ...(scenario.unhealthy ? { generation: failedFleetGeneration(FLEET_FAST, observedAtMs) } : {}),
+  });
 }
 
 async function writeFleetEvidence(
@@ -6015,17 +6035,8 @@ async function writeFleetEvidence(
           admission: scenario.bothDenied ? "blocked" : "available",
           ...(scenario.unverified ? { qualification: undefined } : {}),
         }),
-        fleetObservation(FLEET_FAST, observedAtMs, {
-          admission: scenario.insecure || scenario.bothDenied ? "blocked" : "available",
-          capabilities: scenario.noTools ? [] : ["coding", "tool_use"],
-          maxOutputTokens: scenario.shortOutput ? 1 : 8192,
-          contextWindowTokens: scenario.shortContext ? 1 : 131072,
-          ...(scenario.unverified ? { generation: undefined } : {}),
-          ...(scenario.unhealthy
-            ? { generation: failedFleetGeneration(FLEET_FAST, observedAtMs) }
-            : {}),
-        }),
-      ],
+        fastFleetObservation(observedAtMs, scenario),
+      ].filter(({ seat }) => !scenario.missingFast || seat !== FLEET_FAST),
     }),
   );
   fs.writeFileSync(
@@ -6053,23 +6064,32 @@ async function writeFleetEvidence(
 const fleetScenarios: FleetScenario[] = [
   { mode: "off", expected: FLEET_DEEP, proposed: null },
   { mode: "shadow", expected: FLEET_DEEP, proposed: FLEET_FAST },
+  { mode: "off", workflow: true, expected: FLEET_DEEP, proposed: null },
+  { mode: "shadow", workflow: true, expected: FLEET_DEEP, proposed: FLEET_FAST },
+  { mode: "shadow", workflow: true, exact: true, expected: FLEET_DEEP, proposed: null },
+  { mode: "apply", workflow: true, expected: FLEET_DEEP, proposed: null },
+  { mode: "shadow", missingFast: true, expected: FLEET_DEEP, proposed: FLEET_DEEP },
+  { mode: "apply", missingFast: true, expected: FLEET_DEEP, proposed: null },
   { mode: "apply", expected: FLEET_FAST, proposed: FLEET_FAST },
   { mode: "apply", exact: true, expected: FLEET_DEEP, proposed: null },
   { mode: "apply", stale: true, expected: FLEET_DEEP, proposed: null },
   { mode: "apply", unhealthy: true, expected: FLEET_DEEP, proposed: FLEET_DEEP },
   { mode: "apply", unverified: true, expected: FLEET_DEEP, proposed: null },
   { mode: "apply", insecure: true, expected: FLEET_DEEP, proposed: FLEET_DEEP },
+  { mode: "apply", unknownAdmission: true, expected: FLEET_DEEP, proposed: null },
+  { mode: "apply", staleBaselineBinding: true, expected: FLEET_DEEP, proposed: null },
   { mode: "apply", shortOutput: true, expected: FLEET_DEEP, proposed: FLEET_DEEP },
   { mode: "apply", shortContext: true, expected: FLEET_DEEP, proposed: FLEET_DEEP },
   { mode: "apply", noTools: true, expected: FLEET_DEEP, proposed: FLEET_DEEP },
-  { mode: "apply", modelMismatch: true, expected: FLEET_DEEP, proposed: FLEET_DEEP },
+  { mode: "apply", modelMismatch: true, expected: FLEET_DEEP, proposed: null },
   { mode: "apply", noModelIdentity: true, expected: FLEET_DEEP, proposed: null },
+  { mode: "apply", unboundAcp: true, expected: FLEET_DEEP, proposed: null },
   { mode: "apply", managedBinding: "matching", expected: FLEET_FAST, proposed: FLEET_FAST },
   {
     mode: "apply",
     managedBinding: "different-runtime",
     expected: FLEET_DEEP,
-    proposed: FLEET_DEEP,
+    proposed: null,
   },
   { mode: "apply", managedBinding: "different-dispatch", expected: FLEET_DEEP, proposed: null },
   { mode: "shadow", noModelIdentity: true, expected: FLEET_DEEP, proposed: FLEET_DEEP },
@@ -6088,6 +6108,62 @@ const fleetScenarios: FleetScenario[] = [
   { mode: "apply", duplicate: true, expected: FLEET_DEEP, proposed: null },
 ];
 
+function fleetDispatchModel(name: string): string {
+  return `test-provider/fixture-${name}-model`;
+}
+
+function fleetDispatchAgent(
+  name: string,
+  scenario: FleetScenario,
+): NonNullable<NonNullable<Services["agentchatConfig"]>["agents"]>[number] {
+  const fast = name === FLEET_FAST;
+  const direct = fast && scenario.directWireModel;
+  const model = fleetIdentity(name).model;
+  const catalogModel = fast && scenario.modelMismatch ? "another-model" : model;
+  return {
+    name,
+    roles: scenario.workflow && !fast ? ["executor"] : [],
+    max_in_flight: 1,
+    adapter: direct ? "openai-compat-http" : "stdio-acp",
+    options: { model: direct ? model : fleetDispatchModel(name) },
+    health: {
+      url: "http://fixture.invalid/v1/models",
+      expect_model: fast && scenario.noModelIdentity ? undefined : catalogModel,
+    },
+  };
+}
+
+function fleetScenarioBindings(
+  scenario: FleetScenario,
+): NonNullable<NonNullable<Services["taskRouterConfig"]>["experimental_fleet"]>["seat_bindings"] {
+  const names =
+    scenario.directWireModel || scenario.unboundAcp || scenario.noModelIdentity
+      ? [FLEET_DEEP]
+      : [FLEET_DEEP, FLEET_FAST];
+  return Object.fromEntries(
+    names.map((name) => {
+      const identity = fleetIdentity(name);
+      const fast = name === FLEET_FAST;
+      const staleRuntime = fast
+        ? scenario.managedBinding === "different-runtime"
+        : scenario.staleBaselineBinding;
+      return [
+        name,
+        {
+          dispatch_model:
+            fast && scenario.managedBinding === "different-dispatch"
+              ? "test-provider/old-model"
+              : fleetDispatchModel(name),
+          owner: identity.owner,
+          model: fast && scenario.modelMismatch ? "another-model" : identity.model,
+          runtime_revision: staleRuntime ? "old-runtime" : identity.runtimeRevision,
+          profile_digest: identity.profileDigest,
+        },
+      ];
+    }),
+  );
+}
+
 test.each(fleetScenarios)(
   "runs the experimental fleet policy through the existing executor route %j",
   async (scenario) => {
@@ -6097,36 +6173,14 @@ test.each(fleetScenarios)(
         default_roles: { executor: FLEET_DEEP },
         agents: [FLEET_DEEP, FLEET_FAST].map((name) => ({
           name,
-          roles: [],
+          roles: scenario.workflow && name === FLEET_DEEP ? ["executor"] : [],
           api_provider: "local",
           adapter: "stdio-acp",
         })),
       },
     });
     services.agentchatConfig = {
-      agents: [FLEET_DEEP, FLEET_FAST].map((name) => ({
-        name,
-        roles: [],
-        max_in_flight: 1,
-        ...(scenario.directWireModel && name === FLEET_FAST
-          ? {
-              adapter: "openai-compat-http",
-              options: { model: fleetIdentity(name).model },
-            }
-          : {}),
-        ...(scenario.managedBinding && name === FLEET_FAST
-          ? { adapter: "stdio-acp", options: { model: "test-provider/fixture-fast-model" } }
-          : {}),
-        health: {
-          url: "http://fixture.invalid/v1/models",
-          expect_model:
-            name === FLEET_FAST && (scenario.noModelIdentity || scenario.managedBinding)
-              ? undefined
-              : name === FLEET_FAST && scenario.modelMismatch
-                ? "another-model"
-                : fleetIdentity(name).model,
-        },
-      })),
+      agents: [FLEET_DEEP, FLEET_FAST].map((name) => fleetDispatchAgent(name, scenario)),
     };
     if (scenario.existingFast) {
       services.db.run(
@@ -6146,33 +6200,27 @@ test.each(fleetScenarios)(
           mode: scenario.mode,
           policy: "resident_first",
           snapshot_path: snapshotPath,
-          ...(scenario.managedBinding
-            ? {
-                seat_bindings: {
-                  [FLEET_FAST]: {
-                    dispatch_model:
-                      scenario.managedBinding === "different-dispatch"
-                        ? "test-provider/old-model"
-                        : "test-provider/fixture-fast-model",
-                    owner: fleetIdentity(FLEET_FAST).owner,
-                    model: fleetIdentity(FLEET_FAST).model,
-                    runtime_revision:
-                      scenario.managedBinding === "different-runtime"
-                        ? "old-runtime"
-                        : fleetIdentity(FLEET_FAST).runtimeRevision,
-                    profile_digest: fleetIdentity(FLEET_FAST).profileDigest,
-                  },
-                },
-              }
-            : {}),
+          seat_bindings: fleetScenarioBindings(scenario),
         },
       });
+      let workflowRunId: string | null = null;
+      if (scenario.workflow) {
+        services.workflowRuns = createWorkflowRunsRegistry({
+          uuid: () => "fleet-workflow",
+          clock: services.clock,
+          db: services.db,
+          storageRoot: dir,
+        });
+        workflowRunId = services.workflowRuns.register("penumbra-fanout", null);
+        expect(workflowRunId).not.toBeNull();
+      }
       const response = await chainsStartRoute(
         new Request("http://x/chains/start", {
           method: "POST",
           body: JSON.stringify({
             initial_agent: scenario.exact ? `agent:${FLEET_DEEP}` : "executor",
-            workload: "implement_substantial",
+            ...(workflowRunId ? { dispatch_kind: "workflow", workflow_run_id: workflowRunId } : {}),
+            task_type: "implement_substantial",
             message: "Implement the cross-package change",
           }),
         }),
@@ -6199,6 +6247,13 @@ test.each(fleetScenarios)(
         (factor) => factor.name === "experimental_fleet_proposed",
       );
       expect(proposal?.rawValue ?? null).toBe(scenario.proposed);
+      if (scenario.missingFast && scenario.mode === "shadow") {
+        expect(decision?.factors).toContainEqual({
+          name: "experimental_fleet_missing_seat",
+          rawValue: FLEET_FAST,
+          source: "local_history",
+        });
+      }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
