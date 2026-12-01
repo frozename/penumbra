@@ -11,12 +11,11 @@ import {
 } from "@penumbra/core";
 import { z } from "zod";
 
+import type { DaemonServices } from "../serve.js";
 import type {
   FleetReceiptAuthority,
   FleetReceiptPrincipal,
-} from "@src/services/fleet-request-receipts.js";
-
-import type { DaemonServices } from "../serve.js";
+} from "../services/fleet-request-receipts.js";
 import type { ExtraWorkerConfig } from "../workers/config.js";
 
 import { getPrincipal, requireWorkerPrincipalMatch } from "../auth.js";

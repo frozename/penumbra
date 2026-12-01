@@ -1,8 +1,10 @@
 import { Buffer } from "node:buffer";
 
-import { getPrincipal } from "@src/auth.js";
-import type { FleetReceiptAuthority } from "@src/services/fleet-request-receipts.js";
-import { MAX_FLEET_REQUEST_BODY_BYTES } from "@src/services/fleet-request-receipts.js";
+import { getPrincipal } from "../auth.js";
+import {
+  type FleetReceiptAuthority,
+  MAX_FLEET_REQUEST_BODY_BYTES,
+} from "../services/fleet-request-receipts.js";
 
 async function readRequestBytes(body: ReadableStream<Uint8Array>): Promise<Uint8Array | null> {
   const reader = body.getReader();
