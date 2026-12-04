@@ -49,6 +49,12 @@ describe("dispatch event contract", () => {
     expect(DispatchEventKindSchema.safeParse("claim.seat_cap_refused").success).toBe(true);
   });
 
+  it("DispatchEventKindSchema accepts claim.capacity_group_cap_refused", () => {
+    expect(DispatchEventKindSchema.safeParse("claim.capacity_group_cap_refused").success).toBe(
+      true,
+    );
+  });
+
   it("DispatchEventKindSchema accepts worker.recovery.drain_released", () => {
     expect(DispatchEventKindSchema.safeParse("worker.recovery.drain_released").success).toBe(true);
   });
