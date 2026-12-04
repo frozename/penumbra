@@ -51,6 +51,17 @@ describe("AgentOptionsSchema — config single source of truth", () => {
     }
   });
 
+  test("agentchat keeps the optional capacity_group on parsed agents", () => {
+    const capacityGroup = { id: "local-llm", max_in_flight: 2 };
+    expect(
+      AgentConfigSchema.parse({ name: "a", adapter: "stdio-acp", capacity_group: capacityGroup })
+        .capacity_group,
+    ).toEqual(capacityGroup);
+    expect(
+      AgentConfigSchema.parse({ name: "a", adapter: "stdio-acp" }).capacity_group,
+    ).toBeUndefined();
+  });
+
   test("agentchat keeps the declared health target on parsed agents", () => {
     const health = {
       url: "https://gw.example.invalid:7843/v1",

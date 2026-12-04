@@ -174,6 +174,12 @@ export const AgentConfigSchema = z
     cost_cents_per_run: z.number().nonnegative().optional(),
     /** #257: per-seat cap on concurrently in-flight dispatches, enforced with the provider-wide cap. */
     max_in_flight: z.number().int().positive().optional(),
+    capacity_group: z
+      .strictObject({
+        id: z.string().min(1),
+        max_in_flight: z.number().int().positive(),
+      })
+      .optional(),
     /** Marks whether the agent can be assigned maestro spawn tasks. */
     maestro_capable: z.boolean().optional(),
     /** Optional per-agent task types this agent supports for maestro routing. */
