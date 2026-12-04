@@ -77,6 +77,18 @@ interface StreamAccumulator {
   sawFinishSignal: boolean;
 }
 
+const EXTRA_BODY_RESERVED = new Set([
+  "model",
+  "messages",
+  "stream",
+  "stream_options",
+  "n",
+  "tools",
+  "tool_choice",
+  "response_format",
+  "max_tokens",
+]);
+
 export class OpenAiCompatHttpAdapter implements Adapter {
   readonly kind = "openai-compat-http";
   private readonly caPem: string | undefined;
@@ -195,8 +207,11 @@ export class OpenAiCompatHttpAdapter implements Adapter {
     const messages: { role: string; content: string }[] = [];
     if (this.opts.systemPrompt) messages.push({ role: "system", content: this.opts.systemPrompt });
     messages.push({ role: "user", content: input.prompt });
+    const extraBody = Object.fromEntries(
+      Object.entries(this.opts.extraBody ?? {}).filter(([key]) => !EXTRA_BODY_RESERVED.has(key)),
+    );
     return {
-      ...(this.opts.extraBody ?? {}),
+      ...extraBody,
       model: this.opts.model,
       messages,
       max_tokens: this.opts.maxTokens ?? 1024,
