@@ -654,7 +654,7 @@ describe("createDreamingJudgePoolFromAgentchat request extras", () => {
     }
   });
 
-  it("ignores malformed requestExtras instead of taking the pool down", async () => {
+  it("does not build a pool from malformed requestExtras", () => {
     const saved = process.env["PENUMBRA_CONFIG_DIR"];
     process.env["PENUMBRA_CONFIG_DIR"] = tmpConfigPath;
     try {
@@ -671,12 +671,8 @@ describe("createDreamingJudgePoolFromAgentchat request extras", () => {
           return Promise.resolve(makeVoteResponse(true, 0.9));
         });
         const pool = createDreamingJudgePoolFromAgentchat(undefined, fakeFetch);
-        expect(pool).not.toBeNull();
-        await pool?.judgeAll!({ body: "candidate", kind: "promote_t1" });
-        expect(bodies).toHaveLength(2);
-        for (const body of bodies) {
-          expect(Object.keys(body).sort()).toEqual(CANONICAL_BODY_KEYS);
-        }
+        expect(pool).toBeNull();
+        expect(bodies).toHaveLength(0);
       }
     } finally {
       if (saved === undefined) delete process.env["PENUMBRA_CONFIG_DIR"];

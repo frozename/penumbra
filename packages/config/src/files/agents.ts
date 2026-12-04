@@ -21,6 +21,27 @@ const CANONICAL_PROVIDER_MESSAGE =
 // core resolveRoleLlmCandidates refuses a seat over the cap when it resolves a generation role.
 export const GENERATION_MAX_TOKENS_CAP = 16_384;
 
+export const FLEET_REASONING_EFFORTS = [
+  "none",
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+] as const;
+
+const FleetRequestPayloadSchema = z.looseObject({
+  reasoning_effort: z.enum(FLEET_REASONING_EFFORTS).optional(),
+  chat_template_kwargs: z
+    .looseObject({
+      reasoning_effort: z.enum(FLEET_REASONING_EFFORTS).optional(),
+      enable_thinking: z.boolean().optional(),
+    })
+    .optional(),
+});
+
 export const AgentOptionsSchema = z.strictObject({
   agent: z.string().optional(),
   agentName: z.string().optional(),
@@ -53,7 +74,7 @@ export const AgentOptionsSchema = z.strictObject({
    * `env` at spawn. Overlay values must be strings — stricter than `env`.
    */
   env_by_project: z.record(z.string().min(1), z.record(z.string().min(1), z.string())).optional(),
-  extraBody: z.unknown().optional(),
+  extraBody: FleetRequestPayloadSchema.optional(),
   firstEventTimeoutMs: z.number().int().positive().optional(),
   framing: z.string().optional(),
   permission_ttl_s: z.number().int().positive().optional(),
@@ -73,7 +94,7 @@ export const AgentOptionsSchema = z.strictObject({
   pass_via: z.enum(["stdin", "argv"]).optional(),
   provider: z.string().optional(),
   repoRoot: z.string().optional(),
-  requestExtras: z.unknown().optional(),
+  requestExtras: FleetRequestPayloadSchema.optional(),
   requestTimeoutMs: z.number().int().min(1_000).max(900_000).optional(),
   sanitizeClaudeHostEnv: z.boolean().optional(),
   strip_patterns: z.array(z.string().min(1).max(512)).min(1).optional(),
