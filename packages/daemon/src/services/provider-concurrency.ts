@@ -210,6 +210,62 @@ export function resolveSeatConcurrencyDecision(
   };
 }
 
+export interface CapacityGroupConcurrencyDecision {
+  group: string;
+  memberSeatNames: string[];
+  max_in_flight: number;
+  in_flight_count: number;
+}
+
+export function resolveCapacityGroupDecision(
+  services: ConcurrencyServices,
+  handoff: { to_agent: string },
+): CapacityGroupConcurrencyDecision | null {
+  const agents = services.agentchatConfig?.agents;
+  if (!Array.isArray(agents)) return null;
+  const seat = agents.find((agent) => agent.name === handoff.to_agent);
+  const capacityGroup = seat?.capacity_group;
+  if (!capacityGroup) return null;
+
+  const memberSeatNames = agents
+    .filter((agent) => agent.capacity_group?.id === capacityGroup.id)
+    .map((agent) => agent.name);
+  if (memberSeatNames.length === 0) return null;
+
+  return {
+    group: capacityGroup.id,
+    memberSeatNames,
+    max_in_flight: capacityGroup.max_in_flight,
+    in_flight_count: countProviderInFlight(services, memberSeatNames),
+  };
+}
+
+export function listCappedGroups(
+  services: Pick<Services, "agentchatConfig">,
+): { group: string; seatNames: string[]; max_in_flight: number }[] {
+  const agents = services.agentchatConfig?.agents;
+  if (!Array.isArray(agents)) return [];
+  const groups = new Map<string, { group: string; seatNames: string[]; max_in_flight: number }>();
+  for (const agent of agents) {
+    const capacityGroup = agent.capacity_group;
+    if (!capacityGroup) continue;
+    const existing = groups.get(capacityGroup.id);
+    if (existing) {
+      existing.seatNames.push(agent.name);
+    } else {
+      groups.set(capacityGroup.id, {
+        group: capacityGroup.id,
+        seatNames: [agent.name],
+        max_in_flight: capacityGroup.max_in_flight,
+      });
+    }
+  }
+  return [...groups.values()].map((row) => ({
+    ...row,
+    seatNames: [...row.seatNames].sort(),
+  }));
+}
+
 export function listCappedProviders(
   services: Pick<Services, "providerQuotas">,
 ): { provider: string; max_in_flight: number }[] {
@@ -278,12 +334,33 @@ export function listSeatQuotaStatus(services: ConcurrencyServices): SeatQuotaSta
   }));
 }
 
+export interface CapacityGroupQuotaStatus {
+  group: string;
+  seatNames: string[];
+  max_in_flight: number;
+  in_flight: number;
+}
+
+export function listCapacityGroupQuotaStatus(
+  services: ConcurrencyServices,
+): CapacityGroupQuotaStatus[] {
+  return listCappedGroups(services).map(({ group, seatNames, max_in_flight }) => ({
+    group,
+    seatNames,
+    max_in_flight,
+    in_flight: countProviderInFlight(services, seatNames),
+  }));
+}
+
 function recordCapRefusal(
   services: Pick<Services, "db" | "log" | "clock" | "dispatchEventLog">,
   args: {
     handoff_id: string;
     worker_id: string;
-    kind: "claim.provider_cap_refused" | "claim.seat_cap_refused";
+    kind:
+      | "claim.provider_cap_refused"
+      | "claim.seat_cap_refused"
+      | "claim.capacity_group_cap_refused";
     logMessage: string;
     path: "precheck" | "cas_loss";
     fields: Record<string, unknown>;
@@ -361,6 +438,27 @@ export function recordSeatCapRefusal(
     fields: {
       seat: args.decision.seat,
       provider: args.decision.provider,
+      max_in_flight: args.decision.max_in_flight,
+      in_flight_count: args.decision.in_flight_count,
+    },
+  });
+}
+
+export function recordCapacityGroupCapRefusal(
+  services: Pick<Services, "db" | "log" | "clock" | "dispatchEventLog">,
+  args: {
+    handoff_id: string;
+    worker_id: string;
+    decision: CapacityGroupConcurrencyDecision;
+    path: "precheck" | "cas_loss";
+  },
+): void {
+  recordCapRefusal(services, {
+    ...args,
+    kind: "claim.capacity_group_cap_refused",
+    logMessage: "claim refused: capacity group in-flight cap",
+    fields: {
+      group: args.decision.group,
       max_in_flight: args.decision.max_in_flight,
       in_flight_count: args.decision.in_flight_count,
     },
