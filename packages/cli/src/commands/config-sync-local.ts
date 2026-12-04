@@ -52,6 +52,14 @@ interface GeneratedSeat {
   model: LlamactlModelInventory;
   baseUrl: string;
   nodeName: string;
+  capacityGroup?: NonNullable<AgentConfig["capacity_group"]>;
+  logicalSeat?: {
+    kind: "effort" | "physical";
+    effort?: string;
+    isDefault: boolean;
+    hasCapacity: boolean;
+    runtime?: string;
+  };
 }
 
 function resolveConfigDir(env: Record<string, string | undefined>): string {
@@ -104,6 +112,275 @@ function generatedSeatForModel(model: LlamactlModelInventory): GeneratedSeat {
     baseUrl: model.node?.endpoint ?? DEFAULT_PROXY_BASE_URL,
     nodeName,
   };
+}
+
+interface LogicalBackendInfo {
+  backend: string;
+  of: string;
+  ownerKey: string;
+  entries: LlamactlModelInventory[];
+  capacityGroup?: NonNullable<AgentConfig["capacity_group"]>;
+  runtime?: string;
+  defaultEffort?: string;
+}
+
+interface LogicalVariantGroup {
+  backendInfo: LogicalBackendInfo;
+  effort: string;
+  publicId: string;
+  representative: LlamactlModelInventory;
+  isDefault: boolean;
+  runtime?: string;
+  experimental: boolean;
+}
+
+interface LogicalInventoryIndex {
+  backends: Map<string, LogicalBackendInfo>;
+  capacities: Map<string, number>;
+  variantEntries: Map<string, LlamactlModelInventory[]>;
+}
+
+function inventoryOwnerKey(model: LlamactlModelInventory): string {
+  return model.owned_by ?? model.node?.name ?? "";
+}
+
+function logicalSourceAlias(of: string): string {
+  return of.split("/").filter(Boolean).at(-1) ?? of;
+}
+
+function advertisedLogicalCapacity(
+  logical: NonNullable<LlamactlModelInventory["logical"]>,
+): number | undefined {
+  return logical.maxSessions ?? logical.maxConcurrency;
+}
+
+function firstRuntime(entries: readonly LlamactlModelInventory[]): string | undefined {
+  return entries.find((entry) => entry.runtime !== undefined)?.runtime;
+}
+
+function explicitEffortEntry(
+  entries: readonly LlamactlModelInventory[],
+  effort: string,
+): LlamactlModelInventory | undefined {
+  return entries.find((entry) => entry.id.endsWith(`@${effort}`));
+}
+
+function logicalVariantRepresentative(
+  entries: readonly LlamactlModelInventory[],
+  effort: string,
+): LlamactlModelInventory {
+  const representative =
+    explicitEffortEntry(entries, effort) ??
+    entries.find((entry) => entry.logical?.default === true) ??
+    entries[0];
+  if (!representative) throw new Error("logical variant group has no inventory entries");
+  return representative;
+}
+
+function logicalEffortPublicId(
+  entries: readonly LlamactlModelInventory[],
+  effort: string,
+  of: string,
+): string {
+  const explicit = explicitEffortEntry(entries, effort);
+  if (explicit) return explicit.id;
+  const bareAlias = entries.find((entry) => !entry.id.includes("@"))?.id;
+  return `${bareAlias ?? logicalSourceAlias(of)}@${effort}`;
+}
+
+function buildLogicalVariantGroup(
+  backendInfo: LogicalBackendInfo,
+  effort: string,
+  entries: LlamactlModelInventory[],
+): LogicalVariantGroup {
+  const runtime = firstRuntime(entries);
+  return {
+    backendInfo,
+    effort,
+    publicId: logicalEffortPublicId(entries, effort, backendInfo.of),
+    representative: logicalVariantRepresentative(entries, effort),
+    isDefault: backendInfo.defaultEffort === effort,
+    ...(runtime !== undefined ? { runtime } : {}),
+    experimental: entries.some((entry) => entry.experimental === true),
+  };
+}
+
+function logicalBackendInfoFor(
+  index: LogicalInventoryIndex,
+  model: LlamactlModelInventory,
+  logical: NonNullable<LlamactlModelInventory["logical"]>,
+): LogicalBackendInfo {
+  const existing = index.backends.get(logical.backend);
+  if (existing) return existing;
+  const created: LogicalBackendInfo = {
+    backend: logical.backend,
+    of: logical.of,
+    ownerKey: inventoryOwnerKey(model),
+    entries: [],
+  };
+  index.backends.set(logical.backend, created);
+  return created;
+}
+
+function indexLogicalModel(index: LogicalInventoryIndex, model: LlamactlModelInventory): void {
+  const logical = model.logical;
+  if (!logical) return;
+  const backendInfo = logicalBackendInfoFor(index, model, logical);
+  backendInfo.entries.push(model);
+  if (backendInfo.runtime === undefined && model.runtime !== undefined) {
+    backendInfo.runtime = model.runtime;
+  }
+  const capacity = advertisedLogicalCapacity(logical);
+  if (!index.capacities.has(logical.backend) && capacity !== undefined) {
+    index.capacities.set(logical.backend, capacity);
+  }
+  if (logical.default === true && backendInfo.defaultEffort === undefined) {
+    backendInfo.defaultEffort = logical.reasoningEffort;
+  }
+  const variantKey = `${logical.backend}\0${logical.reasoningEffort}`;
+  const entries = index.variantEntries.get(variantKey);
+  if (entries) entries.push(model);
+  else index.variantEntries.set(variantKey, [model]);
+}
+
+function indexLogicalModels(models: readonly LlamactlModelInventory[]): LogicalInventoryIndex {
+  const index: LogicalInventoryIndex = {
+    backends: new Map<string, LogicalBackendInfo>(),
+    capacities: new Map<string, number>(),
+    variantEntries: new Map<string, LlamactlModelInventory[]>(),
+  };
+  for (const model of models) indexLogicalModel(index, model);
+  return index;
+}
+
+function applyLogicalCapacities(index: LogicalInventoryIndex): void {
+  for (const backendInfo of index.backends.values()) {
+    const capacity = index.capacities.get(backendInfo.backend);
+    if (capacity === undefined) continue;
+    backendInfo.capacityGroup = {
+      id: `llamactl:${backendInfo.backend}`,
+      max_in_flight: capacity,
+    };
+  }
+}
+
+function buildLogicalVariants(index: LogicalInventoryIndex): LogicalVariantGroup[] {
+  const variants: LogicalVariantGroup[] = [];
+  for (const entries of index.variantEntries.values()) {
+    const logical = entries[0]?.logical;
+    if (!logical) continue;
+    const backendInfo = index.backends.get(logical.backend);
+    if (!backendInfo) continue;
+    variants.push(buildLogicalVariantGroup(backendInfo, logical.reasoningEffort, entries));
+  }
+  return variants;
+}
+
+function collectLogicalInventoryData(models: readonly LlamactlModelInventory[]): {
+  backendInfos: LogicalBackendInfo[];
+  variants: LogicalVariantGroup[];
+} {
+  const index = indexLogicalModels(models);
+  applyLogicalCapacities(index);
+  return { backendInfos: [...index.backends.values()], variants: buildLogicalVariants(index) };
+}
+
+function logicalBackendForPhysicalModel(
+  model: LlamactlModelInventory,
+  backendInfos: readonly LogicalBackendInfo[],
+): LogicalBackendInfo | undefined {
+  const candidates = backendInfos.filter(
+    (info) => model.id === info.of || model.id === logicalSourceAlias(info.of),
+  );
+  if (candidates.length === 0) return undefined;
+  const ownerKey = inventoryOwnerKey(model);
+  return (
+    candidates.find((info) => ownerKey !== "" && info.ownerKey === ownerKey) ??
+    candidates.find((info) => info.ownerKey === "") ??
+    candidates[0]
+  );
+}
+
+function generatedPhysicalSeatForLogicalModel(
+  model: LlamactlModelInventory,
+  backendInfo: LogicalBackendInfo,
+): GeneratedSeat {
+  const runtime = model.runtime ?? backendInfo.runtime;
+  const experimental =
+    model.experimental === true || backendInfo.entries.some((entry) => entry.experimental === true);
+  const effectiveModel: LlamactlModelInventory = {
+    ...model,
+    id: backendInfo.of,
+    ...(runtime !== undefined ? { runtime } : {}),
+    ...(experimental ? { experimental: true } : {}),
+  };
+  const logicalNode = backendInfo.entries.find((entry) => entry.node)?.node;
+  const slug = slugifySeatPart(backendInfo.of) || "model";
+  return {
+    name: `local-${slug}-http`,
+    model: effectiveModel,
+    baseUrl: model.node?.endpoint ?? logicalNode?.endpoint ?? DEFAULT_PROXY_BASE_URL,
+    nodeName:
+      model.node?.name ??
+      model.owned_by ??
+      logicalNode?.name ??
+      backendInfo.entries[0]?.owned_by ??
+      "local",
+    ...(backendInfo.capacityGroup ? { capacityGroup: backendInfo.capacityGroup } : {}),
+    logicalSeat: {
+      kind: "physical",
+      isDefault: false,
+      hasCapacity: backendInfo.capacityGroup !== undefined,
+      ...(runtime !== undefined ? { runtime } : {}),
+    },
+  };
+}
+
+function generatedSeatForLogicalVariant(group: LogicalVariantGroup): GeneratedSeat {
+  const representative = group.representative;
+  const effectiveModel: LlamactlModelInventory = {
+    ...representative,
+    id: group.publicId,
+    ...(group.runtime !== undefined ? { runtime: group.runtime } : {}),
+    ...(group.experimental ? { experimental: true } : {}),
+  };
+  const slug = slugifySeatPart(group.backendInfo.of) || "model";
+  return {
+    name: `local-${slug}-${group.effort}-http`,
+    model: effectiveModel,
+    baseUrl: representative.node?.endpoint ?? DEFAULT_PROXY_BASE_URL,
+    nodeName: representative.node?.name ?? representative.owned_by ?? "local",
+    ...(group.backendInfo.capacityGroup ? { capacityGroup: group.backendInfo.capacityGroup } : {}),
+    logicalSeat: {
+      kind: "effort",
+      effort: group.effort,
+      isDefault: group.isDefault,
+      hasCapacity: group.backendInfo.capacityGroup !== undefined,
+      ...(group.runtime !== undefined ? { runtime: group.runtime } : {}),
+    },
+  };
+}
+
+function generatedSeatsForInventory(models: readonly LlamactlModelInventory[]): GeneratedSeat[] {
+  const { backendInfos, variants } = collectLogicalInventoryData(models);
+  const seats: GeneratedSeat[] = [];
+  const logicalPhysicalKeys = new Set<string>();
+
+  for (const model of models) {
+    if (model.logical) continue;
+    const backendInfo = logicalBackendForPhysicalModel(model, backendInfos);
+    if (!backendInfo) {
+      seats.push(generatedSeatForModel(model));
+      continue;
+    }
+    const physicalKey = `${backendInfo.of}\0${inventoryOwnerKey(model)}`;
+    if (logicalPhysicalKeys.has(physicalKey)) continue;
+    logicalPhysicalKeys.add(physicalKey);
+    seats.push(generatedPhysicalSeatForLogicalModel(model, backendInfo));
+  }
+
+  for (const variant of variants) seats.push(generatedSeatForLogicalVariant(variant));
+  return seats;
 }
 
 function defaultsForModel(
@@ -167,16 +444,50 @@ const STAMPED_MANAGED_FIELDS = [
   "options.apiKeyKeychain",
 ] as const;
 
+function withTags(base: readonly string[], additions: readonly string[]): string[] {
+  const tags = [...base];
+  for (const tag of additions) {
+    if (!tags.includes(tag)) tags.push(tag);
+  }
+  return tags;
+}
+
+function rolesAndTagsForGeneratedSeat(
+  generated: GeneratedSeat,
+  defaults: Pick<AgentConfig, "roles" | "tags" | "description" | "quirks">,
+): Pick<AgentConfig, "roles" | "tags"> {
+  const logicalSeat = generated.logicalSeat;
+  if (!logicalSeat) return { roles: defaults.roles, tags: defaults.tags };
+  const useDefaultRoles =
+    logicalSeat.kind === "effort" && logicalSeat.isDefault && logicalSeat.hasCapacity;
+  const baseTags =
+    useDefaultRoles || (logicalSeat.kind === "effort" && logicalSeat.isDefault)
+      ? (defaults.tags ?? [])
+      : ["local"];
+  const additions: string[] = [];
+  if (!useDefaultRoles) additions.push(PINNED_ONLY_TAG);
+  if (logicalSeat.kind === "effort" && !logicalSeat.isDefault && logicalSeat.effort) {
+    additions.push(`effort:${logicalSeat.effort}`);
+  }
+  if (logicalSeat.runtime) additions.push(`runtime:${logicalSeat.runtime}`);
+  return {
+    roles: useDefaultRoles ? defaults.roles : [],
+    tags: withTags(baseTags, additions),
+  };
+}
+
 function buildGeneratedSeat(generated: GeneratedSeat): AgentConfig {
   const defaults = defaultsForModel(generated.model.id, generated.model.experimental === true);
+  const rolesAndTags = rolesAndTagsForGeneratedSeat(generated, defaults);
   return {
     name: generated.name,
     adapter: "openai-compat-http",
     api_provider: "local",
     pricing_mode: "api",
-    roles: defaults.roles,
+    ...(generated.capacityGroup ? { capacity_group: generated.capacityGroup } : {}),
+    roles: rolesAndTags.roles,
     auto_approve_to: [],
-    tags: defaults.tags,
+    tags: rolesAndTags.tags,
     quirks: defaults.quirks,
     description: defaults.description,
     provenance: {
@@ -202,12 +513,19 @@ function upsertSeat(existing: AgentConfig | undefined, generated: GeneratedSeat)
   const existingTags = existing?.tags ?? [];
   const handPinnedOnly =
     existingTags.includes(PINNED_ONLY_TAG) && !existingTags.includes(EXPERIMENTAL_TAG);
-  const managedFields =
-    experimental || (!handPinnedOnly && existing?.roles.length === 0)
-      ? [...MANAGED_FIELDS, "roles"]
-      : MANAGED_FIELDS;
+  const managedFields: string[] = [...MANAGED_FIELDS];
+  if (generated.logicalSeat) managedFields.push("capacity_group");
+  if (
+    experimental ||
+    generated.logicalSeat?.kind === "physical" ||
+    generated.logicalSeat?.hasCapacity === false ||
+    (!handPinnedOnly && existing?.roles.length === 0)
+  ) {
+    managedFields.push("roles");
+  }
   const merged = upsertManagedFields(existing, buildGeneratedSeat(generated), managedFields);
-  const tagged = applyExperimentalTags(existing, merged, experimental);
+  const experimentalTagged = applyExperimentalTags(existing, merged, experimental);
+  const tagged = applyLogicalSeatTags(experimentalTagged, generated);
   const options = { ...tagged.options };
   delete options.apiKey;
   delete options.apiKeyEnv;
@@ -242,6 +560,20 @@ function applyExperimentalTags(
   return merged;
 }
 
+function applyLogicalSeatTags(merged: AgentConfig, generated: GeneratedSeat): AgentConfig {
+  const logicalSeat = generated.logicalSeat;
+  if (!logicalSeat) return merged;
+  const additions: string[] = [];
+  if (logicalSeat.kind === "physical" || !logicalSeat.isDefault || !logicalSeat.hasCapacity) {
+    additions.push(PINNED_ONLY_TAG);
+  }
+  if (logicalSeat.kind === "effort" && !logicalSeat.isDefault && logicalSeat.effort) {
+    additions.push(`effort:${logicalSeat.effort}`);
+  }
+  if (logicalSeat.runtime) additions.push(`runtime:${logicalSeat.runtime}`);
+  return { ...merged, tags: withTags(merged.tags ?? [], additions) };
+}
+
 function buildSyncedAgentsConfig(
   current: AgentsConfig,
   inventory: LlamactlInventory,
@@ -261,9 +593,9 @@ function buildSyncedAgentsConfig(
     }),
   );
 
-  const generated = inventory.models
-    .filter((model) => !handAuthoredModels.has(model.id))
-    .map(generatedSeatForModel);
+  const generated = generatedSeatsForInventory(inventory.models).filter(
+    (seat) => !handAuthoredModels.has(seat.model.id),
+  );
   const generatedNames = new Set(generated.map((seat) => seat.name));
   const upserts: string[] = [];
   const byName = new Map(current.agents.map((agent) => [agent.name, agent] as const));
