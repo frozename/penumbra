@@ -187,4 +187,129 @@ describe("served models client", () => {
 
     expect(entries).toEqual([{ id: "c" }, { id: "d" }]);
   });
+
+  test("parses logical model metadata and runtime from served entries", async () => {
+    const logical = {
+      of: "models/qwen4-35b-a3b",
+      backend: "deploy/z13/qwen4-35b-a3b",
+      reasoningEffort: "high",
+      default: true,
+      allowedEfforts: ["off", "low", "high", "xhigh"],
+      maxConcurrency: 2,
+      maxSessions: 6,
+    };
+    const entries = await fetchServedModelEntries("http://127.0.0.1:7944", {
+      fetch: () =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify({
+              data: [
+                {
+                  id: "qwen4-35b-a3b",
+                  owned_by: "z13",
+                  created: 700,
+                  runtime: "gufo",
+                  logical,
+                },
+                {
+                  id: "models/qwen4-35b-a3b",
+                  owned_by: "z13",
+                  created: 700,
+                  runtime: "gufo",
+                  logical_profiles: ["qwen4-35b-a3b@off", "qwen4-35b-a3b@high"],
+                },
+              ],
+            }),
+          ),
+        ),
+    });
+
+    expect(entries).toEqual([
+      {
+        id: "qwen4-35b-a3b",
+        owned_by: "z13",
+        created: 700,
+        runtime: "gufo",
+        logical,
+      },
+      {
+        id: "models/qwen4-35b-a3b",
+        owned_by: "z13",
+        created: 700,
+        runtime: "gufo",
+      },
+    ]);
+  });
+
+  test("drops entries whose logical metadata is present but malformed", async () => {
+    const validLogical = {
+      of: "models/qwen4-35b-a3b",
+      backend: "deploy/z13/qwen4-35b-a3b",
+      reasoningEffort: "high",
+    };
+    const entries = await fetchServedModelEntries("http://127.0.0.1:7944", {
+      fetch: () =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify({
+              data: [
+                { id: "plain" },
+                { id: "null-logical", logical: null },
+                {
+                  id: "missing-of",
+                  logical: {
+                    backend: "deploy/z13/qwen4-35b-a3b",
+                    reasoningEffort: "high",
+                  },
+                },
+                {
+                  id: "missing-backend",
+                  logical: {
+                    of: "models/qwen4-35b-a3b",
+                    reasoningEffort: "high",
+                  },
+                },
+                {
+                  id: "missing-effort",
+                  logical: {
+                    of: "models/qwen4-35b-a3b",
+                    backend: "deploy/z13/qwen4-35b-a3b",
+                  },
+                },
+                {
+                  id: "bad-default",
+                  logical: { ...validLogical, default: "true" },
+                },
+                {
+                  id: "bad-efforts",
+                  logical: { ...validLogical, allowedEfforts: "high" },
+                },
+                {
+                  id: "bad-effort-member",
+                  logical: { ...validLogical, allowedEfforts: ["high", 3] },
+                },
+                {
+                  id: "zero-concurrency",
+                  logical: { ...validLogical, maxConcurrency: 0 },
+                },
+                {
+                  id: "negative-sessions",
+                  logical: { ...validLogical, maxSessions: -1 },
+                },
+                {
+                  id: "fractional-concurrency",
+                  logical: { ...validLogical, maxConcurrency: 1.5 },
+                },
+                { id: "valid", logical: validLogical, runtime: "gufo" },
+              ],
+            }),
+          ),
+        ),
+    });
+
+    expect(entries).toEqual([
+      { id: "plain" },
+      { id: "valid", runtime: "gufo", logical: validLogical },
+    ]);
+  });
 });
