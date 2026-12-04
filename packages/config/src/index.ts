@@ -41,6 +41,7 @@ export {
   CARRIER_TOOL_OPTION_KEYS,
   GENERATION_MAX_TOKENS_CAP,
   refineAgentConfigAdapterOptions,
+  sanitizeFleetRequestPayloadExtrasForRuntime,
   UNIVERSAL_OPTION_KEYS,
 } from "./files/agents.js";
 export {

@@ -2,7 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { join, relative } from "node:path";
 import { parse as parseYaml } from "yaml";
 
-import { AgentConfigSchema, AgentOptionsSchema } from "../src/files/agents.js";
+import {
+  AgentConfigSchema,
+  AgentOptionsSchema,
+  FLEET_REASONING_EFFORTS,
+} from "../src/files/agents.js";
 import { listDir, lstatInfo, readUtf8 } from "../src/files/node-fs.js";
 
 const fullAgentOptions = {
@@ -80,6 +84,7 @@ const fullAgentOptions = {
 } as const;
 
 const fullAgentOptionKeys = Object.keys(fullAgentOptions).sort();
+const repoRoot = join(import.meta.dir, "../../..");
 
 function collectYamlFixtures(dir: string): string[] {
   const out: string[] = [];
@@ -92,7 +97,7 @@ function collectYamlFixtures(dir: string): string[] {
       out.push(...collectYamlFixtures(abs));
       continue;
     }
-    if (/\.ya?ml$/.test(entry) && relative(process.cwd(), abs).includes("/test/")) {
+    if (/\.ya?ml$/.test(entry) && relative(repoRoot, abs).includes("/test/")) {
       out.push(abs);
     }
   }
@@ -127,13 +132,79 @@ describe("AgentOptionsSchema strict key coverage", () => {
   });
 
   test("accepts every repo config fixture agent options block", () => {
-    const fixtureOptions = collectYamlFixtures(join(process.cwd(), "packages")).flatMap(
+    const fixtureOptions = collectYamlFixtures(join(repoRoot, "packages")).flatMap(
       agentOptionsBlocksFromYamlFixture,
     );
     expect(fixtureOptions.length).toBeGreaterThan(0);
     for (const options of fixtureOptions) {
       expect(() => AgentOptionsSchema.parse(options)).not.toThrow();
     }
+  });
+});
+
+describe("AgentOptionsSchema request payload extras", () => {
+  const payloadKeys = ["extraBody", "requestExtras"] as const;
+
+  test("exports the fleet reasoning-effort values", () => {
+    expect(FLEET_REASONING_EFFORTS).toEqual([
+      "none",
+      "off",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]);
+  });
+
+  for (const key of payloadKeys) {
+    test(`${key} rejects non-object shapes`, () => {
+      for (const value of ["x", []]) {
+        expect(AgentOptionsSchema.safeParse({ [key]: value }).success).toBe(false);
+      }
+    });
+
+    test(`${key} rejects unsupported reasoning efforts`, () => {
+      for (const payload of [
+        { reasoning_effort: "turbo" },
+        { chat_template_kwargs: { reasoning_effort: "turbo" } },
+      ]) {
+        expect(AgentOptionsSchema.safeParse({ [key]: payload }).success).toBe(false);
+      }
+    });
+
+    test(`${key} accepts max and off reasoning efforts`, () => {
+      for (const reasoning_effort of ["max", "off"]) {
+        expect(AgentOptionsSchema.safeParse({ [key]: { reasoning_effort } }).success).toBe(true);
+        expect(
+          AgentOptionsSchema.safeParse({
+            [key]: { chat_template_kwargs: { reasoning_effort } },
+          }).success,
+        ).toBe(true);
+      }
+    });
+
+    test(`${key} rejects malformed chat_template_kwargs`, () => {
+      for (const payload of [
+        { chat_template_kwargs: "x" },
+        { chat_template_kwargs: { enable_thinking: "no" } },
+      ]) {
+        expect(AgentOptionsSchema.safeParse({ [key]: payload }).success).toBe(false);
+      }
+    });
+  }
+
+  test("accepts the live judge-seat requestExtras shape", () => {
+    expect(
+      AgentOptionsSchema.safeParse({
+        requestExtras: { chat_template_kwargs: { enable_thinking: false } },
+      }).success,
+    ).toBe(true);
+  });
+
+  test("accepts extraBody temperature as a passthrough key", () => {
+    expect(AgentOptionsSchema.safeParse({ extraBody: { temperature: 0 } }).success).toBe(true);
   });
 });
 

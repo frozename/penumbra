@@ -7,6 +7,7 @@ import {
   loadAgentChatConfigFromDir,
   QuotasConfigSchema,
   RoutingConfigSchema,
+  sanitizeFleetRequestPayloadExtrasForRuntime,
 } from "@penumbra/config";
 import { load as parseYaml } from "js-yaml";
 import { existsSync, readFileSync } from "node:fs";
@@ -112,7 +113,9 @@ function parseConfigFile<T>(
   try {
     const content = readFileSync(filePath, "utf8");
     const parsed = parseYaml(content);
-    return schema.parse(parsed);
+    const runtimeParsed =
+      name === "agents.yaml" ? sanitizeFleetRequestPayloadExtrasForRuntime(parsed) : parsed;
+    return schema.parse(runtimeParsed);
   } catch (error) {
     if (error instanceof ZodError) {
       throw new Error(`${filePath}: ${formatZodIssue(error)}`);
