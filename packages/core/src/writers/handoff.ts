@@ -354,6 +354,8 @@ export class HandoffWriter {
       providerSeatNames?: string[] | null;
       maxProviderInFlight?: number | null;
       maxSeatInFlight?: number | null;
+      groupSeatNames?: string[] | null;
+      maxGroupInFlight?: number | null;
     },
   ): boolean {
     const last_dispatch_started_at = new Date().toISOString();
@@ -399,6 +401,24 @@ export class HandoffWriter {
                AND provider_sibling.to_agent IN (${seatPlaceholders})
           ) < ?`);
       params.push(...opts.providerSeatNames, opts.maxProviderInFlight);
+    }
+
+    if (
+      Array.isArray(opts?.groupSeatNames) &&
+      opts.groupSeatNames.length > 0 &&
+      opts.maxGroupInFlight !== null &&
+      opts.maxGroupInFlight !== undefined &&
+      Number.isFinite(opts.maxGroupInFlight) &&
+      opts.maxGroupInFlight >= 0
+    ) {
+      const seatPlaceholders = opts.groupSeatNames.map(() => "?").join(",");
+      whereClauses.push(`(
+            SELECT COUNT(*)
+              FROM handoffs group_sibling
+             WHERE group_sibling.status='dispatched'
+               AND group_sibling.to_agent IN (${seatPlaceholders})
+          ) < ?`);
+      params.push(...opts.groupSeatNames, opts.maxGroupInFlight);
     }
 
     // #257: the per-seat cap correlates on the row's own to_agent — the seat
