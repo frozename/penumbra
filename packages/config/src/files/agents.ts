@@ -471,6 +471,12 @@ export const AgentConfigSchema = z
     cost_cents_per_run: z.number().nonnegative().optional(),
     /** #257: per-seat cap on concurrently in-flight dispatches, enforced with the provider-wide cap. */
     max_in_flight: z.number().int().positive().optional(),
+    capacity_group: z
+      .strictObject({
+        id: z.string().min(1),
+        max_in_flight: z.number().int().positive(),
+      })
+      .optional(),
     maestro_capable: z.boolean().optional(),
     task_types: z.array(z.string().min(1)).optional(),
     task_types_supported: z.array(z.string().min(1)).optional(),
@@ -622,6 +628,7 @@ export const AgentsConfigSchema = z
   .strict()
   .superRefine((data, ctx) => {
     const seen = new Map<string, number>();
+    const capacityGroups = new Map<string, { maxInFlight: number; name: string }>();
     for (const [i, agent] of data.agents.entries()) {
       const name = agent.name;
       const first = seen.get(name);
@@ -633,6 +640,23 @@ export const AgentsConfigSchema = z
         });
       } else {
         seen.set(name, i);
+      }
+
+      const capacityGroup = agent.capacity_group;
+      if (capacityGroup !== undefined) {
+        const firstGroup = capacityGroups.get(capacityGroup.id);
+        if (firstGroup === undefined) {
+          capacityGroups.set(capacityGroup.id, {
+            maxInFlight: capacityGroup.max_in_flight,
+            name,
+          });
+        } else if (firstGroup.maxInFlight !== capacityGroup.max_in_flight) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["agents", i, "capacity_group", "max_in_flight"],
+            message: `capacity_group '${capacityGroup.id}' seats must declare the same max_in_flight; '${firstGroup.name}' declares ${String(firstGroup.maxInFlight)} but '${name}' declares ${String(capacityGroup.max_in_flight)}`,
+          });
+        }
       }
     }
   });
