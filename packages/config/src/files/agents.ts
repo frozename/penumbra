@@ -42,6 +42,54 @@ const FleetRequestPayloadSchema = z.looseObject({
     .optional(),
 });
 
+const FLEET_REQUEST_PAYLOAD_KEYS = ["extraBody", "requestExtras"] as const;
+
+type ConfigWarning = (...args: unknown[]) => void;
+
+function asObjectRecord(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
+}
+
+function asUnknownArray(value: unknown): unknown[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value as unknown[];
+}
+
+export function sanitizeFleetRequestPayloadExtrasForRuntime(
+  value: unknown,
+  warn: ConfigWarning = console.warn,
+): unknown {
+  const root = asObjectRecord(value);
+  const configuredAgents = asUnknownArray(root?.["agents"]);
+  if (!root || !configuredAgents) return value;
+
+  const agents = configuredAgents.map((agent): unknown => {
+    const agentRecord = asObjectRecord(agent);
+    const options = asObjectRecord(agentRecord?.["options"]);
+    if (!agentRecord || !options) return agent;
+
+    const invalidKeys = FLEET_REQUEST_PAYLOAD_KEYS.filter((key) => {
+      const payload = options[key];
+      return payload !== undefined && !FleetRequestPayloadSchema.safeParse(payload).success;
+    });
+    if (invalidKeys.length === 0) return agent;
+
+    const invalidKeySet = new Set<string>(invalidKeys);
+    const nextOptions = Object.fromEntries(
+      Object.entries(options).filter(([key]) => !invalidKeySet.has(key)),
+    );
+    const name = typeof agentRecord["name"] === "string" ? agentRecord["name"] : "(unnamed agent)";
+    warn(
+      `agent '${name}': dropping malformed request payload extras (${invalidKeys.join(", ")}); runtime continues without them`,
+    );
+    return { ...agentRecord, options: nextOptions };
+  });
+  const changed = agents.some((agent, index) => agent !== configuredAgents[index]);
+
+  return changed ? { ...root, agents } : value;
+}
+
 export const AgentOptionsSchema = z.strictObject({
   agent: z.string().optional(),
   agentName: z.string().optional(),
