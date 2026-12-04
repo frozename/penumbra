@@ -723,6 +723,34 @@ test("claimDispatch() enforces provider in-flight cap across provider seats", ()
   ).toBe(true);
 });
 
+test("claimDispatch() enforces capacity group in-flight cap across member seats", () => {
+  createApprovedHandoff("outside-running", { to: "outside-seat" });
+  createApprovedHandoff("group-running", { to: "group-a" });
+  createApprovedHandoff("group-next", { to: "group-b" });
+  expect(writer.claimDispatch("outside-running", "worker-0")).toBe(true);
+  expect(
+    writer.claimDispatch("group-running", "worker-1", {
+      groupSeatNames: ["group-a", "group-b"],
+      maxGroupInFlight: 1,
+    }),
+  ).toBe(true);
+
+  expect(
+    writer.claimDispatch("group-next", "worker-2", {
+      groupSeatNames: ["group-a", "group-b"],
+      maxGroupInFlight: 1,
+    }),
+  ).toBe(false);
+
+  expect(writer.markCompleted("group-running", { expected_worker_id: "worker-1" })).toBe(true);
+  expect(
+    writer.claimDispatch("group-next", "worker-2", {
+      groupSeatNames: ["group-a", "group-b"],
+      maxGroupInFlight: 1,
+    }),
+  ).toBe(true);
+});
+
 test("claimDispatch() composes provider in-flight cap with workflow sibling cap", () => {
   for (const id of ["wf-a", "wf-b", "wf-c"]) {
     createApprovedHandoff(id, {
