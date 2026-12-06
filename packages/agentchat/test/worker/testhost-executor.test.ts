@@ -596,9 +596,18 @@ describe("createTesthostRunner", () => {
       expect(result).toMatchObject({ ran: true, exitCode: 124, timedOut: true });
       expect(Date.now() - startedAt).toBeGreaterThanOrEqual(4800);
       const childPid = Number(readFileSync(childPidFile, "utf8").trim());
-      expect(() => {
-        process.kill(childPid, 0);
-      }).toThrow();
+      // SIGKILL delivery and reaping are asynchronous; poll briefly instead of racing them.
+      const deathDeadline = Date.now() + 1_000;
+      let alive = true;
+      while (alive && Date.now() < deathDeadline) {
+        try {
+          process.kill(childPid, 0);
+          await Bun.sleep(20);
+        } catch {
+          alive = false;
+        }
+      }
+      expect(alive).toBe(false);
     },
     8000,
   );

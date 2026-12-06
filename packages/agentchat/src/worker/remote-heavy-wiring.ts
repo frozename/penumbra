@@ -3,10 +3,10 @@ import type { Logger } from "@penumbra/core";
 
 import {
   createTesthostRunner,
-  remoteHeavyRunnerForConfig,
-  resolveRemoteHeavyConfig,
   type RemoteHeavyRunner,
+  remoteHeavyRunnerForConfig,
   type ResolvedRemoteHeavyConfig,
+  resolveRemoteHeavyConfig,
 } from "./testhost-executor.js";
 
 /** The remote heavy-job hooks agentchat-worker hands to terminals and the merge reconciler. */
