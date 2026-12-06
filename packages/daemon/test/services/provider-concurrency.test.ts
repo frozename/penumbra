@@ -1,5 +1,6 @@
 import {
   buildServices,
+  type DispatchEventKind,
   loadSqliteVec,
   migrate,
   type Services,
@@ -582,7 +583,7 @@ function sweepLikeStaleSweeper(services: Services, handoff_id: string, ts = SWEE
 function recordWorkerEvent(
   services: Services,
   handoff_id: string,
-  kind: string,
+  kind: DispatchEventKind,
   ts = "2026-05-21T10:00:05.000Z",
 ): void {
   services.dispatchEventLog.record({ handoff_id, worker_id: "W-A", source: "worker", kind, ts });
