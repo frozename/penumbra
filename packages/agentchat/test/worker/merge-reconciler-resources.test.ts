@@ -17,9 +17,9 @@ import {
   type MergeResult,
   type ReconcilerDeps,
 } from "@src/worker/merge-reconciler.js";
+import { createAgentchatWorkerRemoteHeavy } from "@src/worker/remote-heavy-wiring.js";
 import {
   type RemoteHeavyRunner,
-  remoteHeavyRunnerForConfig,
   type RemoteHeavyRunRequest,
   type RemoteHeavyRunResult,
 } from "@src/worker/testhost-executor.js";
@@ -392,8 +392,20 @@ test("a disabled heavy_jobs config uses the eager gate and emits no remote logs"
       return gateState.gate.enter(label);
     },
   };
-  const { runner, requests } = recordingRemoteRunner((req) => remoteSuccess(req));
-  const deps = makeDeps(gate, () => remoteHeavyRunnerForConfig(undefined, runner));
+  // The real agentchat-worker wiring with its spawn seam: heavy_jobs absent (the default)
+  // must never start the testhost-run client.
+  const clientSpawns: string[][] = [];
+  const spawnSpy = ((argv: string[]): never => {
+    clientSpawns.push(argv);
+    throw new Error("testhost-run must not be spawned while heavy_jobs.remote is off");
+  }) as unknown as typeof Bun.spawn;
+  const workerRemoteHeavy = createAgentchatWorkerRemoteHeavy(() => undefined, {
+    log: quietLog,
+    spawn: spawnSpy,
+  });
+  expect(workerRemoteHeavy.terminalConfig()).toBeNull();
+  expect(workerRemoteHeavy.reconcilerRunner()).toBeNull();
+  const deps = makeDeps(gate, workerRemoteHeavy.reconcilerRunner);
   const infoMessages: string[] = [];
   deps.log = {
     ...deps.log,
@@ -406,7 +418,7 @@ test("a disabled heavy_jobs config uses the eager gate and emits no remote logs"
   const result = await createMergeReconciler(deps)("h-remote-disabled");
 
   expect(result.status).toBe("verified");
-  expect(requests).toEqual([]);
+  expect(clientSpawns).toEqual([]);
   expect(gateState.labels).toEqual(["reconcile-typecheck", "reconcile-tests"]);
   const typecheckGateIndex = executionOrder.indexOf("enter:reconcile-typecheck");
   const firstTypecheckExec = executionOrder.findIndex((entry) =>
