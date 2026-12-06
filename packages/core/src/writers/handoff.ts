@@ -465,6 +465,25 @@ export class HandoffWriter {
       ts,
     });
   }
+  /**
+   * Hand a dispatched handoff back to the worker of its prior attempt (CAS on
+   * the current claimer). Used when a re-claim finds the prior attempt's
+   * session still alive and its worktree in use: the row stays dispatched so
+   * the live attempt can still complete it.
+   */
+  readoptDispatchedByPriorWorker(
+    handoffId: string,
+    currentWorkerId: string,
+    priorWorkerId: string,
+  ): boolean {
+    const changes = this.db
+      .query<
+        unknown,
+        [string, string, string]
+      >(`UPDATE handoffs SET worker_id=? WHERE handoff_id=? AND status='dispatched' AND worker_id=?`)
+      .run(priorWorkerId, handoffId, currentWorkerId);
+    return changes.changes > 0;
+  }
   failOrphanedDispatchExhausted(handoffId: string, deadWorkerId: string): boolean {
     const ts = new Date().toISOString();
     const reason = "failed_worker_restart: attempts exhausted";

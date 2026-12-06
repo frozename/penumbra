@@ -513,3 +513,39 @@ test("guard text warns only when the worktree's git hooks are not installed", as
   expect(okRewrite).not.toBeNull();
   expect(okRewrite?.guardText).not.toContain("Git hooks are NOT installed");
 });
+
+test("a re-claim of a requeued handoff asks the manager to reuse the prior attempt's worktree", async () => {
+  const seen: { id: string; reuse: boolean | undefined }[] = [];
+  const wtm = asWorktreeManager({
+    createWorktree: (id, opts) => {
+      seen.push({ id, reuse: opts?.reusePriorAttempt });
+      return Promise.resolve({
+        handoffId: id,
+        branchName: `agent/${id}`,
+        createdAt: "",
+        status: "created",
+        path: `/fake/worktree/${id}`,
+        storageRoot: `/fake/worktree/${id}/.test-storage`,
+        worktreeMode: "symlink_mirror",
+      });
+    },
+  });
+  await applyWorktreeOverride(
+    { handoff_id: "first", to_agent: "gemini", use_worktree: true, dispatch_attempts: 0 },
+    baseConfig,
+    "/storage",
+    wtm,
+    mainRepoPath,
+  );
+  await applyWorktreeOverride(
+    { handoff_id: "again", to_agent: "gemini", use_worktree: true, dispatch_attempts: 1 },
+    baseConfig,
+    "/storage",
+    wtm,
+    mainRepoPath,
+  );
+  expect(seen).toEqual([
+    { id: "first", reuse: false },
+    { id: "again", reuse: true },
+  ]);
+});

@@ -1623,6 +1623,56 @@ export function handoffsStatusRoute(
   });
 }
 
+/**
+ * A re-claim of a requeued handoff failed because the prior attempt's
+ * worktree is still in use. If that prior attempt's session is still
+ * reporting, the requeue was a false positive: give the dispatch back to the
+ * prior worker instead of failing work that is still running.
+ */
+function readoptLivePriorAttempt(
+  services: Services,
+  handoff_id: string,
+  reason: string,
+  reclaimerWorkerId: string | undefined,
+  ts: string,
+): boolean {
+  if (reclaimerWorkerId === undefined) return false;
+  if (!reason.includes("worktree_in_use_by_prior_attempt")) return false;
+  const cutoff = new Date(Date.now() - workerHeartbeatStaleMs()).toISOString();
+  const prior = services.db
+    .query<{ worker_id: string; ts: string }, [string, string, string]>(
+      `SELECT worker_id, ts FROM dispatch_events
+        WHERE handoff_id = ? AND worker_id IS NOT NULL AND worker_id != ?
+          AND source != 'daemon' AND ts > ?
+        ORDER BY ts DESC LIMIT 1`,
+    )
+    .get(handoff_id, reclaimerWorkerId, cutoff);
+  if (prior === null) return false;
+  const won = services.handoffWriter.readoptDispatchedByPriorWorker(
+    handoff_id,
+    reclaimerWorkerId,
+    prior.worker_id,
+  );
+  if (!won) return false;
+  services.dispatchEventLog.record({
+    handoff_id,
+    worker_id: prior.worker_id,
+    source: "daemon",
+    kind: "watchdog.readopted_live_prior_attempt",
+    ts,
+    meta: {
+      prior_worker_id: prior.worker_id,
+      reclaim_worker_id: reclaimerWorkerId,
+      prior_last_activity_ts: prior.ts,
+    },
+  });
+  services.log.warn(
+    { handoff_id, prior_worker_id: prior.worker_id, reclaim_worker_id: reclaimerWorkerId },
+    "re-claim found the prior attempt still live; handed the dispatch back to it",
+  );
+  return true;
+}
+
 export async function handoffsFailRoute(
   req: Request,
   handoff_id: string,
@@ -1669,6 +1719,15 @@ export async function handoffsFailRoute(
   }
 
   const ts = services.clock().toISOString();
+  const readopted = readoptLivePriorAttempt(
+    services,
+    handoff_id,
+    body.data.reason,
+    expected_worker_id,
+    ts,
+  );
+  if (readopted) return json({ handoff_id, status: "dispatched" });
+
   const won = services.handoffWriter.markFailed(handoff_id, {
     reason: body.data.reason,
     ts,

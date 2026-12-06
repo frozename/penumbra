@@ -34,6 +34,10 @@ export interface WorktreeOverrideHandoff {
   project_id?: string | null;
   branch_base?: string | null;
   isolated_install?: boolean | number | null;
+  // The claimed row is read before the claim increments it, so >0 means a
+  // prior attempt ran (a requeued handoff) and may have left its worktree
+  // behind for the manager to adopt.
+  dispatch_attempts?: number | null;
 }
 
 export function rewriteWorktreeHandoffMessage(
@@ -162,6 +166,7 @@ async function createWorktreeOverride(
       project_id: handoff.project_id ?? undefined,
       isolated_install: handoff.isolated_install === true || handoff.isolated_install === 1,
       signal: setupContext?.signal,
+      reusePriorAttempt: (handoff.dispatch_attempts ?? 0) > 0,
     });
   } catch (err) {
     throw new Error(
