@@ -619,11 +619,38 @@ export const ShellConfigSchema = z
   .optional();
 export type ShellConfig = z.infer<typeof ShellConfigSchema>;
 
+export const HeavyJobsRemoteConfigSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    command: z.array(z.string().min(1)).min(1).optional(),
+    terminals: z.boolean().optional(),
+    reconciler: z.boolean().optional(),
+    deadline_slack_s: z.number().int().min(0).max(3600).optional(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if (data.enabled === true && data.command === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["command"],
+        message: "heavy_jobs.remote.command is required when heavy_jobs.remote.enabled is true",
+      });
+    }
+  });
+export type HeavyJobsRemoteConfig = z.infer<typeof HeavyJobsRemoteConfigSchema>;
+
+export const HeavyJobsConfigSchema = z
+  .object({ remote: HeavyJobsRemoteConfigSchema.optional() })
+  .strict()
+  .optional();
+export type HeavyJobsConfig = z.infer<typeof HeavyJobsConfigSchema>;
+
 export const AgentsConfigSchema = z
   .object({
     agents: z.array(AgentConfigSchema).min(1),
     thoughts: ThoughtsConfigSchema,
     shell: ShellConfigSchema,
+    heavy_jobs: HeavyJobsConfigSchema,
   })
   .strict()
   .superRefine((data, ctx) => {

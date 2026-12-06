@@ -1,0 +1,391 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+type ExecutorModule = typeof import("@src/worker/testhost-executor.js");
+
+async function executor(): Promise<ExecutorModule> {
+  return await import("@src/worker/testhost-executor.js");
+}
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "penumbra-testhost-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function resolvedConfig(
+  command: string[],
+): import("@src/worker/testhost-executor.js").ResolvedRemoteHeavyConfig {
+  return { command, terminals: true, reconciler: true, deadlineSlackMs: 420_000 };
+}
+
+function writeFakeClient(dir: string, body: string, name = "fake-testhost"): string {
+  const path = join(dir, name);
+  writeFileSync(path, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  return path;
+}
+
+function shellSingleQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+function recordingBody(
+  recordPath: string,
+  output: {
+    stdout?: string;
+    stderr?: string;
+    exitCode?: number;
+  },
+): string {
+  const lines = [
+    `printf '%s\\n' "$@" > "${recordPath}"`,
+    output.stdout === undefined ? "" : `printf '%s' ${shellSingleQuote(output.stdout)}`,
+    output.stderr === undefined ? "" : `printf '%s' ${shellSingleQuote(output.stderr)} >&2`,
+    `exit ${String(output.exitCode ?? 0)}`,
+  ];
+  return lines.filter((line) => line !== "").join("\n");
+}
+
+const quietLog = {
+  info: (): void => undefined,
+  warn: (): void => undefined,
+};
+
+describe("buildTesthostArgv", () => {
+  test("builds the exact argv for a root cwd and ceils the timeout", async () => {
+    const { buildTesthostArgv } = await executor();
+    expect(
+      buildTesthostArgv(resolvedConfig(["python3", "-I", "runner"]), {
+        worktreeRoot: "/wt",
+        cwd: "/wt",
+        jobClass: "test",
+        timeoutMs: 1500,
+        tag: "penumbra:terminal:h1",
+        argv: ["bun", "test", "packages/core"],
+      }),
+    ).toEqual([
+      "python3",
+      "-I",
+      "runner",
+      "run",
+      "--worktree",
+      "/wt",
+      "--cwd",
+      ".",
+      "--class",
+      "test",
+      "--local",
+      "defer",
+      "--shadow",
+      "never",
+      "--timeout",
+      "2",
+      "--tag",
+      "penumbra:terminal:h1",
+      "--",
+      "bun",
+      "test",
+      "packages/core",
+    ]);
+  });
+
+  test("uses a relative nested cwd, a one-second minimum timeout, and omits timeout when absent", async () => {
+    const { buildTesthostArgv } = await executor();
+    const nested = buildTesthostArgv(resolvedConfig(["runner"]), {
+      worktreeRoot: "/wt",
+      cwd: "/wt/packages/core",
+      jobClass: "typecheck",
+      timeoutMs: 1,
+      tag: "t",
+      argv: ["bun", "x", "tsc", "--noEmit"],
+    });
+    expect(nested[nested.indexOf("--cwd") + 1]).toBe("packages/core");
+    expect(nested[nested.indexOf("--timeout") + 1]).toBe("1");
+
+    const untimed = buildTesthostArgv(resolvedConfig(["runner"]), {
+      worktreeRoot: "/wt",
+      cwd: "/wt/packages/core",
+      jobClass: "lint",
+      tag: "t",
+      argv: ["bun", "x", "eslint", "src"],
+    });
+    expect(untimed).not.toContain("--timeout");
+    const localIndex = untimed.indexOf("--local");
+    expect(untimed.slice(localIndex, localIndex + 4)).toEqual([
+      "--local",
+      "defer",
+      "--shadow",
+      "never",
+    ]);
+    expect(untimed.slice(-3)).toEqual(["x", "eslint", "src"]);
+  });
+});
+
+describe("buildTesthostEnv", () => {
+  test("copies only PATH, HOME, forwarded keys, and testhost control keys", async () => {
+    const { buildTesthostEnv } = await executor();
+    const env = buildTesthostEnv(
+      {
+        PATH: "/source/bin",
+        HOME: "/source-home",
+        LANG: "en_US.UTF-8",
+        LC_ALL: "C",
+        TZ: "UTC",
+        CI: "true",
+        NO_COLOR: "1",
+        FORCE_COLOR: "0",
+        CLAUDECODE: "1",
+        TESTHOST_CONFIG: "/cfg",
+        TESTHOST_VAR: "/var",
+        TESTHOST_DISABLE: "1",
+        PENUMBRA_REMOTE_HEAVY: "0",
+        PENUMBRA_STORAGE_ROOT: "secret",
+        GH_TOKEN: "secret",
+        ANTHROPIC_API_KEY: "secret",
+        OPENAI_API_KEY: "secret",
+      },
+      { path: "/client/bin", home: "/real-home" },
+    );
+    expect(env).toEqual({
+      PATH: "/client/bin",
+      HOME: "/real-home",
+      LANG: "en_US.UTF-8",
+      LC_ALL: "C",
+      TZ: "UTC",
+      CI: "true",
+      NO_COLOR: "1",
+      FORCE_COLOR: "0",
+      CLAUDECODE: "1",
+      TESTHOST_CONFIG: "/cfg",
+      TESTHOST_VAR: "/var",
+      TESTHOST_DISABLE: "1",
+      PENUMBRA_REMOTE_HEAVY: "0",
+    });
+  });
+});
+
+describe("interpretTesthostExit", () => {
+  test.each([
+    [75, "testhost-run: DEFER saturated\n", { ran: false, reason: "defer:saturated" }],
+    [
+      75,
+      "testhost-run: heavy-job lock /x not acquired within 1s\n",
+      { ran: false, reason: "lock_not_acquired" },
+    ],
+    [75, "check output without a defer line\n", { ran: true, timedOut: false }],
+    [64, "testhost-run: bad --worktree\n", { ran: false, reason: "usage" }],
+    [127, "", { ran: false, reason: "spawn_failed" }],
+    [124, "testhost-exec: test timed out after 300s\n", { ran: true, timedOut: true }],
+    [124, "the check itself exited 124\n", { ran: true, timedOut: false }],
+    [1, "ordinary failure\n", { ran: true, timedOut: false }],
+  ] as const)("exit %i interprets the testhost contract", async (exitCode, text, expected) => {
+    const { interpretTesthostExit } = await executor();
+    expect(interpretTesthostExit(exitCode, text)).toEqual(expected);
+  });
+});
+
+describe("remoteArgvFor", () => {
+  test.each([
+    [
+      ["bun", "test", "a.test.ts"],
+      ["bun", "test", "a.test.ts"],
+    ],
+    [
+      ["bash", "-lc", "bun test packages/core"],
+      ["bun", "test", "packages/core"],
+    ],
+  ] as const)("allows %j", async (argv, expected) => {
+    const { remoteArgvFor } = await executor();
+    expect(remoteArgvFor(argv)).toEqual([...expected]);
+  });
+
+  test.each([
+    [["env", "FOO=1", "bun", "test"]],
+    [["nohup", "bun", "test"]],
+    [["FOO=1", "bun", "test"]],
+    [["timeout", "60", "bun", "test"]],
+    [["bash", "-c", "cd x && bun test"]],
+    [["bash", "-c", "bun test > /tmp/x.log"]],
+    [["bash", "-c", "bun test $X"]],
+    [["bash", "-c", 'bun test "a b"']],
+  ] as const)("rejects %j", async (argv) => {
+    const { remoteArgvFor } = await executor();
+    expect(remoteArgvFor(argv)).toBeNull();
+  });
+});
+
+describe("resolveRemoteHeavyConfig", () => {
+  test("returns null when absent or disabled and defaults when enabled", async () => {
+    const { resolveRemoteHeavyConfig } = await executor();
+    expect(resolveRemoteHeavyConfig(undefined)).toBeNull();
+    expect(resolveRemoteHeavyConfig({})).toBeNull();
+    expect(
+      resolveRemoteHeavyConfig({ remote: { enabled: false, command: ["runner"] } }),
+    ).toBeNull();
+    expect(resolveRemoteHeavyConfig({ remote: { enabled: true, command: ["runner"] } })).toEqual({
+      command: ["runner"],
+      terminals: true,
+      reconciler: true,
+      deadlineSlackMs: 420_000,
+    });
+  });
+});
+
+describe("createTesthostRunner", () => {
+  test("captures stdout and stderr separately and forwards the exact argv", async () => {
+    const { createTesthostRunner } = await executor();
+    const dir = tempDir();
+    const record = join(dir, "argv.txt");
+    const client = writeFakeClient(
+      dir,
+      recordingBody(record, { stdout: "out\n", stderr: "err\n", exitCode: 0 }),
+    );
+    const runner = createTesthostRunner(() => resolvedConfig([client]), {
+      env: { PATH: "/bin:/usr/bin" },
+      home: dir,
+      log: quietLog,
+    });
+    const result = await runner.run({
+      argv: ["bun", "test", "packages/core"],
+      cwd: dir,
+      worktreeRoot: dir,
+      jobClass: "test",
+      timeoutMs: 1500,
+      tag: "tag-success",
+    });
+    expect(result).toMatchObject({ ran: true, exitCode: 0, stdout: "out\n", stderr: "err\n" });
+    const recorded = readFileSync(record, "utf8").trim().split("\n");
+    expect(recorded.slice(0, 4)).toEqual(["run", "--worktree", dir, "--cwd"]);
+    expect(recorded.slice(-3)).toEqual(["bun", "test", "packages/core"]);
+    expect(recorded).toContain("tag-success");
+  });
+
+  test("a DEFER is not a run and preserves the reason", async () => {
+    const { createTesthostRunner } = await executor();
+    const dir = tempDir();
+    const client = writeFakeClient(dir, "echo 'testhost-run: DEFER saturated' >&2\nexit 75");
+    const runner = createTesthostRunner(() => resolvedConfig([client]), {
+      env: { PATH: "/bin:/usr/bin" },
+      home: dir,
+      log: quietLog,
+    });
+    const result = await runner.run({
+      argv: ["bun", "test"],
+      cwd: dir,
+      worktreeRoot: dir,
+      jobClass: "test",
+      tag: "tag-defer",
+    });
+    expect(result).toMatchObject({ ran: false, reason: "defer:saturated" });
+  });
+
+  test("a usage error is not a run", async () => {
+    const { createTesthostRunner } = await executor();
+    const dir = tempDir();
+    const client = writeFakeClient(dir, "echo 'testhost-run: bad --worktree' >&2\nexit 64");
+    const runner = createTesthostRunner(() => resolvedConfig([client]), {
+      env: { PATH: "/bin:/usr/bin" },
+      home: dir,
+      log: quietLog,
+    });
+    const result = await runner.run({
+      argv: ["bun", "test"],
+      cwd: dir,
+      worktreeRoot: dir,
+      jobClass: "test",
+      tag: "tag-usage",
+    });
+    expect(result).toMatchObject({ ran: false, reason: "usage" });
+  });
+
+  test("a missing client is a spawn failure", async () => {
+    const { createTesthostRunner } = await executor();
+    const dir = tempDir();
+    const runner = createTesthostRunner(() => resolvedConfig([join(dir, "missing")]), {
+      env: { PATH: "/bin:/usr/bin" },
+      home: dir,
+      log: quietLog,
+    });
+    const result = await runner.run({
+      argv: ["bun", "test"],
+      cwd: dir,
+      worktreeRoot: dir,
+      jobClass: "test",
+      tag: "tag-missing",
+    });
+    expect(result).toMatchObject({ ran: false, reason: "spawn_failed" });
+  });
+
+  test("the outer deadline kills a stuck client and reports timed out", async () => {
+    const { createTesthostRunner } = await executor();
+    const dir = tempDir();
+    const client = writeFakeClient(dir, "sleep 10");
+    const runner = createTesthostRunner(
+      () => ({ command: [client], terminals: true, reconciler: true, deadlineSlackMs: 50 }),
+      { env: { PATH: "/bin:/usr/bin" }, home: dir, log: quietLog },
+    );
+    const result = await runner.run({
+      argv: ["bun", "test"],
+      cwd: dir,
+      worktreeRoot: dir,
+      jobClass: "test",
+      timeoutMs: 1000,
+      tag: "tag-deadline",
+    });
+    expect(result).toMatchObject({ ran: true, exitCode: 124, timedOut: true });
+  }, 7000);
+
+  test("an abort signal stops the client and reports exit 130", async () => {
+    const { createTesthostRunner } = await executor();
+    const dir = tempDir();
+    const client = writeFakeClient(dir, "sleep 10");
+    const runner = createTesthostRunner(
+      () => ({ command: [client], terminals: true, reconciler: true, deadlineSlackMs: 50 }),
+      { env: { PATH: "/bin:/usr/bin" }, home: dir, log: quietLog },
+    );
+    const controller = new AbortController();
+    const pending = runner.run({
+      argv: ["bun", "test"],
+      cwd: dir,
+      worktreeRoot: dir,
+      jobClass: "test",
+      tag: "tag-abort",
+      signal: controller.signal,
+    });
+    setTimeout(() => {
+      controller.abort();
+    }, 50);
+    const result = await pending;
+    expect(result).toMatchObject({ ran: true, exitCode: 130, timedOut: false });
+  }, 7000);
+
+  test("a null config never spawns the client", async () => {
+    const { createTesthostRunner } = await executor();
+    const dir = tempDir();
+    const marker = join(dir, "ran");
+    const client = writeFakeClient(dir, `touch "${marker}"\nexit 0`);
+    const runner = createTesthostRunner(() => null, {
+      env: { PATH: "/bin:/usr/bin" },
+      home: dir,
+      log: quietLog,
+    });
+    const result = await runner.run({
+      argv: ["bun", "test"],
+      cwd: dir,
+      worktreeRoot: dir,
+      jobClass: "test",
+      tag: "tag-disabled",
+    });
+    expect(result).toMatchObject({ ran: false, reason: "disabled" });
+    expect(existsSync(marker)).toBe(false);
+    expect(client).not.toBe("");
+  });
+});

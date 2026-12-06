@@ -3,6 +3,7 @@ import * as core from "@penumbra/core";
 import {
   type HandoffRow,
   type HeavyJobGate,
+  type HeavyJobGateEntry,
   ISOLATED_INSTALL_CACHE_KEY,
   isResourceKill,
   isResourceScopeLaunchFailure,
@@ -38,6 +39,8 @@ import {
   PRBaseUnavailableError,
   renderDispatchPRBody,
 } from "./github-pr-helper.js";
+import { classifyHeavyCommand } from "./sandbox-spawn.js";
+import { remoteArgvFor, type RemoteHeavyRunner } from "./testhost-executor.js";
 import {
   runThoughtAnalyzer,
   type ThoughtAnalyzerDeps,
@@ -160,6 +163,15 @@ export interface ReconcilerDeps {
   settings?: Pick<Settings, "reconcileTypecheckTimeoutSec" | "reconcileTestTimeoutSec">;
   /** Serializes heavy stages host-wide and waits for the memory floor first. */
   heavyStageGate?: HeavyJobGate;
+  /** Remote heavy executor (testhost-run). Getter so config reloads apply; null/undefined = today's behaviour. */
+  remoteHeavyRunner?: () => RemoteHeavyRunner | null;
+}
+
+export class HeavyGateAdmissionError extends Error {
+  constructor(readonly reason: string) {
+    super(reason);
+    this.name = "HeavyGateAdmissionError";
+  }
 }
 
 type PackageManager = NonNullable<ProjectEntry["package_manager"]>;
@@ -562,6 +574,11 @@ interface ReconcileCtx {
   startedAtMs: number;
   packageJsonCache: Map<string, WorkspacePackageJson | null>;
   state: ReconcileState;
+  heavyStage?: {
+    stage: "tests" | "typecheck";
+    ensureLocal(): Promise<void>;
+    remote: RemoteHeavyRunner | null;
+  };
 }
 
 type CmdResultWithTimeout = CommandResult & { timedOut?: boolean };
@@ -572,6 +589,46 @@ async function execCmd(
   cwd: string,
   timeoutSeconds?: number,
 ): Promise<CmdResultWithTimeout> {
+  const heavyStage = ctx.heavyStage;
+  if (heavyStage !== undefined && argv[0] !== "git") {
+    const jobClass = classifyHeavyCommand(argv);
+    if (
+      heavyStage.remote !== null &&
+      (jobClass === "test" || jobClass === "typecheck" || jobClass === "lint") &&
+      isPathInsideOrEqual(ctx.wt.path, cwd) &&
+      remoteArgvFor(argv) !== null
+    ) {
+      const remoteArgv = remoteArgvFor(argv);
+      if (remoteArgv !== null) {
+        const remote = await heavyStage.remote.run({
+          argv: remoteArgv,
+          cwd,
+          worktreeRoot: ctx.wt.path,
+          jobClass,
+          timeoutMs: timeoutSeconds ? timeoutSeconds * 1000 : undefined,
+          tag: `penumbra:reconcile:${ctx.handoffId}:${heavyStage.stage}`,
+        });
+        if (remote.ran && remote.timedOut) return { stdout: "", stderr: "", timedOut: true };
+        if (remote.ran && remote.exitCode === 0) {
+          return { stdout: remote.stdout, stderr: remote.stderr };
+        }
+        if (remote.ran) {
+          throw new CommandFailure({
+            message: `Command failed with code ${String(remote.exitCode)}: ${argv.join(" ")}`,
+            exitCode: remote.exitCode,
+            signal: null,
+            stdout: remote.stdout,
+            stderr: remote.stderr,
+          });
+        }
+        ctx.deps.log.info(
+          { handoffId: ctx.handoffId, stage: heavyStage.stage, reason: remote.reason },
+          "remote heavy check did not run; falling back to local execution",
+        );
+      }
+    }
+    await heavyStage.ensureLocal();
+  }
   return await runCommand(argv, cwd, ctx.deps.log, ctx.deps.exec, timeoutSeconds);
 }
 
@@ -1610,6 +1667,7 @@ async function runDeclaredCommands(
       const res = await execCmd(ctx, argv, ctx.wt.path, remainingStageSeconds(deadline));
       if (res.timedOut) return { kind: "timeout", command };
     } catch (err: unknown) {
+      if (err instanceof HeavyGateAdmissionError) throw err;
       return declaredCommandErrorOutcome(command, err);
     }
   }
@@ -1725,6 +1783,7 @@ async function runTypecheckStage(ctx: ReconcileCtx): Promise<MergeResult | null>
     }
     return await runScopedTypecheck(ctx, affectedPackages, timeout);
   } catch (err: unknown) {
+    if (err instanceof HeavyGateAdmissionError) throw err;
     const info = commandErrorInfo(err);
     if (isResourceKilledCommand(info)) {
       return await emitResourceEnvironmentError(
@@ -1787,6 +1846,7 @@ async function runParsedBunCommand(
       report,
     };
   } catch (err: unknown) {
+    if (err instanceof HeavyGateAdmissionError) throw err;
     const info = commandErrorInfo(err);
     const report = parseBunTestReport(`${info.stdout}${info.stderr}`);
     return {
@@ -1990,6 +2050,7 @@ async function runBunTestBaseline(
   const snapshot = requireSnapshot(ctx);
   const scratchRoot = deps.rebaseScratchRoot ?? join(homedir(), ".penumbra", "rebase-scratch");
   const scratchPath = join(scratchRoot, "test-baseline", safePathToken(handoffId));
+  await ctx.heavyStage?.ensureLocal();
   await mkdir(dirname(scratchPath), { recursive: true });
   await execGitSafe(ctx, ["worktree", "remove", "--force", scratchPath], ctx.repoDir);
   await rm(scratchPath, { recursive: true, force: true }).catch(noop);
@@ -2011,6 +2072,7 @@ async function runBunTestBaseline(
     await assertOwnedTestNodeModules(scratchPath, "baseline");
     return await runBunTestCommand(ctx, testArgs, scratchPath, remainingStageSeconds(deadline));
   } catch (err) {
+    if (err instanceof HeavyGateAdmissionError) throw err;
     return environmentFailureOutcome(err);
   } finally {
     await execGitSafe(ctx, ["worktree", "remove", "--force", scratchPath], ctx.repoDir);
@@ -2037,6 +2099,7 @@ async function getCachedBunTestBaseline(
     return outcome;
   } catch (err) {
     if (testBaselineCache.get(key) === pending) testBaselineCache.delete(key);
+    if (err instanceof HeavyGateAdmissionError) throw err;
     throw err;
   }
 }
@@ -2160,22 +2223,57 @@ async function runHeavyStage(
   run: () => Promise<MergeResult | null>,
 ): Promise<MergeResult | null> {
   const gate = ctx.deps.heavyStageGate;
+  const remote = ctx.deps.remoteHeavyRunner?.() ?? null;
   // Declared verify commands run for every diff, docs-only included.
   const runsCommands = ctx.verify !== undefined || stageRunsCommands(ctx.state, stage);
-  if (!gate || !runsCommands) return await run();
-  const entry = await gate.enter(`reconcile-${stage}`);
-  if (!entry.ok) {
-    return await emitResourceEnvironmentError(
-      ctx,
-      stage,
-      entry.reason,
-      "resource_admission_timeout",
-    );
+  if (!remote) {
+    if (!gate || !runsCommands) return await run();
+    const entry = await gate.enter(`reconcile-${stage}`);
+    if (!entry.ok) {
+      return await emitResourceEnvironmentError(
+        ctx,
+        stage,
+        entry.reason,
+        "resource_admission_timeout",
+      );
+    }
+    try {
+      return await run();
+    } finally {
+      await entry.release();
+    }
   }
+  if (!runsCommands) return await run();
+
+  type GateLease = Extract<HeavyJobGateEntry, { ok: true }>;
+  let entryPromise: Promise<GateLease> | undefined;
+  const ensureLocal = async (): Promise<void> => {
+    if (!gate) return;
+    entryPromise ??= gate.enter(`reconcile-${stage}`).then((entry) => {
+      if (!entry.ok) throw new HeavyGateAdmissionError(entry.reason);
+      return entry;
+    });
+    await entryPromise;
+  };
+  ctx.heavyStage = { stage, ensureLocal, remote };
   try {
     return await run();
+  } catch (err) {
+    if (err instanceof HeavyGateAdmissionError) {
+      return await emitResourceEnvironmentError(
+        ctx,
+        stage,
+        err.reason,
+        "resource_admission_timeout",
+      );
+    }
+    throw err;
   } finally {
-    await entry.release();
+    ctx.heavyStage = undefined;
+    if (entryPromise) {
+      const entry = await entryPromise.catch(() => undefined);
+      if (entry) await entry.release();
+    }
   }
 }
 
@@ -2310,6 +2408,7 @@ async function runTestsStage(ctx: ReconcileCtx): Promise<MergeResult | null> {
 }
 
 async function emitTestsStageError(ctx: ReconcileCtx, err: unknown): Promise<MergeResult> {
+  if (err instanceof HeavyGateAdmissionError) throw err;
   const { deps, handoffId, state } = ctx;
   const info = commandErrorInfo(err);
   if (isResourceKilledCommand(info)) {

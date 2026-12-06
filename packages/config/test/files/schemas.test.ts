@@ -241,6 +241,51 @@ describe("AgentsConfigSchema", () => {
     });
     expect(parsed.thoughts?.analyze?.signals?.agent).toEqual(["local-a", "cloud-b"]);
   });
+
+  test("accepts absent, empty, and disabled heavy_jobs config", () => {
+    const agents = [{ name: "a", adapter: "stdio-acp" }];
+    expect(() => AgentsConfigSchema.parse({ agents })).not.toThrow();
+    expect(() => AgentsConfigSchema.parse({ agents, heavy_jobs: {} })).not.toThrow();
+    expect(() =>
+      AgentsConfigSchema.parse({ agents, heavy_jobs: { remote: { enabled: false } } }),
+    ).not.toThrow();
+  });
+
+  test("accepts enabled remote heavy jobs with a command and requires command when enabled", () => {
+    const agents = [{ name: "a", adapter: "stdio-acp" }];
+    const parsed = AgentsConfigSchema.parse({
+      agents,
+      heavy_jobs: { remote: { enabled: true, command: ["/usr/bin/python3", "-I", "runner"] } },
+    });
+    expect(parsed.heavy_jobs?.remote?.command).toEqual(["/usr/bin/python3", "-I", "runner"]);
+
+    expect(() =>
+      AgentsConfigSchema.parse({ agents, heavy_jobs: { remote: { enabled: true } } }),
+    ).toThrow(/heavy_jobs\.remote\.command is required when heavy_jobs\.remote\.enabled is true/);
+  });
+
+  test("rejects unknown heavy_jobs keys and out-of-range deadline slack", () => {
+    const agents = [{ name: "a", adapter: "stdio-acp" }];
+    expect(() => AgentsConfigSchema.parse({ agents, heavy_jobs: { surprise: true } })).toThrow(
+      /surprise/,
+    );
+    expect(() =>
+      AgentsConfigSchema.parse({
+        agents,
+        heavy_jobs: { remote: { enabled: false, surprise: true } },
+      }),
+    ).toThrow(/surprise/);
+    for (const slack of [-1, 3601]) {
+      expect(() =>
+        AgentsConfigSchema.parse({
+          agents,
+          heavy_jobs: {
+            remote: { enabled: false, command: ["runner"], deadline_slack_s: slack },
+          },
+        }),
+      ).toThrow(/deadline_slack_s/);
+    }
+  });
 });
 
 describe("RoutingConfigSchema", () => {

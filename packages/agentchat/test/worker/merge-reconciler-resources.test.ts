@@ -8,7 +8,7 @@ import {
   WorktreeManager,
 } from "@penumbra/core";
 import { afterAll, beforeEach, expect, mock, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -17,6 +17,11 @@ import {
   type MergeResult,
   type ReconcilerDeps,
 } from "@src/worker/merge-reconciler.js";
+import type {
+  RemoteHeavyRunner,
+  RemoteHeavyRunRequest,
+  RemoteHeavyRunResult,
+} from "@src/worker/testhost-executor.js";
 
 interface ExecResult {
   stdout: string;
@@ -98,6 +103,17 @@ const execMock = mock((argv: string[], opts: { cwd: string }): Promise<ExecResul
   if (cmd === "git merge-base base-head branch-head") {
     return Promise.resolve({ stdout: "merge-base\n", stderr: "" });
   }
+  if (cmd.startsWith("git worktree add --detach ")) {
+    const scratchPath = argv[4];
+    if (scratchPath !== undefined) {
+      mkdirSync(join(scratchPath, "node_modules", "@penumbra", "core"), { recursive: true });
+      writeFileSync(
+        join(scratchPath, "package.json"),
+        '{"name":"baseline-fixture","private":true}\n',
+      );
+    }
+    return Promise.resolve({ stdout: "", stderr: "" });
+  }
   if (cmd.startsWith("bun tsc -b")) {
     return tscBehaviour(opts.cwd.replace("/worktree/", ""));
   }
@@ -107,7 +123,10 @@ const execMock = mock((argv: string[], opts: { cwd: string }): Promise<ExecResul
 
 const captured: { handoffId: string; result: MergeResult }[] = [];
 
-function makeDeps(heavyStageGate?: HeavyJobGate): ReconcilerDeps {
+function makeDeps(
+  heavyStageGate?: HeavyJobGate,
+  remoteHeavyRunner?: () => RemoteHeavyRunner | null,
+): ReconcilerDeps {
   return {
     worktreeManager: new WorktreeManager(),
     postProgress: mock(() => Promise.resolve()),
@@ -121,7 +140,9 @@ function makeDeps(heavyStageGate?: HeavyJobGate): ReconcilerDeps {
     getHandoff: mock((handoffId: string) => Promise.resolve(makeHandoffRow(handoffId))),
     exec: execMock,
     settings: { reconcileTypecheckTimeoutSec: 120, reconcileTestTimeoutSec: 300 },
+    rebaseScratchRoot: join(root, "rebase-scratch"),
     ...(heavyStageGate ? { heavyStageGate } : {}),
+    ...(remoteHeavyRunner ? { remoteHeavyRunner } : {}),
   };
 }
 
@@ -148,6 +169,84 @@ beforeEach(() => {
   tscBehaviour = (): Promise<ExecResult> => Promise.resolve({ stdout: "", stderr: "" });
   bunTestBehaviour = (): Promise<ExecResult> => Promise.resolve({ stdout: "", stderr: "" });
 });
+
+const PASSING_BUN_OUTPUT = " 1 pass\n 0 fail\nRan 1 tests across 1 files.\n";
+const FAILING_BUN_OUTPUT =
+  "packages/daemon/test/a.test.ts:\n(fail) a > b\n 0 pass\n 1 fail\nRan 1 tests across 1 files.\n";
+
+function prepareOwnedWorktree(handoffId: string): string {
+  const wt = join(root, `wt-${handoffId}`);
+  mkdirSync(join(wt, "node_modules", "@penumbra", "core"), { recursive: true });
+  writeFileSync(join(wt, "package.json"), '{"name":"branch-fixture","private":true}\n');
+  worktreePaths.set(handoffId, wt);
+  return wt;
+}
+
+function recordingRemoteRunner(handle: (req: RemoteHeavyRunRequest) => RemoteHeavyRunResult): {
+  runner: RemoteHeavyRunner;
+  requests: RemoteHeavyRunRequest[];
+} {
+  const requests: RemoteHeavyRunRequest[] = [];
+  return {
+    requests,
+    runner: {
+      run: (req: RemoteHeavyRunRequest): Promise<RemoteHeavyRunResult> => {
+        requests.push({ ...req, argv: [...req.argv] });
+        return Promise.resolve(handle(req));
+      },
+    },
+  };
+}
+
+function remotePassthroughOrTypecheckDefer(
+  testResult: (req: RemoteHeavyRunRequest) => RemoteHeavyRunResult,
+): (req: RemoteHeavyRunRequest) => RemoteHeavyRunResult {
+  return (req) => {
+    if (req.argv.slice(0, 3).join(" ") === "bun tsc -b") {
+      return { ran: false, reason: "defer:class:tsc_build_emits", durationMs: 1 };
+    }
+    return testResult(req);
+  };
+}
+
+function remoteSuccess(req: RemoteHeavyRunRequest): RemoteHeavyRunResult {
+  void req;
+  return {
+    ran: true,
+    exitCode: 0,
+    stdout: PASSING_BUN_OUTPUT,
+    stderr: "",
+    timedOut: false,
+    durationMs: 1,
+  };
+}
+
+function countingGate(failReason?: string): {
+  gate: HeavyJobGate;
+  labels: string[];
+  releases: string[];
+} {
+  const labels: string[] = [];
+  const releases: string[] = [];
+  return {
+    labels,
+    releases,
+    gate: {
+      enter: (label: string): ReturnType<HeavyJobGate["enter"]> => {
+        labels.push(label);
+        if (failReason !== undefined) return Promise.resolve({ ok: false, reason: failReason });
+        return Promise.resolve({
+          ok: true,
+          admission: { admitted: true, availableGiB: 30, waitedMs: 0 },
+          release: (): Promise<void> => {
+            releases.push(label);
+            return Promise.resolve();
+          },
+        });
+      },
+    },
+  };
+}
 
 test("a SIGKILLed typecheck is a resource kill, not a typecheck failure charged to the agent", async () => {
   tscBehaviour = (): Promise<ExecResult> =>
@@ -276,4 +375,164 @@ test("a bun test run SIGKILLed after printing output is a resource kill, not tes
     verification_environment_error: true,
     resource_killed: true,
   });
+});
+
+test("a remote bun test pass skips the tests-stage gate and local exec", async () => {
+  prepareOwnedWorktree("h-remote-pass");
+  const { runner, requests } = recordingRemoteRunner(
+    remotePassthroughOrTypecheckDefer((req) => remoteSuccess(req)),
+  );
+  const gateState = countingGate();
+  const result = await createMergeReconciler(makeDeps(gateState.gate, () => runner))(
+    "h-remote-pass",
+  );
+
+  expect(result.status).toBe("verified");
+  expect(gateState.labels).toEqual(["reconcile-typecheck"]);
+  expect(gateState.releases).toEqual(["reconcile-typecheck"]);
+  expect(execHistory.some((cmd) => cmd === "bun test packages/daemon/test/")).toBe(false);
+  const branchTest = requests.find(
+    (req) => req.argv.join(" ") === "bun test packages/daemon/test/",
+  );
+  expect(branchTest).toBeDefined();
+  expect(branchTest?.tag).toBe("penumbra:reconcile:h-remote-pass:tests");
+  expect(requests.some((req) => req.tag === "penumbra:reconcile:h-remote-pass:typecheck")).toBe(
+    true,
+  );
+});
+
+test("lazy typecheck admission failure is a resource environment error, not agent typecheck failure", async () => {
+  prepareOwnedWorktree("h-remote-typecheck-admit");
+  const { runner, requests } = recordingRemoteRunner(
+    remotePassthroughOrTypecheckDefer((req) => remoteSuccess(req)),
+  );
+  const gateState = countingGate("host memory admission timeout: test fixture");
+  const result = await createMergeReconciler(makeDeps(gateState.gate, () => runner))(
+    "h-remote-typecheck-admit",
+  );
+
+  expect(requests.length).toBeGreaterThan(0);
+  expect(gateState.labels).toEqual(["reconcile-typecheck"]);
+  expect(execHistory.some((cmd) => cmd.startsWith("bun tsc -b"))).toBe(false);
+  expect(result).toMatchObject({
+    status: "typecheck_failed",
+    verification_environment_error: true,
+    resource_admission_timeout: true,
+  });
+  expect(result.regression_summary).toContain("verification environment error");
+});
+
+test("lazy baseline admission failure is a resource environment error, not agent test failure", async () => {
+  prepareOwnedWorktree("h-remote-baseline-admit");
+  const { runner } = recordingRemoteRunner((req) => {
+    if (req.argv.slice(0, 3).join(" ") === "bun tsc -b") {
+      return {
+        ran: true,
+        exitCode: 0,
+        stdout: "",
+        stderr: "",
+        timedOut: false,
+        durationMs: 1,
+      };
+    }
+    return {
+      ran: true,
+      exitCode: 1,
+      stdout: FAILING_BUN_OUTPUT,
+      stderr: "",
+      timedOut: false,
+      durationMs: 1,
+    };
+  });
+  const gateState = countingGate("host memory admission timeout: test fixture");
+  const result = await createMergeReconciler(makeDeps(gateState.gate, () => runner))(
+    "h-remote-baseline-admit",
+  );
+
+  expect(gateState.labels).toEqual(["reconcile-tests"]);
+  expect(execHistory.some((cmd) => cmd.startsWith("git worktree add --detach"))).toBe(false);
+  expect(result).toMatchObject({
+    status: "test_failed",
+    verification_environment_error: true,
+    resource_admission_timeout: true,
+  });
+  expect(result.regression_summary).toContain("verification environment error");
+});
+
+test("a failing remote branch test enters the lazy gate once for the baseline", async () => {
+  prepareOwnedWorktree("h-remote-baseline");
+  const { runner } = recordingRemoteRunner(
+    remotePassthroughOrTypecheckDefer((req) => {
+      void req;
+      return {
+        ran: true,
+        exitCode: 1,
+        stdout: FAILING_BUN_OUTPUT,
+        stderr: "",
+        timedOut: false,
+        durationMs: 1,
+      };
+    }),
+  );
+  bunTestBehaviour = (): Promise<ExecResult> =>
+    Promise.resolve({ stdout: PASSING_BUN_OUTPUT, stderr: "" });
+  const gateState = countingGate();
+  const result = await createMergeReconciler(makeDeps(gateState.gate, () => runner))(
+    "h-remote-baseline",
+  );
+
+  expect(result.status).toBe("test_failed");
+  expect(result.verification_environment_error).toBeUndefined();
+  expect(result.regression_summary).toContain("new test failures");
+  expect(gateState.labels.filter((label) => label === "reconcile-tests")).toHaveLength(1);
+  expect(gateState.releases.filter((label) => label === "reconcile-tests")).toHaveLength(1);
+  expect(execHistory.some((cmd) => cmd === "bun test packages/daemon/test/")).toBe(true);
+});
+
+test("a remote test timeout has the same verdict shape as a local timeout", async () => {
+  prepareOwnedWorktree("h-remote-timeout");
+  const { runner } = recordingRemoteRunner(
+    remotePassthroughOrTypecheckDefer((req) => {
+      void req;
+      return {
+        ran: true,
+        exitCode: 124,
+        stdout: "",
+        stderr: "",
+        timedOut: true,
+        durationMs: 1,
+      };
+    }),
+  );
+  const gateState = countingGate();
+  const result = await createMergeReconciler(makeDeps(gateState.gate, () => runner))(
+    "h-remote-timeout",
+  );
+
+  expect(result).toMatchObject({ status: "test_failed", timed_out: true });
+  expect(result.regression_summary).toBe("tests timed out");
+  expect(gateState.labels).not.toContain("reconcile-tests");
+});
+
+test("a typecheck DEFER uses reconcile-typecheck once and preserves local typecheck semantics", async () => {
+  prepareOwnedWorktree("h-remote-tsc-defer");
+  const { runner, requests } = recordingRemoteRunner(
+    remotePassthroughOrTypecheckDefer((req) => remoteSuccess(req)),
+  );
+  const gateState = countingGate();
+  const result = await createMergeReconciler(makeDeps(gateState.gate, () => runner))(
+    "h-remote-tsc-defer",
+  );
+
+  expect(result.status).toBe("verified");
+  expect(gateState.labels.filter((label) => label === "reconcile-typecheck")).toHaveLength(1);
+  expect(gateState.releases.filter((label) => label === "reconcile-typecheck")).toHaveLength(1);
+  expect(execHistory.some((cmd) => cmd.startsWith("bun tsc -b"))).toBe(true);
+  expect(
+    requests.some(
+      (req) =>
+        req.argv.slice(0, 3).join(" ") === "bun tsc -b" &&
+        req.tag === "penumbra:reconcile:h-remote-tsc-defer:typecheck",
+    ),
+  ).toBe(true);
 });

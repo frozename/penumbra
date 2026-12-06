@@ -7,6 +7,7 @@ import {
   AgentPoolSchema,
   CANONICAL_PROVIDER_VALUE_RE,
   EnforcesPermissionProfilesSchema,
+  HeavyJobsConfigSchema,
   refineAgentConfigAdapterOptions,
 } from "@penumbra/config";
 import { z } from "zod";
@@ -521,6 +522,7 @@ export const AgentChatConfigSchema = z.object({
   notifications: NotificationConfigSchema,
   thoughts: ThoughtsConfigSchema,
   shell: ShellConfigSchema,
+  heavy_jobs: HeavyJobsConfigSchema,
 });
 export type AgentChatConfig = z.input<typeof AgentChatConfigSchema>;
 export type ParsedAgentChatConfig = z.output<typeof AgentChatConfigSchema>;
