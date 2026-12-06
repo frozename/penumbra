@@ -326,7 +326,16 @@ export class HandoffWriter {
           const changes = this.db
             .query<unknown, [string, string | null, string, string, string]>(
               `UPDATE handoffs
-                  SET status='failed', resolution_reason=?, resolved_by=?, resolved_at=?
+                  SET status='failed',
+                      resolution_reason=CASE
+                        WHEN status='expired' AND resolution_reason IS NOT NULL THEN resolution_reason
+                        ELSE ?
+                      END,
+                      resolved_by=?,
+                      resolved_at=CASE
+                        WHEN status='expired' AND resolved_at IS NOT NULL THEN resolved_at
+                        ELSE ?
+                      END
                 WHERE handoff_id=? AND status NOT IN ('completed', 'rejected', 'failed', 'dispatched') AND worker_id=?`,
             )
             .run(opts.reason, opts.resolved_by ?? null, ts, handoff_id, opts.expected_worker_id);
@@ -335,7 +344,16 @@ export class HandoffWriter {
         const changes = this.db
           .query<unknown, [string, string | null, string, string]>(
             `UPDATE handoffs
-                SET status='failed', resolution_reason=?, resolved_by=?, resolved_at=?
+                SET status='failed',
+                    resolution_reason=CASE
+                      WHEN status='expired' AND resolution_reason IS NOT NULL THEN resolution_reason
+                      ELSE ?
+                    END,
+                    resolved_by=?,
+                    resolved_at=CASE
+                      WHEN status='expired' AND resolved_at IS NOT NULL THEN resolved_at
+                      ELSE ?
+                    END
               WHERE handoff_id=? AND status NOT IN ('completed', 'rejected', 'failed', 'dispatched')`,
           )
           .run(opts.reason, opts.resolved_by ?? null, ts, handoff_id);
@@ -503,8 +521,9 @@ export class HandoffWriter {
   ): boolean {
     return this.exitDispatched({
       handoff_id,
-      extraSet: "resolved_at=?, resolution_reason=?",
-      setParams: [opts.ts, opts.reason],
+      extraSet:
+        "resolved_at=?, resolution_reason=?, cancel_requested_at=COALESCE(cancel_requested_at, ?)",
+      setParams: [opts.ts, opts.reason, opts.ts],
       extraWhere: "AND NOT EXISTS (SELECT 1 FROM dispatch_events WHERE handoff_id=? AND ts >= ?)",
       extraParams: [handoff_id, opts.activitySinceIso],
       to_status: "expired",

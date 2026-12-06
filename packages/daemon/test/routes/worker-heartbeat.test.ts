@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import { workerHeartbeatRoute } from "@src/routes/worker-heartbeat.js";
 import { createDaemonFetchHandler } from "@src/serve.js";
 import { WatchdogService } from "@src/services/watchdog.js";
+import { createHandoffSweeperWorker } from "@src/workers/handoff-sweeper.js";
 
 try {
   if (process.platform === "darwin") {
@@ -356,4 +357,116 @@ test("POST /worker/heartbeat re-sends cancel for the worker's dispatched handoff
   expect(emitted).toEqual([
     { type: "cancel", conversation_id: "conv-h-hb-cancel", handoff_id: "h-hb-cancel" },
   ]);
+});
+
+test("POST /worker/heartbeat re-sends cancel for a sweeper-expired open dispatch until worker dispatch.end", async () => {
+  const services = tempServices();
+  services.clock = (): Date => new Date("2026-04-26T01:00:00.000Z");
+  const token = "secret-token";
+  const fetchHandler = createDaemonFetchHandler({ services, token });
+  const { worker_token } = await registerWorkerForTest({
+    baseUrl: "http://x",
+    sharedBearer: token,
+    worker_id: "W-A",
+    fetcher: makeFetcher(fetchHandler),
+  });
+  seedApprovedHandoff(services, "h-hb-expired-cancel");
+  expect(services.handoffWriter.claimDispatch("h-hb-expired-cancel", "W-A")).toBe(true);
+  services.dispatchEventLog.record({
+    handoff_id: "h-hb-expired-cancel",
+    worker_id: "W-A",
+    source: "worker",
+    kind: "dispatch.start",
+    ts: "2026-04-26T00:00:01.000Z",
+  });
+
+  const sweeper = createHandoffSweeperWorker({
+    services,
+    isWorkerHeartbeatFresh: () => false,
+  });
+  await sweeper.tick();
+  const expired = services.handoffReader.get("h-hb-expired-cancel");
+  expect(expired?.status).toBe("expired");
+  expect(expired?.cancel_requested_at).not.toBeNull();
+
+  const heartbeat = (): Promise<Response> =>
+    fetchHandler(
+      new Request("http://x/worker/heartbeat", {
+        method: "POST",
+        headers: { authorization: `Bearer ${worker_token}` },
+        body: JSON.stringify({ worker_id: "W-A" }),
+      }),
+    );
+  const emitted: unknown[] = [];
+  services.workerControl.subscribe((event) => emitted.push(event));
+
+  expect((await heartbeat()).status).toBe(200);
+  expect(emitted).toEqual([
+    {
+      type: "cancel",
+      conversation_id: "conv-h-hb-expired-cancel",
+      handoff_id: "h-hb-expired-cancel",
+    },
+  ]);
+
+  services.dispatchEventLog.record({
+    handoff_id: "h-hb-expired-cancel",
+    worker_id: "W-A",
+    source: "worker",
+    kind: "dispatch.end",
+    ts: "2026-04-26T01:00:01.000Z",
+  });
+  expect((await heartbeat()).status).toBe(200);
+  expect(emitted).toHaveLength(1);
+});
+
+test("POST /worker/heartbeat does not re-send cancel to a token incarnation issued after the claim", async () => {
+  const services = tempServices();
+  services.clock = (): Date => new Date("2026-04-26T01:00:00.000Z");
+  const token = "secret-token";
+  const fetchHandler = createDaemonFetchHandler({ services, token });
+  seedApprovedHandoff(services, "h-hb-postclaim-cancel");
+  expect(services.handoffWriter.claimDispatch("h-hb-postclaim-cancel", "W-A")).toBe(true);
+  services.dispatchEventLog.record({
+    handoff_id: "h-hb-postclaim-cancel",
+    worker_id: "W-A",
+    source: "worker",
+    kind: "dispatch.start",
+    ts: "2026-04-26T00:00:01.000Z",
+  });
+
+  const sweeper = createHandoffSweeperWorker({
+    services,
+    isWorkerHeartbeatFresh: () => false,
+  });
+  await sweeper.tick();
+  expect(services.handoffReader.get("h-hb-postclaim-cancel")?.status).toBe("expired");
+
+  const { worker_token } = await registerWorkerForTest({
+    baseUrl: "http://x",
+    sharedBearer: token,
+    worker_id: "W-A",
+    fetcher: makeFetcher(fetchHandler),
+  });
+  const claim = services.handoffReader.get("h-hb-postclaim-cancel");
+  const claimMs = Date.parse(claim?.last_dispatch_started_at ?? "");
+  expect(Number.isFinite(claimMs)).toBe(true);
+  const tokenHash = createHash("sha256").update(worker_token).digest("hex");
+  services.db.run(`UPDATE worker_tokens SET issued_at=? WHERE token_hash=?`, [
+    claimMs + 1_000,
+    tokenHash,
+  ]);
+
+  const emitted: unknown[] = [];
+  services.workerControl.subscribe((event) => emitted.push(event));
+  const res = await fetchHandler(
+    new Request("http://x/worker/heartbeat", {
+      method: "POST",
+      headers: { authorization: `Bearer ${worker_token}` },
+      body: JSON.stringify({ worker_id: "W-A" }),
+    }),
+  );
+
+  expect(res.status).toBe(200);
+  expect(emitted).toEqual([]);
 });
