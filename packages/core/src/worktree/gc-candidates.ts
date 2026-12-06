@@ -35,14 +35,24 @@ function parseIsoMs(value: string | null | undefined): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-function freshWorkerHeartbeatMs(db: Database, workerId: string): number | null {
+function freshWorkerHeartbeatMs(
+  db: Database,
+  workerId: string,
+  dispatchClaimedAtMs: number | null,
+): number | null {
+  const params: (string | number)[] = [workerId];
+  let claimFilter = "";
+  if (dispatchClaimedAtMs !== null) {
+    claimFilter = " AND issued_at <= ?";
+    params.push(dispatchClaimedAtMs);
+  }
   const row = db
-    .query<{ last_seen_at: number | null }, [string]>(
+    .query<{ last_seen_at: number | null }, (string | number)[]>(
       `SELECT MAX(last_seen_at) AS last_seen_at
          FROM worker_tokens
-        WHERE worker_id=? AND revoked_at IS NULL`,
+        WHERE worker_id=? AND revoked_at IS NULL${claimFilter}`,
     )
-    .get(workerId);
+    .get(...params);
   return row?.last_seen_at ?? null;
 }
 
@@ -58,13 +68,15 @@ export function createWorktreeGcDispatchLivenessProbe(
           dispatch_start_ts: string | null;
           worker_end_ts: string | null;
           last_worker_event_ts: string | null;
+          drain_released: number | null;
         },
         [string]
       >(
         `SELECT
            MAX(CASE WHEN kind='dispatch.start' THEN ts END) AS dispatch_start_ts,
            MAX(CASE WHEN kind='dispatch.end' AND source='worker' THEN ts END) AS worker_end_ts,
-           MAX(CASE WHEN source='worker' THEN ts END) AS last_worker_event_ts
+           MAX(CASE WHEN source='worker' THEN ts END) AS last_worker_event_ts,
+           MAX(CASE WHEN kind='worker.recovery.drain_released' THEN 1 ELSE 0 END) AS drain_released
          FROM dispatch_events
          WHERE handoff_id=?`,
       )
@@ -74,11 +86,15 @@ export function createWorktreeGcDispatchLivenessProbe(
     const workerEndTs = events?.worker_end_ts ?? null;
     const dispatchStartedAtMs = parseIsoMs(dispatchStartTs);
     const lastWorkerEventAtMs = parseIsoMs(events?.last_worker_event_ts ?? null);
-    const workerHeartbeatAtMs = input.workerId ? freshWorkerHeartbeatMs(db, input.workerId) : null;
+    const workerHeartbeatAtMs = input.workerId
+      ? freshWorkerHeartbeatMs(db, input.workerId, input.dispatchClaimedAtMs)
+      : null;
 
     return {
       hasOpenDispatch:
-        dispatchStartTs !== null && (workerEndTs === null || workerEndTs < dispatchStartTs),
+        dispatchStartTs !== null &&
+        (workerEndTs === null || workerEndTs < dispatchStartTs) &&
+        events?.drain_released !== 1,
       dispatchStartedAtMs,
       hasRecentWorkerEvent:
         lastWorkerEventAtMs !== null && input.nowMs - lastWorkerEventAtMs <= recentActivityMs,

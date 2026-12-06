@@ -521,8 +521,9 @@ export class HandoffWriter {
   ): boolean {
     return this.exitDispatched({
       handoff_id,
-      extraSet: "resolved_at=?, resolution_reason=?",
-      setParams: [opts.ts, opts.reason],
+      extraSet:
+        "resolved_at=?, resolution_reason=?, cancel_requested_at=COALESCE(cancel_requested_at, ?)",
+      setParams: [opts.ts, opts.reason, opts.ts],
       extraWhere: "AND NOT EXISTS (SELECT 1 FROM dispatch_events WHERE handoff_id=? AND ts >= ?)",
       extraParams: [handoff_id, opts.activitySinceIso],
       to_status: "expired",

@@ -260,8 +260,33 @@ export class HandoffReader {
   ): { conversation_id: string; handoff_id: string }[] {
     return this.db
       .query<{ conversation_id: string; handoff_id: string }, [string]>(
-        `SELECT conversation_id, handoff_id FROM handoffs
-         WHERE worker_id = ? AND status = 'dispatched' AND cancel_requested_at IS NOT NULL`,
+        `SELECT h.conversation_id, h.handoff_id
+           FROM handoffs h
+          WHERE h.worker_id = ?
+            AND h.cancel_requested_at IS NOT NULL
+            AND (
+              h.status = 'dispatched'
+              OR (
+                h.status IN ('expired', 'failed')
+                AND EXISTS (
+                  SELECT 1 FROM dispatch_events ds
+                   WHERE ds.handoff_id = h.handoff_id
+                     AND ds.kind = 'dispatch.start'
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM dispatch_events we
+                   WHERE we.handoff_id = h.handoff_id
+                     AND we.kind = 'dispatch.end'
+                     AND we.source = 'worker'
+                     AND we.ts >= (
+                       SELECT MAX(latest_start.ts)
+                         FROM dispatch_events latest_start
+                        WHERE latest_start.handoff_id = h.handoff_id
+                          AND latest_start.kind = 'dispatch.start'
+                     )
+                )
+              )
+            )`,
       )
       .all(worker_id);
   }

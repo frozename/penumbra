@@ -1760,6 +1760,30 @@ function workerHeartbeatFresh(watchdog: WatchdogService, workerId: string): bool
   return !staleWorkers.has(workerId);
 }
 
+export function createWorkerHeartbeatFreshProbe(
+  services: Pick<CoreServices, "db" | "clock">,
+  watchdog: WatchdogService,
+): (workerId: string) => boolean {
+  return (workerId) => {
+    if (watchdog.hasWorker(workerId)) {
+      const staleWorkers = new Set(watchdog.getStaleWorkers(workerHeartbeatStaleMs()));
+      if (!staleWorkers.has(workerId)) return true;
+    }
+    const freshSinceMs = services.clock().getTime() - workerHeartbeatStaleMs();
+    const row = services.db
+      .query<{ worker_id: string }, [string, number]>(
+        `SELECT worker_id
+           FROM worker_tokens
+          WHERE worker_id = ?
+            AND revoked_at IS NULL
+            AND last_seen_at >= ?
+          LIMIT 1`,
+      )
+      .get(workerId, freshSinceMs);
+    return row !== null;
+  };
+}
+
 function createCronWorkerSet(
   opts: ServeOpts,
   dreamConfig: DreamConfig,
@@ -1771,6 +1795,7 @@ function createCronWorkerSet(
     minEvents: dreamConfig.t2PromotionMinEvents ?? 5,
   });
   (opts.services as DaemonServices).t2PromotionStatus = promotion.status;
+  const isWorkerHeartbeatFresh = createWorkerHeartbeatFreshProbe(opts.services, watchdog);
   return {
     rollup: createRollupWorker({
       services: opts.services,
@@ -1791,7 +1816,7 @@ function createCronWorkerSet(
     }),
     sweeper: createHandoffSweeperWorker({
       services: opts.services,
-      isWorkerHeartbeatFresh: (workerId) => workerHeartbeatFresh(watchdog, workerId),
+      isWorkerHeartbeatFresh,
     }),
   };
 }

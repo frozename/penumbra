@@ -339,6 +339,62 @@ describe("runWorktreeGcTick", () => {
     expect(teardownCalls).toEqual([]);
   });
 
+  test("expired open dispatch is not protected by a token incarnation issued after the claim", async () => {
+    const db = setupDb();
+    const resolvedAt = new Date(NOW.getTime() - 4 * 60 * 60_000).toISOString();
+    const dispatchStartedAt = new Date(NOW.getTime() - 5 * 60 * 60_000).toISOString();
+    insertHandoff(db, "h-zombie-restarted", "expired", resolvedAt);
+    markOpenDispatch(db, "h-zombie-restarted", "W-restarted", dispatchStartedAt);
+    insertWorkerToken(
+      db,
+      "W-restarted",
+      Date.parse(dispatchStartedAt) + 1_000,
+      NOW.getTime() - 10_000,
+    );
+
+    const teardownCalls: string[] = [];
+    const svc = makeServices(db, [makeHandle("h-zombie-restarted")], (id) => {
+      teardownCalls.push(id);
+      return Promise.resolve(undefined);
+    });
+
+    const result = await runWorktreeGcTick(
+      { services: svc, gracePeriodMs: GRACE_MS, branchLandedCheck: ALWAYS_LANDED },
+      NOW_FN,
+    );
+
+    expect(result.removed).toContain("h-zombie-restarted");
+    expect(teardownCalls).toContain("h-zombie-restarted");
+  });
+
+  test("expired open dispatch is not protected after worker.recovery.drain_released", async () => {
+    const db = setupDb();
+    const resolvedAt = new Date(NOW.getTime() - 4 * 60 * 60_000).toISOString();
+    const dispatchStartedAt = new Date(NOW.getTime() - 5 * 60 * 60_000).toISOString();
+    insertHandoff(db, "h-zombie-drain-released", "expired", resolvedAt);
+    markOpenDispatch(db, "h-zombie-drain-released", "W-live", dispatchStartedAt);
+    insertWorkerToken(db, "W-live", Date.parse(dispatchStartedAt) - 1_000, NOW.getTime() - 10_000);
+    db.run(
+      `INSERT INTO dispatch_events (handoff_id, worker_id, source, kind, ts, meta_json)
+       VALUES (?, 'W-live', 'daemon', 'worker.recovery.drain_released', ?, NULL)`,
+      ["h-zombie-drain-released", new Date(NOW.getTime() - 20_000).toISOString()],
+    );
+
+    const teardownCalls: string[] = [];
+    const svc = makeServices(db, [makeHandle("h-zombie-drain-released")], (id) => {
+      teardownCalls.push(id);
+      return Promise.resolve(undefined);
+    });
+
+    const result = await runWorktreeGcTick(
+      { services: svc, gracePeriodMs: GRACE_MS, branchLandedCheck: ALWAYS_LANDED },
+      NOW_FN,
+    );
+
+    expect(result.removed).toContain("h-zombie-drain-released");
+    expect(teardownCalls).toContain("h-zombie-drain-released");
+  });
+
   test("expired open dispatch with recent worker activity is NOT removed", async () => {
     const db = setupDb();
     const resolvedAt = new Date(NOW.getTime() - 4 * 60 * 60_000).toISOString();

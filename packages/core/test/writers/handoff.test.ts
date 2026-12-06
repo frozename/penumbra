@@ -1044,7 +1044,7 @@ test("requestCancellation does not stamp terminal handoffs", () => {
     .all();
   expect(rows).toEqual([
     { handoff_id: "h-cancel-dispatched", cancel_requested_at: "cancel-ts" },
-    { handoff_id: "h-cancel-expired", cancel_requested_at: null },
+    { handoff_id: "h-cancel-expired", cancel_requested_at: "expired-ts" },
   ]);
 });
 

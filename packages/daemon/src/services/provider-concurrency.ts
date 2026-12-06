@@ -1,4 +1,8 @@
-import { resolveProvider, type Services } from "@penumbra/core";
+import {
+  resolveProvider,
+  type Services,
+  WORKTREE_GC_LIVE_DISPATCH_HARD_BOUND_MS,
+} from "@penumbra/core";
 
 import { workerHeartbeatStaleMs } from "../worker-heartbeat-stale.js";
 
@@ -89,12 +93,12 @@ const OPEN_WORKER_DISPATCH_SQL = `EXISTS (
 // dispatches: the sweeper drain hold above, and expired/failed rows whose claiming worker
 // incarnation is still heartbeating (or whose session is still writing events) without a
 // worker dispatch.end. The UNION dedupes rows that satisfy both shapes. The heartbeat arm
-// compares token issue time with last_dispatch_started_at so a restarted worker using the
-// same worker_id does not keep a session that died with its previous process counted forever.
-// There is deliberately no wall-clock cap on this zombie arm: deleting the worktree at
-// the GC hard bound does not stop the model consumption, so liveness evidence is the bound.
+// compares token issue time with last_dispatch_started_at at millisecond precision so a
+// restarted worker using the same worker_id does not keep a session that died with its
+// previous process counted forever. That arm is wall-clock bounded at the same dispatch-age
+// hard bound as worktree GC; only direct recent session activity can count an older row.
 // Params: max-hold cutoff ISO, seats, worker-liveness cutoff ms, worker-liveness cutoff ms,
-// seats, recent-event cutoff ISO, seats.
+// seats, live-dispatch hard-bound cutoff ISO, recent-event cutoff ISO, seats.
 export function liveTerminalInFlightCountSql(placeholders: string): string {
   return `SELECT COUNT(*) AS n
             FROM (
@@ -133,10 +137,8 @@ export function liveTerminalInFlightCountSql(placeholders: string): string {
                  AND t.last_seen_at >= ?
                  AND h.status IN ('expired', 'failed')
                  AND h.to_agent IN (${placeholders})
-                 AND (
-                   h.last_dispatch_started_at IS NULL
-                   OR t.issued_at <= CAST(strftime('%s', h.last_dispatch_started_at) AS INTEGER) * 1000
-                 )
+                 AND h.last_dispatch_started_at >= ?
+                 AND t.issued_at <= CAST(ROUND(unixepoch(h.last_dispatch_started_at, 'subsec') * 1000) AS INTEGER)
                  AND ${OPEN_WORKER_DISPATCH_SQL}
               UNION
               SELECT h.handoff_id AS handoff_id
@@ -228,6 +230,9 @@ export function countProviderInFlight(
   const cutoffIso = sweeperDrainCutoffIso(now);
   const workerLiveSinceMs = now.getTime() - workerHeartbeatStaleMs();
   const workerEventSinceIso = new Date(workerLiveSinceMs).toISOString();
+  const liveDispatchHardBoundCutoffIso = new Date(
+    now.getTime() - WORKTREE_GC_LIVE_DISPATCH_HARD_BOUND_MS,
+  ).toISOString();
   const liveTerminal = services.db
     .query<{ n: number }, (string | number)[]>(liveTerminalInFlightCountSql(placeholders))
     .get(
@@ -236,6 +241,7 @@ export function countProviderInFlight(
       workerLiveSinceMs,
       workerLiveSinceMs,
       ...providerSeatNames,
+      liveDispatchHardBoundCutoffIso,
       workerEventSinceIso,
       ...providerSeatNames,
     );

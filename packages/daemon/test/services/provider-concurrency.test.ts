@@ -630,9 +630,9 @@ function prepareOpenTerminalDispatch(
   services: Services,
   handoff_id: string,
   status: "expired" | "failed",
+  dispatchStart = "2026-05-21T09:30:00.000Z",
 ): string {
   claimed(services, handoff_id);
-  const dispatchStart = "2026-05-21T09:30:00.000Z";
   services.db.run(`UPDATE handoffs SET last_dispatch_started_at=? WHERE handoff_id=?`, [
     dispatchStart,
     handoff_id,
@@ -1165,5 +1165,29 @@ describe("countProviderInFlight live terminal dispatches", () => {
       ts: new Date(pastDrainMs).toISOString(),
     });
     expect(count(services)).toBe(0);
+  });
+
+  test("the heartbeat arm counts a 23h-old claim but not a 25h-old claim", () => {
+    const countAtClaimAge = (ageMs: number): number => {
+      const services = tempServices();
+      const dispatchStartMs = Date.parse("2026-05-21T09:30:00.000Z");
+      const nowMs = dispatchStartMs + ageMs;
+      services.clock = (): Date => new Date(nowMs);
+      prepareOpenTerminalDispatch(services, `h-zombie-${String(ageMs)}`, "expired");
+      heartbeatIncarnationAt(services, "W-A", dispatchStartMs - 1_000, nowMs - 10_000);
+      return count(services);
+    };
+
+    expect(countAtClaimAge(23 * 60 * 60_000)).toBe(1);
+    expect(countAtClaimAge(25 * 60 * 60_000)).toBe(0);
+  });
+
+  test("a pre-claim token issued 500ms earlier in the same second counts as the claiming incarnation", () => {
+    const services = tempServices();
+    const dispatchStart = "2026-05-21T09:30:00.999Z";
+    prepareOpenTerminalDispatch(services, "h-same-second-zombie", "expired", dispatchStart);
+    heartbeatIncarnationAt(services, "W-A", Date.parse(dispatchStart) - 500, CLOCK_MS - 10_000);
+
+    expect(count(services)).toBe(1);
   });
 });
