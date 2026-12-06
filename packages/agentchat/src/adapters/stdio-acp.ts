@@ -83,6 +83,7 @@ const ERROR_CODE_MAP: Record<string, number> = {
   operation_rejected: -32004,
   terminal_not_found: -32005,
   terminal_cap_exceeded: -32006,
+  worktree_missing: -32007,
   edit_miss: -32010,
   edit_ambiguous: -32011,
   sandbox_unavailable: -32012,
@@ -132,7 +133,19 @@ function mapWriteToolsError(err: unknown): Error {
   return new Error(String(err));
 }
 
+function isWorktreeMissingError(err: unknown): boolean {
+  return (
+    err instanceof Error && "code" in err && (err as { code?: unknown }).code === "worktree_missing"
+  );
+}
+
+function endDispatchOnWorktreeMissing(ctx: DispatchTurnContext, err: unknown): void {
+  if (!isWorktreeMissingError(err)) return;
+  ctx.toolUseRejectorRef.current?.(err instanceof Error ? err : new Error(String(err)));
+}
+
 function safeInternalTerminalMessage(err: unknown): string | null {
+  if (isWorktreeMissingError(err) && err instanceof Error) return err.message;
   if (err instanceof TerminalNotFoundError) return "terminal not found";
   if (err instanceof TerminalCapExceededError) {
     return `terminal cap exceeded (max=${String(err.max)})`;
@@ -950,6 +963,10 @@ interface DispatchTurnContext {
   capturePort?: CapturePort;
   modelLabel: string;
   arm: () => void;
+  beginToolActivity: () => {
+    commit: () => void;
+    revoke: (options?: { preserveActivityFloor?: boolean }) => void;
+  };
   markUpdate: () => void;
   accumulate: (text: string, phase?: string) => void;
   markSegmentBreak: () => void;
@@ -1030,14 +1047,19 @@ function registerFsHandlers(ctx: DispatchTurnContext, opts: StdioAcpOptions): vo
     ctx.client.onRequest(
       "fs/read_text_file",
       typedRequest<AcpReadTextFileParams>(async (params) => {
-        ctx.arm();
-        if (typeof params.path !== "string") throw new Error("fs/read_text_file: missing path");
+        const toolActivity = ctx.beginToolActivity();
+        let succeeded = false;
         try {
-          return await executeReadTextFile(
+          if (typeof params.path !== "string") throw new Error("fs/read_text_file: missing path");
+          const result = await executeReadTextFile(
             { path: params.path, line: params.line, limit: params.limit },
             ctx.cwd,
           );
+          succeeded = true;
+          return result;
         } catch (err) {
+          endDispatchOnWorktreeMissing(ctx, err);
+          if (isWorktreeMissingError(err)) throw mapWriteToolsError(err);
           if (err instanceof ReadTextFileError) {
             // Format the error message so client-side string-matchers
             // recognise file-not-found correctly. Gemini-cli's
@@ -1050,7 +1072,8 @@ function registerFsHandlers(ctx: DispatchTurnContext, opts: StdioAcpOptions): vo
           }
           throw err;
         } finally {
-          ctx.arm();
+          if (succeeded) toolActivity.commit();
+          else toolActivity.revoke();
         }
       }),
     );
@@ -1059,11 +1082,12 @@ function registerFsHandlers(ctx: DispatchTurnContext, opts: StdioAcpOptions): vo
     ctx.client.onRequest(
       "fs/write_text_file",
       typedRequest<AcpWriteTextFileParams>(async (params) => {
-        ctx.arm();
-        if (!ctx.input.executor)
-          throw new Error("fs/write_text_file: no executor in dispatch input");
-        if (typeof params.path !== "string") throw new Error("fs/write_text_file: missing path");
+        const toolActivity = ctx.beginToolActivity();
+        let succeeded = false;
         try {
+          if (!ctx.input.executor)
+            throw new Error("fs/write_text_file: no executor in dispatch input");
+          if (typeof params.path !== "string") throw new Error("fs/write_text_file: missing path");
           assertProfileAllowsWriteTool(ctx.input, "fs.write_text_file", {
             path: params.path,
             content_bytes:
@@ -1083,11 +1107,14 @@ function registerFsHandlers(ctx: DispatchTurnContext, opts: StdioAcpOptions): vo
               dispatchId: ctx.input.handoff_id ?? "unknown",
             },
           );
+          succeeded = true;
           return {};
         } catch (err) {
+          endDispatchOnWorktreeMissing(ctx, err);
           throw mapWriteToolsError(err);
         } finally {
-          ctx.arm();
+          if (succeeded) toolActivity.commit();
+          else toolActivity.revoke();
         }
       }),
     );
@@ -1161,11 +1188,12 @@ const withTerminalAliases = (result: unknown): unknown => {
 };
 
 function registerTerminalCreateHandler(ctx: DispatchTurnContext): void {
-  const { client, input, arm } = ctx;
+  const { client, input } = ctx;
   client.onRequest(
     "terminal/create",
     typedRequest<AcpTerminalCreateParams>(async (params) => {
-      arm();
+      const toolActivity = ctx.beginToolActivity();
+      let succeeded = false;
       try {
         if (!input.executor) throw new Error("terminal/create: no executor");
         // Malformed command/argv vectors are JSON-RPC input errors (-32602),
@@ -1213,11 +1241,15 @@ function registerTerminalCreateHandler(ctx: DispatchTurnContext): void {
             dispatchId: input.handoff_id ?? "unknown",
           },
         );
-        return withTerminalAliases(result);
+        const response = withTerminalAliases(result);
+        succeeded = true;
+        return response;
       } catch (err) {
+        endDispatchOnWorktreeMissing(ctx, err);
         throw await emitTerminalFailure(input, "terminal/create", err);
       } finally {
-        arm();
+        if (succeeded) toolActivity.commit();
+        else toolActivity.revoke();
       }
     }),
   );
@@ -1230,19 +1262,26 @@ function registerTerminalCommandHandler(
   method: string,
   fn: (executor: TerminalExecutor, terminalId: string) => Promise<unknown>,
 ): void {
-  const { client, input, arm } = ctx;
+  const { client, input } = ctx;
   client.onRequest(
     method,
     typedRequest<AcpTerminalIdParams>(async (params) => {
-      arm();
+      const toolActivity = ctx.beginToolActivity();
+      let succeeded = false;
       try {
         const executor = input.executor;
         if (!executor) throw new Error(`${method}: no executor`);
-        return withTerminalAliases(await fn(executor, terminalIdFromParams(method, params)));
+        const result = withTerminalAliases(
+          await fn(executor, terminalIdFromParams(method, params)),
+        );
+        succeeded = true;
+        return result;
       } catch (err) {
+        endDispatchOnWorktreeMissing(ctx, err);
         throw await emitTerminalFailure(input, method, err);
       } finally {
-        arm();
+        if (succeeded) toolActivity.commit();
+        else toolActivity.revoke();
       }
     }),
   );
@@ -1462,15 +1501,43 @@ function narrowUsageCost(cost: unknown): { amount: number; currency: string } | 
   return { amount: obj.amount, currency: obj.currency };
 }
 
+function finiteTokenCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function cumulativeUsageTokens(update: AcpSessionUpdate): number | undefined {
+  const keys = ["cumulative_used", "cumulativeUsed", "cumulative_tokens", "cumulativeTokens"];
+  const record = update as unknown as Record<string, unknown>;
+  for (const key of keys) {
+    const direct = finiteTokenCount(record[key]);
+    if (direct !== undefined) return direct;
+  }
+  const meta = record._meta;
+  if (typeof meta !== "object" || meta === null) return undefined;
+  const metaRecord = meta as Record<string, unknown>;
+  const containers = [metaRecord, metaRecord.penumbra, metaRecord.piAcp, metaRecord.pi_acp];
+  for (const container of containers) {
+    if (typeof container !== "object" || container === null) continue;
+    const containerRecord = container as Record<string, unknown>;
+    for (const key of keys) {
+      const nested = finiteTokenCount(containerRecord[key]);
+      if (nested !== undefined) return nested;
+    }
+  }
+  return undefined;
+}
+
 function handleUsageUpdate(ctx: DispatchTurnContext, update: AcpSessionUpdate): void {
   const used = typeof update.used === "number" ? update.used : Number.NaN;
   const size = typeof update.size === "number" ? update.size : Number.NaN;
   if (!Number.isFinite(used) || !Number.isFinite(size)) return;
+  const cumulativeUsed = cumulativeUsageTokens(update);
   ctx.capturePort?.emit({
     kind: "usage_update",
     used,
     size,
     cost: narrowUsageCost(update.cost),
+    ...(cumulativeUsed === undefined ? {} : { cumulative_used: cumulativeUsed }),
   });
 }
 
@@ -1604,6 +1671,48 @@ export class StdioAcpAdapter implements Adapter {
       expiresAt: Date.now() + timeoutMs,
       timeoutMs,
     };
+  }
+
+  private requestFreshDispatchInitialize(
+    server: StdioAcpHandle,
+    client: StdioAcpClient,
+    bootDeadline: StdioAcpBootDeadline,
+    input: DispatchInput,
+  ): Promise<AcpInitializeResponse> {
+    return this.requestWithBootDeadline<AcpInitializeResponse>(
+      server,
+      client,
+      bootDeadline,
+      "initialize",
+      {
+        protocolVersion: 1,
+        clientCapabilities: this.buildClientCapabilities(input),
+        clientInfo: { name: "penumbra", version: "1.0.0" },
+      },
+    );
+  }
+
+  private depositFreshDispatchServer(args: {
+    server: StdioAcpHandle;
+    client: StdioAcpClient;
+    authMethods: AcpAuthMethod[];
+    input: DispatchInput;
+    state: DispatchState;
+    warmPoolEnabled: boolean;
+    poolKey: string;
+    specHash: string;
+    holderId: string;
+  }): void {
+    args.state.pooledEntry = this.maybeDepositWarm({
+      server: args.server,
+      client: args.client,
+      authMethods: args.authMethods,
+      warmPoolEnabled: args.warmPoolEnabled,
+      poolKey: args.poolKey,
+      specHash: args.specHash,
+      input: args.input,
+    });
+    args.state.pooledEntry?.refs.add(args.holderId);
   }
 
   private async requestWithBootDeadline<T>(
@@ -2169,9 +2278,10 @@ export class StdioAcpAdapter implements Adapter {
       input.signal.throwIfAborted();
       let authMethods = acquired.pooledEntry?.authMethods ?? [];
 
-      const armPromptTimeout = (): void => {
-        armPromptTimeoutImpl(state, server, requestTimeoutMs);
-      };
+      const wireActivity = createWireActivityTracker((activityAt) => {
+        armPromptTimeoutImpl(state, server, requestTimeoutMs, activityAt);
+      });
+      const armPromptTimeout = wireActivity.activity;
       const turnCtx: DispatchTurnContext = buildInlineTurnContext({
         cwd,
         client,
@@ -2180,31 +2290,28 @@ export class StdioAcpAdapter implements Adapter {
         opts: this.opts,
         thoughtCapture: this.deps.thoughtCapture,
         armPromptTimeout,
+        beginToolActivity: wireActivity.beginToolActivity,
       });
 
       if (!acquired.reusedSession) {
-        const initResponse = await this.requestWithBootDeadline<AcpInitializeResponse>(
+        const initResponse = await this.requestFreshDispatchInitialize(
           server,
           client,
           bootDeadline,
-          "initialize",
-          {
-            protocolVersion: 1,
-            clientCapabilities: this.buildClientCapabilities(input),
-            clientInfo: { name: "penumbra", version: "1.0.0" },
-          },
+          input,
         );
         authMethods = initResponse.authMethods ?? [];
-        state.pooledEntry = this.maybeDepositWarm({
+        this.depositFreshDispatchServer({
           server,
           client,
           authMethods,
+          input,
+          state,
           warmPoolEnabled,
           poolKey,
           specHash,
-          input,
+          holderId,
         });
-        state.pooledEntry?.refs.add(holderId);
       }
 
       const createdSessionId = await this.createSession(
@@ -2286,6 +2393,76 @@ interface DispatchState {
   lastSessionUpdateTs: number;
 }
 
+interface WireToolActivity {
+  commit: () => void;
+  revoke: (options?: { preserveActivityFloor?: boolean }) => void;
+}
+
+function createWireActivityTracker(armAt: (activityAt: number) => void): {
+  activity: () => void;
+  beginToolActivity: () => WireToolActivity;
+} {
+  let lastCommittedActivityAt: number | null = null;
+  let revokedFailureFloorAt: number | null = null;
+  let failureChainActive = false;
+  let nextToken = 0;
+  const pendingToolActivities = new Map<number, number>();
+  const rearm = (): void => {
+    let latest = lastCommittedActivityAt;
+    if (revokedFailureFloorAt !== null) {
+      latest = latest === null ? revokedFailureFloorAt : Math.max(latest, revokedFailureFloorAt);
+    }
+    for (const activityAt of pendingToolActivities.values()) {
+      latest = latest === null ? activityAt : Math.max(latest, activityAt);
+    }
+    if (latest !== null) armAt(latest);
+  };
+  return {
+    activity(): void {
+      lastCommittedActivityAt = Date.now();
+      failureChainActive = false;
+      rearm();
+    },
+    beginToolActivity(): WireToolActivity {
+      nextToken += 1;
+      const token = nextToken;
+      pendingToolActivities.set(token, Date.now());
+      rearm();
+      let settled = false;
+      return {
+        commit(): void {
+          if (settled) return;
+          settled = true;
+          pendingToolActivities.delete(token);
+          lastCommittedActivityAt = Date.now();
+          failureChainActive = false;
+          rearm();
+        },
+        revoke(options?: { preserveActivityFloor?: boolean }): void {
+          if (settled) return;
+          settled = true;
+          const activityAt = pendingToolActivities.get(token);
+          pendingToolActivities.delete(token);
+          // A failed update is not fresh activity, but the pending arrival was;
+          // keep only the first arrival in an unbroken failure chain as the floor.
+          if (
+            options?.preserveActivityFloor === true &&
+            activityAt !== undefined &&
+            !failureChainActive
+          ) {
+            revokedFailureFloorAt =
+              revokedFailureFloorAt === null
+                ? activityAt
+                : Math.max(revokedFailureFloorAt, activityAt);
+            failureChainActive = true;
+          }
+          rearm();
+        },
+      };
+    },
+  };
+}
+
 interface InlineTurnContextArgs {
   cwd: string;
   client: StdioAcpClient;
@@ -2294,10 +2471,12 @@ interface InlineTurnContextArgs {
   opts: StdioAcpOptions;
   thoughtCapture?: StdioAcpThoughtCapture;
   armPromptTimeout: () => void;
+  beginToolActivity: () => WireToolActivity;
 }
 
 function buildInlineTurnContext(args: InlineTurnContextArgs): DispatchTurnContext {
-  const { cwd, client, input, state, opts, thoughtCapture, armPromptTimeout } = args;
+  const { cwd, client, input, state, opts, thoughtCapture, armPromptTimeout, beginToolActivity } =
+    args;
   const permissionContext = new StdioAcpPermissionContext();
   state.permissionContext = permissionContext;
   const context: DispatchTurnContext = {
@@ -2311,6 +2490,7 @@ function buildInlineTurnContext(args: InlineTurnContextArgs): DispatchTurnContex
     capturePort: opts.capturePort,
     modelLabel: opts.model ?? opts.binary,
     arm: armPromptTimeout,
+    beginToolActivity,
     markUpdate: (): void => {
       state.lastSessionUpdateTs = Date.now();
     },
@@ -2363,9 +2543,11 @@ function armPromptTimeoutImpl(
   state: DispatchState,
   server: StdioAcpHandle,
   requestTimeoutMs: number,
+  activityAt: number = Date.now(),
 ): void {
   if (!state.promptTimeoutRejector) return;
   clearPromptTimer(state);
+  const remainingMs = Math.max(0, requestTimeoutMs - (Date.now() - activityAt));
   state.promptTimer = setTimeout(() => {
     const tail = server.getStderrTail();
     const tailHint = tail.length > 0 ? `\n[child stderr tail]\n${tail}` : "";
@@ -2374,7 +2556,7 @@ function armPromptTimeoutImpl(
         `stdio-acp: no wire activity (session/update or onRequest) for ${String(requestTimeoutMs)}ms — agent stalled mid-turn${tailHint}`,
       ),
     );
-  }, requestTimeoutMs);
+  }, remainingMs);
 }
 
 function createRejectablePromise<T>(): {
@@ -2637,10 +2819,33 @@ function buildSessionUpdateHandler(
   state: DispatchState,
   armPromptTimeout: () => void,
 ): (params: AcpSessionUpdateParams) => void {
+  const provisionalToolActivities = new Map<string, WireToolActivity>();
+  const commitProvisionalActivities = (): void => {
+    for (const activity of provisionalToolActivities.values()) activity.commit();
+    provisionalToolActivities.clear();
+  };
   return (params) => {
     const update = params.update;
     if (!update || typeof update !== "object") return;
-    armPromptTimeout();
+    const toolCallId = typeof update.toolCallId === "string" ? update.toolCallId : "";
+    if (update.sessionUpdate === "tool_call" && update.status === "pending") {
+      provisionalToolActivities.get(toolCallId)?.revoke();
+      provisionalToolActivities.set(toolCallId, turnCtx.beginToolActivity());
+    } else if (update.sessionUpdate === "tool_call_update" && update.status === "failed") {
+      provisionalToolActivities.get(toolCallId)?.revoke({ preserveActivityFloor: true });
+      provisionalToolActivities.delete(toolCallId);
+    } else if (update.sessionUpdate === "tool_call_update") {
+      const provisional = provisionalToolActivities.get(toolCallId);
+      if (provisional === undefined) {
+        armPromptTimeout();
+      } else {
+        provisional.commit();
+        provisionalToolActivities.delete(toolCallId);
+      }
+    } else {
+      commitProvisionalActivities();
+      armPromptTimeout();
+    }
     state.lastSessionUpdateTs = Date.now();
     turnCtx.permissionContext.observe(params.sessionId, update);
     dispatchSessionUpdate(turnCtx, update);

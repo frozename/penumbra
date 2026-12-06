@@ -51,6 +51,63 @@ describe("AgentOptionsSchema — config single source of truth", () => {
     }
   });
 
+  test("agentchat parses optional per-seat dispatch bounds", () => {
+    const parsed = AgentConfigSchema.parse({
+      name: "a",
+      adapter: "stdio-acp",
+      max_wall_clock_ms: 300_000,
+      max_tokens: 12_000,
+      tool_failure_loop: {
+        consecutive_identical: 5,
+        window_failures: 20,
+        window_ms: 60_000,
+      },
+    });
+    expect(parsed.max_wall_clock_ms).toBe(300_000);
+    expect(parsed.max_tokens).toBe(12_000);
+    expect(parsed.tool_failure_loop).toEqual({
+      consecutive_identical: 5,
+      window_failures: 20,
+      window_ms: 60_000,
+    });
+
+    const unset = AgentConfigSchema.parse({ name: "a", adapter: "stdio-acp" });
+    expect(unset.max_wall_clock_ms).toBeUndefined();
+    expect(unset.max_tokens).toBeUndefined();
+    expect(unset.tool_failure_loop).toBeUndefined();
+
+    for (const bad of [0, -1, 1.5, "1000"]) {
+      expect(() =>
+        AgentConfigSchema.parse({ name: "a", adapter: "stdio-acp", max_wall_clock_ms: bad }),
+      ).toThrow();
+      expect(() =>
+        AgentConfigSchema.parse({ name: "a", adapter: "stdio-acp", max_tokens: bad }),
+      ).toThrow();
+    }
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        tool_failure_loop: { consecutive_identical: 0 },
+      }),
+    ).toThrow();
+
+    expect(
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        max_wall_clock_ms: 2_147_483_647,
+      }).max_wall_clock_ms,
+    ).toBe(2_147_483_647);
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        max_wall_clock_ms: 2_147_483_648,
+      }),
+    ).toThrow();
+  });
+
   test("agentchat keeps the optional capacity_group on parsed agents", () => {
     const capacityGroup = { id: "local-llm", max_in_flight: 2 };
     expect(

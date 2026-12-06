@@ -3,7 +3,7 @@ import * as path from "node:path";
 
 export class FsPathError extends Error {
   constructor(
-    public readonly code: "outside_worktree" | "not_found" | "io",
+    public readonly code: "outside_worktree" | "not_found" | "worktree_missing" | "io",
     message: string,
   ) {
     super(message);
@@ -80,7 +80,19 @@ async function resolveMissingLeafAtAncestor(
 
 export async function resolveInsideWorktree(userPath: string, worktree: string): Promise<string> {
   const worktreeAbs = path.resolve(worktree);
-  const worktreeReal = await fs.realpath(worktreeAbs);
+  let worktreeReal: string;
+  try {
+    worktreeReal = await fs.realpath(worktreeAbs);
+  } catch (err: unknown) {
+    const code = errorCodeOf(err);
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      throw new FsPathError(
+        "worktree_missing",
+        `worktree_missing: worktree does not exist: ${worktreeAbs}`,
+      );
+    }
+    throw new FsPathError("io", `failed to resolve worktree: ${errorMessageOf(err)}`);
+  }
   const candidate = path.isAbsolute(userPath)
     ? path.resolve(userPath)
     : path.resolve(worktreeAbs, userPath);

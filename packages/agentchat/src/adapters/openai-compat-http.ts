@@ -386,7 +386,7 @@ function errorTypeFromBody(text: string): string | undefined {
   if (!isRecord(parsed)) return undefined;
   const { error } = parsed;
   if (!isRecord(error)) return undefined;
-  for (const candidate of [error.type, error.code]) {
+  for (const candidate of [error.code, error.type]) {
     if (typeof candidate === "string" && HTTP_ERROR_TYPE_RE.test(candidate)) return candidate;
   }
   return undefined;

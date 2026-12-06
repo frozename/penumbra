@@ -22,6 +22,7 @@ export interface CapturePortOpts {
    * audit. agent-thought is never redacted.
    */
   maestroRedactor?: MaestroOutputRedactor;
+  onNotification?: (event: NotificationEvent) => void;
   closeTimeoutMs?: number;
 }
 
@@ -40,6 +41,7 @@ interface RegularNotificationEvent {
   output?: unknown;
   used?: number;
   size?: number;
+  cumulative_used?: number;
   tokens_input?: number;
   tokens_cache_read?: number;
   tokens_cache_write?: number;
@@ -228,6 +230,7 @@ export class CapturePort {
           this.handleQuotaExhausted(ev);
           break;
       }
+      this.opts.onNotification?.(ev);
     } catch {
       // emit never throws
     }
@@ -328,6 +331,9 @@ export class CapturePort {
       handoff_id: this.opts.handoffId,
       used: ev.used,
       size: ev.size,
+      ...(typeof ev.cumulative_used === "number" && Number.isFinite(ev.cumulative_used)
+        ? { cumulative_used: ev.cumulative_used }
+        : {}),
       ...usageTokenPayload(ev),
       currency: ev.cost?.currency ?? null,
       raw_cost: ev.cost ?? null,

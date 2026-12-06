@@ -1,5 +1,4 @@
-import type { DispatchEventInput } from "@penumbra/core";
-
+import { type DispatchEventInput, FsPathError } from "@penumbra/core";
 import { describe, expect, spyOn, test, vi } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import os from "node:os";
@@ -69,6 +68,7 @@ function createHarness(
   dispatchOverrides: Partial<
     Pick<DispatchInput, "trust_mode" | "onEvent" | "permission_profile">
   > = {},
+  onSessionPrompt?: () => Promise<unknown>,
 ): Harness {
   const registeredMethods: string[] = [];
   const events: DispatchEventInput[] = [];
@@ -104,7 +104,9 @@ function createHarness(
         return Promise.resolve({ protocolVersion: 1 });
       }
       if (method === "session/new") return Promise.resolve({ sessionId: "session-123" });
-      if (method === "session/prompt") return Promise.resolve({ stopReason: "end_turn" });
+      if (method === "session/prompt") {
+        return onSessionPrompt?.() ?? Promise.resolve({ stopReason: "end_turn" });
+      }
       return Promise.resolve({});
     },
   };
@@ -275,6 +277,38 @@ describe("StdioAcpAdapter write-tool ACP handlers", () => {
     expect(error).toBeInstanceOf(Error);
     expect(errorCode(error)).toBe(-32001);
     expect(error?.message).toBe("outside");
+  });
+
+  test("fs/write_text_file maps worktree_missing to a readable typed error", async () => {
+    const harness = createHarness(
+      { fsWriteTextFile: true },
+      {
+        writeTextFile: (): never => {
+          throw new FsPathError("worktree_missing", "worktree_missing: worktree is gone");
+        },
+      },
+    );
+
+    await harness.runDispatch();
+    const handler = harness.getHandler("fs/write_text_file");
+    const { error } = await captureError(handler?.({ path: "file.txt", content: "hello" }));
+
+    expect(error).toBeInstanceOf(Error);
+    expect(errorCode(error)).toBe(-32007);
+    expect(error?.message).toContain("worktree_missing");
+  });
+
+  test("fs/read_text_file maps a missing dispatch worktree to a readable typed error", async () => {
+    const missingRoot = path.join(os.tmpdir(), `penumbra-missing-worktree-${String(Date.now())}`);
+    const harness = createHarness({ fsReadTextFile: true, cwd: missingRoot });
+
+    await harness.runDispatch();
+    const handler = harness.getHandler("fs/read_text_file");
+    const { error } = await captureError(handler?.({ path: "file.txt" }));
+
+    expect(error).toBeInstanceOf(Error);
+    expect(errorCode(error)).toBe(-32007);
+    expect(error?.message).toContain("worktree_missing");
   });
 
   test("terminal=true registers all terminal/* handlers", async () => {
@@ -708,6 +742,57 @@ describe("StdioAcpAdapter write-tool ACP handlers", () => {
     expect(error).toBeInstanceOf(Error);
     expect(errorCode(error)).toBe(-32005);
     expect(error?.message).toBe("terminal not found");
+  });
+
+  test("terminal/create maps a missing dispatch worktree to -32007 and audits readable text", async () => {
+    const missingRoot = path.join(
+      os.tmpdir(),
+      `penumbra-missing-terminal-worktree-${String(Date.now())}`,
+    );
+    const harness = createHarness({ terminal: true, cwd: missingRoot });
+
+    await harness.runDispatch();
+    const handler = harness.getHandler("terminal/create");
+    const { error } = await captureError(handler?.({ command: "echo hello" }));
+
+    expect(errorCode(error)).toBe(-32007);
+    expect(error?.message).toContain("worktree_missing");
+    expect(harness.auditEvents).toEqual([
+      {
+        type: "terminal.failed",
+        payload: expect.objectContaining({
+          method: "terminal/create",
+          code: -32007,
+        }) as unknown,
+      },
+    ]);
+    const payload = harness.auditEvents[0]?.payload as { message?: unknown };
+    expect(String(payload.message)).toContain("worktree_missing");
+  });
+
+  test("a missing dispatch worktree ends the in-flight dispatch at once", async () => {
+    const missingRoot = path.join(
+      os.tmpdir(),
+      `penumbra-missing-live-worktree-${String(Date.now())}`,
+    );
+    const harness = createHarness(
+      { terminal: true, cwd: missingRoot },
+      {},
+      {},
+      () =>
+        new Promise(() => {
+          /* the model turn stays open until the worktree error terminates it */
+        }),
+    );
+
+    const dispatchPromise = harness.runDispatch();
+    await flush();
+    const handler = harness.getHandler("terminal/create");
+    const toolResult = await captureError(handler?.({ command: "echo hello" }));
+    expect(errorCode(toolResult.error)).toBe(-32007);
+
+    const dispatchResult = await captureError(dispatchPromise);
+    expect(dispatchResult.error?.message).toContain("worktree_missing");
   });
 
   test("failed terminal/create emits terminal.failed audit event with method and mapped code", async () => {

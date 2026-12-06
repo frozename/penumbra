@@ -25,6 +25,7 @@ interface ObservedPayload {
   bytes_total?: number;
   used?: number;
   size?: number;
+  cumulative_used?: number;
   currency?: string | null;
   source_kind?: string;
   raw_cost?: unknown;
@@ -514,6 +515,29 @@ describe("CapturePort — usage_update", () => {
     expect(event.payload_json?.size).toBe(200000);
     expect(event.payload_json?.currency).toBe("USD");
     expect(event.payload_json?.source_kind).toBe("acp-wire");
+  });
+
+  it("stores cumulative_used in payload_json when the bridge supplies it", async () => {
+    const observed: ObservedEvent[] = [];
+    const port = new CapturePort({
+      observe: (e: ObservedEvent): Promise<{ event_id: string }> => {
+        observed.push(e);
+        return Promise.resolve({ event_id: "eid" });
+      },
+      chainId: "conv-cumulative",
+      handoffId: "h-cumulative",
+      projectId: null,
+      agentName: "x",
+      provider: null,
+      model: null,
+      lane: "cli-subscription",
+    });
+
+    port.emit({ kind: "usage_update", used: 100, size: 100000, cumulative_used: 9876 });
+    await port.flush();
+
+    expect(observed).toHaveLength(1);
+    expect(observed[0]!.payload_json?.cumulative_used).toBe(9876);
   });
 
   it("emits a usage-update row with cost_usd=null when currency is not USD", async () => {

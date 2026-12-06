@@ -46,6 +46,8 @@ export {
   HeavyJobsRemoteConfigSchema,
   refineAgentConfigAdapterOptions,
   sanitizeFleetRequestPayloadExtrasForRuntime,
+  type ToolFailureLoopConfig,
+  ToolFailureLoopConfigSchema,
   UNIVERSAL_OPTION_KEYS,
 } from "./files/agents.js";
 export {

@@ -152,6 +152,19 @@ describe("resolveInsideWorktree", () => {
     expect(resolved).toBe(fs.realpathSync(path.join(realRoot, "nested", "file.txt")));
   });
 
+  it('throws FsPathError with code "worktree_missing" when the worktree itself is gone', async () => {
+    const missingWorktree = path.join(tmp, "missing-worktree");
+    try {
+      await resolveInsideWorktree("file.txt", missingWorktree);
+      throw new Error("should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(FsPathError);
+      expect((err as FsPathError).code).toBe("worktree_missing");
+      expect((err as FsPathError).message).toContain("worktree_missing");
+      expect((err as FsPathError).message).toContain(missingWorktree);
+    }
+  });
+
   it('throws FsPathError with code "not_found" for missing path', async () => {
     try {
       await resolveInsideWorktree(path.join(tmp, "nope.txt"), tmp);
