@@ -437,12 +437,76 @@ function turnRetryPrompt(
   ].join("\n");
 }
 
+type RunTurnWithRetryOutcome =
+  | { ok: true; turn: ChatTurnResult }
+  | { ok: false; result: DispatchHandoffResult };
+
+type RetryLoopStep =
+  | { kind: "done"; outcome: RunTurnWithRetryOutcome }
+  | { kind: "break" }
+  | { kind: "retry"; nextPrompt: string };
+
+interface RetryLoopContext {
+  opts: DispatchHandoffOpts;
+  targetAgent: string;
+  promptText: string | undefined;
+  state: RetryState;
+  pending: Record<string, unknown>[];
+  dispatchGuard: DispatchGuard;
+  delay: (ms: number) => Promise<void>;
+}
+
+function cancelledRetryOutcome(
+  targetAgent: string,
+  errMeta: ChatTurnResult["meta"] | undefined,
+): RunTurnWithRetryOutcome {
+  return { ok: false, result: cancelledRetryResult(targetAgent, errMeta) };
+}
+
+async function backoffInterruption(
+  ctx: RetryLoopContext,
+  backoffMs: number,
+): Promise<"continue" | "break" | "cancelled"> {
+  const outcome = await waitForBackoffOrGuard(ctx.delay, backoffMs, ctx.dispatchGuard.signal);
+  if (outcome !== "guard") return "continue";
+  if (ctx.dispatchGuard.error === null) return "cancelled";
+  ctx.state.lastErrMsg = ctx.dispatchGuard.error.message;
+  ctx.state.lastAdapterErrMsg = ctx.dispatchGuard.error.message;
+  return "break";
+}
+
+async function runRetryAttempt(
+  ctx: RetryLoopContext,
+  turnPrompt: string | undefined,
+  attempt: number,
+): Promise<RetryLoopStep> {
+  const result = await runTurnOnce(ctx.opts, ctx.targetAgent, turnPrompt, ctx.dispatchGuard);
+  const done = foldAttempt(ctx.state, ctx.pending, result);
+  if (done) return { kind: "done", outcome: done };
+  if (ctx.opts.signal?.aborted) {
+    return { kind: "done", outcome: cancelledRetryOutcome(ctx.targetAgent, ctx.state.lastErrMeta) };
+  }
+  const backoff = nextBackoffMs(attempt, result, ctx.state.stallFailures);
+  if (backoff === undefined) return { kind: "break" };
+  emitTurnRetry(ctx.opts, attempt, backoff, result.errMsg ?? "");
+  const interruption = await backoffInterruption(ctx, backoff);
+  if (interruption === "continue") {
+    return {
+      kind: "retry",
+      nextPrompt: turnRetryPrompt(ctx.opts, ctx.promptText, attempt + 2, result.errMsg),
+    };
+  }
+  if (interruption === "cancelled") {
+    return { kind: "done", outcome: cancelledRetryOutcome(ctx.targetAgent, ctx.state.lastErrMeta) };
+  }
+  return { kind: "break" };
+}
+
 async function runTurnWithRetry(
   opts: DispatchHandoffOpts,
   targetAgent: string,
   promptText: string | undefined,
-): Promise<{ ok: true; turn: ChatTurnResult } | { ok: false; result: DispatchHandoffResult }> {
-  const delay = opts.delay ?? defaultDelay;
+): Promise<RunTurnWithRetryOutcome> {
   const state: RetryState = {
     lastErrMsg: "adapter dispatch failed",
     lastAdapterErrMsg: null,
@@ -457,29 +521,25 @@ async function runTurnWithRetry(
     opts.signal ?? new AbortController().signal,
     targetConfig ?? {},
   );
+  const ctx: RetryLoopContext = {
+    opts,
+    targetAgent,
+    promptText,
+    state,
+    pending,
+    dispatchGuard,
+    delay: opts.delay ?? defaultDelay,
+  };
 
   try {
     for (let attempt = 0; attempt <= RETRY_BACKOFF_MS.length; attempt++) {
-      if (opts.signal?.aborted)
-        return { ok: false, result: cancelledRetryResult(targetAgent, state.lastErrMeta) };
-      const result = await runTurnOnce(opts, targetAgent, turnPrompt, dispatchGuard);
-      const done = foldAttempt(state, pending, result);
-      if (done) return done;
-      if (opts.signal?.aborted)
-        return { ok: false, result: cancelledRetryResult(targetAgent, state.lastErrMeta) };
-      const backoff = nextBackoffMs(attempt, result, state.stallFailures);
-      if (backoff === undefined) break;
-      emitTurnRetry(opts, attempt, backoff, result.errMsg ?? "");
-      const backoffOutcome = await waitForBackoffOrGuard(delay, backoff, dispatchGuard.signal);
-      if (backoffOutcome === "guard") {
-        if (dispatchGuard.error === null) {
-          return { ok: false, result: cancelledRetryResult(targetAgent, state.lastErrMeta) };
-        }
-        state.lastErrMsg = dispatchGuard.error.message;
-        state.lastAdapterErrMsg = dispatchGuard.error.message;
-        break;
+      if (opts.signal?.aborted) {
+        return cancelledRetryOutcome(targetAgent, state.lastErrMeta);
       }
-      turnPrompt = turnRetryPrompt(opts, promptText, attempt + 2, result.errMsg);
+      const step = await runRetryAttempt(ctx, turnPrompt, attempt);
+      if (step.kind === "done") return step.outcome;
+      if (step.kind === "break") break;
+      turnPrompt = step.nextPrompt;
     }
 
     const failed = await handleRetryExhaustion(

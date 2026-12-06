@@ -26,7 +26,17 @@ export interface DispatchGuardBounds {
   };
 }
 
+type ToolCallNotification = NotificationEvent & { kind: "tool_call" };
 type ToolCallUpdateNotification = NotificationEvent & { kind: "tool_call_update" };
+type UsageUpdateNotification = NotificationEvent & { kind: "usage_update" };
+
+function isToolCallNotification(event: NotificationEvent): event is ToolCallNotification {
+  return event.kind === "tool_call";
+}
+
+function isUsageUpdateNotification(event: NotificationEvent): event is UsageUpdateNotification {
+  return event.kind === "usage_update";
+}
 
 function isToolCallUpdateNotification(
   event: NotificationEvent,
@@ -45,14 +55,45 @@ const DEFAULT_CONSECUTIVE_IDENTICAL = 25;
 const DEFAULT_WINDOW_FAILURES = 200;
 const DEFAULT_WINDOW_MS = 10 * 60_000;
 
+function circularOutputReplacer(): (key: string, value: unknown) => unknown {
+  const seen = new WeakSet<object>();
+  return (_key, value) => {
+    if (typeof value === "bigint") return value.toString();
+    if (typeof value !== "object" || value === null) return value;
+    if (seen.has(value)) return "[Circular]";
+    seen.add(value);
+    return value;
+  };
+}
+
+function primitiveOutputString(output: unknown): string | null {
+  if (typeof output === "string") return output;
+  if (typeof output === "number" || typeof output === "boolean" || typeof output === "bigint") {
+    return String(output);
+  }
+  return null;
+}
+
+function fallbackOutputString(output: unknown): string {
+  if (typeof output === "function" || typeof output === "symbol") return String(output);
+  if (typeof output === "object" && output !== null) return Object.prototype.toString.call(output);
+  return "";
+}
+
+function stringifyOutput(output: unknown): string {
+  const primitive = primitiveOutputString(output);
+  if (primitive !== null) return primitive;
+  try {
+    const serialized: unknown = JSON.stringify(output, circularOutputReplacer());
+    return typeof serialized === "string" ? serialized : "";
+  } catch {
+    return fallbackOutputString(output);
+  }
+}
+
 function outputSize(output: unknown): number {
   if (output === undefined || output === null) return 0;
-  if (typeof output === "string") return Buffer.byteLength(output, "utf8");
-  try {
-    return Buffer.byteLength(JSON.stringify(output) ?? "", "utf8");
-  } catch {
-    return Buffer.byteLength(String(output), "utf8");
-  }
+  return Buffer.byteLength(stringifyOutput(output), "utf8");
 }
 
 function extractErrorCode(value: unknown, depth = 0, seen = new Set<object>()): string | null {
@@ -116,8 +157,128 @@ interface GuardState {
   lastBridgeCumulativeUsageTokens: number | null;
 }
 
+interface GuardContext {
+  state: GuardState;
+  now: () => number;
+  consecutiveLimit: number;
+  windowFailureLimit: number;
+  windowMs: number;
+  bounds: DispatchGuardBounds;
+  trip: (error: DispatchGuardError) => void;
+}
+
 function nonEmptyToolName(toolName: string | null | undefined): string | null {
   return typeof toolName === "string" && toolName.length > 0 ? toolName : null;
+}
+
+function observeFailure(ctx: GuardContext, event: ToolCallUpdateNotification): void {
+  const refusalLoopDetail = guardRefusalLoopDetail(event.output);
+  if (refusalLoopDetail !== null) {
+    ctx.trip(new DispatchGuardError("guard_refusal_loop", refusalLoopDetail));
+    return;
+  }
+  if (event.toolCallId !== undefined) {
+    if (ctx.state.failedToolCallIds.has(event.toolCallId)) return;
+    ctx.state.failedToolCallIds.add(event.toolCallId);
+  }
+  const at = ctx.now();
+  ctx.state.failureTimes.push(at);
+  while (
+    ctx.state.failureTimes.length > 0 &&
+    at - (ctx.state.failureTimes[0] ?? at) > ctx.windowMs
+  ) {
+    ctx.state.failureTimes.shift();
+  }
+
+  const toolName =
+    nonEmptyToolName(event.toolName) ??
+    (event.toolCallId === undefined ? null : (ctx.state.toolNames.get(event.toolCallId) ?? null));
+  const signature = failureSignature(toolName, event.output);
+  ctx.state.consecutiveIdentical =
+    signature === ctx.state.lastFailureSignature ? ctx.state.consecutiveIdentical + 1 : 1;
+  ctx.state.lastFailureSignature = signature;
+
+  if (ctx.state.consecutiveIdentical >= ctx.consecutiveLimit) {
+    const tool = toolName ?? "<unknown>";
+    ctx.trip(
+      new DispatchGuardError(
+        "tool_failure_loop",
+        `${String(ctx.consecutiveLimit)} consecutive identical failures for ${tool}`,
+      ),
+    );
+    return;
+  }
+  if (ctx.state.failureTimes.length > ctx.windowFailureLimit) {
+    ctx.trip(
+      new DispatchGuardError(
+        "tool_failure_loop",
+        `more than ${String(ctx.windowFailureLimit)} tool failures in ${String(ctx.windowMs)}ms`,
+      ),
+    );
+  }
+}
+
+function cumulativeUsageTokens(state: GuardState, event: UsageUpdateNotification): number {
+  if (typeof event.cumulative_used === "number" && Number.isFinite(event.cumulative_used)) {
+    if (
+      state.lastBridgeCumulativeUsageTokens !== null &&
+      event.cumulative_used < state.lastBridgeCumulativeUsageTokens
+    ) {
+      state.bridgeCumulativeUsageBase += state.lastBridgeCumulativeUsageTokens;
+    }
+    state.lastBridgeCumulativeUsageTokens = event.cumulative_used;
+    return state.bridgeCumulativeUsageBase + event.cumulative_used;
+  }
+  return state.cumulativeUsageTokens + (typeof event.used === "number" ? event.used : 0);
+}
+
+function observeUsage(ctx: GuardContext, event: UsageUpdateNotification, maxTokens: number): void {
+  const cumulative = cumulativeUsageTokens(ctx.state, event);
+  ctx.state.cumulativeUsageTokens = cumulative;
+  if (cumulative < maxTokens) return;
+  ctx.trip(
+    new DispatchGuardError(
+      "max_tokens_exceeded",
+      `dispatch used ${String(cumulative)} cumulative tokens; max_tokens=${String(maxTokens)}`,
+    ),
+  );
+}
+
+function observeToolCall(state: GuardState, event: ToolCallNotification): void {
+  const toolName = nonEmptyToolName(event.toolName);
+  if (event.toolCallId !== undefined && toolName !== null) {
+    state.toolNames.set(event.toolCallId, toolName);
+  }
+}
+
+function observeToolCallUpdate(ctx: GuardContext, event: ToolCallUpdateNotification): void {
+  if (event.status === "failed") {
+    observeFailure(ctx, event);
+  } else if (event.status === "completed" || event.status === "canceled") {
+    ctx.state.lastFailureSignature = null;
+    ctx.state.consecutiveIdentical = 0;
+  }
+  if (
+    event.toolCallId !== undefined &&
+    (event.status === "failed" || event.status === "completed" || event.status === "canceled")
+  ) {
+    ctx.state.toolNames.delete(event.toolCallId);
+  }
+}
+
+function observeGuardEvent(ctx: GuardContext, event: NotificationEvent): void {
+  if (ctx.state.error !== null) return;
+  const maxTokens = ctx.bounds.max_tokens;
+  if (isUsageUpdateNotification(event) && maxTokens !== undefined) {
+    observeUsage(ctx, event, maxTokens);
+    return;
+  }
+  if (isToolCallNotification(event)) {
+    observeToolCall(ctx.state, event);
+    return;
+  }
+  if (!isToolCallUpdateNotification(event)) return;
+  observeToolCallUpdate(ctx, event);
 }
 
 export function createDispatchGuard(
@@ -138,15 +299,21 @@ export function createDispatchGuard(
     bridgeCumulativeUsageBase: 0,
     lastBridgeCumulativeUsageTokens: null,
   };
-  const consecutiveLimit =
-    bounds.tool_failure_loop?.consecutive_identical ?? DEFAULT_CONSECUTIVE_IDENTICAL;
-  const windowFailureLimit = bounds.tool_failure_loop?.window_failures ?? DEFAULT_WINDOW_FAILURES;
-  const windowMs = bounds.tool_failure_loop?.window_ms ?? DEFAULT_WINDOW_MS;
 
   const trip = (error: DispatchGuardError): void => {
     if (state.error !== null) return;
     state.error = error;
     if (!controller.signal.aborted) controller.abort(error);
+  };
+  const ctx: GuardContext = {
+    state,
+    now,
+    consecutiveLimit:
+      bounds.tool_failure_loop?.consecutive_identical ?? DEFAULT_CONSECUTIVE_IDENTICAL,
+    windowFailureLimit: bounds.tool_failure_loop?.window_failures ?? DEFAULT_WINDOW_FAILURES,
+    windowMs: bounds.tool_failure_loop?.window_ms ?? DEFAULT_WINDOW_MS,
+    bounds,
+    trip,
   };
 
   const onParentAbort = (): void => {
@@ -170,51 +337,7 @@ export function createDispatchGuard(
             ),
           );
         }, wallClockMs);
-  wallClockTimer?.unref?.();
-
-  const observeFailure = (event: ToolCallUpdateNotification): void => {
-    const refusalLoopDetail = guardRefusalLoopDetail(event.output);
-    if (refusalLoopDetail !== null) {
-      trip(new DispatchGuardError("guard_refusal_loop", refusalLoopDetail));
-      return;
-    }
-    if (event.toolCallId !== undefined) {
-      if (state.failedToolCallIds.has(event.toolCallId)) return;
-      state.failedToolCallIds.add(event.toolCallId);
-    }
-    const at = now();
-    state.failureTimes.push(at);
-    while (state.failureTimes.length > 0 && at - (state.failureTimes[0] ?? at) > windowMs) {
-      state.failureTimes.shift();
-    }
-
-    const toolName =
-      nonEmptyToolName(event.toolName) ??
-      (event.toolCallId === undefined ? null : (state.toolNames.get(event.toolCallId) ?? null));
-    const signature = failureSignature(toolName, event.output);
-    state.consecutiveIdentical =
-      signature === state.lastFailureSignature ? state.consecutiveIdentical + 1 : 1;
-    state.lastFailureSignature = signature;
-
-    if (state.consecutiveIdentical >= consecutiveLimit) {
-      const tool = toolName ?? "<unknown>";
-      trip(
-        new DispatchGuardError(
-          "tool_failure_loop",
-          `${String(consecutiveLimit)} consecutive identical failures for ${tool}`,
-        ),
-      );
-      return;
-    }
-    if (state.failureTimes.length > windowFailureLimit) {
-      trip(
-        new DispatchGuardError(
-          "tool_failure_loop",
-          `more than ${String(windowFailureLimit)} tool failures in ${String(windowMs)}ms`,
-        ),
-      );
-    }
-  };
+  wallClockTimer?.unref();
 
   return {
     signal: controller.signal,
@@ -222,53 +345,7 @@ export function createDispatchGuard(
       return state.error;
     },
     observe(event: NotificationEvent): void {
-      if (state.error !== null) return;
-      if (event.kind === "usage_update" && bounds.max_tokens !== undefined) {
-        let cumulative: number;
-        if (typeof event.cumulative_used === "number" && Number.isFinite(event.cumulative_used)) {
-          if (
-            state.lastBridgeCumulativeUsageTokens !== null &&
-            event.cumulative_used < state.lastBridgeCumulativeUsageTokens
-          ) {
-            state.bridgeCumulativeUsageBase += state.lastBridgeCumulativeUsageTokens;
-          }
-          state.lastBridgeCumulativeUsageTokens = event.cumulative_used;
-          cumulative = state.bridgeCumulativeUsageBase + event.cumulative_used;
-        } else {
-          cumulative =
-            state.cumulativeUsageTokens + (typeof event.used === "number" ? event.used : 0);
-        }
-        state.cumulativeUsageTokens = cumulative;
-        if (cumulative >= bounds.max_tokens) {
-          trip(
-            new DispatchGuardError(
-              "max_tokens_exceeded",
-              `dispatch used ${String(cumulative)} cumulative tokens; max_tokens=${String(bounds.max_tokens)}`,
-            ),
-          );
-        }
-        return;
-      }
-      if (event.kind === "tool_call") {
-        const toolName = nonEmptyToolName(event.toolName);
-        if (event.toolCallId !== undefined && toolName !== null) {
-          state.toolNames.set(event.toolCallId, toolName);
-        }
-        return;
-      }
-      if (!isToolCallUpdateNotification(event)) return;
-      if (event.status === "failed") {
-        observeFailure(event);
-      } else if (event.status === "completed" || event.status === "canceled") {
-        state.lastFailureSignature = null;
-        state.consecutiveIdentical = 0;
-      }
-      if (
-        event.toolCallId !== undefined &&
-        (event.status === "failed" || event.status === "completed" || event.status === "canceled")
-      ) {
-        state.toolNames.delete(event.toolCallId);
-      }
+      observeGuardEvent(ctx, event);
     },
     dispose(): void {
       if (wallClockTimer !== null) clearTimeout(wallClockTimer);

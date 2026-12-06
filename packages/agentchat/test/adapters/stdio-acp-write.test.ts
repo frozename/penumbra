@@ -1,5 +1,4 @@
 import { type DispatchEventInput, FsPathError } from "@penumbra/core";
-
 import { describe, expect, spyOn, test, vi } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import os from "node:os";

@@ -445,7 +445,8 @@ test("runChatTurn propagates a caller abort to the adapter dispatch signal", asy
     observe: fakeObserve,
     signal: controller.signal,
   });
-  for (let i = 0; i < 10 && seenInput === null; i += 1) {
+  const currentSeenInput = (): DispatchInput | null => seenInput;
+  for (let i = 0; i < 10 && currentSeenInput() === null; i += 1) {
     await Promise.resolve();
   }
   expect(seenInput).not.toBeNull();

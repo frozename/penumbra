@@ -1673,6 +1673,48 @@ export class StdioAcpAdapter implements Adapter {
     };
   }
 
+  private requestFreshDispatchInitialize(
+    server: StdioAcpHandle,
+    client: StdioAcpClient,
+    bootDeadline: StdioAcpBootDeadline,
+    input: DispatchInput,
+  ): Promise<AcpInitializeResponse> {
+    return this.requestWithBootDeadline<AcpInitializeResponse>(
+      server,
+      client,
+      bootDeadline,
+      "initialize",
+      {
+        protocolVersion: 1,
+        clientCapabilities: this.buildClientCapabilities(input),
+        clientInfo: { name: "penumbra", version: "1.0.0" },
+      },
+    );
+  }
+
+  private depositFreshDispatchServer(args: {
+    server: StdioAcpHandle;
+    client: StdioAcpClient;
+    authMethods: AcpAuthMethod[];
+    input: DispatchInput;
+    state: DispatchState;
+    warmPoolEnabled: boolean;
+    poolKey: string;
+    specHash: string;
+    holderId: string;
+  }): void {
+    args.state.pooledEntry = this.maybeDepositWarm({
+      server: args.server,
+      client: args.client,
+      authMethods: args.authMethods,
+      warmPoolEnabled: args.warmPoolEnabled,
+      poolKey: args.poolKey,
+      specHash: args.specHash,
+      input: args.input,
+    });
+    args.state.pooledEntry?.refs.add(args.holderId);
+  }
+
   private async requestWithBootDeadline<T>(
     server: StdioAcpHandle,
     client: StdioAcpClient,
@@ -2252,28 +2294,24 @@ export class StdioAcpAdapter implements Adapter {
       });
 
       if (!acquired.reusedSession) {
-        const initResponse = await this.requestWithBootDeadline<AcpInitializeResponse>(
+        const initResponse = await this.requestFreshDispatchInitialize(
           server,
           client,
           bootDeadline,
-          "initialize",
-          {
-            protocolVersion: 1,
-            clientCapabilities: this.buildClientCapabilities(input),
-            clientInfo: { name: "penumbra", version: "1.0.0" },
-          },
+          input,
         );
         authMethods = initResponse.authMethods ?? [];
-        state.pooledEntry = this.maybeDepositWarm({
+        this.depositFreshDispatchServer({
           server,
           client,
           authMethods,
+          input,
+          state,
           warmPoolEnabled,
           poolKey,
           specHash,
-          input,
+          holderId,
         });
-        state.pooledEntry?.refs.add(holderId);
       }
 
       const createdSessionId = await this.createSession(
