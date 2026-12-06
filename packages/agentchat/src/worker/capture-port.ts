@@ -22,6 +22,7 @@ export interface CapturePortOpts {
    * audit. agent-thought is never redacted.
    */
   maestroRedactor?: MaestroOutputRedactor;
+  onNotification?: (event: NotificationEvent) => void;
   closeTimeoutMs?: number;
 }
 
@@ -228,6 +229,7 @@ export class CapturePort {
           this.handleQuotaExhausted(ev);
           break;
       }
+      this.opts.onNotification?.(ev);
     } catch {
       // emit never throws
     }

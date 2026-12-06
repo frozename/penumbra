@@ -1,3 +1,4 @@
+import { FsPathError } from "@penumbra/core";
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
@@ -203,6 +204,25 @@ describe("WriteToolsExecutor.writeTextFile", () => {
         OutsideWorktreeError,
       );
       expect(events.some((e) => e.type === "fs.write_applied")).toBe(false);
+    });
+  });
+
+  test("a garbage-collected worktree surfaces FsPathError worktree_missing", async () => {
+    await withSandboxedExecutor(async ({ executor, worktreeRoot }) => {
+      await rm(worktreeRoot, { recursive: true, force: true });
+      const err = await captureRejection(
+        executor.writeTextFile(
+          { path: "file.txt", content: "x" },
+          {
+            toolName: "fs.write_text_file",
+            rawInput: {},
+            dispatchId: "d-test",
+          },
+        ),
+      );
+
+      expect(err).toBeInstanceOf(FsPathError);
+      expect((err as FsPathError).code).toBe("worktree_missing");
     });
   });
 

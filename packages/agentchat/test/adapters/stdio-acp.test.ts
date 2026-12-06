@@ -1,6 +1,8 @@
 import type { DispatchEventInput } from "@penumbra/core";
 
 import { describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import { PassThrough } from "node:stream";
 
 import type { McpServerStdio } from "@src/adapters/acp-types.js";
@@ -1861,6 +1863,97 @@ describe("StdioAcpAdapter", () => {
     await dispatchPromise.catch((): void => {
       // tolerate reject; we're only asserting the emit
     });
+  });
+
+  it("does not re-arm the idle timer when a terminal tool call fails", async () => {
+    vi.useFakeTimers();
+    function immediateRealpath(input: fs.PathLike): Promise<string>;
+    function immediateRealpath(
+      input: fs.PathLike,
+      options: fs.BufferEncodingOption,
+    ): Promise<Buffer<ArrayBuffer>>;
+    function immediateRealpath(
+      input: fs.PathLike,
+      options?: fs.ObjectEncodingOptions | BufferEncoding | null,
+    ): Promise<string | Buffer>;
+    function immediateRealpath(input: fs.PathLike): Promise<string | Buffer<ArrayBuffer>> {
+      return Promise.resolve(String(input));
+    }
+    const realpathSpy = vi.spyOn(fsPromises, "realpath").mockImplementation(immediateRealpath);
+    try {
+      let terminalCreateHandler: ((params: unknown) => unknown) | undefined;
+      let rejectTerminalCreate!: (err: Error) => void;
+      let terminalCreateStarted = false;
+      const promptHang = new Promise<unknown>(() => {
+        /* the model turn stays open */
+      });
+      const handle = makeMockAcpHandle({
+        exited: new Promise<number | null>(() => {
+          /* never resolves */
+        }),
+      });
+      const startServer: AcpStartServerMock = vi.fn(startStdioAcpServerStub);
+      startServer.mockResolvedValue(handle);
+      const adapter = new StdioAcpAdapter(
+        { binary: "mock-acp", requestTimeoutMs: 200, terminal: true, cwd: "/tmp" },
+        {
+          startServer,
+          createClient: (): StdioAcpClient =>
+            makeMockAcpClient({
+              onRequest: (method: string, handler: (params: unknown) => unknown): void => {
+                if (method === "terminal/create") terminalCreateHandler = handler;
+              },
+              on: vi.fn<StdioAcpClient["on"]>(),
+              request: makeStandardClientRequest({
+                sessionId: "idle-failure-session",
+                onSessionPrompt: (): Promise<unknown> => promptHang,
+              }),
+            }),
+        },
+      );
+
+      const dispatchPromise = dispatch(adapter, {
+        prompt: "hello",
+        signal: new AbortController().signal,
+        executor: {
+          terminalCreate: (): Promise<unknown> =>
+            new Promise((_resolve, reject) => {
+              terminalCreateStarted = true;
+              rejectTerminalCreate = reject;
+            }),
+        } as unknown as WriteToolsExecutor,
+      });
+      const settled: { error: Error | null } = { error: null };
+      void dispatchPromise.catch((err: unknown) => {
+        settled.error = err instanceof Error ? err : new Error(String(err));
+      });
+
+      await flushMicrotasks();
+      vi.advanceTimersByTime(100);
+      if (!terminalCreateHandler) throw new Error("missing terminal/create handler");
+      const toolPromise = Promise.resolve(
+        terminalCreateHandler({ command: "echo hi" }),
+      ) as Promise<unknown>;
+      const toolRejection = toolPromise.catch((err: unknown) => err);
+      await flushMicrotasks(30);
+      expect(terminalCreateStarted).toBe(true);
+
+      vi.advanceTimersByTime(50);
+      rejectTerminalCreate(new Error("terminal failed"));
+      await flushMicrotasks(30);
+      expect(await toolRejection).toBeInstanceOf(Error);
+
+      vi.advanceTimersByTime(49);
+      await flushMicrotasks();
+      expect(settled.error).toBeNull();
+
+      vi.advanceTimersByTime(1);
+      await flushMicrotasks(30);
+      expect(settled.error?.message).toMatch(/no wire activity .* for 200ms/);
+    } finally {
+      realpathSpy.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("rejects when session/prompt hangs past requestTimeoutMs and kills the server", async () => {

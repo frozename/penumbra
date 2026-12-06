@@ -6,6 +6,10 @@ import { detectQuotaExhaustion } from "../adapters/cli-spawn.js";
 import { classifierDeclineMetaFromUnknown } from "../classifier-decline.js";
 import { isTerminalHttpStatus, PenumbraHttpError } from "../penumbra-client.js";
 import { runChatTurn as realRunChatTurn } from "./loop.js";
+import {
+  isNonRetryableStructuralErrorMessage,
+  normalizeStructuralDispatchErrorMessage,
+} from "./structural-dispatch-errors.js";
 import { buildNextPrompt } from "./transcript.js";
 import { isAutoApproved } from "./trust.js";
 
@@ -203,7 +207,9 @@ async function runTurnOnce(
         long_lived_tick_id: opts.handoff.long_lived_tick_id,
       },
     });
-    const errMsg = extractTurnErrorMessage(turn);
+    const extractedErrMsg = extractTurnErrorMessage(turn);
+    const errMsg =
+      extractedErrMsg === null ? null : normalizeStructuralDispatchErrorMessage(extractedErrMsg);
     const errMeta = turn.meta?.classifier_declined ? turn.meta : undefined;
     return {
       turn,
@@ -212,7 +218,9 @@ async function runTurnOnce(
       ...(turn.pendingObservations ? { pending: turn.pendingObservations } : {}),
     };
   } catch (err) {
-    const errMsg = err instanceof Error ? err.message : String(err);
+    const errMsg = normalizeStructuralDispatchErrorMessage(
+      err instanceof Error ? err.message : String(err),
+    );
     const classifierDecline = classifierDeclineMetaFromUnknown(err);
     const pending = pendingObservationsOf(err);
     return {
@@ -330,7 +338,9 @@ function nextBackoffMs(
   if (stallFailures > MAX_STALL_RETRIES) return undefined;
   if (
     result.errMsg !== null &&
-    (detectQuotaExhaustion(result.errMsg) !== null || isManagedStandbyRefusal(result.errMsg))
+    (detectQuotaExhaustion(result.errMsg) !== null ||
+      isManagedStandbyRefusal(result.errMsg) ||
+      isNonRetryableStructuralErrorMessage(result.errMsg))
   )
     return undefined;
   return RETRY_BACKOFF_MS[attempt];

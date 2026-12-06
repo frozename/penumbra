@@ -628,6 +628,22 @@ test("dispatchStream names the server error type on a non-2xx JSON error body (#
   expect(err.message).not.toContain("exceeds the available context size");
 });
 
+test("dispatch exposes execution_group_fenced instead of the generic error type", async () => {
+  global.fetch = errorFetch(
+    JSON.stringify({
+      error: {
+        type: "model_unavailable",
+        code: "execution_group_fenced",
+        message: "Engine completion could not be confirmed.",
+      },
+    }),
+    503,
+  );
+  const err = await rejectionOf(httpErrorAdapter().dispatch(httpErrorInput()));
+  expect(err.message).toBe("openai-compat-http: HTTP 503 execution_group_fenced");
+  expect(err.message).not.toContain("Engine completion could not be confirmed");
+});
+
 test("dispatch falls back to a string error.code when error.type is missing (#295)", async () => {
   global.fetch = errorFetch(
     JSON.stringify({ error: { code: "rate_limit_exceeded", message: "slow down" } }),

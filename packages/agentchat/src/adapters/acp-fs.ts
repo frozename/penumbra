@@ -5,7 +5,7 @@ const MAX_READ_BYTES = 1024 * 1024;
 
 export class ReadTextFileError extends Error {
   constructor(
-    public readonly code: "outside_worktree" | "not_found" | "io",
+    public readonly code: "outside_worktree" | "not_found" | "worktree_missing" | "io",
     message: string,
   ) {
     super(message);
@@ -57,6 +57,9 @@ function classifyFsPathError(err: FsPathError): ReadTextFileError {
   }
   if (err.code === "not_found") {
     return new ReadTextFileError("not_found", err.message);
+  }
+  if (err.code === "worktree_missing") {
+    return new ReadTextFileError("worktree_missing", err.message);
   }
   return new ReadTextFileError("io", err.message);
 }

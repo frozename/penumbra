@@ -1554,6 +1554,77 @@ test("a quota failure records no agent.turn_retry (#322)", async () => {
   expect(turnRetries(onEvent)).toEqual([]);
 });
 
+test("a 503 execution_group_fenced failure is classified and not retried", async () => {
+  const message =
+    'stdio-acp-client: Internal error: 503 {"error":{"type":"model_unavailable","code":"execution_group_fenced","message":"Engine completion could not be confirmed."}} (code: -32603)';
+  const runChatTurn = mock<ChatTurnMockFn>().mockResolvedValue(failedTurn(message));
+  const markFailed = mock().mockResolvedValue({ handoff_id: "h0", status: "failed" });
+  const delay = mock<DelayMockFn>().mockResolvedValue(undefined);
+  const onEvent = mock<OnEventMockFn>();
+
+  const res = await dispatchHandoff({
+    handoff: baseHandoff,
+    config: cfg,
+    conversation: mockConv,
+    transcript: [],
+    transcriptBudget: 1000,
+    hopsSoFar: 0,
+    maxHops: 5,
+    trustMode: "all",
+    observe: observeStub,
+    createHandoff: mock(),
+    approve: mock(),
+    runChatTurn,
+    markFailed,
+    delay,
+    onEvent,
+  });
+
+  expect(res.terminatedReason).toBe("error");
+  expect(runChatTurn).toHaveBeenCalledTimes(1);
+  expect(delay).not.toHaveBeenCalled();
+  expect(turnRetries(onEvent)).toEqual([]);
+  expect(markFailed).toHaveBeenCalledTimes(1);
+  expect(markFailed.mock.calls[0]?.[1]).toContain("model_group_fenced");
+  expect(res.adapterError?.message).toContain("model_group_fenced");
+});
+
+test.each([
+  "tool_failure_loop: 25 consecutive identical failures for terminal/create",
+  "max_wall_clock_exceeded: dispatch exceeded max_wall_clock_ms=5",
+  "max_tokens_exceeded: dispatch used 11 tokens; max_tokens=10",
+  "worktree_missing: worktree does not exist: /tmp/gone",
+])("structural dispatch failure is not retried: %s", async (message) => {
+  const runChatTurn = mock<ChatTurnMockFn>().mockResolvedValue(failedTurn(message));
+  const markFailed = mock().mockResolvedValue({ handoff_id: "h0", status: "failed" });
+  const delay = mock<DelayMockFn>().mockResolvedValue(undefined);
+  const onEvent = mock<OnEventMockFn>();
+
+  const res = await dispatchHandoff({
+    handoff: baseHandoff,
+    config: cfg,
+    conversation: mockConv,
+    transcript: [],
+    transcriptBudget: 1000,
+    hopsSoFar: 0,
+    maxHops: 5,
+    trustMode: "all",
+    observe: observeStub,
+    createHandoff: mock(),
+    approve: mock(),
+    runChatTurn,
+    markFailed,
+    delay,
+    onEvent,
+  });
+
+  expect(res.terminatedReason).toBe("error");
+  expect(runChatTurn).toHaveBeenCalledTimes(1);
+  expect(delay).not.toHaveBeenCalled();
+  expect(turnRetries(onEvent)).toEqual([]);
+  expect(markFailed).toHaveBeenCalledWith("h0", message);
+});
+
 test.each([
   ["managed_profile_not_resident", 1],
   ["managed_profile_warming", 2],

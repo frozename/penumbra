@@ -267,6 +267,52 @@ test("runChatTurn captures an adapter throw as an agent-response error event and
   expect(result.response_event_id).toBe("e-2");
 });
 
+test("runChatTurn classifies a 503 execution_group_fenced response as model_group_fenced", async () => {
+  const originalFetch = global.fetch;
+  try {
+    global.fetch = asFetchFn(
+      mock(() =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                type: "model_unavailable",
+                code: "execution_group_fenced",
+                message: "Engine completion could not be confirmed.",
+              },
+            }),
+            { status: 503 },
+          ),
+        ),
+      ),
+    );
+
+    const fencedCfg: AgentChatConfig = {
+      agents: [
+        {
+          name: "echo",
+          adapter: "openai-compat-http",
+          options: { baseUrl: "http://example/v1", apiKey: "tk", model: "m" },
+          roles: ["planner"],
+        },
+      ],
+      default_roles: { planner: "echo" },
+    };
+
+    const result = await runChatTurn({
+      config: fencedCfg,
+      initialAgent: "echo",
+      userMessage: "go",
+      conversation: { id: "c-fenced", project_id: null },
+      observe: fakeObserve,
+    });
+
+    expect(result.error?.message).toContain("model_group_fenced");
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
 test("runChatTurn extracts the first @mention from the response", async () => {
   registerAdapter("mock-echo", () => ({
     kind: "mock-echo",
@@ -369,7 +415,7 @@ test("runChatTurn threads executor through to adapter.dispatch input", async () 
   expect(seenInput!.executor).toBe(executor);
 });
 
-test("runChatTurn threads signal through to adapter.dispatch input", async () => {
+test("runChatTurn propagates a caller abort to the adapter dispatch signal", async () => {
   const controller = new AbortController();
   let seenInput: DispatchInput | null = null;
 
@@ -377,7 +423,11 @@ test("runChatTurn threads signal through to adapter.dispatch input", async () =>
     kind: "mock-signal",
     dispatch(input): Promise<{ text: string }> {
       seenInput = input;
-      return Promise.resolve({ text: "ok" });
+      return new Promise((resolve) => {
+        input.signal.addEventListener("abort", () => {
+          resolve({ text: "aborted" });
+        });
+      });
     },
   }));
 
@@ -386,7 +436,7 @@ test("runChatTurn threads signal through to adapter.dispatch input", async () =>
     default_roles: { planner: "echo" },
   };
 
-  await runChatTurn({
+  const turnPromise = runChatTurn({
     config: cfgWithSignal,
     initialAgent: "echo",
     userMessage: "hello",
@@ -394,8 +444,139 @@ test("runChatTurn threads signal through to adapter.dispatch input", async () =>
     observe: fakeObserve,
     signal: controller.signal,
   });
+  for (let i = 0; i < 10 && seenInput === null; i += 1) {
+    await Promise.resolve();
+  }
+  expect(seenInput).not.toBeNull();
 
-  expect(seenInput!.signal).toBe(controller.signal);
+  controller.abort(new Error("cancel"));
+  const result = await turnPromise;
+
+  expect(seenInput!.signal).not.toBe(controller.signal);
+  expect(seenInput!.signal.aborted).toBe(true);
+  expect(result.text).toBe("aborted");
+});
+
+test("runChatTurn ends a dispatch on repeated identical tool failures", async () => {
+  registerAdapter("mock-looping-tools", (opts) => ({
+    kind: "mock-looping-tools",
+    async dispatch(): Promise<{ text: string }> {
+      const capturePort = opts.capturePort as import("@src/worker/capture-port.js").CapturePort;
+      for (let i = 0; i < 3; i++) {
+        capturePort.emit({
+          kind: "tool_call",
+          toolCallId: `tc-${String(i)}`,
+          toolName: "terminal/create",
+          status: "pending",
+          input: { command: "echo hi" },
+        });
+        capturePort.emit({
+          kind: "tool_call_update",
+          toolCallId: `tc-${String(i)}`,
+          toolName: "terminal/create",
+          status: "failed",
+          output: { error: { code: -32099 } },
+        });
+        await Promise.resolve();
+      }
+      return await new Promise<{ text: string }>(() => {
+        /* the adapter ignores cancellation; the guard must still end the turn */
+      });
+    },
+  }));
+
+  const loopCfg: AgentChatConfig = {
+    agents: [
+      {
+        name: "echo",
+        adapter: "mock-looping-tools",
+        options: {},
+        roles: ["planner"],
+        tool_failure_loop: { consecutive_identical: 3, window_failures: 100, window_ms: 600_000 },
+      },
+    ],
+    default_roles: { planner: "echo" },
+  };
+
+  const result = await runChatTurn({
+    config: loopCfg,
+    initialAgent: "echo",
+    userMessage: "go",
+    conversation: { id: "c-loop", project_id: null },
+    observe: fakeObserve,
+  });
+
+  expect(result.error?.message).toContain("tool_failure_loop");
+});
+
+test("runChatTurn enforces max_tokens when usage reaches the configured bound", async () => {
+  registerAdapter("mock-token-bound", (opts) => ({
+    kind: "mock-token-bound",
+    async dispatch(): Promise<{ text: string }> {
+      const capturePort = opts.capturePort as import("@src/worker/capture-port.js").CapturePort;
+      capturePort.emit({ kind: "usage_update", used: 11, size: 100 });
+      return await new Promise<{ text: string }>(() => {
+        /* bounded by the dispatch guard */
+      });
+    },
+  }));
+
+  const tokenCfg: AgentChatConfig = {
+    agents: [
+      {
+        name: "echo",
+        adapter: "mock-token-bound",
+        options: {},
+        roles: ["planner"],
+        max_tokens: 10,
+      },
+    ],
+    default_roles: { planner: "echo" },
+  };
+
+  const result = await runChatTurn({
+    config: tokenCfg,
+    initialAgent: "echo",
+    userMessage: "go",
+    conversation: { id: "c-tokens", project_id: null },
+    observe: fakeObserve,
+  });
+
+  expect(result.error?.message).toContain("max_tokens_exceeded");
+});
+
+test("runChatTurn enforces max_wall_clock_ms even when the adapter never settles", async () => {
+  registerAdapter("mock-wall-clock-bound", () => ({
+    kind: "mock-wall-clock-bound",
+    async dispatch(): Promise<{ text: string }> {
+      return await new Promise<{ text: string }>(() => {
+        /* bounded by the dispatch guard */
+      });
+    },
+  }));
+
+  const wallCfg: AgentChatConfig = {
+    agents: [
+      {
+        name: "echo",
+        adapter: "mock-wall-clock-bound",
+        options: {},
+        roles: ["planner"],
+        max_wall_clock_ms: 5,
+      },
+    ],
+    default_roles: { planner: "echo" },
+  };
+
+  const result = await runChatTurn({
+    config: wallCfg,
+    initialAgent: "echo",
+    userMessage: "go",
+    conversation: { id: "c-wall", project_id: null },
+    observe: fakeObserve,
+  });
+
+  expect(result.error?.message).toContain("max_wall_clock_exceeded");
 });
 
 function makeOptionsCaptureAdapter(

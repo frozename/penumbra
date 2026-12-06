@@ -344,6 +344,15 @@ export const LongLivedBoundsSchema = z
   .strict();
 export type LongLivedBounds = z.infer<typeof LongLivedBoundsSchema>;
 
+export const ToolFailureLoopConfigSchema = z
+  .object({
+    consecutive_identical: z.number().int().positive().optional(),
+    window_failures: z.number().int().positive().optional(),
+    window_ms: z.number().int().positive().optional(),
+  })
+  .strict();
+export type ToolFailureLoopConfig = z.infer<typeof ToolFailureLoopConfigSchema>;
+
 export const LongLivedActionTiersSchema = z
   .object({
     approval_required_globs: z.array(z.string()).default([]),
@@ -471,6 +480,12 @@ export const AgentConfigSchema = z
     cost_cents_per_run: z.number().nonnegative().optional(),
     /** #257: per-seat cap on concurrently in-flight dispatches, enforced with the provider-wide cap. */
     max_in_flight: z.number().int().positive().optional(),
+    /** Optional wall-clock bound for one chain dispatch. Unset means no additional bound. */
+    max_wall_clock_ms: z.number().int().positive().optional(),
+    /** Optional token-usage bound for one chain dispatch. Unset means no additional bound. */
+    max_tokens: z.number().int().positive().optional(),
+    /** Per-seat overrides for the runaway identical-tool-failure breaker. */
+    tool_failure_loop: ToolFailureLoopConfigSchema.optional(),
     capacity_group: z
       .strictObject({
         id: z.string().min(1),

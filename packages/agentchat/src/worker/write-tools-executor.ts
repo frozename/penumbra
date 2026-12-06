@@ -253,6 +253,7 @@ export class WriteToolsExecutor {
       if (!(err instanceof FsPathError)) throw err;
       if (err.code === "outside_worktree") throw new OutsideWorktreeError(err.message);
       if (err.code === "not_found") return await this.resolveMissingPath(p);
+      if (err.code === "worktree_missing") throw err;
       throw new IoError(err.message);
     }
   }
@@ -575,6 +576,7 @@ export class WriteToolsExecutor {
     } catch (err) {
       if (err instanceof FsPathError) {
         if (err.code === "outside_worktree") throw new OutsideWorktreeError(err.message);
+        if (err.code === "worktree_missing") throw err;
         throw new IoError(err.message);
       }
       throw new IoError(`bad cwd: ${errorMessage(err)}`);
