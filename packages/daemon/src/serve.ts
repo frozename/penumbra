@@ -334,7 +334,10 @@ import {
 import { startReconcilerSweeper } from "./sweepers/reconciler-sweep.js";
 import { createRefiningStuckRecoverySweeper } from "./sweepers/refining-stuck-recovery.js";
 import { resolveStaleAfterMs } from "./sweepers/stale-handoff-thresholds.js";
-import { startStaleHandoffSweeper } from "./sweepers/stale-handoff.js";
+import {
+  type StaleHandoffSweeperOpts,
+  startStaleHandoffSweeper,
+} from "./sweepers/stale-handoff.js";
 import { startStaleWorkerTokensSweeper } from "./sweepers/stale-worker-tokens.js";
 import { createTaskLeaseSweeper } from "./sweepers/task-leases.js";
 import { readWorkflowLastFired, startWorkflowTriggerSweeper } from "./sweepers/workflow-trigger.js";
@@ -1754,13 +1757,56 @@ interface CronWorkerSet {
   sweeper: ReturnType<typeof createHandoffSweeperWorker>;
 }
 
-function createCronWorkerSet(opts: ServeOpts, dreamConfig: DreamConfig): CronWorkerSet {
+export function createStaleHandoffSweeperOpts(
+  services: CoreServices,
+  watchdog: WatchdogService,
+  env: Record<string, string | undefined> = process.env,
+): StaleHandoffSweeperOpts {
+  return {
+    services,
+    resolveStaleAfterMs,
+    livenessCheckEnabled: env.PENUMBRA_STALE_SWEEP_LIVENESS_CHECK === "1",
+    maxAliveGraceMs: Number(env.PENUMBRA_STALE_SWEEP_MAX_ALIVE_GRACE_MS) || 30 * 60_000,
+    isWorkerHeartbeatFresh: createWorkerHeartbeatFreshProbe(services, watchdog),
+  };
+}
+
+export function createWorkerHeartbeatFreshProbe(
+  services: Pick<CoreServices, "db" | "clock">,
+  watchdog: WatchdogService,
+): (workerId: string) => boolean {
+  return (workerId) => {
+    if (watchdog.hasWorker(workerId)) {
+      const staleWorkers = new Set(watchdog.getStaleWorkers(workerHeartbeatStaleMs()));
+      if (!staleWorkers.has(workerId)) return true;
+    }
+    const freshSinceMs = services.clock().getTime() - workerHeartbeatStaleMs();
+    const row = services.db
+      .query<{ worker_id: string }, [string, number]>(
+        `SELECT worker_id
+           FROM worker_tokens
+          WHERE worker_id = ?
+            AND revoked_at IS NULL
+            AND last_seen_at >= ?
+          LIMIT 1`,
+      )
+      .get(workerId, freshSinceMs);
+    return row !== null;
+  };
+}
+
+function createCronWorkerSet(
+  opts: ServeOpts,
+  dreamConfig: DreamConfig,
+  watchdog: WatchdogService,
+): CronWorkerSet {
   const promotion = createT2PromotionWorker({
     services: opts.services,
     delayHours: opts.services.settings.t2PromotionDelayHours,
     minEvents: dreamConfig.t2PromotionMinEvents ?? 5,
   });
   (opts.services as DaemonServices).t2PromotionStatus = promotion.status;
+  const isWorkerHeartbeatFresh = createWorkerHeartbeatFreshProbe(opts.services, watchdog);
   return {
     rollup: createRollupWorker({
       services: opts.services,
@@ -1781,6 +1827,7 @@ function createCronWorkerSet(opts: ServeOpts, dreamConfig: DreamConfig): CronWor
     }),
     sweeper: createHandoffSweeperWorker({
       services: opts.services,
+      isWorkerHeartbeatFresh,
     }),
   };
 }
@@ -2023,20 +2070,9 @@ function setupRecoverySweepers(args: {
     log: opts.services.log,
   });
   const heartbeatStaleMs = workerHeartbeatStaleMs();
-  const staleSweepLivenessCheckEnabled = process.env.PENUMBRA_STALE_SWEEP_LIVENESS_CHECK === "1";
-  const staleSweepMaxAliveGraceMs =
-    Number(process.env.PENUMBRA_STALE_SWEEP_MAX_ALIVE_GRACE_MS) || 30 * 60_000;
-  const stopStaleHandoffSweeper = startStaleHandoffSweeper({
-    services: opts.services,
-    resolveStaleAfterMs,
-    livenessCheckEnabled: staleSweepLivenessCheckEnabled,
-    maxAliveGraceMs: staleSweepMaxAliveGraceMs,
-    isWorkerHeartbeatFresh: (workerId: string): boolean => {
-      if (!watchdog.hasWorker(workerId)) return false;
-      const staleWorkers = new Set(watchdog.getStaleWorkers(heartbeatStaleMs));
-      return !staleWorkers.has(workerId);
-    },
-  });
+  const stopStaleHandoffSweeper = startStaleHandoffSweeper(
+    createStaleHandoffSweeperOpts(opts.services, watchdog, process.env),
+  );
   const strictModeEnv = process.env.PENUMBRA_ORPHAN_HANDOFF_STRICT_MODE;
   if (strictModeEnv !== undefined) {
     opts.services.log.warn(
@@ -2598,7 +2634,7 @@ export function serve(opts: ServeOpts): DaemonHandle {
   // Signal ownership stays with CLI/embedding callers; log-only handlers here
   // would suppress the default SIGTERM/SIGINT process termination.
   const { lagSampler, watchdog } = setupBootDiagnostics(opts, daemonServices);
-  const cronWorkers = createCronWorkerSet(opts, dreamConfig);
+  const cronWorkers = createCronWorkerSet(opts, dreamConfig, watchdog);
   const { rollup, promotion, retention, dispatchEventsRetention, sessionEventsRetention, sweeper } =
     cronWorkers;
   const efficacyJobRunner = createEfficacyJobRunnerEntry(opts);

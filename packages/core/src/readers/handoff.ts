@@ -2,6 +2,9 @@ import type { Database } from "bun:sqlite";
 
 import type { HandoffRow, HandoffStatus } from "../schemas/handoff.js";
 
+import { workerHeartbeatStaleMs } from "../worker-heartbeat-stale.js";
+import { WORKTREE_GC_LIVE_DISPATCH_HARD_BOUND_MS } from "../worktree/gc-candidates.js";
+
 const ACTIVE_CANCELLATION_STATUSES = [
   "pending",
   "approved",
@@ -257,13 +260,75 @@ export class HandoffReader {
 
   listDispatchedCancellationsForWorker(
     worker_id: string,
+    opts: { tokenHash: string; now?: Date },
   ): { conversation_id: string; handoff_id: string }[] {
+    const now = opts.now ?? new Date();
+    const liveDispatchCutoffIso = new Date(
+      now.getTime() - WORKTREE_GC_LIVE_DISPATCH_HARD_BOUND_MS,
+    ).toISOString();
+    const workerLiveSinceMs = now.getTime() - workerHeartbeatStaleMs();
+    const isoMs = (column: string): string =>
+      `CAST(ROUND((julianday(${column}) - 2440587.5) * 86400000) AS INTEGER)`;
     return this.db
-      .query<{ conversation_id: string; handoff_id: string }, [string]>(
-        `SELECT conversation_id, handoff_id FROM handoffs
-         WHERE worker_id = ? AND status = 'dispatched' AND cancel_requested_at IS NOT NULL`,
+      .query<{ conversation_id: string; handoff_id: string }, (string | number)[]>(
+        `SELECT h.conversation_id, h.handoff_id
+           FROM handoffs h
+          WHERE h.worker_id = ?
+            AND h.cancel_requested_at IS NOT NULL
+            AND (
+              h.status = 'dispatched'
+              OR (
+                h.status IN ('expired', 'failed')
+                AND h.last_dispatch_started_at >= ?
+                AND EXISTS (
+                  SELECT 1 FROM dispatch_events ds
+                   WHERE ds.handoff_id = h.handoff_id
+                     AND ds.kind = 'dispatch.start'
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM dispatch_events we
+                   WHERE we.handoff_id = h.handoff_id
+                     AND we.kind = 'dispatch.end'
+                     AND we.source = 'worker'
+                     AND we.ts >= (
+                       SELECT MAX(latest_start.ts)
+                         FROM dispatch_events latest_start
+                        WHERE latest_start.handoff_id = h.handoff_id
+                          AND latest_start.kind = 'dispatch.start'
+                     )
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM dispatch_events released
+                   WHERE released.handoff_id = h.handoff_id
+                     AND released.kind = 'worker.recovery.drain_released'
+                )
+                AND EXISTS (
+                  SELECT 1 FROM worker_tokens wt
+                   WHERE wt.worker_id = h.worker_id
+                     AND wt.token_hash = ?
+                     AND wt.revoked_at IS NULL
+                     AND wt.last_seen_at >= ?
+                     AND wt.issued_at <= ${isoMs("h.last_dispatch_started_at")}
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM dispatch_events cancel_done
+                   WHERE cancel_done.handoff_id = h.handoff_id
+                     AND cancel_done.worker_id = h.worker_id
+                     AND cancel_done.source = 'worker'
+                     AND cancel_done.kind = 'cancel.dispatched'
+                     AND json_extract(cancel_done.meta_json, '$.matched') = 0
+                     AND ${isoMs("cancel_done.ts")} >= (
+                       SELECT token_incarnation.issued_at
+                         FROM worker_tokens token_incarnation
+                        WHERE token_incarnation.worker_id = h.worker_id
+                          AND token_incarnation.token_hash = ?
+                          AND token_incarnation.revoked_at IS NULL
+                     )
+                )
+              )
+            )`,
       )
-      .all(worker_id);
+      .all(worker_id, liveDispatchCutoffIso, opts.tokenHash, workerLiveSinceMs, opts.tokenHash);
   }
 
   /**
