@@ -59,6 +59,13 @@ describe("dispatch event contract", () => {
     expect(DispatchEventKindSchema.safeParse("worker.recovery.drain_released").success).toBe(true);
   });
 
+  it("DispatchEventKindSchema accepts the watchdog live-session kinds", () => {
+    expect(DispatchEventKindSchema.safeParse("watchdog.requeue_skipped_live").success).toBe(true);
+    expect(DispatchEventKindSchema.safeParse("watchdog.readopted_live_prior_attempt").success).toBe(
+      true,
+    );
+  });
+
   it("DispatchEventKindSchema accepts dream_p1_promotion_retry_exhausted", () => {
     expect(DispatchEventKindSchema.safeParse("dream_p1_promotion_retry_exhausted").success).toBe(
       true,

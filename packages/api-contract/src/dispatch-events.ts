@@ -33,6 +33,8 @@ export const DispatchEventKindSchema = z.enum([
   "terminal.failed",
   "watchdog.tick",
   "watchdog.auto_fail",
+  "watchdog.requeue_skipped_live",
+  "watchdog.readopted_live_prior_attempt",
   "claim",
   "claim.provider_cap_refused",
   // #257: emitted when a claim is refused by a seat's own max_in_flight.

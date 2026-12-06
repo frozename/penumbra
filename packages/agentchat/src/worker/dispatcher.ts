@@ -26,10 +26,17 @@ export interface DispatcherHandoff {
   use_worktree?: boolean | null;
   isolated_install?: boolean | null;
   chain_task_type?: string | null;
+  /** From the claim response on a re-claim; see WorkerDispatcherDeps.claim. */
+  prior_attempt_dead?: boolean | null;
 }
 
 export interface WorkerDispatcherDeps<H extends DispatcherHandoff = DispatcherHandoff> {
-  claim: (handoff_id: string) => Promise<{ status: string }>;
+  /**
+   * `prior_attempt_dead` is set on a re-claim of a requeued handoff: the
+   * daemon's proof that the prior attempt is gone, required before the
+   * worktree manager adopts that attempt's worktree.
+   */
+  claim: (handoff_id: string) => Promise<{ status: string; prior_attempt_dead?: boolean }>;
   dispatch: (
     handoff: H,
     onChunk: (delta: string) => void,
@@ -451,11 +458,13 @@ async function attemptClaim(
   deps: WorkerDispatcherDeps,
   handoff: DispatcherHandoff,
   claimRetryState: Map<string, ClaimRetryEntry>,
-): Promise<{ ok: true } | { ok: false }> {
+): Promise<{ ok: true; priorAttemptDead?: boolean } | { ok: false }> {
   try {
-    await deps.claim(handoff.handoff_id);
+    const claimed = await deps.claim(handoff.handoff_id);
     claimRetryState.delete(handoff.handoff_id);
-    return { ok: true };
+    return typeof claimed.prior_attempt_dead === "boolean"
+      ? { ok: true, priorAttemptDead: claimed.prior_attempt_dead }
+      : { ok: true };
   } catch (err: unknown) {
     const status = err instanceof PenumbraHttpError ? err.status : null;
     const isTerminal = status !== null && isTerminalHttpStatus(status);
@@ -1326,7 +1335,13 @@ async function handleOne(state: DispatcherState, handoff: DispatcherHandoff): Pr
       },
     };
     state.currentProgress = ctx.progress;
-    await runDispatchLifecycle(state.deps, handoff, ctx);
+    await runDispatchLifecycle(
+      state.deps,
+      claim.priorAttemptDead === undefined
+        ? handoff
+        : { ...handoff, prior_attempt_dead: claim.priorAttemptDead },
+      ctx,
+    );
   } finally {
     state.currentProgress = null;
     state.activeAborts.delete(handoff.conversation_id);

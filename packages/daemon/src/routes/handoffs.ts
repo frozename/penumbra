@@ -21,6 +21,7 @@ import type { ExtraWorkerConfig } from "../workers/config.js";
 
 import { getPrincipal, requireWorkerPrincipalMatch } from "../auth.js";
 import { maybeTeardownLongLivedTick } from "../long-lived/teardown.js";
+import { priorAttemptEvidence } from "../services/prior-attempt-evidence.js";
 import {
   type CapacityGroupConcurrencyDecision,
   countProviderInFlight,
@@ -1433,7 +1434,18 @@ export async function handoffsClaimRoute(
     handoff_id,
     cur.dispatch_attempts + 1,
   );
-  return json({ handoff_id, status: "dispatched" });
+  return json(claimedResponseBody(services, handoff_id, cur.dispatch_attempts));
+}
+
+function claimedResponseBody(
+  services: DaemonServices,
+  handoff_id: string,
+  priorAttempts: number,
+): { handoff_id: string; status: "dispatched"; prior_attempt_dead?: boolean } {
+  if (priorAttempts === 0) return { handoff_id, status: "dispatched" };
+  // A re-claim may adopt the prior attempt's worktree only with this proof.
+  const evidence = priorAttemptEvidence(services, handoff_id, workerHeartbeatStaleMs());
+  return { handoff_id, status: "dispatched", prior_attempt_dead: evidence.dead };
 }
 
 export async function handoffsRecordBranchRoute(
@@ -1623,6 +1635,56 @@ export function handoffsStatusRoute(
   });
 }
 
+/**
+ * A re-claim of a requeued handoff failed because the prior attempt's
+ * worktree is still in use (or the prior attempt was not proven dead). If
+ * that prior attempt's session is still reporting, the requeue was a false
+ * positive: give the dispatch back to the worker that held the prior attempt
+ * (the `from_worker_id` of the latest `worker.recovery.requeued`) instead of
+ * failing work that is still running. Only activity reported after the
+ * requeue counts as live, and the reclaimer itself is never the target.
+ */
+function readoptLivePriorAttempt(
+  services: Services,
+  handoff_id: string,
+  reason: string,
+  reclaimerWorkerId: string | undefined,
+  ts: string,
+): boolean {
+  if (reclaimerWorkerId === undefined) return false;
+  if (!reason.includes("worktree_in_use_by_prior_attempt")) return false;
+  const evidence = priorAttemptEvidence(services, handoff_id, workerHeartbeatStaleMs());
+  if (evidence.prior_worker_id === null || evidence.last_activity_ts === null) return false;
+  // Never hand the dispatch back to the worker that is re-claiming it: when
+  // a seat restarted under the same worker id, that worker is not running the
+  // prior attempt, and the row would sit dispatched with nothing recovering it.
+  if (evidence.prior_worker_id === reclaimerWorkerId) return false;
+  const priorWorkerId = evidence.prior_worker_id;
+  const won = services.handoffWriter.readoptDispatchedByPriorWorker(
+    handoff_id,
+    reclaimerWorkerId,
+    priorWorkerId,
+  );
+  if (!won) return false;
+  services.dispatchEventLog.record({
+    handoff_id,
+    worker_id: priorWorkerId,
+    source: "daemon",
+    kind: "watchdog.readopted_live_prior_attempt",
+    ts,
+    meta: {
+      prior_worker_id: priorWorkerId,
+      reclaim_worker_id: reclaimerWorkerId,
+      prior_last_activity_ts: evidence.last_activity_ts,
+    },
+  });
+  services.log.warn(
+    { handoff_id, prior_worker_id: priorWorkerId, reclaim_worker_id: reclaimerWorkerId },
+    "re-claim found the prior attempt still live; handed the dispatch back to it",
+  );
+  return true;
+}
+
 export async function handoffsFailRoute(
   req: Request,
   handoff_id: string,
@@ -1669,6 +1731,15 @@ export async function handoffsFailRoute(
   }
 
   const ts = services.clock().toISOString();
+  const readopted = readoptLivePriorAttempt(
+    services,
+    handoff_id,
+    body.data.reason,
+    expected_worker_id,
+    ts,
+  );
+  if (readopted) return json({ handoff_id, status: "dispatched" });
+
   const won = services.handoffWriter.markFailed(handoff_id, {
     reason: body.data.reason,
     ts,

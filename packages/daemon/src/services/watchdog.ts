@@ -14,19 +14,46 @@ interface WatchdogFailureNotification {
   error_summary: string;
 }
 
+// The supervisor ticks the watchdog every 15 s. A gap of more than twice that
+// between ticks means the daemon's own event loop was stalled (host overload,
+// swap), and heartbeats that workers sent meanwhile are still queued unread.
+const DEFAULT_TICK_INTERVAL_MS = 15_000;
+const STALL_GAP_MULTIPLIER = 2;
+// Evicted workers are remembered for this many stale thresholds so the orphan
+// sweep can tell "evicted a moment ago" apart from "never heartbeated since
+// boot"; past it the entry carries no information.
+const EVICTED_MEMORY_MULTIPLIER = 6;
+
 export class WatchdogService implements Watchdog {
   private lastHeartbeats = new Map<string, number>();
+  private evictedLastSeen = new Map<string, number>();
+  // Last time the daemon's event loop was observed running (a tick or a
+  // staleness read); a long gap since then is a daemon stall.
+  private lastTickAt: number | null = null;
+  private unreportedStallMs = 0;
   private readonly timeoutMs: number;
+  private readonly tickIntervalMs: number;
 
   constructor(
     private readonly services: Services,
     timeoutMs?: number,
+    opts?: { tickIntervalMs?: number },
   ) {
     this.timeoutMs = timeoutMs ?? workerHeartbeatStaleMs();
+    this.tickIntervalMs = opts?.tickIntervalMs ?? DEFAULT_TICK_INTERVAL_MS;
   }
 
   recordHeartbeat(worker_id: string): void {
     this.lastHeartbeats.set(worker_id, Date.now());
+    this.evictedLastSeen.delete(worker_id);
+  }
+
+  /**
+   * Last heartbeat time for a worker, including one the watchdog evicted as
+   * stale. Undefined when this daemon has not heard from the worker (recently).
+   */
+  lastSeenAt(worker_id: string): number | undefined {
+    return this.lastHeartbeats.get(worker_id) ?? this.evictedLastSeen.get(worker_id);
   }
 
   hasActiveWorker(timeoutMs: number): boolean {
@@ -43,6 +70,10 @@ export class WatchdogService implements Watchdog {
 
   getStaleHeartbeatAges(timeoutMs: number): { worker_id: string; last_seen_age_ms: number }[] {
     const now = Date.now();
+    // The orphan sweep runs on its own interval and can be due before the
+    // watchdog tick after a daemon stall: credit the stall here too, so a
+    // reader never sees heartbeat ages that include the daemon's own freeze.
+    this.unreportedStallMs += this.applyDaemonStallCredit(now);
     const stale = [];
     for (const [worker_id, lastSeen] of this.lastHeartbeats) {
       const last_seen_age_ms = now - lastSeen;
@@ -58,6 +89,8 @@ export class WatchdogService implements Watchdog {
   tick = (): Promise<void> => {
     const now = Date.now();
     const tickTs = new Date(now).toISOString();
+    const daemonStallMs = this.creditDaemonStall(now);
+    this.pruneEvicted(now);
     const snapshot = new Map(this.lastHeartbeats);
     let staleCount = 0;
 
@@ -74,6 +107,7 @@ export class WatchdogService implements Watchdog {
         );
         this.processStaleWorker(worker_id, lastSeen, now, tickTs, recoveryService);
         this.lastHeartbeats.delete(worker_id);
+        this.evictedLastSeen.set(worker_id, lastSeen);
       }
     }
     this.services.dispatchEventLog.record({
@@ -81,10 +115,52 @@ export class WatchdogService implements Watchdog {
       source: "daemon",
       kind: "watchdog.tick",
       ts: tickTs,
-      meta: { workers_checked: snapshot.size, stale_count: staleCount },
+      meta: {
+        workers_checked: snapshot.size,
+        stale_count: staleCount,
+        ...(daemonStallMs > 0 ? { daemon_stall_ms: daemonStallMs } : {}),
+      },
     });
     return Promise.resolve();
   };
+
+  /**
+   * When the daemon itself was frozen, workers' heartbeats could not be
+   * received, so the frozen span must not count toward their staleness. Shift
+   * every last-seen forward by the stall and report it; returns 0 otherwise.
+   */
+  private creditDaemonStall(now: number): number {
+    const stallMs = this.unreportedStallMs + this.applyDaemonStallCredit(now);
+    this.unreportedStallMs = 0;
+    return stallMs;
+  }
+
+  private applyDaemonStallCredit(now: number): number {
+    const previous = this.lastTickAt;
+    this.lastTickAt = now;
+    if (previous === null) return 0;
+    const gap = now - previous;
+    if (gap <= this.tickIntervalMs * STALL_GAP_MULTIPLIER) return 0;
+    const stallMs = gap - this.tickIntervalMs;
+    for (const [worker_id, lastSeen] of this.lastHeartbeats) {
+      this.lastHeartbeats.set(worker_id, Math.min(now, lastSeen + stallMs));
+    }
+    for (const [worker_id, lastSeen] of this.evictedLastSeen) {
+      this.evictedLastSeen.set(worker_id, Math.min(now, lastSeen + stallMs));
+    }
+    this.services.log.warn(
+      { daemon_stall_ms: stallMs, tick_gap_ms: gap },
+      "watchdog: daemon event loop stalled; not charging the stall to worker heartbeats",
+    );
+    return stallMs;
+  }
+
+  private pruneEvicted(now: number): void {
+    const horizon = this.timeoutMs * EVICTED_MEMORY_MULTIPLIER;
+    for (const [worker_id, lastSeen] of this.evictedLastSeen) {
+      if (now - lastSeen > horizon) this.evictedLastSeen.delete(worker_id);
+    }
+  }
 
   private processStaleWorker(
     worker_id: string,
