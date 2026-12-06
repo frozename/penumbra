@@ -17,10 +17,11 @@ import {
   type MergeResult,
   type ReconcilerDeps,
 } from "@src/worker/merge-reconciler.js";
-import type {
-  RemoteHeavyRunner,
-  RemoteHeavyRunRequest,
-  RemoteHeavyRunResult,
+import {
+  type RemoteHeavyRunner,
+  remoteHeavyRunnerForConfig,
+  type RemoteHeavyRunRequest,
+  type RemoteHeavyRunResult,
 } from "@src/worker/testhost-executor.js";
 
 interface ExecResult {
@@ -47,6 +48,7 @@ class ExecCommandError extends Error {
 const root = mkdtempSync(join(tmpdir(), "penumbra-reconcile-resources-"));
 const quietLog = createLogger({ component: "reconcile-resources-test", level: "silent" });
 const execHistory: string[] = [];
+const executionOrder: string[] = [];
 const worktreePaths = new Map<string, string>();
 let bunTestBehaviour: () => Promise<ExecResult> = () => Promise.resolve({ stdout: "", stderr: "" });
 let tscBehaviour: (handoffId: string) => Promise<ExecResult> = () =>
@@ -95,6 +97,7 @@ function makeTestLogger(): Logger {
 const execMock = mock((argv: string[], opts: { cwd: string }): Promise<ExecResult> => {
   const cmd = argv.join(" ");
   execHistory.push(cmd);
+  executionOrder.push(`exec:${cmd}`);
   if (cmd.startsWith("git diff --name-only")) {
     return Promise.resolve({ stdout: "packages/daemon/src/routes/handoffs.ts\n", stderr: "" });
   }
@@ -165,6 +168,7 @@ afterAll(() => {
 
 beforeEach(() => {
   execHistory.length = 0;
+  executionOrder.length = 0;
   captured.length = 0;
   tscBehaviour = (): Promise<ExecResult> => Promise.resolve({ stdout: "", stderr: "" });
   bunTestBehaviour = (): Promise<ExecResult> => Promise.resolve({ stdout: "", stderr: "" });
@@ -375,6 +379,45 @@ test("a bun test run SIGKILLed after printing output is a resource kill, not tes
     verification_environment_error: true,
     resource_killed: true,
   });
+});
+
+test("a disabled heavy_jobs config uses the eager gate and emits no remote logs", async () => {
+  prepareOwnedWorktree("h-remote-disabled");
+  bunTestBehaviour = (): Promise<ExecResult> =>
+    Promise.resolve({ stdout: PASSING_BUN_OUTPUT, stderr: "" });
+  const gateState = countingGate();
+  const gate: HeavyJobGate = {
+    enter: (label: string): ReturnType<HeavyJobGate["enter"]> => {
+      executionOrder.push(`enter:${label}`);
+      return gateState.gate.enter(label);
+    },
+  };
+  const { runner, requests } = recordingRemoteRunner((req) => remoteSuccess(req));
+  const deps = makeDeps(gate, () => remoteHeavyRunnerForConfig(undefined, runner));
+  const infoMessages: string[] = [];
+  deps.log = {
+    ...deps.log,
+    info: mock((obj: unknown, msg?: unknown) => {
+      if (typeof msg === "string") infoMessages.push(msg);
+      else if (typeof obj === "string") infoMessages.push(obj);
+    }),
+  };
+
+  const result = await createMergeReconciler(deps)("h-remote-disabled");
+
+  expect(result.status).toBe("verified");
+  expect(requests).toEqual([]);
+  expect(gateState.labels).toEqual(["reconcile-typecheck", "reconcile-tests"]);
+  const typecheckGateIndex = executionOrder.indexOf("enter:reconcile-typecheck");
+  const firstTypecheckExec = executionOrder.findIndex((entry) =>
+    entry.startsWith("exec:bun tsc -b"),
+  );
+  expect(typecheckGateIndex).toBeGreaterThanOrEqual(0);
+  expect(firstTypecheckExec).toBeGreaterThan(typecheckGateIndex);
+  expect(infoMessages).not.toContain(
+    "remote heavy check did not run; falling back to local execution",
+  );
+  expect(infoMessages).not.toContain("testhost remote heavy execution");
 });
 
 test("a remote bun test pass skips the tests-stage gate and local exec", async () => {

@@ -122,7 +122,11 @@ import {
   silentFailureRetrySuppressionReason,
 } from "../src/worker/silent-failure-retry.js";
 import { loggerFromPino, TerminalOutbox } from "../src/worker/terminal-outbox.js";
-import { createTesthostRunner, resolveRemoteHeavyConfig } from "../src/worker/testhost-executor.js";
+import {
+  createTesthostRunner,
+  remoteHeavyRunnerForConfig,
+  resolveRemoteHeavyConfig,
+} from "../src/worker/testhost-executor.js";
 import { runThoughtAnalyzer, type ThoughtAnalyzerDeps } from "../src/worker/thought-analyzer.js";
 import { ThoughtCapture } from "../src/worker/thought-capture.js";
 import { loadThoughtsConfig } from "../src/worker/thought-config.js";
@@ -1118,7 +1122,7 @@ const reconcileWorktree = createMergeReconciler({
     projectId === undefined ? undefined : projectRegistry.get(projectId)?.package_manager,
   settings,
   heavyStageGate: jobResources.heavyStageGate,
-  remoteHeavyRunner: () => testhostRunner,
+  remoteHeavyRunner: () => remoteHeavyRunnerForConfig(config.heavy_jobs, testhostRunner),
   emitVerdict: (verdict) =>
     client
       .observe({

@@ -21,6 +21,15 @@ function tempDir(): string {
   return dir;
 }
 
+async function waitForFile(path: string, timeoutMs = 1_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(path)) return;
+    await Bun.sleep(25);
+  }
+  throw new Error(`timed out waiting for ${path}`);
+}
+
 function resolvedConfig(
   command: string[],
 ): import("@src/worker/testhost-executor.js").ResolvedRemoteHeavyConfig {
@@ -180,15 +189,54 @@ describe("interpretTesthostExit", () => {
       "testhost-run: heavy-job lock /x not acquired within 1s\n",
       { ran: false, reason: "lock_not_acquired" },
     ],
-    [75, "check output without a defer line\n", { ran: true, timedOut: false }],
+    [75, "check output without a defer line\n", { ran: false, reason: "not_run" }],
     [64, "testhost-run: bad --worktree\n", { ran: false, reason: "usage" }],
+    [64, "plain output without a testhost prefix\n", { ran: false, reason: "usage" }],
     [127, "", { ran: false, reason: "spawn_failed" }],
     [124, "testhost-exec: test timed out after 300s\n", { ran: true, timedOut: true }],
-    [124, "the check itself exited 124\n", { ran: true, timedOut: false }],
+    [124, "the check itself exited 124\n", { ran: false, reason: "unexpected_exit:124" }],
     [1, "ordinary failure\n", { ran: true, timedOut: false }],
   ] as const)("exit %i interprets the testhost contract", async (exitCode, text, expected) => {
     const { interpretTesthostExit } = await executor();
     expect(interpretTesthostExit(exitCode, text)).toEqual(expected);
+  });
+
+  test("only exit codes documented for the check class count as a remote run", async () => {
+    const { interpretTesthostExit } = await executor();
+    expect(interpretTesthostExit(2, "type error\n", "typecheck")).toEqual({
+      ran: true,
+      timedOut: false,
+    });
+    expect(interpretTesthostExit(2, "lint error\n", "lint")).toEqual({
+      ran: true,
+      timedOut: false,
+    });
+    expect(interpretTesthostExit(2, "test failure\n", "test")).toEqual({
+      ran: false,
+      reason: "unexpected_exit:2",
+    });
+    expect(interpretTesthostExit(3, "unexpected\n", "typecheck")).toEqual({
+      ran: false,
+      reason: "unexpected_exit:3",
+    });
+  });
+
+  test("python client startup failures and crashes are never check results", async () => {
+    const { interpretTesthostExit } = await executor();
+    expect(
+      interpretTesthostExit(
+        2,
+        "/usr/bin/python3: can't open file '/missing/testhost-run': [Errno 2] No such file or directory\n",
+        "typecheck",
+      ),
+    ).toEqual({ ran: false, reason: "spawn_failed" });
+    expect(
+      interpretTesthostExit(
+        1,
+        'Traceback (most recent call last):\n  File "/x/testhost-run", line 1, in <module>\n',
+        "test",
+      ),
+    ).toEqual({ ran: false, reason: "client_crashed" });
   });
 });
 
@@ -323,6 +371,111 @@ describe("createTesthostRunner", () => {
     });
     expect(result).toMatchObject({ ran: false, reason: "spawn_failed" });
   });
+
+  test("a missing python client script is a spawn failure, not exit 2 from the check", async () => {
+    const { createTesthostRunner } = await executor();
+    const dir = tempDir();
+    const missingScript = join(dir, "missing-testhost-run");
+    const runner = createTesthostRunner(
+      () => resolvedConfig(["/usr/bin/python3", "-I", missingScript]),
+      { env: { PATH: "/bin:/usr/bin" }, home: dir, log: quietLog },
+    );
+    const result = await runner.run({
+      argv: ["bun", "x", "tsc", "--noEmit"],
+      cwd: dir,
+      worktreeRoot: dir,
+      jobClass: "typecheck",
+      tag: "tag-missing-python-script",
+    });
+    expect(result).toMatchObject({ ran: false, reason: "spawn_failed" });
+  });
+
+  test("a usage exit without a testhost prefix is not a run and logs a warning", async () => {
+    const { createTesthostRunner } = await executor();
+    const dir = tempDir();
+    const client = writeFakeClient(dir, "echo 'plain usage text' >&2\nexit 64");
+    const warnings: unknown[][] = [];
+    const runner = createTesthostRunner(() => resolvedConfig([client]), {
+      env: { PATH: "/bin:/usr/bin" },
+      home: dir,
+      log: {
+        info: (): void => undefined,
+        warn: (...args: unknown[]): void => {
+          warnings.push(args);
+        },
+      },
+    });
+    const result = await runner.run({
+      argv: ["bun", "test"],
+      cwd: dir,
+      worktreeRoot: dir,
+      jobClass: "test",
+      tag: "tag-plain-usage",
+    });
+    expect(result).toMatchObject({ ran: false, reason: "usage" });
+    expect(warnings).toHaveLength(1);
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "an externally killed client is a fallback, not a check failure",
+    async () => {
+      const { createTesthostRunner } = await executor();
+      const dir = tempDir();
+      const pidFile = join(dir, "client.pid");
+      const client = writeFakeClient(dir, `echo $$ > "${pidFile}"\nsleep 10`);
+      const runner = createTesthostRunner(() => resolvedConfig([client]), {
+        env: { PATH: "/bin:/usr/bin" },
+        home: dir,
+        log: quietLog,
+      });
+      const pending = runner.run({
+        argv: ["bun", "test"],
+        cwd: dir,
+        worktreeRoot: dir,
+        jobClass: "test",
+        tag: "tag-external-kill",
+      });
+      await waitForFile(pidFile);
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      process.kill(-pid, "SIGKILL");
+      const result = await pending;
+      expect(result).toMatchObject({ ran: false, reason: "client_signaled" });
+    },
+    7000,
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "the deadline escalates to SIGKILL even when a grandchild holds the pipes after the leader exits",
+    async () => {
+      const { createTesthostRunner } = await executor();
+      const dir = tempDir();
+      const childPidFile = join(dir, "grandchild.pid");
+      const client = writeFakeClient(
+        dir,
+        `(sh -c 'trap "" TERM; echo $$ > "${childPidFile}"; exec sleep 10') &\nexit 0`,
+      );
+      const runner = createTesthostRunner(
+        () => ({ command: [client], terminals: true, reconciler: true, deadlineSlackMs: 50 }),
+        { env: { PATH: "/bin:/usr/bin" }, home: dir, log: quietLog },
+      );
+      const startedAt = Date.now();
+      const result = await runner.run({
+        argv: ["bun", "test"],
+        cwd: dir,
+        worktreeRoot: dir,
+        jobClass: "test",
+        timeoutMs: 300,
+        tag: "tag-grandchild-deadline",
+      });
+      expect(result).toMatchObject({ ran: true, exitCode: 124, timedOut: true });
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(4800);
+      const childPid = Number(readFileSync(childPidFile, "utf8").trim());
+      expect(() => {
+        process.kill(childPid, 0);
+      }).toThrow();
+    },
+    8000,
+  );
 
   test("the outer deadline kills a stuck client and reports timed out", async () => {
     const { createTesthostRunner } = await executor();

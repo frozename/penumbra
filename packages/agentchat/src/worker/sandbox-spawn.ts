@@ -7,206 +7,23 @@ import { homedir } from "node:os";
 import { delimiter, isAbsolute, join, relative } from "node:path";
 
 import {
+  analyzeHeavyCommand,
+  classifyHeavyCommand,
+  type HeavyCommandAnalysis,
+  type HeavyCommandClass,
+} from "./heavy-command-classifier.js";
+import {
   buildTesthostArgv,
   buildTesthostEnv,
   interpretTesthostExit,
   remoteArgvFor,
+  type RemoteHeavyClass,
   type ResolvedRemoteHeavyConfig,
   TESTHOST_FORWARDED_ENV,
 } from "./testhost-executor.js";
 
-export type HeavyCommandClass = "lint" | "typecheck" | "test" | "build";
-
-const SHELL_BASENAMES = new Set(["bash", "sh", "zsh", "dash"]);
-const INFO_FLAGS = new Set(["--version", "-v", "--help", "-h"]);
-const ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const DURATION_RE = /^\d+(?:\.\d+)?(?:ms|[smhdw])?$/;
-const SINGLE_WRAPPERS = new Set(["env", "nice", "npx", "bunx", "nohup", "setsid"]);
-const TWO_TOKEN_WRAPPERS = new Map<string, ReadonlySet<string>>([
-  ["pnpm", new Set(["exec", "dlx"])],
-  ["yarn", new Set(["dlx"])],
-  ["bun", new Set(["x", "exec"])],
-]);
-const DIRECT_CLASS = new Map<string, HeavyCommandClass>([
-  ["eslint", "lint"],
-  ["tsc", "typecheck"],
-  ["vue-tsc", "typecheck"],
-  ["vitest", "test"],
-  ["jest", "test"],
-]);
-
-function basename(token: string): string {
-  const idx = Math.max(token.lastIndexOf("/"), token.lastIndexOf("\\"));
-  return idx >= 0 ? token.slice(idx + 1) : token;
-}
-
-function isDashCFlag(token: string | undefined): boolean {
-  return token !== undefined && token.length >= 2 && token.startsWith("-") && token.endsWith("c");
-}
-
-interface ScriptSegment {
-  tokens: string[];
-  backgrounded: boolean;
-}
-
-function splitScript(script: string): ScriptSegment[] {
-  const segments: ScriptSegment[] = [];
-  const separatorRe = /&&|\|\||[;|\n\r]|(?<![>&])&(?![&>])/g;
-  const push = (text: string, backgrounded: boolean): void => {
-    const tokens = text.split(/\s+/).filter(Boolean);
-    if (tokens.length > 0) segments.push({ tokens, backgrounded });
-  };
-  let start = 0;
-  for (;;) {
-    const match = separatorRe.exec(script);
-    if (match === null) break;
-    push(script.slice(start, match.index), match[0] === "&");
-    start = match.index + match[0].length;
-  }
-  push(script.slice(start), false);
-  return segments;
-}
-
-const REDIRECT_OPERATOR_RE = /^(?:\d+)?(?:>>?|<)$|^&>$/;
-const ATTACHED_REDIRECT_RE = /^(?:\d+)?(?:>>?|<)/;
-
-function normalizeRedirections(tokens: readonly string[]): string[] {
-  const normalized: string[] = [];
-  for (let i = 0; i < tokens.length; i++) {
-    const token = tokens[i] ?? "";
-    if (REDIRECT_OPERATOR_RE.test(token)) {
-      i++;
-      continue;
-    }
-    if (token.startsWith("&>") || ATTACHED_REDIRECT_RE.test(token)) continue;
-    const redirectIndex = token.search(/[<>]/);
-    if (redirectIndex >= 0) {
-      const prefix = token.slice(0, redirectIndex);
-      if (prefix.length > 0 && !/^\d+$/.test(prefix)) normalized.push(prefix);
-      continue;
-    }
-    normalized.push(token);
-  }
-  return normalized;
-}
-
-const SCRIPT_CLASS = new Map<string, HeavyCommandClass>([
-  ["lint", "lint"],
-  ["typecheck", "typecheck"],
-  ["type-check", "typecheck"],
-  ["tsc", "typecheck"],
-  ["check", "typecheck"],
-  ["test", "test"],
-  ["build", "build"],
-]);
-
-function mapScriptName(script: string | undefined): HeavyCommandClass | null {
-  if (script === undefined) return null;
-  return SCRIPT_CLASS.get(script.split(":")[0] ?? "") ?? null;
-}
-
-interface WrapperInspection {
-  index: number;
-  nohup: boolean;
-  setsid: boolean;
-}
-
-/** Advances past one leading wrapper token pair; returns -1 when none matches. */
-function stripStep(tokens: readonly string[], i: number, wrappers: WrapperInspection): number {
-  const t = tokens[i] ?? "";
-  if (ASSIGNMENT_RE.test(t) || SINGLE_WRAPPERS.has(t)) {
-    if (t === "nohup") wrappers.nohup = true;
-    if (t === "setsid") wrappers.setsid = true;
-    return i + 1;
-  }
-  if (t === "timeout") {
-    const next = tokens[i + 1];
-    return next !== undefined && DURATION_RE.test(next) ? i + 2 : i + 1;
-  }
-  const next = tokens[i + 1];
-  if (next !== undefined && (TWO_TOKEN_WRAPPERS.get(t)?.has(next) ?? false)) return i + 2;
-  return -1;
-}
-
-function inspectWrappers(tokens: readonly string[]): WrapperInspection {
-  const wrappers: WrapperInspection = { index: 0, nohup: false, setsid: false };
-  for (;;) {
-    const next = stripStep(tokens, wrappers.index, wrappers);
-    if (next < 0) return wrappers;
-    wrappers.index = next;
-  }
-}
-
-function matchBunOrNpm(head: string, rest: string[]): HeavyCommandClass | null {
-  if (head !== "bun" && head !== "npm") return null;
-  if (rest[1] === "test") return "test";
-  if (rest[1] !== undefined) {
-    const direct = DIRECT_CLASS.get(rest[1]);
-    if (direct !== undefined) return direct;
-  }
-  return rest[1] === "run" ? mapScriptName(rest[2]) : null;
-}
-
-function matchPackageRunner(head: string, rest: string[]): HeavyCommandClass | null {
-  if (head !== "pnpm" && head !== "yarn") return null;
-  const sub = rest[1];
-  if (sub === undefined) return null;
-  return mapScriptName(sub === "run" ? rest[2] : sub);
-}
-
-function matchRunner(head: string, rest: string[]): HeavyCommandClass | null {
-  return matchBunOrNpm(head, rest) ?? matchPackageRunner(head, rest);
-}
-
-function classifySegment(
-  tokens: readonly string[],
-): { jobClass: HeavyCommandClass; nohup: boolean; setsid: boolean } | null {
-  const normalized = normalizeRedirections(tokens);
-  const wrappers = inspectWrappers(normalized);
-  const rest = normalized.slice(wrappers.index);
-  if (rest.length === 0 || rest.some((tok) => INFO_FLAGS.has(tok))) return null;
-  const head = basename(rest[0] ?? "");
-  const jobClass = DIRECT_CLASS.get(head) ?? matchRunner(head, rest);
-  return jobClass === null ? null : { jobClass, nohup: wrappers.nohup, setsid: wrappers.setsid };
-}
-
-function segmentsOf(argv: readonly string[]): readonly ScriptSegment[] {
-  const first = argv[0];
-  if (first === undefined || !SHELL_BASENAMES.has(basename(first)) || !isDashCFlag(argv[1])) {
-    return [{ tokens: [...argv], backgrounded: false }];
-  }
-  return splitScript(argv[2] ?? "");
-}
-
-export interface HeavyCommandAnalysis {
-  jobClass: HeavyCommandClass;
-  background: boolean;
-  newSession: boolean;
-}
-
-export function analyzeHeavyCommand(argv: readonly string[]): HeavyCommandAnalysis | null {
-  for (const seg of segmentsOf(argv)) {
-    const classification = classifySegment(seg.tokens);
-    if (classification !== null) {
-      return {
-        jobClass: classification.jobClass,
-        background: seg.backgrounded || classification.nohup || classification.setsid,
-        newSession: classification.setsid,
-      };
-    }
-  }
-  return null;
-}
-
-/**
- * Classify a spawn argv as a heavy repo command (lint / typecheck / test /
- * build) or null. Pure: no I/O. Shell `-c` scripts are split into segments on
- * `&&`, `||`, `;`, `|`, a lone background `&`, and newlines; the first heavy
- * segment wins.
- */
-export function classifyHeavyCommand(argv: readonly string[]): HeavyCommandClass | null {
-  return analyzeHeavyCommand(argv)?.jobClass ?? null;
-}
+export { analyzeHeavyCommand, classifyHeavyCommand };
+export type { HeavyCommandAnalysis, HeavyCommandClass };
 
 export interface SpawnSandboxedOpts {
   argv: string[];
@@ -424,8 +241,8 @@ async function terminateProcessGroup(pid: number): Promise<void> {
   killProcessGroup(pid, "SIGTERM");
   const escalation = setTimeout(() => {
     killProcessGroup(pid, "SIGKILL");
-  }, 2000);
-  const deadline = Date.now() + 2400;
+  }, 5000);
+  const deadline = Date.now() + 5400;
   while (processGroupAlive(pid) && Date.now() < deadline) {
     await delay(100);
   }
@@ -439,6 +256,11 @@ function isExecutableFile(path: string): boolean {
   } catch {
     return false;
   }
+}
+
+function basename(token: string): string {
+  const idx = Math.max(token.lastIndexOf("/"), token.lastIndexOf("\\"));
+  return idx >= 0 ? token.slice(idx + 1) : token;
 }
 
 function executableOnPath(binary: string, searchPath: string): boolean {
@@ -480,6 +302,39 @@ interface RunSpawnedControl {
   holdUntilGroupExits?: boolean;
 }
 
+interface SandboxSpawnContext {
+  innerArgv: string[];
+  argv: string[];
+  env: Record<string, string>;
+  envKeys: string[];
+  analysis: HeavyCommandAnalysis | null;
+}
+
+interface RemoteAttempt {
+  cfg: ResolvedRemoteHeavyConfig;
+  jobClass: RemoteHeavyClass;
+  remoteArgv: string[];
+  sandboxPath: string;
+}
+
+type SpawnKillReason = NonNullable<SpawnSandboxedResult["killReason"]>;
+
+interface SpawnTerminationState {
+  killReason?: SpawnKillReason;
+}
+
+interface SpawnTerminationControls {
+  outputOverflow: () => void;
+  cleanup: () => void;
+}
+
+interface OutputCapture {
+  ingest: (chunk: string) => void;
+  snapshot: () => { output: string; truncated: boolean };
+}
+
+type SpawnedProcessOutcome = { ok: true; proc: Subprocess } | { ok: false };
+
 async function runLocalHeavySpawn(
   opts: SpawnSandboxedOpts,
   argv: string[],
@@ -516,7 +371,7 @@ async function runLocalHeavySpawn(
   }
 }
 
-export async function spawnSandboxed(opts: SpawnSandboxedOpts): Promise<SpawnSandboxedResult> {
+function prepareSandboxSpawn(opts: SpawnSandboxedOpts): SandboxSpawnContext {
   const innerArgv = opts.argv;
   const env = buildSandboxEnv(opts);
   // sandbox-exec (macOS) runs inside the memory scope (Linux); the two never
@@ -527,79 +382,242 @@ export async function spawnSandboxed(opts: SpawnSandboxedOpts): Promise<SpawnSan
       : innerArgv,
     { label: "terminal", childEnv: env },
   );
-  const envKeys = Object.keys(env);
-  const analysis = analyzeHeavyCommand(innerArgv);
+  return {
+    innerArgv,
+    argv,
+    env,
+    envKeys: Object.keys(env),
+    analysis: analyzeHeavyCommand(innerArgv),
+  };
+}
 
-  if (analysis?.newSession === true) {
-    return {
-      exitCode: 1,
-      signal: null,
-      output: `penumbra: ${analysis.jobClass} command refused: setsid detaches it from the heavy-job gate; run it in the foreground\n`,
-      truncated: false,
-      durationMs: 0,
-      argv,
-      envKeys,
-    };
-  }
+function newSessionRefusal(context: SandboxSpawnContext): SpawnSandboxedResult | null {
+  if (context.analysis?.newSession !== true) return null;
+  return {
+    exitCode: 1,
+    signal: null,
+    output: `penumbra: ${context.analysis.jobClass} command refused: setsid detaches it from the heavy-job gate; run it in the foreground\n`,
+    truncated: false,
+    durationMs: 0,
+    argv: context.argv,
+    envKeys: context.envKeys,
+  };
+}
 
+async function remoteAttemptFor(
+  opts: SpawnSandboxedOpts,
+  analysis: HeavyCommandAnalysis | null,
+): Promise<RemoteAttempt | null> {
   const cfg = opts.remoteHeavy?.() ?? null;
-  if (
-    cfg !== null &&
-    cfg.terminals &&
-    analysis !== null &&
-    analysis.jobClass !== "build" &&
-    !analysis.background &&
-    opts.worktreeRoot !== undefined &&
-    envOverrideIsForwarded(opts.envOverride)
-  ) {
-    const jobClass = analysis.jobClass;
-    const remoteArgv = remoteArgvFor(innerArgv);
-    const sandboxPath = opts.path ?? "/usr/bin:/bin";
-    if (
-      remoteArgv !== null &&
-      (await cwdInsideWorktreeRoot(opts.worktreeRoot, opts.cwd)) &&
-      bunAvailableForRemote(innerArgv, sandboxPath)
-    ) {
-      const testhostArgv = buildTesthostArgv(cfg, {
-        worktreeRoot: opts.worktreeRoot,
-        cwd: opts.cwd,
-        jobClass,
-        timeoutMs: opts.timeoutMs,
-        tag: opts.remoteTag ?? "penumbra:terminal",
-        argv: remoteArgv,
-      });
-      const testhostEnv = buildTesthostEnv(process.env, {
-        path: sandboxPath,
-        home: homedir(),
-      });
-      const remoteResult = await runSpawned(
-        opts,
-        testhostArgv,
-        testhostEnv,
-        Object.keys(testhostEnv),
-        { timeoutMs: opts.timeoutMs + cfg.deadlineSlackMs },
-      );
-      const verdict = interpretTesthostExit(remoteResult.exitCode, remoteResult.output);
-      if (!verdict.ran) {
-        if (opts.signal?.aborted) {
-          return { ...remoteResult, output: "", truncated: false };
-        }
-        const localResult = await runLocalHeavySpawn(opts, argv, env, envKeys, analysis);
-        return {
-          ...localResult,
-          executor: "local",
-          executorFallbackReason: verdict.reason,
-        };
-      }
-      return {
-        ...remoteResult,
-        executor: "testhost",
-        killReason: verdict.timedOut ? "timeout" : remoteResult.killReason,
-      };
-    }
+  if (cfg === null || !cfg.terminals || analysis === null) return null;
+  if (analysis.jobClass === "build" || analysis.background || opts.worktreeRoot === undefined) {
+    return null;
   }
+  if (!envOverrideIsForwarded(opts.envOverride)) return null;
+  const remoteArgv = remoteArgvFor(opts.argv);
+  if (remoteArgv === null) return null;
+  const sandboxPath = opts.path ?? "/usr/bin:/bin";
+  if (!(await cwdInsideWorktreeRoot(opts.worktreeRoot, opts.cwd))) return null;
+  if (!bunAvailableForRemote(opts.argv, sandboxPath)) return null;
+  return { cfg, jobClass: analysis.jobClass, remoteArgv, sandboxPath };
+}
 
-  return await runLocalHeavySpawn(opts, argv, env, envKeys, analysis);
+function remoteTesthostEnv(opts: SpawnSandboxedOpts, sandboxPath: string): Record<string, string> {
+  return buildTesthostEnv(
+    { ...process.env, ...(opts.envOverride ?? {}) },
+    { path: sandboxPath, home: homedir() },
+  );
+}
+
+function terminalRemoteVerdict(
+  result: SpawnSandboxedResult,
+  jobClass: RemoteHeavyClass,
+): ReturnType<typeof interpretTesthostExit> {
+  if (result.killReason === "timeout") return { ran: true, timedOut: true };
+  if (result.killReason === "cancelled" || result.killReason === "output_overflow") {
+    return { ran: true, timedOut: false };
+  }
+  if (result.exitCode < 0 || result.signal !== null) {
+    return { ran: false, reason: "client_signaled" };
+  }
+  return interpretTesthostExit(result.exitCode, result.output, jobClass);
+}
+
+async function runRemoteHeavySpawn(
+  opts: SpawnSandboxedOpts,
+  context: SandboxSpawnContext,
+  attempt: RemoteAttempt,
+): Promise<SpawnSandboxedResult> {
+  const testhostArgv = buildTesthostArgv(attempt.cfg, {
+    worktreeRoot: opts.worktreeRoot ?? opts.cwd,
+    cwd: opts.cwd,
+    jobClass: attempt.jobClass,
+    timeoutMs: opts.timeoutMs,
+    tag: opts.remoteTag ?? "penumbra:terminal",
+    argv: attempt.remoteArgv,
+  });
+  const testhostEnv = remoteTesthostEnv(opts, attempt.sandboxPath);
+  const remoteResult = await runSpawned(opts, testhostArgv, testhostEnv, Object.keys(testhostEnv), {
+    timeoutMs: opts.timeoutMs + attempt.cfg.deadlineSlackMs,
+  });
+  const verdict = terminalRemoteVerdict(remoteResult, attempt.jobClass);
+  if (!verdict.ran) {
+    if (opts.signal?.aborted) return { ...remoteResult, output: "", truncated: false };
+    const localResult = await runLocalHeavySpawn(
+      opts,
+      context.argv,
+      context.env,
+      context.envKeys,
+      context.analysis,
+    );
+    return { ...localResult, executor: "local", executorFallbackReason: verdict.reason };
+  }
+  return {
+    ...remoteResult,
+    executor: "testhost",
+    killReason: verdict.timedOut ? "timeout" : remoteResult.killReason,
+  };
+}
+
+export async function spawnSandboxed(opts: SpawnSandboxedOpts): Promise<SpawnSandboxedResult> {
+  const context = prepareSandboxSpawn(opts);
+  const refusal = newSessionRefusal(context);
+  if (refusal !== null) return refusal;
+
+  const remoteAttempt = await remoteAttemptFor(opts, context.analysis);
+  if (remoteAttempt !== null) return await runRemoteHeavySpawn(opts, context, remoteAttempt);
+
+  return await runLocalHeavySpawn(
+    opts,
+    context.argv,
+    context.env,
+    context.envKeys,
+    context.analysis,
+  );
+}
+
+function spawnProcess(
+  opts: SpawnSandboxedOpts,
+  argv: string[],
+  env: Record<string, string>,
+): SpawnedProcessOutcome {
+  try {
+    return {
+      ok: true,
+      proc: Bun.spawn(argv, {
+        cwd: opts.cwd,
+        env,
+        detached: true,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      }),
+    };
+  } catch (err) {
+    if (isExecutableMissingError(err)) return { ok: false };
+    throw err;
+  }
+}
+
+function missingExecutableResult(
+  argv: string[],
+  envKeys: string[],
+  start: number,
+): SpawnSandboxedResult {
+  return {
+    exitCode: 127,
+    signal: null,
+    output: "",
+    truncated: false,
+    durationMs: Math.round(performance.now() - start),
+    argv,
+    envKeys,
+  };
+}
+
+function createOutputCapture(maxBytes: number, onOverflow: () => void): OutputCapture {
+  let buf = "";
+  let truncated = false;
+  return {
+    ingest(chunk: string): void {
+      if (truncated) return;
+      const currentBytes = Buffer.byteLength(buf, "utf8");
+      const chunkBytes = Buffer.byteLength(chunk, "utf8");
+      if (currentBytes + chunkBytes <= maxBytes) {
+        buf += chunk;
+        return;
+      }
+      const remaining = maxBytes - currentBytes;
+      buf += chunk.slice(0, Math.max(0, remaining));
+      truncated = true;
+      onOverflow();
+    },
+    snapshot(): { output: string; truncated: boolean } {
+      return { output: buf, truncated };
+    },
+  };
+}
+
+function installSpawnTermination(
+  proc: Subprocess,
+  opts: SpawnSandboxedOpts,
+  effectiveTimeoutMs: number,
+  state: SpawnTerminationState,
+): SpawnTerminationControls {
+  let killEscalationHandle: ReturnType<typeof setTimeout> | undefined;
+  const escalate = (): void => {
+    killEscalationHandle = replaceKillEscalation(killEscalationHandle, proc);
+  };
+  const timeoutHandle = setTimeout(() => {
+    if (proc.exitCode !== null) return;
+    state.killReason ??= "timeout";
+    escalate();
+  }, effectiveTimeoutMs);
+  const onAbort = (): void => {
+    if (proc.exitCode !== null) return;
+    state.killReason ??= "cancelled";
+    escalate();
+  };
+  if (opts.signal) {
+    if (opts.signal.aborted) onAbort();
+    else opts.signal.addEventListener("abort", onAbort, { once: true });
+  }
+  return {
+    outputOverflow(): void {
+      state.killReason = "output_overflow";
+      escalate();
+    },
+    cleanup(): void {
+      clearTimeout(timeoutHandle);
+      clearKillEscalation(killEscalationHandle);
+      if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
+    },
+  };
+}
+
+async function holdUntilProcessGroupExits(
+  proc: Subprocess,
+  start: number,
+  effectiveTimeoutMs: number,
+  signal: AbortSignal | undefined,
+  state: SpawnTerminationState,
+): Promise<void> {
+  if (!proc.pid || process.platform === "win32") return;
+  const holdDeadlineMs = start + effectiveTimeoutMs;
+  while (processGroupAlive(proc.pid)) {
+    if (signal?.aborted === true) {
+      state.killReason ??= "cancelled";
+      await terminateProcessGroup(proc.pid);
+      break;
+    }
+    const remainingMs = holdDeadlineMs - performance.now();
+    if (remainingMs <= 0) {
+      state.killReason ??= "timeout";
+      await terminateProcessGroup(proc.pid);
+      break;
+    }
+    await delay(Math.min(500, Math.max(1, remainingMs)));
+  }
 }
 
 async function runSpawned(
@@ -610,107 +628,41 @@ async function runSpawned(
   control: RunSpawnedControl = {},
 ): Promise<SpawnSandboxedResult> {
   const start = performance.now();
-  let proc: Subprocess;
-  try {
-    proc = Bun.spawn(argv, {
-      cwd: opts.cwd,
-      env,
-      detached: true,
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-  } catch (err) {
-    if (isExecutableMissingError(err)) {
-      return {
-        exitCode: 127,
-        signal: null,
-        output: "",
-        truncated: false,
-        durationMs: Math.round(performance.now() - start),
-        argv,
-        envKeys,
-      };
-    }
-    throw err;
-  }
-
-  let buf = "";
-  let truncated = false;
-  let killReason: SpawnSandboxedResult["killReason"];
-  let killEscalationHandle: ReturnType<typeof setTimeout> | undefined;
-
-  const ingest = (chunk: string): void => {
-    if (truncated) return;
-    const currentBytes = Buffer.byteLength(buf, "utf8");
-    const chunkBytes = Buffer.byteLength(chunk, "utf8");
-    if (currentBytes + chunkBytes > opts.outputMaxBytes) {
-      const remaining = opts.outputMaxBytes - currentBytes;
-      buf += chunk.slice(0, Math.max(0, remaining));
-      truncated = true;
-      killReason = "output_overflow";
-      killEscalationHandle = replaceKillEscalation(killEscalationHandle, proc);
-      return;
-    }
-    buf += chunk;
-  };
-
+  const spawned = spawnProcess(opts, argv, env);
+  if (!spawned.ok) return missingExecutableResult(argv, envKeys, start);
+  const proc = spawned.proc;
+  const state: SpawnTerminationState = {};
   const effectiveTimeoutMs = control.timeoutMs ?? opts.timeoutMs;
-  const timeoutHandle = setTimeout(() => {
-    if (proc.exitCode !== null) return;
-    killReason ??= "timeout";
-    killEscalationHandle = replaceKillEscalation(killEscalationHandle, proc);
-  }, effectiveTimeoutMs);
-
-  const onAbort = (): void => {
-    if (proc.exitCode !== null) return;
-    killReason ??= "cancelled";
-    killEscalationHandle = replaceKillEscalation(killEscalationHandle, proc);
-  };
-
-  if (opts.signal) {
-    if (opts.signal.aborted) onAbort();
-    else opts.signal.addEventListener("abort", onAbort, { once: true });
-  }
+  const termination = installSpawnTermination(proc, opts, effectiveTimeoutMs, state);
+  const capture = createOutputCapture(opts.outputMaxBytes, termination.outputOverflow);
 
   try {
     await Promise.all([
-      readStream(proc.stdout as ReadableStream<Uint8Array> | null, ingest),
-      readStream(proc.stderr as ReadableStream<Uint8Array> | null, ingest),
+      readStream(proc.stdout as ReadableStream<Uint8Array> | null, capture.ingest),
+      readStream(proc.stderr as ReadableStream<Uint8Array> | null, capture.ingest),
     ]);
     await proc.exited;
-    clearTimeout(timeoutHandle);
-    if (control.holdUntilGroupExits === true && proc.pid && process.platform !== "win32") {
-      const holdDeadlineMs = start + effectiveTimeoutMs;
-      while (processGroupAlive(proc.pid)) {
-        const remainingMs = holdDeadlineMs - performance.now();
-        if (remainingMs <= 0) {
-          killReason ??= "timeout";
-          await terminateProcessGroup(proc.pid);
-          break;
-        }
-        await delay(Math.min(500, Math.max(1, remainingMs)));
-      }
+    if (control.holdUntilGroupExits === true) {
+      await holdUntilProcessGroupExits(proc, start, effectiveTimeoutMs, opts.signal, state);
     }
   } finally {
-    clearTimeout(timeoutHandle);
-    clearKillEscalation(killEscalationHandle);
-    if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
+    termination.cleanup();
   }
 
   const durationMs = Math.round(performance.now() - start);
   const exitCode = proc.exitCode ?? -1;
   const sig = proc.signalCode ?? null;
+  const output = capture.snapshot();
 
   return {
     exitCode,
     signal: sig,
-    output: buf,
-    truncated,
+    output: output.output,
+    truncated: output.truncated,
     durationMs,
     argv,
     envKeys,
-    killReason: killReason ?? resourceKillReason(proc.exitCode, sig),
+    killReason: state.killReason ?? resourceKillReason(proc.exitCode, sig),
   };
 }
 

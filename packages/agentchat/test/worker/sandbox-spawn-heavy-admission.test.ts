@@ -89,6 +89,16 @@ describe("classifyHeavyCommand", () => {
     [["bun", "test", "packages/core"], "test"],
     [["bun", "run", "lint:strict"], "lint"],
     [["npm", "run", "typecheck"], "typecheck"],
+    [["bun", "tsc", "-b"], "typecheck"],
+    [["npm", "tsc", "--noEmit"], "typecheck"],
+    [["bun", "eslint", "."], "lint"],
+    [["npm", "eslint", "."], "lint"],
+    [["bun", "vitest", "run"], "test"],
+    [["npm", "vitest", "run"], "test"],
+    [["bun", "jest"], "test"],
+    [["npm", "jest"], "test"],
+    [["bun", "vue-tsc", "--noEmit"], "typecheck"],
+    [["npm", "vue-tsc", "--noEmit"], "typecheck"],
     [["pnpm", "test"], "test"],
     [["bun", "run", "build"], "build"],
     [["bash", "-c", "cd pkg && bun test"], "test"],
@@ -282,7 +292,7 @@ describe("spawnSandboxed remote heavy execution", () => {
     const record = join(cwd, "remote-success-args.txt");
     const client = writeExecutable(
       join(cwd, "fake-testhost-success"),
-      `printf '%s\\n' "$@" > "${record}"\necho remote-out\necho remote-err >&2\nexit 4`,
+      `printf '%s\\n' "$@" > "${record}"\necho remote-out\necho remote-err >&2\nexit 1`,
     );
     const calls = gateCalls();
     const result = await sb.spawnSandboxed(
@@ -298,7 +308,7 @@ describe("spawnSandboxed remote heavy execution", () => {
 
     expect(calls.enterLabels).toEqual([]);
     expect(result.executor).toBe("testhost");
-    expect(result.exitCode).toBe(4);
+    expect(result.exitCode).toBe(1);
     expect(result.output).toContain("remote-out");
     expect(result.output).toContain("remote-err");
     expect(result.argv[0]).toBe(client);
@@ -354,6 +364,112 @@ describe("spawnSandboxed remote heavy execution", () => {
     expect(result.exitCode).toBe(124);
     expect(result.killReason).toBe("timeout");
   });
+
+  test("forwarded envOverride values reach the remote client environment", async () => {
+    const envRecord = join(cwd, "remote-forwarded-env.txt");
+    const client = writeExecutable(
+      join(cwd, "fake-testhost-env"),
+      `printf 'CI=%s\\nTZ=%s\\n' "$CI" "$TZ" > "${envRecord}"\nexit 0`,
+    );
+    const previousCI = process.env.CI;
+    const previousTZ = process.env.TZ;
+    process.env.CI = "worker-ci";
+    process.env.TZ = "worker-tz";
+    try {
+      const result = await sb.spawnSandboxed(
+        spawnOpts({
+          argv: ["bun", "test", "x"],
+          worktreeRoot: cwd,
+          remoteHeavy: () => makeRemoteConfig(client),
+          path: makeBinDir("bin-remote-env"),
+          envOverride: { CI: "override-ci", TZ: "UTC" },
+        }),
+      );
+      expect(result.executor).toBe("testhost");
+    } finally {
+      if (previousCI === undefined) Reflect.deleteProperty(process.env, "CI");
+      else process.env.CI = previousCI;
+      if (previousTZ === undefined) Reflect.deleteProperty(process.env, "TZ");
+      else process.env.TZ = previousTZ;
+    }
+    expect(readFileSync(envRecord, "utf8")).toBe("CI=override-ci\nTZ=UTC\n");
+  });
+
+  test("an undocumented remote exit falls back locally instead of becoming a check result", async () => {
+    const client = writeExecutable(join(cwd, "fake-testhost-exit3"), "exit 3");
+    const calls = gateCalls();
+    const result = await sb.spawnSandboxed(
+      spawnOpts({
+        argv: ["bun", "test", "x"],
+        heavyJobGate: admittedGate(calls),
+        worktreeRoot: cwd,
+        remoteHeavy: () => makeRemoteConfig(client),
+        path: makeBinDir("bin-remote-exit3"),
+      }),
+    );
+
+    expect(calls.enterLabels).toEqual(["terminal-test"]);
+    expect(result.executor).toBe("local");
+    expect(result.executorFallbackReason).toBe("unexpected_exit:3");
+    expect(result.exitCode).toBe(7);
+    expect(result.output).toContain("local-bun");
+  });
+
+  test("a missing python client script falls back locally instead of failing the check", async () => {
+    const missingScript = join(cwd, "missing-testhost-run");
+    const remoteConfig = {
+      ...makeRemoteConfig("unused"),
+      command: ["/usr/bin/python3", "-I", missingScript],
+    };
+    const calls = gateCalls();
+    const result = await sb.spawnSandboxed(
+      spawnOpts({
+        argv: ["bun", "x", "tsc", "--noEmit"],
+        heavyJobGate: admittedGate(calls),
+        worktreeRoot: cwd,
+        remoteHeavy: () => remoteConfig,
+        path: makeBinDir("bin-remote-missing-script"),
+      }),
+    );
+
+    expect(calls.enterLabels).toEqual(["terminal-typecheck"]);
+    expect(result.executor).toBe("local");
+    expect(result.executorFallbackReason).toBe("spawn_failed");
+    expect(result.exitCode).toBe(7);
+    expect(result.output).toContain("local-bun");
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "an externally killed remote client falls back locally",
+    async () => {
+      const pidFile = join(cwd, "signaled-testhost.pid");
+      const client = writeExecutable(
+        join(cwd, "fake-testhost-signaled"),
+        `echo $$ > "${pidFile}"\nsleep 10`,
+      );
+      const calls = gateCalls();
+      const done = sb.spawnSandboxed(
+        spawnOpts({
+          argv: ["bun", "test", "x"],
+          heavyJobGate: admittedGate(calls),
+          worktreeRoot: cwd,
+          remoteHeavy: () => makeRemoteConfig(client),
+          path: makeBinDir("bin-remote-signaled"),
+        }),
+      );
+      const deadline = Date.now() + 1000;
+      while (!existsSync(pidFile) && Date.now() < deadline) await Bun.sleep(20);
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      process.kill(-pid, "SIGKILL");
+      const result = await done;
+
+      expect(calls.enterLabels).toEqual(["terminal-test"]);
+      expect(result.executor).toBe("local");
+      expect(result.executorFallbackReason).toBe("client_signaled");
+      expect(result.exitCode).toBe(7);
+      expect(result.output).toContain("local-bun");
+    },
+  );
 
   test("remote is not attempted when disabled, ineligible, unsafe, or missing bun", async () => {
     const marker = join(cwd, "remote-should-not-run");
@@ -479,6 +595,45 @@ describe("spawnSandboxed background heavy gating", () => {
       );
 
       expect(result.killReason).toBe("timeout");
+    },
+    7000,
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "aborting during the background hold kills the group and releases the gate",
+    async () => {
+      let releaseAt = 0;
+      const gate: HeavyJobGate = {
+        enter: (): ReturnType<HeavyJobGate["enter"]> =>
+          Promise.resolve({
+            ok: true,
+            admission: { admitted: true, availableGiB: 30, waitedMs: 0 },
+            release: (): Promise<void> => {
+              releaseAt = Date.now();
+              return Promise.resolve();
+            },
+          }),
+      };
+      const controller = new AbortController();
+      const startedAt = Date.now();
+      const done = sb.spawnSandboxed(
+        spawnOpts({
+          argv: ["bash", "-c", "nohup bun test x >/dev/null 2>&1 &"],
+          heavyJobGate: gate,
+          path: makeBinDir("bin-background-abort", "sleep 5\nexit 0"),
+          timeoutMs: 3000,
+          signal: controller.signal,
+        }),
+      );
+      const abortTimer = setTimeout(() => {
+        controller.abort();
+      }, 500);
+      const result = await done;
+      clearTimeout(abortTimer);
+
+      expect(result.killReason).toBe("cancelled");
+      expect(releaseAt).toBeGreaterThan(0);
+      expect(releaseAt - startedAt).toBeLessThan(1800);
     },
     7000,
   );

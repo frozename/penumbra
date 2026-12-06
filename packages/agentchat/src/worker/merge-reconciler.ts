@@ -40,7 +40,12 @@ import {
   renderDispatchPRBody,
 } from "./github-pr-helper.js";
 import { classifyHeavyCommand } from "./sandbox-spawn.js";
-import { remoteArgvFor, type RemoteHeavyRunner } from "./testhost-executor.js";
+import {
+  remoteArgvFor,
+  type RemoteHeavyClass,
+  type RemoteHeavyRunner,
+  type RemoteHeavyRunResult,
+} from "./testhost-executor.js";
 import {
   runThoughtAnalyzer,
   type ThoughtAnalyzerDeps,
@@ -583,52 +588,89 @@ interface ReconcileCtx {
 
 type CmdResultWithTimeout = CommandResult & { timedOut?: boolean };
 
+interface RemoteReconcileCommand {
+  runner: RemoteHeavyRunner;
+  jobClass: RemoteHeavyClass;
+  remoteArgv: string[];
+  stage: "tests" | "typecheck";
+}
+
+function isRemoteHeavyClass(
+  jobClass: ReturnType<typeof classifyHeavyCommand>,
+): jobClass is RemoteHeavyClass {
+  return jobClass === "test" || jobClass === "typecheck" || jobClass === "lint";
+}
+
+function remoteReconcileCommandFor(
+  ctx: ReconcileCtx,
+  argv: CommandArgs,
+  cwd: string,
+): RemoteReconcileCommand | null {
+  const heavyStage = ctx.heavyStage;
+  if (heavyStage?.remote === null || heavyStage === undefined || argv[0] === "git") return null;
+  const jobClass = classifyHeavyCommand(argv);
+  if (!isRemoteHeavyClass(jobClass) || !isPathInsideOrEqual(ctx.wt.path, cwd)) return null;
+  const remoteArgv = remoteArgvFor(argv);
+  if (remoteArgv === null) return null;
+  return { runner: heavyStage.remote, jobClass, remoteArgv, stage: heavyStage.stage };
+}
+
+function remoteCommandResult(
+  remote: Extract<RemoteHeavyRunResult, { ran: true }>,
+  argv: CommandArgs,
+): CmdResultWithTimeout {
+  if (remote.timedOut) return { stdout: "", stderr: "", timedOut: true };
+  if (remote.exitCode === 0) return { stdout: remote.stdout, stderr: remote.stderr };
+  throw new CommandFailure({
+    message: `Command failed with code ${String(remote.exitCode)}: ${argv.join(" ")}`,
+    exitCode: remote.exitCode,
+    signal: null,
+    stdout: remote.stdout,
+    stderr: remote.stderr,
+  });
+}
+
+async function tryRemoteReconcileCommand(
+  ctx: ReconcileCtx,
+  command: RemoteReconcileCommand,
+  argv: CommandArgs,
+  cwd: string,
+  timeoutSeconds?: number,
+): Promise<CmdResultWithTimeout | null> {
+  const remote = await command.runner.run({
+    argv: command.remoteArgv,
+    cwd,
+    worktreeRoot: ctx.wt.path,
+    jobClass: command.jobClass,
+    timeoutMs: timeoutSeconds ? timeoutSeconds * 1000 : undefined,
+    tag: `penumbra:reconcile:${ctx.handoffId}:${command.stage}`,
+  });
+  if (remote.ran) return remoteCommandResult(remote, argv);
+  ctx.deps.log.info(
+    { handoffId: ctx.handoffId, stage: command.stage, reason: remote.reason },
+    "remote heavy check did not run; falling back to local execution",
+  );
+  return null;
+}
+
 async function execCmd(
   ctx: ReconcileCtx,
   argv: CommandArgs,
   cwd: string,
   timeoutSeconds?: number,
 ): Promise<CmdResultWithTimeout> {
-  const heavyStage = ctx.heavyStage;
-  if (heavyStage !== undefined && argv[0] !== "git") {
-    const jobClass = classifyHeavyCommand(argv);
-    if (
-      heavyStage.remote !== null &&
-      (jobClass === "test" || jobClass === "typecheck" || jobClass === "lint") &&
-      isPathInsideOrEqual(ctx.wt.path, cwd) &&
-      remoteArgvFor(argv) !== null
-    ) {
-      const remoteArgv = remoteArgvFor(argv);
-      if (remoteArgv !== null) {
-        const remote = await heavyStage.remote.run({
-          argv: remoteArgv,
-          cwd,
-          worktreeRoot: ctx.wt.path,
-          jobClass,
-          timeoutMs: timeoutSeconds ? timeoutSeconds * 1000 : undefined,
-          tag: `penumbra:reconcile:${ctx.handoffId}:${heavyStage.stage}`,
-        });
-        if (remote.ran && remote.timedOut) return { stdout: "", stderr: "", timedOut: true };
-        if (remote.ran && remote.exitCode === 0) {
-          return { stdout: remote.stdout, stderr: remote.stderr };
-        }
-        if (remote.ran) {
-          throw new CommandFailure({
-            message: `Command failed with code ${String(remote.exitCode)}: ${argv.join(" ")}`,
-            exitCode: remote.exitCode,
-            signal: null,
-            stdout: remote.stdout,
-            stderr: remote.stderr,
-          });
-        }
-        ctx.deps.log.info(
-          { handoffId: ctx.handoffId, stage: heavyStage.stage, reason: remote.reason },
-          "remote heavy check did not run; falling back to local execution",
-        );
-      }
-    }
-    await heavyStage.ensureLocal();
+  const remoteCommand = remoteReconcileCommandFor(ctx, argv, cwd);
+  if (remoteCommand !== null) {
+    const remoteResult = await tryRemoteReconcileCommand(
+      ctx,
+      remoteCommand,
+      argv,
+      cwd,
+      timeoutSeconds,
+    );
+    if (remoteResult !== null) return remoteResult;
   }
+  if (ctx.heavyStage !== undefined && argv[0] !== "git") await ctx.heavyStage.ensureLocal();
   return await runCommand(argv, cwd, ctx.deps.log, ctx.deps.exec, timeoutSeconds);
 }
 
@@ -1768,52 +1810,75 @@ async function runDeclaredTestsStage(
   return await runDeclaredStage(ctx, "tests", commands);
 }
 
+async function runBuiltInTypecheck(
+  ctx: ReconcileCtx,
+  affectedPackages: string[] | null,
+  timeout: number,
+): Promise<MergeResult | null> {
+  if (affectedPackages === null || ctx.state.deletedPackages.length > 0) {
+    return await runTypecheckOnAllPackages(ctx, timeout);
+  }
+  if (affectedPackages.length === 0) {
+    ctx.deps.log.debug({ handoffId: ctx.handoffId }, "skipping typecheck for docs-only diff");
+    ctx.state.typecheckStatus = "skipped";
+    return null;
+  }
+  return await runScopedTypecheck(ctx, affectedPackages, timeout);
+}
+
+async function emitTypecheckEnvironmentError(
+  ctx: ReconcileCtx,
+  err: unknown,
+): Promise<MergeResult> {
+  ctx.state.typecheckStatus = "error";
+  ctx.deps.log.warn(
+    { handoffId: ctx.handoffId, stage: "typecheck", err: String(err) },
+    "verification environment failed; not attributable to dispatched code",
+  );
+  const result: MergeResult = {
+    status: "typecheck_failed",
+    regression_summary: `verification environment error (typecheck): ${String(err)}`,
+    verification_environment_error: true,
+  };
+  await emitResult(ctx, result);
+  return result;
+}
+
+async function handleTypecheckStageError(
+  ctx: ReconcileCtx,
+  err: unknown,
+  affectedPackages: string[] | null,
+): Promise<MergeResult | null> {
+  if (err instanceof HeavyGateAdmissionError) throw err;
+  const info = commandErrorInfo(err);
+  if (isResourceKilledCommand(info)) {
+    return await emitResourceEnvironmentError(
+      ctx,
+      "typecheck",
+      RESOURCE_KILL_DETAIL,
+      "resource_killed",
+    );
+  }
+  if (isVerificationEnvironmentFailure(info)) {
+    return await emitTypecheckEnvironmentError(ctx, err);
+  }
+  ctx.state.typecheckStatus = "fail";
+  const output = `${info.stdout}${info.stderr}`;
+  const diagnostics = parseTypecheckDiagnostics(output);
+  if (diagnostics.length > 0 && (ctx.state.changedFiles.size > 0 || affectedPackages === null)) {
+    return await handleTypecheckErrorWithDiagnostics(ctx, diagnostics);
+  }
+  return await handleTypecheckErrorUnparsed(ctx, info, output);
+}
+
 async function runTypecheckStage(ctx: ReconcileCtx): Promise<MergeResult | null> {
   if (ctx.verify) return await runDeclaredStage(ctx, "typecheck", ctx.verify.typecheck);
   const timeout = ctx.deps.settings?.reconcileTypecheckTimeoutSec ?? 120;
   const affectedPackages = ctx.state.affectedPackages;
   try {
-    if (affectedPackages === null || ctx.state.deletedPackages.length > 0) {
-      return await runTypecheckOnAllPackages(ctx, timeout);
-    }
-    if (affectedPackages.length === 0) {
-      ctx.deps.log.debug({ handoffId: ctx.handoffId }, "skipping typecheck for docs-only diff");
-      ctx.state.typecheckStatus = "skipped";
-      return null;
-    }
-    return await runScopedTypecheck(ctx, affectedPackages, timeout);
+    return await runBuiltInTypecheck(ctx, affectedPackages, timeout);
   } catch (err: unknown) {
-    if (err instanceof HeavyGateAdmissionError) throw err;
-    const info = commandErrorInfo(err);
-    if (isResourceKilledCommand(info)) {
-      return await emitResourceEnvironmentError(
-        ctx,
-        "typecheck",
-        RESOURCE_KILL_DETAIL,
-        "resource_killed",
-      );
-    }
-    if (isVerificationEnvironmentFailure(info)) {
-      ctx.state.typecheckStatus = "error";
-      ctx.deps.log.warn(
-        { handoffId: ctx.handoffId, stage: "typecheck", err: String(err) },
-        "verification environment failed; not attributable to dispatched code",
-      );
-      const result: MergeResult = {
-        status: "typecheck_failed",
-        regression_summary: `verification environment error (typecheck): ${String(err)}`,
-        verification_environment_error: true,
-      };
-      await emitResult(ctx, result);
-      return result;
-    }
-    ctx.state.typecheckStatus = "fail";
-    const output = `${info.stdout}${info.stderr}`;
-    const diagnostics = parseTypecheckDiagnostics(output);
-    if (diagnostics.length > 0 && (ctx.state.changedFiles.size > 0 || affectedPackages === null)) {
-      return await handleTypecheckErrorWithDiagnostics(ctx, diagnostics);
-    }
-    return await handleTypecheckErrorUnparsed(ctx, info, output);
+    return await handleTypecheckStageError(ctx, err, affectedPackages);
   }
 }
 

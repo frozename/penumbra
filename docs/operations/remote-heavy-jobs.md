@@ -22,13 +22,15 @@ Defaults: `enabled: false`, `terminals: true`, `reconciler: true`, and `deadline
 
 Terminal commands route only when they are a single safe `test`, `typecheck`, or `lint` command, are not backgrounded, run inside the worktree, require no unforwarded environment override, and `bun` resolves in the sandbox environment. Shell strings are eligible only when they contain no shell expansion, quoting, redirection, globbing, or control operators.
 
+For heavy-command classification, `bun` or `npm` followed directly by `tsc`, `eslint`, `vitest`, `jest`, or `vue-tsc` is treated the same as invoking that tool directly. This intentional broadening is part of the remote-heavy integration: it lets the reconciler's `bun tsc -b` reach the testhost runner first (where it correctly defers because build mode emits) and otherwise keeps those forms inside the local heavy-job gate.
+
 The merge reconciler routes branch-scoped `bun test` commands in the tests stage. The typecheck stage still runs locally in practice because its `bun tsc -b` invocation is a build-mode command and `testhost-run` correctly defers `tsc_build_emits`; do not add `--noEmit` to that invocation. The merge-base baseline, isolated install, root test-shard gate script, git operations, rebase, and PR stages stay local.
 
 ## Fallback and final results
 
-Penumbra always invokes `testhost-run` with `--local defer --shadow never`. Only when the client did not run the check — a `DEFER` (exit 75 with a defer reason), a usage error, a missing/unspawnable client, or a heavy-job lock refusal — does Penumbra discard the client output and use the pre-existing local path (`HeavyJobGate.enter` plus the unchanged local spawn).
+Penumbra always invokes `testhost-run` with `--local defer --shadow never`. Only when the client did not run the check — any exit 75, any usage exit 64, a missing/unspawnable client, a Python client startup failure or traceback, a client killed by an outside signal, a heavy-job lock refusal, or an exit code outside the documented set for the check class — does Penumbra discard the client output and use the pre-existing local path (`HeavyJobGate.enter` plus the unchanged local spawn).
 
-A non-zero remote check exit is the check's real verdict. A remote timeout (exit 124 with the `testhost-exec` timeout line, or the outer client deadline) is also final. Neither is retried locally.
+A non-zero remote check exit is the check's real verdict only when it is documented for that check (`bun test` 0/1; `tsc` and `eslint` 0/1/2). A remote timeout (exit 124 with the `testhost-exec` timeout line, or the outer client deadline) is also final. Neither is retried locally.
 
 ## Containment model
 
