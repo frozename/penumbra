@@ -425,6 +425,42 @@ describe("runWorktreeGcTick", () => {
     expect(teardownCalls).toEqual([]);
   });
 
+  test("expired open dispatch whose only recent worker events are cancel feedback IS removed", async () => {
+    const db = setupDb();
+    const resolvedAt = new Date(NOW.getTime() - 4 * 60 * 60_000).toISOString();
+    const dispatchStartedAt = new Date(NOW.getTime() - 5 * 60 * 60_000).toISOString();
+    insertHandoff(db, "h-zombie-cancel-feedback", "expired", resolvedAt);
+    markOpenDispatch(db, "h-zombie-cancel-feedback", "W-cancel-feedback", dispatchStartedAt);
+    insertWorkerEvent(
+      db,
+      "h-zombie-cancel-feedback",
+      "W-cancel-feedback",
+      "cancel.received",
+      new Date(NOW.getTime() - 30_000).toISOString(),
+    );
+    insertWorkerEvent(
+      db,
+      "h-zombie-cancel-feedback",
+      "W-cancel-feedback",
+      "cancel.dispatched",
+      new Date(NOW.getTime() - 29_000).toISOString(),
+    );
+
+    const teardownCalls: string[] = [];
+    const svc = makeServices(db, [makeHandle("h-zombie-cancel-feedback")], (id) => {
+      teardownCalls.push(id);
+      return Promise.resolve(undefined);
+    });
+
+    const result = await runWorktreeGcTick(
+      { services: svc, gracePeriodMs: GRACE_MS, branchLandedCheck: ALWAYS_LANDED },
+      NOW_FN,
+    );
+
+    expect(result.removed).toContain("h-zombie-cancel-feedback");
+    expect(teardownCalls).toContain("h-zombie-cancel-feedback");
+  });
+
   test("expired open dispatch without fresh worker evidence IS removed", async () => {
     const db = setupDb();
     const resolvedAt = new Date(NOW.getTime() - 4 * 60 * 60_000).toISOString();

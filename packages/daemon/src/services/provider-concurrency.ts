@@ -138,7 +138,7 @@ export function liveTerminalInFlightCountSql(placeholders: string): string {
                  AND h.status IN ('expired', 'failed')
                  AND h.to_agent IN (${placeholders})
                  AND h.last_dispatch_started_at >= ?
-                 AND t.issued_at <= CAST(ROUND(unixepoch(h.last_dispatch_started_at, 'subsec') * 1000) AS INTEGER)
+                 AND t.issued_at <= CAST(ROUND((julianday(h.last_dispatch_started_at) - 2440587.5) * 86400000) AS INTEGER)
                  AND ${OPEN_WORKER_DISPATCH_SQL}
               UNION
               SELECT h.handoff_id AS handoff_id
@@ -146,6 +146,7 @@ export function liveTerminalInFlightCountSql(placeholders: string): string {
                 JOIN handoffs h ON h.handoff_id = activity.handoff_id
                WHERE activity.ts >= ?
                  AND activity.source = 'worker'
+                 AND activity.kind NOT IN ('cancel.received', 'cancel.dispatched')
                  AND h.status IN ('expired', 'failed')
                  AND h.to_agent IN (${placeholders})
                  AND ${OPEN_WORKER_DISPATCH_SQL}

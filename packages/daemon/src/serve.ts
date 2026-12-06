@@ -334,7 +334,10 @@ import {
 import { startReconcilerSweeper } from "./sweepers/reconciler-sweep.js";
 import { createRefiningStuckRecoverySweeper } from "./sweepers/refining-stuck-recovery.js";
 import { resolveStaleAfterMs } from "./sweepers/stale-handoff-thresholds.js";
-import { startStaleHandoffSweeper } from "./sweepers/stale-handoff.js";
+import {
+  type StaleHandoffSweeperOpts,
+  startStaleHandoffSweeper,
+} from "./sweepers/stale-handoff.js";
 import { startStaleWorkerTokensSweeper } from "./sweepers/stale-worker-tokens.js";
 import { createTaskLeaseSweeper } from "./sweepers/task-leases.js";
 import { readWorkflowLastFired, startWorkflowTriggerSweeper } from "./sweepers/workflow-trigger.js";
@@ -1754,10 +1757,18 @@ interface CronWorkerSet {
   sweeper: ReturnType<typeof createHandoffSweeperWorker>;
 }
 
-function workerHeartbeatFresh(watchdog: WatchdogService, workerId: string): boolean {
-  if (!watchdog.hasWorker(workerId)) return false;
-  const staleWorkers = new Set(watchdog.getStaleWorkers(workerHeartbeatStaleMs()));
-  return !staleWorkers.has(workerId);
+export function createStaleHandoffSweeperOpts(
+  services: CoreServices,
+  watchdog: WatchdogService,
+  env: Record<string, string | undefined> = process.env,
+): StaleHandoffSweeperOpts {
+  return {
+    services,
+    resolveStaleAfterMs,
+    livenessCheckEnabled: env.PENUMBRA_STALE_SWEEP_LIVENESS_CHECK === "1",
+    maxAliveGraceMs: Number(env.PENUMBRA_STALE_SWEEP_MAX_ALIVE_GRACE_MS) || 30 * 60_000,
+    isWorkerHeartbeatFresh: createWorkerHeartbeatFreshProbe(services, watchdog),
+  };
 }
 
 export function createWorkerHeartbeatFreshProbe(
@@ -2059,16 +2070,9 @@ function setupRecoverySweepers(args: {
     log: opts.services.log,
   });
   const heartbeatStaleMs = workerHeartbeatStaleMs();
-  const staleSweepLivenessCheckEnabled = process.env.PENUMBRA_STALE_SWEEP_LIVENESS_CHECK === "1";
-  const staleSweepMaxAliveGraceMs =
-    Number(process.env.PENUMBRA_STALE_SWEEP_MAX_ALIVE_GRACE_MS) || 30 * 60_000;
-  const stopStaleHandoffSweeper = startStaleHandoffSweeper({
-    services: opts.services,
-    resolveStaleAfterMs,
-    livenessCheckEnabled: staleSweepLivenessCheckEnabled,
-    maxAliveGraceMs: staleSweepMaxAliveGraceMs,
-    isWorkerHeartbeatFresh: (workerId: string): boolean => workerHeartbeatFresh(watchdog, workerId),
-  });
+  const stopStaleHandoffSweeper = startStaleHandoffSweeper(
+    createStaleHandoffSweeperOpts(opts.services, watchdog, process.env),
+  );
   const strictModeEnv = process.env.PENUMBRA_ORPHAN_HANDOFF_STRICT_MODE;
   if (strictModeEnv !== undefined) {
     opts.services.log.warn(

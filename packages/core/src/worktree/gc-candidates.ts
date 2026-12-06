@@ -75,7 +75,7 @@ export function createWorktreeGcDispatchLivenessProbe(
         `SELECT
            MAX(CASE WHEN kind='dispatch.start' THEN ts END) AS dispatch_start_ts,
            MAX(CASE WHEN kind='dispatch.end' AND source='worker' THEN ts END) AS worker_end_ts,
-           MAX(CASE WHEN source='worker' THEN ts END) AS last_worker_event_ts,
+           MAX(CASE WHEN source='worker' AND kind NOT IN ('cancel.received', 'cancel.dispatched') THEN ts END) AS last_worker_event_ts,
            MAX(CASE WHEN kind='worker.recovery.drain_released' THEN 1 ELSE 0 END) AS drain_released
          FROM dispatch_events
          WHERE handoff_id=?`,

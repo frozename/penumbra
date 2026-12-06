@@ -10,9 +10,12 @@ import {
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
-import { createWorkerHeartbeatFreshProbe } from "@src/serve.js";
+import { setPrincipalForTest } from "@src/auth.js";
+import { workerHeartbeatRoute } from "@src/routes/worker-heartbeat.js";
+import { createStaleHandoffSweeperOpts, createWorkerHeartbeatFreshProbe } from "@src/serve.js";
 import { countProviderInFlight } from "@src/services/provider-concurrency.js";
 import { WatchdogService } from "@src/services/watchdog.js";
+import { runStaleHandoffSweep } from "@src/sweepers/stale-handoff.js";
 import { runWorktreeGcTick } from "@src/sweepers/worktree-gc.js";
 import { createHandoffSweeperWorker } from "@src/workers/handoff-sweeper.js";
 
@@ -184,12 +187,12 @@ test("busy stdio-acp session quiet for 30min is not expired, GC'd, or omitted fr
   expect(countProviderInFlight(services, ["seat-a"])).toBe(1);
 });
 
-test("force-expired open dispatch with a fresh pre-claim token stays counted and GC-protected", async () => {
+test("force-expired open dispatch is counted only while the claiming incarnation is live", async () => {
   const db = new Database(":memory:");
   loadSqliteVec(db);
   migrate(db, { embeddingDim: 384 });
 
-  const dispatchStart = new Date("2026-05-19T05:00:00.000Z");
+  const dispatchStart = new Date("2026-05-19T05:00:00.700Z");
   const sweepTime = new Date("2026-05-19T05:31:00.000Z");
   const gcNow = new Date("2026-05-19T10:00:00.000Z");
   let clockNow = sweepTime;
@@ -202,10 +205,17 @@ test("force-expired open dispatch with a fresh pre-claim token stays counted and
     teardownCalls,
   );
   insertOpenDispatchedHandoff(db, "h-expired-live", "W-live", dispatchStart);
+  const preClaimTokenHash = "token-W-live-expired-preclaim";
+  const postClaimTokenHash = "token-W-live-expired-postclaim";
   db.run(
     `INSERT INTO worker_tokens (token_hash, worker_id, issued_at, last_seen_at, revoked_at, metadata_json)
-     VALUES ('token-W-live-expired', 'W-live', ?, ?, NULL, NULL)`,
-    [dispatchStart.getTime() - 500, gcNow.getTime() - 10_000],
+     VALUES (?, 'W-live', ?, ?, NULL, NULL)`,
+    [preClaimTokenHash, dispatchStart.getTime() - 500, gcNow.getTime() - 10_000],
+  );
+  db.run(
+    `INSERT INTO worker_tokens (token_hash, worker_id, issued_at, last_seen_at, revoked_at, metadata_json)
+     VALUES (?, 'W-live', ?, ?, NULL, NULL)`,
+    [postClaimTokenHash, dispatchStart.getTime() + 1_000, gcNow.getTime() - 10_000],
   );
 
   const sweeper = createHandoffSweeperWorker({
@@ -218,7 +228,7 @@ test("force-expired open dispatch with a fresh pre-claim token stays counted and
   clockNow = gcNow;
   expect(countProviderInFlight(services, ["seat-a"])).toBe(1);
 
-  const gc = await runWorktreeGcTick(
+  const firstGc = await runWorktreeGcTick(
     {
       services,
       gracePeriodMs: 2 * 60 * 60_000,
@@ -226,8 +236,58 @@ test("force-expired open dispatch with a fresh pre-claim token stays counted and
     },
     () => gcNow,
   );
-  expect(gc.removed).toEqual([]);
+  expect(firstGc.removed).toEqual([]);
   expect(teardownCalls).toEqual([]);
+
+  services.watchdog = new WatchdogService(services);
+  const emitted: unknown[] = [];
+  services.workerControl.subscribe((event) => emitted.push(event));
+  const heartbeatReq = new Request("http://x/worker/heartbeat", {
+    method: "POST",
+    body: JSON.stringify({ worker_id: "W-live" }),
+  });
+  setPrincipalForTest(heartbeatReq, {
+    kind: "worker",
+    worker_id: "W-live",
+    token_hash: preClaimTokenHash,
+  });
+  const heartbeatRes = await workerHeartbeatRoute(heartbeatReq, services);
+  expect(heartbeatRes.status).toBe(200);
+  expect(emitted).toEqual([
+    { type: "cancel", conversation_id: "c-h-expired-live", handoff_id: "h-expired-live" },
+  ]);
+
+  services.dispatchEventLog.record({
+    handoff_id: "h-expired-live",
+    worker_id: "W-live",
+    source: "worker",
+    kind: "cancel.received",
+    ts: gcNow.toISOString(),
+  });
+  services.dispatchEventLog.record({
+    handoff_id: "h-expired-live",
+    worker_id: "W-live",
+    source: "worker",
+    kind: "cancel.dispatched",
+    ts: gcNow.toISOString(),
+    meta: { matched: false },
+  });
+  db.run(`UPDATE worker_tokens SET revoked_at=? WHERE token_hash=?`, [
+    gcNow.getTime(),
+    preClaimTokenHash,
+  ]);
+
+  expect(countProviderInFlight(services, ["seat-a"])).toBe(0);
+  const secondGc = await runWorktreeGcTick(
+    {
+      services,
+      gracePeriodMs: 2 * 60 * 60_000,
+      branchLandedCheck: () => Promise.resolve("landed"),
+    },
+    () => gcNow,
+  );
+  expect(secondGc.removed).toEqual(["h-expired-live"]);
+  expect(teardownCalls).toEqual(["h-expired-live"]);
 });
 
 test("boot-time sweeper probe uses a fresh worker token when the watchdog is empty", async () => {
@@ -260,4 +320,34 @@ test("boot-time sweeper probe uses a fresh worker token when the watchdog is emp
   await sweeper.tick();
 
   expect(services.handoffReader.get("h-boot-live")?.status).toBe("dispatched");
+});
+
+test("stale sweeper startup wiring does not force-fail a worker with a fresh token", () => {
+  const db = new Database(":memory:");
+  loadSqliteVec(db);
+  migrate(db, { embeddingDim: 384 });
+
+  const dispatchStart = new Date("2026-05-19T05:10:00.000Z");
+  const now = new Date("2026-05-19T05:31:00.000Z");
+  const services = makeRegressionServices(db, (): Date => now, "h-wiring", dispatchStart, []);
+  insertOpenDispatchedHandoff(db, "h-wiring", "W-stale-live", dispatchStart);
+  db.run(
+    `INSERT INTO worker_tokens (token_hash, worker_id, issued_at, last_seen_at, revoked_at, metadata_json)
+     VALUES ('token-W-stale-live', 'W-stale-live', ?, ?, NULL, NULL)`,
+    [now.getTime() - 20_000, now.getTime() - 10_000],
+  );
+
+  const watchdog = new WatchdogService(services);
+  const sweeperOpts = createStaleHandoffSweeperOpts(services, watchdog, {
+    PENUMBRA_STALE_SWEEP_LIVENESS_CHECK: "1",
+  });
+  const result = runStaleHandoffSweep(
+    sweeperOpts,
+    { lastSwept: new Map<string, number>() },
+    () => now,
+  );
+
+  expect(sweeperOpts.livenessCheckEnabled).toBe(true);
+  expect(result.resolved).toEqual([]);
+  expect(services.handoffReader.get("h-wiring")?.status).toBe("dispatched");
 });

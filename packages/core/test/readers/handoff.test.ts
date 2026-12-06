@@ -112,9 +112,111 @@ test("listDispatchedCancellationsForWorker returns only that worker's cancel-req
     ]);
   }
 
-  expect(reader.listDispatchedCancellationsForWorker("W-A")).toEqual([
+  expect(reader.listDispatchedCancellationsForWorker("W-A", { tokenHash: "token-W-A" })).toEqual([
     { conversation_id: "conv-h-mine-cancel", handoff_id: "h-mine-cancel" },
   ]);
+});
+
+test("listDispatchedCancellationsForWorker bounds terminal redelivery by claim age and drain release", () => {
+  const nowMs = Date.parse("2026-05-06T00:00:00.000Z");
+  const tokenIssuedAtMs = nowMs - 26 * 60 * 60_000;
+  db.run(
+    `INSERT INTO worker_tokens (token_hash, worker_id, issued_at, last_seen_at, revoked_at, metadata_json)
+     VALUES ('token-W-A-bounds', 'W-A', ?, ?, NULL, NULL)`,
+    [tokenIssuedAtMs, nowMs - 5_000],
+  );
+  const seedTerminal = (handoffId: string, claimMs: number, drainReleased: boolean): void => {
+    const claimTs = new Date(claimMs).toISOString();
+    insertHandoffRow({
+      handoff_id: handoffId,
+      ts: claimTs,
+      conversation_id: `conv-${handoffId}`,
+      root_handoff_id: handoffId,
+      status: "dispatched",
+    });
+    db.run(
+      `UPDATE handoffs
+          SET status='expired', worker_id='W-A', cancel_requested_at=?, last_dispatch_started_at=?
+        WHERE handoff_id=?`,
+      [new Date(claimMs + 1_000).toISOString(), claimTs, handoffId],
+    );
+    db.run(
+      `INSERT INTO dispatch_events (handoff_id, worker_id, source, kind, ts, meta_json)
+       VALUES (?, 'W-A', 'worker', 'dispatch.start', ?, NULL)`,
+      [handoffId, claimTs],
+    );
+    if (drainReleased) {
+      db.run(
+        `INSERT INTO dispatch_events (handoff_id, worker_id, source, kind, ts, meta_json)
+         VALUES (?, 'W-A', 'daemon', 'worker.recovery.drain_released', ?, NULL)`,
+        [handoffId, new Date(nowMs - 1_000).toISOString()],
+      );
+    }
+  };
+  seedTerminal("h-cancel-recent", nowMs - 60 * 60_000, false);
+  seedTerminal("h-cancel-too-old", nowMs - 25 * 60 * 60_000, false);
+  seedTerminal("h-cancel-drain-released", nowMs - 60 * 60_000, true);
+
+  expect(
+    reader.listDispatchedCancellationsForWorker("W-A", {
+      tokenHash: "token-W-A-bounds",
+      now: new Date(nowMs),
+    }),
+  ).toEqual([{ conversation_id: "conv-h-cancel-recent", handoff_id: "h-cancel-recent" }]);
+});
+
+test("listDispatchedCancellationsForWorker stops redelivery after an unmatched cancel from the current incarnation", () => {
+  const claimTs = "2026-05-05T00:10:00.700Z";
+  const claimMs = Date.parse(claimTs);
+  insertHandoffRow({
+    handoff_id: "h-terminal-cancel",
+    ts: isoAt(0),
+    conversation_id: "conv-h-terminal-cancel",
+    root_handoff_id: "h-terminal-cancel",
+    status: "dispatched",
+  });
+  db.run(
+    `UPDATE handoffs
+        SET status='expired', worker_id='W-A', cancel_requested_at=?, last_dispatch_started_at=?
+      WHERE handoff_id='h-terminal-cancel'`,
+    [isoAt(20), claimTs],
+  );
+  db.run(
+    `INSERT INTO dispatch_events (handoff_id, worker_id, source, kind, ts, meta_json)
+     VALUES ('h-terminal-cancel', 'W-A', 'worker', 'dispatch.start', ?, NULL)`,
+    [claimTs],
+  );
+  db.run(
+    `INSERT INTO worker_tokens (token_hash, worker_id, issued_at, last_seen_at, revoked_at, metadata_json)
+     VALUES ('token-W-A-preclaim', 'W-A', ?, ?, NULL, NULL)`,
+    [claimMs - 500, claimMs + 5_000],
+  );
+  db.run(
+    `INSERT INTO dispatch_events (handoff_id, worker_id, source, kind, ts, meta_json)
+     VALUES ('h-terminal-cancel', 'W-A', 'worker', 'cancel.dispatched', ?, ?)`,
+    [new Date(claimMs - 600).toISOString(), JSON.stringify({ matched: false })],
+  );
+  const now = new Date(claimMs + 10_000);
+
+  expect(
+    reader.listDispatchedCancellationsForWorker("W-A", {
+      tokenHash: "token-W-A-preclaim",
+      now,
+    }),
+  ).toEqual([{ conversation_id: "conv-h-terminal-cancel", handoff_id: "h-terminal-cancel" }]);
+
+  db.run(
+    `INSERT INTO dispatch_events (handoff_id, worker_id, source, kind, ts, meta_json)
+     VALUES ('h-terminal-cancel', 'W-A', 'worker', 'cancel.dispatched', ?, ?)`,
+    [new Date(claimMs + 6_000).toISOString(), JSON.stringify({ matched: false })],
+  );
+
+  expect(
+    reader.listDispatchedCancellationsForWorker("W-A", {
+      tokenHash: "token-W-A-preclaim",
+      now,
+    }),
+  ).toEqual([]);
 });
 
 function markDispatched(handoff_id: string): void {

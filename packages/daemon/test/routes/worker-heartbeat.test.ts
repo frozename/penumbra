@@ -419,3 +419,54 @@ test("POST /worker/heartbeat re-sends cancel for a sweeper-expired open dispatch
   expect((await heartbeat()).status).toBe(200);
   expect(emitted).toHaveLength(1);
 });
+
+test("POST /worker/heartbeat does not re-send cancel to a token incarnation issued after the claim", async () => {
+  const services = tempServices();
+  services.clock = (): Date => new Date("2026-04-26T01:00:00.000Z");
+  const token = "secret-token";
+  const fetchHandler = createDaemonFetchHandler({ services, token });
+  seedApprovedHandoff(services, "h-hb-postclaim-cancel");
+  expect(services.handoffWriter.claimDispatch("h-hb-postclaim-cancel", "W-A")).toBe(true);
+  services.dispatchEventLog.record({
+    handoff_id: "h-hb-postclaim-cancel",
+    worker_id: "W-A",
+    source: "worker",
+    kind: "dispatch.start",
+    ts: "2026-04-26T00:00:01.000Z",
+  });
+
+  const sweeper = createHandoffSweeperWorker({
+    services,
+    isWorkerHeartbeatFresh: () => false,
+  });
+  await sweeper.tick();
+  expect(services.handoffReader.get("h-hb-postclaim-cancel")?.status).toBe("expired");
+
+  const { worker_token } = await registerWorkerForTest({
+    baseUrl: "http://x",
+    sharedBearer: token,
+    worker_id: "W-A",
+    fetcher: makeFetcher(fetchHandler),
+  });
+  const claim = services.handoffReader.get("h-hb-postclaim-cancel");
+  const claimMs = Date.parse(claim?.last_dispatch_started_at ?? "");
+  expect(Number.isFinite(claimMs)).toBe(true);
+  const tokenHash = createHash("sha256").update(worker_token).digest("hex");
+  services.db.run(`UPDATE worker_tokens SET issued_at=? WHERE token_hash=?`, [
+    claimMs + 1_000,
+    tokenHash,
+  ]);
+
+  const emitted: unknown[] = [];
+  services.workerControl.subscribe((event) => emitted.push(event));
+  const res = await fetchHandler(
+    new Request("http://x/worker/heartbeat", {
+      method: "POST",
+      headers: { authorization: `Bearer ${worker_token}` },
+      body: JSON.stringify({ worker_id: "W-A" }),
+    }),
+  );
+
+  expect(res.status).toBe(200);
+  expect(emitted).toEqual([]);
+});

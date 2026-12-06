@@ -1107,6 +1107,16 @@ describe("countProviderInFlight live terminal dispatches", () => {
     expect(count(services)).toBe(1);
   });
 
+  test("does not count an open dispatch whose only recent worker events are cancel feedback", () => {
+    const services = tempServices();
+    prepareOpenTerminalDispatch(services, "h-cancel-feedback-zombie", "expired");
+    const recentTs = new Date(CLOCK_MS - 30_000).toISOString();
+    recordWorkerEvent(services, "h-cancel-feedback-zombie", "cancel.received", recentTs);
+    recordWorkerEvent(services, "h-cancel-feedback-zombie", "cancel.dispatched", recentTs);
+
+    expect(count(services)).toBe(0);
+  });
+
   test("does not count an open dispatch when the worker heartbeat is stale and activity is quiet", () => {
     const services = tempServices();
     const dispatchStart = prepareOpenTerminalDispatch(services, "h-dead-zombie", "expired");
