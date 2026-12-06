@@ -156,64 +156,57 @@ export function computeSandboxEnvKeys(envOverride?: Record<string, string>): str
   return [...keys];
 }
 
-function killProc(proc: Subprocess): ReturnType<typeof setTimeout> | undefined {
-  const kill = (signal: NodeJS.Signals): void => {
-    const pid = proc.pid;
-    if (pid && process.platform !== "win32") {
-      try {
-        process.kill(-pid, signal);
-        return;
-      } catch {
-        /* process group may already be gone */
-      }
-    }
+function signalSpawnedProcess(proc: Subprocess, signal: NodeJS.Signals): void {
+  const pid = proc.pid;
+  if (pid && process.platform !== "win32") {
     try {
-      proc.kill(signal);
+      process.kill(-pid, signal);
+      return;
     } catch {
-      /* signal delivery may race with natural exit */
-    }
-  };
-
-  kill("SIGTERM");
-  return setTimeout(() => {
-    kill("SIGKILL");
-  }, 2000);
-}
-
-function clearKillEscalation(handle: ReturnType<typeof setTimeout> | undefined): void {
-  if (handle) clearTimeout(handle);
-}
-
-function replaceKillEscalation(
-  current: ReturnType<typeof setTimeout> | undefined,
-  proc: Subprocess,
-): ReturnType<typeof setTimeout> | undefined {
-  clearKillEscalation(current);
-  return killProc(proc);
-}
-
-async function readStream(
-  s: ReadableStream<Uint8Array> | null,
-  ingest: (c: string) => void,
-): Promise<void> {
-  if (!s) return;
-  const reader = s.getReader();
-  const dec = new TextDecoder();
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      ingest(dec.decode(value, { stream: true }));
-    }
-    const tail = dec.decode();
-    if (tail) ingest(tail);
-  } finally {
-    try {
-      reader.releaseLock();
-    } catch {
-      /* releaseLock may throw if stream already finalized */
+      /* process group may already be gone */
     }
   }
+  try {
+    proc.kill(signal);
+  } catch {
+    /* signal delivery may race with natural exit */
+  }
+}
+
+const KILL_ESCALATION_MS = 2000;
+
+interface StreamRead {
+  done: Promise<void>;
+  cancel: () => void;
+}
+
+function readStream(s: ReadableStream<Uint8Array> | null, ingest: (c: string) => void): StreamRead {
+  if (!s) return { done: Promise.resolve(), cancel: (): void => undefined };
+  const reader = s.getReader();
+  const dec = new TextDecoder();
+  const done = (async (): Promise<void> => {
+    try {
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        ingest(dec.decode(chunk.value, { stream: true }));
+      }
+      const tail = dec.decode();
+      if (tail) ingest(tail);
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        /* releaseLock may throw if stream already finalized */
+      }
+    }
+  })();
+  return {
+    done,
+    cancel: (): void => {
+      void reader.cancel().catch(() => undefined);
+    },
+  };
 }
 
 function delay(ms: number): Promise<void> {
@@ -321,6 +314,13 @@ type SpawnKillReason = NonNullable<SpawnSandboxedResult["killReason"]>;
 
 interface SpawnTerminationState {
   killReason?: SpawnKillReason;
+}
+
+interface SpawnTerminationHooks {
+  /** Stop waiting on the output pipes (called after the group SIGKILL). */
+  forceKill?: () => void;
+  /** True while stdout/stderr are still being read. */
+  pipesOpen?: () => boolean;
 }
 
 interface SpawnTerminationControls {
@@ -474,6 +474,11 @@ async function runRemoteHeavySpawn(
   }
   return {
     ...remoteResult,
+    exitCode: verdict.timedOut
+      ? 124
+      : remoteResult.killReason === "cancelled"
+        ? 130
+        : remoteResult.exitCode,
     executor: "testhost",
     killReason: verdict.timedOut ? "timeout" : remoteResult.killReason,
   };
@@ -558,23 +563,59 @@ function createOutputCapture(maxBytes: number, onOverflow: () => void): OutputCa
   };
 }
 
+/**
+ * Whether the spawn is still being waited on: the leader is running, or a descendant
+ * keeps the output pipes open after the leader exited. A process group that survives
+ * with closed pipes is left to holdUntilProcessGroupExits.
+ */
+function spawnStillWaited(leaderExited: boolean, hooks: SpawnTerminationHooks): boolean {
+  return !leaderExited || hooks.pipesOpen?.() === true;
+}
+
 function installSpawnTermination(
   proc: Subprocess,
   opts: SpawnSandboxedOpts,
   effectiveTimeoutMs: number,
   state: SpawnTerminationState,
+  hooks: SpawnTerminationHooks = {},
 ): SpawnTerminationControls {
+  let leaderExited = proc.exitCode !== null;
+  void proc.exited.then(
+    () => {
+      leaderExited = true;
+    },
+    () => {
+      leaderExited = true;
+    },
+  );
   let killEscalationHandle: ReturnType<typeof setTimeout> | undefined;
+  const clearEscalation = (): void => {
+    if (killEscalationHandle !== undefined) clearTimeout(killEscalationHandle);
+    killEscalationHandle = undefined;
+  };
+  // SIGKILL the whole process group and stop waiting on its pipes: a descendant that
+  // outlived the leader may hold stdout/stderr open indefinitely.
+  const forceKill = (): void => {
+    clearEscalation();
+    signalSpawnedProcess(proc, "SIGKILL");
+    hooks.forceKill?.();
+  };
+  const hasLeaderExited = (): boolean => leaderExited || proc.exitCode !== null;
   const escalate = (): void => {
-    killEscalationHandle = replaceKillEscalation(killEscalationHandle, proc);
+    if (hasLeaderExited()) {
+      forceKill();
+      return;
+    }
+    signalSpawnedProcess(proc, "SIGTERM");
+    killEscalationHandle ??= setTimeout(forceKill, KILL_ESCALATION_MS);
   };
   const timeoutHandle = setTimeout(() => {
-    if (proc.exitCode !== null) return;
+    if (!spawnStillWaited(hasLeaderExited(), hooks)) return;
     state.killReason ??= "timeout";
     escalate();
   }, effectiveTimeoutMs);
   const onAbort = (): void => {
-    if (proc.exitCode !== null) return;
+    if (!spawnStillWaited(hasLeaderExited(), hooks)) return;
     state.killReason ??= "cancelled";
     escalate();
   };
@@ -589,7 +630,7 @@ function installSpawnTermination(
     },
     cleanup(): void {
       clearTimeout(timeoutHandle);
-      clearKillEscalation(killEscalationHandle);
+      clearEscalation();
       if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
     },
   };
@@ -633,14 +674,35 @@ async function runSpawned(
   const proc = spawned.proc;
   const state: SpawnTerminationState = {};
   const effectiveTimeoutMs = control.timeoutMs ?? opts.timeoutMs;
-  const termination = installSpawnTermination(proc, opts, effectiveTimeoutMs, state);
+  const terminationHooks: SpawnTerminationHooks = {};
+  const termination = installSpawnTermination(
+    proc,
+    opts,
+    effectiveTimeoutMs,
+    state,
+    terminationHooks,
+  );
   const capture = createOutputCapture(opts.outputMaxBytes, termination.outputOverflow);
+  const stdoutRead = readStream(proc.stdout as ReadableStream<Uint8Array> | null, capture.ingest);
+  const stderrRead = readStream(proc.stderr as ReadableStream<Uint8Array> | null, capture.ingest);
+  const pipesDone = Promise.all([stdoutRead.done, stderrRead.done]);
+  let pipesOpen = true;
+  void pipesDone.then(
+    () => {
+      pipesOpen = false;
+    },
+    () => {
+      pipesOpen = false;
+    },
+  );
+  terminationHooks.forceKill = (): void => {
+    stdoutRead.cancel();
+    stderrRead.cancel();
+  };
+  terminationHooks.pipesOpen = (): boolean => pipesOpen;
 
   try {
-    await Promise.all([
-      readStream(proc.stdout as ReadableStream<Uint8Array> | null, capture.ingest),
-      readStream(proc.stderr as ReadableStream<Uint8Array> | null, capture.ingest),
-    ]);
+    await pipesDone;
     await proc.exited;
     if (control.holdUntilGroupExits === true) {
       await holdUntilProcessGroupExits(proc, start, effectiveTimeoutMs, opts.signal, state);

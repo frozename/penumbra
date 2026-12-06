@@ -238,6 +238,110 @@ describe("interpretTesthostExit", () => {
       ),
     ).toEqual({ ran: false, reason: "client_crashed" });
   });
+
+  test("macOS permission startup failures are never typecheck or lint results", async () => {
+    const { interpretTesthostExit } = await executor();
+    const openFailure =
+      "/usr/bin/python3: can't open file '/protected/testhost-run': [Errno 1] Operation not permitted\n";
+    const permissionTraceback =
+      "Traceback (most recent call last):\n  File \"/protected/testhost-run\", line 8, in <module>\n    main()\nPermissionError: [Errno 1] Operation not permitted: '/Users/x/Library'\n";
+    const osTraceback =
+      'Traceback (most recent call last):\n  File "/protected/testhost-run", line 8, in <module>\n    main()\nOSError: [Errno 1] Operation not permitted\n';
+    const fatalStartup =
+      "Fatal Python error: init_import_site: Failed to import the site module\nPython runtime state: initialized\nPermissionError: [Errno 1] Operation not permitted\n";
+    const bareStartupDenial = "PermissionError: [Errno 1] Operation not permitted: '/Volumes/x'\n";
+    const frozenSiteTraceback =
+      'Traceback (most recent call last):\n  File "<frozen site>", line 626, in <module>\n  File "<frozen site>", line 609, in main\nPermissionError: [Errno 1] Operation not permitted\n';
+    for (const jobClass of ["test", "typecheck", "lint"] as const) {
+      for (const exitCode of [1, 2]) {
+        expect(interpretTesthostExit(exitCode, openFailure, jobClass)).toEqual({
+          ran: false,
+          reason: "spawn_failed",
+        });
+        expect(interpretTesthostExit(exitCode, fatalStartup, jobClass)).toEqual({
+          ran: false,
+          reason: "spawn_failed",
+        });
+        expect(interpretTesthostExit(exitCode, bareStartupDenial, jobClass)).toEqual({
+          ran: false,
+          reason: "spawn_failed",
+        });
+        expect(interpretTesthostExit(exitCode, frozenSiteTraceback, jobClass)).toEqual({
+          ran: false,
+          reason: "spawn_failed",
+        });
+        expect(interpretTesthostExit(exitCode, permissionTraceback, jobClass)).toEqual({
+          ran: false,
+          reason: "client_crashed",
+        });
+        expect(interpretTesthostExit(exitCode, osTraceback, jobClass)).toEqual({
+          ran: false,
+          reason: "client_crashed",
+        });
+      }
+    }
+    expect(interpretTesthostExit(2, `testhost-run: starting\n${openFailure}`, "lint")).toEqual({
+      ran: false,
+      reason: "spawn_failed",
+    });
+    expect(
+      interpretTesthostExit(
+        2,
+        'Traceback (most recent call last):\n  File "<frozen importlib._bootstrap>", line 1360, in _find_and_load\nPermissionError: [Errno 1] Operation not permitted\n',
+        "typecheck",
+      ),
+    ).toEqual({ ran: false, reason: "spawn_failed" });
+  });
+
+  test("a client traceback after streamed check output is still a client crash", async () => {
+    const { interpretTesthostExit } = await executor();
+    expect(
+      interpretTesthostExit(
+        1,
+        "remote check output\nTraceback (most recent call last):\n  File \"/x/testhost-run\", line 1287, in <module>\n    sys.exit(main())\nKeyError: 'rc'\n",
+        "test",
+      ),
+    ).toEqual({ ran: false, reason: "client_crashed" });
+  });
+
+  test("a traceback emitted by the remote check itself is a check result", async () => {
+    const { interpretTesthostExit } = await executor();
+    const remoteTraceback =
+      'Traceback (most recent call last):\n  File "/remote/tests/test_check.py", line 9, in test_check\n    assert False\nAssertionError\n';
+    expect(interpretTesthostExit(1, remoteTraceback, "test")).toEqual({
+      ran: true,
+      timedOut: false,
+    });
+    expect(interpretTesthostExit(2, remoteTraceback, "typecheck")).toEqual({
+      ran: true,
+      timedOut: false,
+    });
+    expect(interpretTesthostExit(1, `check startup output\n${remoteTraceback}`, "test")).toEqual({
+      ran: true,
+      timedOut: false,
+    });
+    expect(
+      interpretTesthostExit(
+        1,
+        'check output\nTraceback (most recent call last):\n  File "/remote/tests/run.py", line 3, in <module>\n  File "/remote/vendor/testhost-run", line 7, in helper\nOSError: boom\n',
+        "test",
+      ),
+    ).toEqual({ ran: true, timedOut: false });
+    expect(
+      interpretTesthostExit(
+        1,
+        "check output\nPermissionError: [Errno 1] Operation not permitted: '/remote/fixture'\n",
+        "test",
+      ),
+    ).toEqual({ ran: true, timedOut: false });
+    expect(
+      interpretTesthostExit(
+        1,
+        "check startup output\npython3: can't open file '/wt/missing.py': [Errno 2] No such file or directory\n",
+        "test",
+      ),
+    ).toEqual({ ran: true, timedOut: false });
+  });
 });
 
 describe("remoteArgvFor", () => {
@@ -368,6 +472,28 @@ describe("createTesthostRunner", () => {
       worktreeRoot: dir,
       jobClass: "test",
       tag: "tag-missing",
+    });
+    expect(result).toMatchObject({ ran: false, reason: "spawn_failed" });
+  });
+
+  test("an EPERM spawning the client is a spawn failure", async () => {
+    const { createTesthostRunner } = await executor();
+    const dir = tempDir();
+    const spawn = ((): never => {
+      throw Object.assign(new Error("spawn EPERM"), { code: "EPERM" });
+    }) as typeof Bun.spawn;
+    const runner = createTesthostRunner(() => resolvedConfig(["python3"]), {
+      spawn,
+      env: { PATH: "/bin:/usr/bin" },
+      home: dir,
+      log: quietLog,
+    });
+    const result = await runner.run({
+      argv: ["bun", "test"],
+      cwd: dir,
+      worktreeRoot: dir,
+      jobClass: "test",
+      tag: "tag-eperm",
     });
     expect(result).toMatchObject({ ran: false, reason: "spawn_failed" });
   });

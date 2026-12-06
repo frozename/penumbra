@@ -119,8 +119,72 @@ const DOCUMENTED_CHECK_EXIT_CODES: Record<RemoteHeavyClass, ReadonlySet<number>>
   lint: new Set([0, 1, 2]),
 };
 const PYTHON_OPEN_FAILURE_RE =
-  /python(?:\d(?:\.\d+)?)?(?:\.exe)?: can't open file .*\[Errno (?:2|13)\]/i;
-const PYTHON_TRACEBACK_RE = /^Traceback \(most recent call last\):/m;
+  /python(?:\d(?:\.\d+)?)?(?:\.exe)?: can't open file .*\[Errno (?:1|2|13)\]/i;
+// Interpreter-level startup failures printed before any client code runs, e.g. a
+// macOS TCC denial while Python initializes its import system or reads its cwd.
+const PYTHON_FATAL_STARTUP_RE =
+  /^(?:Fatal Python error: |(?:PermissionError|OSError): \[Errno (?:1|13)\] )/;
+const PYTHON_TRACEBACK_PREFIX = "Traceback (most recent call last):";
+const PYTHON_FRAME_RE = /^ {2}File "([^"\r\n]+)", line \d+, in /;
+const TESTHOST_SCRIPT_PATH_RE = /(?:^|[/\\])testhost-run(?:\.py)?$/;
+const PYTHON_STARTUP_WINDOW_CHARS = 2048;
+
+function startupLines(text: string): string[] {
+  return text
+    .slice(0, PYTHON_STARTUP_WINDOW_CHARS)
+    .split(/\r?\n/)
+    .filter((line) => line.trim().length > 0 && !line.startsWith("testhost-run:"));
+}
+
+function pythonOpenFailureAtStartup(text: string): boolean {
+  const first = startupLines(text)[0];
+  if (first === undefined) return false;
+  return PYTHON_OPEN_FAILURE_RE.test(first) || PYTHON_FATAL_STARTUP_RE.test(first);
+}
+
+function tracebackFrames(block: readonly string[]): string[] {
+  const frames: string[] = [];
+  for (const line of block) {
+    const frame = PYTHON_FRAME_RE.exec(line);
+    if (frame?.[1] !== undefined) frames.push(frame[1]);
+  }
+  return frames;
+}
+
+function pythonInterpreterStartupTraceback(block: readonly string[]): boolean {
+  if (!block.some((line) => /^(?:PermissionError|OSError): /.test(line))) return false;
+  const frames = tracebackFrames(block);
+  return frames.length > 0 && frames.every((frame) => frame.startsWith("<frozen "));
+}
+
+/**
+ * Only the client's own failure is classified: an interpreter startup traceback that opens
+ * the output (frozen bootstrap frames only, e.g. a macOS TCC PermissionError), or a final
+ * traceback whose outermost frame is the testhost-run script itself. A traceback printed
+ * by the remote check is check output and leaves the documented exit-code semantics intact.
+ */
+function pythonClientTracebackFailure(text: string): "spawn_failed" | "client_crashed" | null {
+  const startup = startupLines(text);
+  if (
+    startup[0]?.startsWith(PYTHON_TRACEBACK_PREFIX) === true &&
+    pythonInterpreterStartupTraceback(startup)
+  ) {
+    return "spawn_failed";
+  }
+  const lines = text.split(/\r?\n/);
+  let last = -1;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (lines[i]?.startsWith(PYTHON_TRACEBACK_PREFIX) === true) {
+      last = i;
+      break;
+    }
+  }
+  if (last < 0) return null;
+  const outermost = tracebackFrames(lines.slice(last))[0];
+  return outermost !== undefined && TESTHOST_SCRIPT_PATH_RE.test(outermost)
+    ? "client_crashed"
+    : null;
+}
 
 function unexpectedExit(exitCode: number): TesthostVerdict {
   return { ran: false, reason: `unexpected_exit:${String(exitCode)}` };
@@ -139,12 +203,11 @@ function interpretClientFailure(
   exitCode: number,
   stderrOrCombined: string,
 ): TesthostVerdict | null {
-  if (PYTHON_OPEN_FAILURE_RE.test(stderrOrCombined)) {
+  if (pythonOpenFailureAtStartup(stderrOrCombined)) {
     return { ran: false, reason: "spawn_failed" };
   }
-  if (PYTHON_TRACEBACK_RE.test(stderrOrCombined)) {
-    return { ran: false, reason: "client_crashed" };
-  }
+  const tracebackFailure = pythonClientTracebackFailure(stderrOrCombined);
+  if (tracebackFailure !== null) return { ran: false, reason: tracebackFailure };
   if (exitCode === 127 && stderrOrCombined.length === 0) {
     return { ran: false, reason: "spawn_failed" };
   }
@@ -287,7 +350,7 @@ function signalSubprocess(proc: Subprocess, signal: NodeJS.Signals): void {
 function isSpawnFailure(err: unknown): boolean {
   if (typeof err !== "object" || err === null) return false;
   const code = (err as { code?: unknown }).code;
-  if (code === "ENOENT" || code === "EACCES") return true;
+  if (code === "ENOENT" || code === "EACCES" || code === "EPERM") return true;
   const message = (err as { message?: unknown }).message;
   return typeof message === "string" && /Executable not found/i.test(message);
 }
