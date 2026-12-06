@@ -93,7 +93,7 @@ mcp__penumbra__chain_start {
 }
 ```
 
-The agents you can dispatch to are the ones registered in your fleet config (`~/.config/penumbra/agents.yaml`, with routing metadata in `routing.yaml`) — CLI agents, ACP agents, direct-HTTP agents, and local models. Penumbra does not invent agents; it dispatches to what you have registered.
+The agents you can dispatch to are the ones registered in your fleet config (`~/.config/penumbra/agents.yaml`, with routing metadata in `routing.yaml`) — CLI agents, ACP agents, direct-HTTP agents, and local models. Penumbra does not invent agents; it dispatches to what you have registered. `agents.yaml` can also carry the operator-only `heavy_jobs.remote` block described in `docs/operations/remote-heavy-jobs.md`.
 
 ### Approval gate vs trust_mode
 

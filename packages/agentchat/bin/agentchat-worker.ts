@@ -122,6 +122,11 @@ import {
   silentFailureRetrySuppressionReason,
 } from "../src/worker/silent-failure-retry.js";
 import { loggerFromPino, TerminalOutbox } from "../src/worker/terminal-outbox.js";
+import {
+  createTesthostRunner,
+  remoteHeavyRunnerForConfig,
+  resolveRemoteHeavyConfig,
+} from "../src/worker/testhost-executor.js";
 import { runThoughtAnalyzer, type ThoughtAnalyzerDeps } from "../src/worker/thought-analyzer.js";
 import { ThoughtCapture } from "../src/worker/thought-capture.js";
 import { loadThoughtsConfig } from "../src/worker/thought-config.js";
@@ -1092,6 +1097,14 @@ const thoughtAnalyzerDeps: ThoughtAnalyzerDeps = {
   },
 };
 
+const testhostRunner = createTesthostRunner(
+  () => {
+    const resolved = resolveRemoteHeavyConfig(config.heavy_jobs);
+    return resolved?.reconciler ? resolved : null;
+  },
+  { log },
+);
+
 const reconcileWorktree = createMergeReconciler({
   worktreeManager,
   postProgress: (id: string, payload: Record<string, unknown>): Promise<void> =>
@@ -1109,6 +1122,7 @@ const reconcileWorktree = createMergeReconciler({
     projectId === undefined ? undefined : projectRegistry.get(projectId)?.package_manager,
   settings,
   heavyStageGate: jobResources.heavyStageGate,
+  remoteHeavyRunner: () => remoteHeavyRunnerForConfig(config.heavy_jobs, testhostRunner),
   emitVerdict: (verdict) =>
     client
       .observe({
@@ -1217,6 +1231,7 @@ function buildDispatchExecutor(
     dispatchId: handoff.handoff_id,
     permissionProfile: handoff.permission_profile ?? null,
     heavyJobGate: jobResources.heavyStageGate,
+    remoteHeavy: () => resolveRemoteHeavyConfig(config.heavy_jobs),
   });
 }
 

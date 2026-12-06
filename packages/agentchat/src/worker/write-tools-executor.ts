@@ -13,6 +13,7 @@ import path, { dirname, isAbsolute, relative, resolve } from "node:path";
 import type { ToolCallContext } from "../sdk/adapter.js";
 import type { PermissionCallback } from "./permission-callback.js";
 import type { SandboxConfig } from "./sandbox-config.js";
+import type { ResolvedRemoteHeavyConfig } from "./testhost-executor.js";
 
 import {
   assertSandboxExecAvailable,
@@ -64,6 +65,8 @@ export interface WriteToolsExecutorOpts {
    * into a global OOM (penumbra#250).
    */
   heavyJobGate?: HeavyJobGate;
+  /** Hot-reloading testhost-run config getter for terminal-heavy remote execution. */
+  remoteHeavy?: () => ResolvedRemoteHeavyConfig | null;
 }
 
 export interface ExitStatus {
@@ -389,6 +392,9 @@ export class WriteToolsExecutor {
         path: this.opts.sandboxConfig.path,
         sandboxProfile: await this.renderTerminalSandboxProfile(),
         heavyJobGate: this.opts.heavyJobGate,
+        worktreeRoot: this.opts.worktreeRoot,
+        remoteHeavy: this.opts.remoteHeavy,
+        remoteTag: `penumbra:terminal:${this.opts.handoffId}`,
       });
 
       const handle: TerminalHandle = {

@@ -1306,6 +1306,11 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
     description:
       "MemAvailable floor (GiB) the worker waits for before claiming a dispatch and before each heavy reconciler stage. Unset: min(20 GiB, 20% of MemTotal), so a small host (e.g. a 16 GiB CI runner) is not starved. An explicit value is used as-is; 0 disables admission.",
   },
+  PENUMBRA_REMOTE_HEAVY: {
+    schema: OptStr,
+    description:
+      "Forwarded to the testhost-run remote heavy-job executor (heavy_jobs.remote). '0' is a kill switch that makes testhost-run run every heavy check locally under the heavy-job lock. Unset: remote routing follows heavy_jobs.remote.",
+  },
   PENUMBRA_JOB_ADMIT_WAIT_S: {
     schema: NonNegInt,
     default: 900,

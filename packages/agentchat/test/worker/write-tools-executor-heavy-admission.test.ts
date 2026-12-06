@@ -1,13 +1,14 @@
 import type { HeavyJobGate } from "@penumbra/core";
 
 import { describe, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 
 import type { ToolCallContext } from "@src/sdk/adapter.js";
 import { DEFAULT_SANDBOX_CONFIG } from "@src/worker/sandbox-config.js";
+import type { ResolvedRemoteHeavyConfig } from "@src/worker/testhost-executor.js";
 import {
   WriteToolsExecutor,
   type WriteToolsExecutorOpts,
@@ -45,10 +46,11 @@ async function withExecutor(
     events: CapturedEvent[];
     worktreeRoot: string;
   }) => Promise<void>,
+  extras: { remoteHeavy?: () => ResolvedRemoteHeavyConfig | null; sandboxPath?: string } = {},
 ): Promise<void> {
   const worktreeRoot = await mkdtemp(join(tmpdir(), "wte-heavy-admission-"));
   const events: CapturedEvent[] = [];
-  const opts = {
+  const opts: WriteToolsExecutorOpts = {
     worktreeRoot,
     permissionCallback: (): Promise<"approve"> => Promise.resolve("approve"),
     auditEmitter: {
@@ -57,14 +59,17 @@ async function withExecutor(
         return Promise.resolve();
       },
     },
-    sandboxConfig: { ...DEFAULT_SANDBOX_CONFIG },
+    sandboxConfig: {
+      ...DEFAULT_SANDBOX_CONFIG,
+      ...(extras.sandboxPath === undefined ? {} : { path: extras.sandboxPath }),
+    },
     logger: SILENT_LOGGER,
     handoffId: "h1",
     dispatchId: "h1",
+    ...(heavyJobGate === undefined ? {} : { heavyJobGate }),
+    ...(extras.remoteHeavy === undefined ? {} : { remoteHeavy: extras.remoteHeavy }),
   };
-  const executor = new WriteToolsExecutor(
-    heavyJobGate === undefined ? opts : { ...opts, heavyJobGate },
-  );
+  const executor = new WriteToolsExecutor(opts);
   try {
     await fn({ executor, events, worktreeRoot });
   } finally {
@@ -149,5 +154,46 @@ describe("WriteToolsExecutor heavy-job admission", () => {
 
       expect(existsSync(join(worktreeRoot, "ran"))).toBe(true);
     });
+  });
+
+  test("terminalCreate passes worktreeRoot, the remoteHeavy getter, and the handoff tag", async () => {
+    const fixtureRoot = await mkdtemp(join(tmpdir(), "wte-remote-fixture-"));
+    try {
+      const bin = join(fixtureRoot, "bin");
+      mkdirSync(bin, { recursive: true });
+      writeFileSync(join(bin, "bun"), "#!/bin/sh\nexit 7\n", { mode: 0o755 });
+      const record = join(fixtureRoot, "testhost-argv.txt");
+      const client = join(fixtureRoot, "fake-testhost");
+      writeFileSync(client, `#!/bin/sh\nprintf '%s\\n' "$@" > "${record}"\nexit 0\n`, {
+        mode: 0o755,
+      });
+      const remoteHeavy = (): ResolvedRemoteHeavyConfig => ({
+        command: [client],
+        terminals: true,
+        reconciler: true,
+        deadlineSlackMs: 100,
+      });
+
+      await withExecutor(
+        undefined,
+        async ({ executor, worktreeRoot }) => {
+          const { terminal_id } = await executor.terminalCreate(
+            { argv: ["bun", "test", "x"] },
+            CTX,
+          );
+          const { exit_status } = await executor.terminalWaitForExit({ terminal_id });
+          expect(exit_status.exitCode).toBe(0);
+
+          const recorded = readFileSync(record, "utf8").trim().split("\n");
+          expect(recorded[recorded.indexOf("--worktree") + 1]).toBe(worktreeRoot);
+          expect(recorded[recorded.indexOf("--cwd") + 1]).toBe(".");
+          expect(recorded[recorded.indexOf("--tag") + 1]).toBe("penumbra:terminal:h1");
+          expect(recorded.slice(-3)).toEqual(["bun", "test", "x"]);
+        },
+        { remoteHeavy, sandboxPath: `${bin}${delimiter}/usr/bin${delimiter}/bin` },
+      );
+    } finally {
+      await rm(fixtureRoot, { recursive: true, force: true });
+    }
   });
 });
