@@ -1431,6 +1431,60 @@ function turnRetries(onEvent: { mock: { calls: [RecordedEvent][] } }): RecordedE
   return onEvent.mock.calls.map((c) => c[0]).filter((e) => e.kind === "agent.turn_retry");
 }
 
+test("max_wall_clock_ms is shared across in-worker turn retries", async () => {
+  let attempts = 0;
+  registerAdapter("mock-shared-wall-clock", () => ({
+    kind: "mock-shared-wall-clock",
+    async dispatch(): Promise<{ text: string }> {
+      attempts += 1;
+      if (attempts === 1) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 800));
+        throw new Error("transient adapter failure");
+      }
+      return await new Promise<{ text: string }>(() => {
+        /* bounded by the shared handoff guard */
+      });
+    },
+  }));
+  const wallClockCfg = {
+    ...cfg,
+    agents: [
+      {
+        ...cfg.agents[0]!,
+        adapter: "mock-shared-wall-clock",
+        max_wall_clock_ms: 1_000,
+      },
+      cfg.agents[1]!,
+    ],
+  };
+  const markFailed = mock().mockResolvedValue({ handoff_id: "h0", status: "failed" });
+  const delay = mock<DelayMockFn>().mockResolvedValue(undefined);
+  const startedAt = Date.now();
+
+  const res = await dispatchHandoff({
+    handoff: baseHandoff,
+    config: wallClockCfg,
+    conversation: mockConv,
+    transcript: [],
+    transcriptBudget: 1000,
+    hopsSoFar: 0,
+    maxHops: 5,
+    trustMode: "all",
+    observe: observeStub,
+    createHandoff: mock(),
+    approve: mock(),
+    markFailed,
+    delay,
+  });
+
+  const elapsedMs = Date.now() - startedAt;
+  expect(res.terminatedReason).toBe("error");
+  expect(res.adapterError?.message).toContain("max_wall_clock_exceeded");
+  expect(attempts).toBe(2);
+  expect(elapsedMs).toBeGreaterThanOrEqual(950);
+  expect(elapsedMs).toBeLessThan(1_600);
+});
+
 test("a stalled turn records one agent.turn_retry before its backoff (#322)", async () => {
   const order: string[] = [];
   const runChatTurn = mock<ChatTurnMockFn>()

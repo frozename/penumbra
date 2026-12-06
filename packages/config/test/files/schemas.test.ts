@@ -184,6 +184,21 @@ describe("AgentsConfigSchema", () => {
         tool_failure_loop: { consecutive_identical: 5, typo_threshold: 2 },
       }),
     ).toThrow(/typo_threshold/);
+
+    expect(
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        max_wall_clock_ms: 2_147_483_647,
+      }).max_wall_clock_ms,
+    ).toBe(2_147_483_647);
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        max_wall_clock_ms: 2_147_483_648,
+      }),
+    ).toThrow();
   });
 
   test("accepts strict agent provenance metadata", () => {

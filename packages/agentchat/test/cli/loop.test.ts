@@ -7,6 +7,7 @@ import { resolveCaptureAttribution, runChatTurn } from "@src/cli/loop.js";
 import type { AgentChatConfig } from "@src/config/types.js";
 import { PenumbraHttpError } from "@src/penumbra-client.js";
 import type { Adapter, DispatchEvent, DispatchInput } from "@src/sdk/adapter.js";
+import { createDispatchGuard } from "@src/worker/dispatch-guard.js";
 import type { WriteToolsExecutor } from "@src/worker/write-tools-executor.js";
 
 interface ObservedEvent {
@@ -507,6 +508,100 @@ test("runChatTurn ends a dispatch on repeated identical tool failures", async ()
   });
 
   expect(result.error?.message).toContain("tool_failure_loop");
+});
+
+test("runChatTurn ends a guard_refusal_loop failure even when the adapter later completes", async () => {
+  registerAdapter("mock-guard-refusal-loop", (opts) => ({
+    kind: "mock-guard-refusal-loop",
+    async dispatch(): Promise<{ text: string }> {
+      const capturePort = opts.capturePort as import("@src/worker/capture-port.js").CapturePort;
+      capturePort.emit({
+        kind: "tool_call",
+        toolCallId: "tc-refusal",
+        toolName: "terminal/create",
+        status: "pending",
+        input: { command: "echo hi" },
+      });
+      capturePort.emit({
+        kind: "tool_call_update",
+        toolCallId: "tc-refusal",
+        toolName: "terminal/create",
+        status: "failed",
+        output: [{ type: "text", text: "guard_refusal_loop: repeated refusal loop" }],
+      });
+      await Promise.resolve();
+      return { text: "completed anyway" };
+    },
+  }));
+
+  const refusalCfg: AgentChatConfig = {
+    agents: [
+      {
+        name: "echo",
+        adapter: "mock-guard-refusal-loop",
+        options: {},
+        roles: ["planner"],
+      },
+    ],
+    default_roles: { planner: "echo" },
+  };
+
+  const result = await runChatTurn({
+    config: refusalCfg,
+    initialAgent: "echo",
+    userMessage: "go",
+    conversation: { id: "c-refusal-loop", project_id: null },
+    observe: fakeObserve,
+  });
+
+  expect(result.error?.message).toBe("guard_refusal_loop: repeated refusal loop");
+});
+
+test("runChatTurn does not retain streamed events behind an untripped guard", async () => {
+  const refs: WeakRef<object>[] = [];
+  registerAdapter("mock-stream-retention", () => ({
+    kind: "mock-stream-retention",
+    dispatch(): Promise<{ text: string }> {
+      return Promise.reject(new Error("dispatchStream fixture"));
+    },
+    async *dispatchStream(): AsyncIterable<DispatchEvent> {
+      await Promise.resolve();
+      for (let index = 0; index < 100; index++) {
+        const event: DispatchEvent = { type: "delta", text: "x" };
+        refs.push(new WeakRef<object>(event));
+        yield event;
+      }
+      yield { type: "done", result: { text: "done" } };
+    },
+  }));
+
+  const streamCfg: AgentChatConfig = {
+    agents: [{ name: "echo", adapter: "mock-stream-retention", options: {}, roles: ["planner"] }],
+    default_roles: { planner: "echo" },
+  };
+  const guard = createDispatchGuard(new AbortController().signal, {});
+  try {
+    const result = await runChatTurn({
+      config: streamCfg,
+      initialAgent: "echo",
+      userMessage: "go",
+      conversation: { id: "c-stream-retention", project_id: null },
+      observe: fakeObserve,
+      dispatchGuard: guard,
+    });
+    expect(result.text).toBe("done");
+    expect(refs).toHaveLength(100);
+
+    await Bun.sleep(0);
+    Bun.gc(true);
+    await Bun.sleep(0);
+    Bun.gc(true);
+
+    // JSC can conservatively retain the last loop temporaries after a full collection.
+    expect(refs.filter((ref) => ref.deref() !== undefined).length).toBeLessThanOrEqual(2);
+  } finally {
+    guard.dispose();
+  }
 });
 
 test("runChatTurn enforces max_tokens when usage reaches the configured bound", async () => {

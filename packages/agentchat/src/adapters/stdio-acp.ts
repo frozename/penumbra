@@ -1498,15 +1498,43 @@ function narrowUsageCost(cost: unknown): { amount: number; currency: string } | 
   return { amount: obj.amount, currency: obj.currency };
 }
 
+function finiteTokenCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function cumulativeUsageTokens(update: AcpSessionUpdate): number | undefined {
+  const keys = ["cumulative_used", "cumulativeUsed", "cumulative_tokens", "cumulativeTokens"];
+  const record = update as unknown as Record<string, unknown>;
+  for (const key of keys) {
+    const direct = finiteTokenCount(record[key]);
+    if (direct !== undefined) return direct;
+  }
+  const meta = record._meta;
+  if (typeof meta !== "object" || meta === null) return undefined;
+  const metaRecord = meta as Record<string, unknown>;
+  const containers = [metaRecord, metaRecord.penumbra, metaRecord.piAcp, metaRecord.pi_acp];
+  for (const container of containers) {
+    if (typeof container !== "object" || container === null) continue;
+    const containerRecord = container as Record<string, unknown>;
+    for (const key of keys) {
+      const nested = finiteTokenCount(containerRecord[key]);
+      if (nested !== undefined) return nested;
+    }
+  }
+  return undefined;
+}
+
 function handleUsageUpdate(ctx: DispatchTurnContext, update: AcpSessionUpdate): void {
   const used = typeof update.used === "number" ? update.used : Number.NaN;
   const size = typeof update.size === "number" ? update.size : Number.NaN;
   if (!Number.isFinite(used) || !Number.isFinite(size)) return;
+  const cumulativeUsed = cumulativeUsageTokens(update);
   ctx.capturePort?.emit({
     kind: "usage_update",
     used,
     size,
     cost: narrowUsageCost(update.cost),
+    ...(cumulativeUsed === undefined ? {} : { cumulative_used: cumulativeUsed }),
   });
 }
 
@@ -2729,10 +2757,33 @@ function buildSessionUpdateHandler(
   state: DispatchState,
   armPromptTimeout: () => void,
 ): (params: AcpSessionUpdateParams) => void {
+  const provisionalToolActivities = new Map<string, WireToolActivity>();
+  const commitProvisionalActivities = (): void => {
+    for (const activity of provisionalToolActivities.values()) activity.commit();
+    provisionalToolActivities.clear();
+  };
   return (params) => {
     const update = params.update;
     if (!update || typeof update !== "object") return;
-    armPromptTimeout();
+    const toolCallId = typeof update.toolCallId === "string" ? update.toolCallId : "";
+    if (update.sessionUpdate === "tool_call" && update.status === "pending") {
+      provisionalToolActivities.get(toolCallId)?.revoke();
+      provisionalToolActivities.set(toolCallId, turnCtx.beginToolActivity());
+    } else if (update.sessionUpdate === "tool_call_update" && update.status === "failed") {
+      provisionalToolActivities.get(toolCallId)?.revoke();
+      provisionalToolActivities.delete(toolCallId);
+    } else if (update.sessionUpdate === "tool_call_update") {
+      const provisional = provisionalToolActivities.get(toolCallId);
+      if (provisional === undefined) {
+        armPromptTimeout();
+      } else {
+        provisional.commit();
+        provisionalToolActivities.delete(toolCallId);
+      }
+    } else {
+      commitProvisionalActivities();
+      armPromptTimeout();
+    }
     state.lastSessionUpdateTs = Date.now();
     turnCtx.permissionContext.observe(params.sessionId, update);
     dispatchSessionUpdate(turnCtx, update);

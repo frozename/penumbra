@@ -179,8 +179,8 @@ export const AgentConfigSchema = z
     /** #257: per-seat cap on concurrently in-flight dispatches, enforced with the provider-wide cap. */
     max_in_flight: z.number().int().positive().optional(),
     /** Optional wall-clock bound for one chain dispatch. Unset means no additional bound. */
-    max_wall_clock_ms: z.number().int().positive().optional(),
-    /** Optional token-usage bound for one chain dispatch. Unset means no additional bound. */
+    max_wall_clock_ms: z.number().int().positive().max(2_147_483_647).optional(),
+    /** Optional cumulative token-usage bound for one chain dispatch. ACP `usage_update.used` is current context occupancy and can fall after compaction, so the dispatch guard accumulates each occupancy report; a bridge-provided `cumulative_used` total takes precedence. Unset means no additional bound. */
     max_tokens: z.number().int().positive().optional(),
     /** Per-seat overrides for the runaway identical-tool-failure breaker. */
     tool_failure_loop: ToolFailureLoopConfigSchema.optional(),

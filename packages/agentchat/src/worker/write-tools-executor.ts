@@ -258,8 +258,24 @@ export class WriteToolsExecutor {
     }
   }
 
+  private async resolveWorktreeReal(): Promise<string> {
+    const worktreeAbs = resolve(this.opts.worktreeRoot);
+    try {
+      return await realpath(worktreeAbs);
+    } catch (err) {
+      const code = errorCode(err);
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        throw new FsPathError(
+          "worktree_missing",
+          `worktree_missing: worktree does not exist: ${worktreeAbs}`,
+        );
+      }
+      throw new IoError(`failed to resolve worktree: ${errorMessage(err)}`);
+    }
+  }
+
   private async resolveMissingPath(p: string): Promise<string> {
-    const worktreeReal = await realpath(resolve(this.opts.worktreeRoot));
+    const worktreeReal = await this.resolveWorktreeReal();
     const candidate = isAbsolute(p) ? resolve(p) : resolve(worktreeReal, p);
     const existingReal = await this.findExistingAncestor(candidate);
     if (existingReal) {
@@ -295,7 +311,7 @@ export class WriteToolsExecutor {
         throw new IoError(`failed to stat parent ${userPath}: ${errorMessage(err)}`);
     }
 
-    const worktreeReal = await realpath(resolve(this.opts.worktreeRoot));
+    const worktreeReal = await this.resolveWorktreeReal();
     const relativeTarget = relative(worktreeReal, resolvedReal);
     const parts = relativeTarget.split(path.sep).filter(Boolean);
     if (parts.length > 4) throw new IoError(`parent depth too deep for auto-create: ${userPath}`);
@@ -567,12 +583,11 @@ export class WriteToolsExecutor {
   }
 
   private async resolveTerminalCwd(cwdArg?: string): Promise<string> {
-    if (!cwdArg || cwdArg === "." || cwdArg === "/") {
-      return this.opts.worktreeRoot;
-    }
+    const effectiveCwd =
+      !cwdArg || cwdArg === "." || cwdArg === "/" ? this.opts.worktreeRoot : cwdArg;
 
     try {
-      return await resolveInsideWorktree(cwdArg, this.opts.worktreeRoot);
+      return await resolveInsideWorktree(effectiveCwd, this.opts.worktreeRoot);
     } catch (err) {
       if (err instanceof FsPathError) {
         if (err.code === "outside_worktree") throw new OutsideWorktreeError(err.message);

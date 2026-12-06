@@ -2,6 +2,7 @@ import type { NotificationEvent } from "./capture-port.js";
 
 export type DispatchGuardErrorCode =
   | "tool_failure_loop"
+  | "guard_refusal_loop"
   | "max_wall_clock_exceeded"
   | "max_tokens_exceeded";
 
@@ -36,7 +37,6 @@ function isToolCallUpdateNotification(
 export interface DispatchGuard {
   readonly signal: AbortSignal;
   readonly error: DispatchGuardError | null;
-  readonly tripped: Promise<DispatchGuardError>;
   observe: (event: NotificationEvent) => void;
   dispose: () => void;
 }
@@ -82,6 +82,28 @@ function failureSignature(toolName: string | null | undefined, output: unknown):
   return `${tool}\0${signature}`;
 }
 
+const GUARD_REFUSAL_LOOP_MARKER = "guard_refusal_loop:";
+
+function guardRefusalLoopDetail(
+  value: unknown,
+  depth = 0,
+  seen = new Set<object>(),
+): string | null {
+  if (typeof value === "string") {
+    if (!value.startsWith(GUARD_REFUSAL_LOOP_MARKER)) return null;
+    const detail = value.slice(GUARD_REFUSAL_LOOP_MARKER.length).trim();
+    return detail.length > 0 ? detail : "bridge reported a refusal loop";
+  }
+  if (typeof value !== "object" || value === null || depth > 5 || seen.has(value)) return null;
+  seen.add(value);
+  const values = Array.isArray(value) ? value : Object.values(value as Record<string, unknown>);
+  for (const item of values) {
+    const found = guardRefusalLoopDetail(item, depth + 1, seen);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
 interface GuardState {
   error: DispatchGuardError | null;
   lastFailureSignature: string | null;
@@ -89,6 +111,7 @@ interface GuardState {
   failureTimes: number[];
   failedToolCallIds: Set<string>;
   toolNames: Map<string, string>;
+  cumulativeUsageTokens: number;
 }
 
 function nonEmptyToolName(toolName: string | null | undefined): string | null {
@@ -109,21 +132,16 @@ export function createDispatchGuard(
     failureTimes: [],
     failedToolCallIds: new Set(),
     toolNames: new Map(),
+    cumulativeUsageTokens: 0,
   };
   const consecutiveLimit =
     bounds.tool_failure_loop?.consecutive_identical ?? DEFAULT_CONSECUTIVE_IDENTICAL;
   const windowFailureLimit = bounds.tool_failure_loop?.window_failures ?? DEFAULT_WINDOW_FAILURES;
   const windowMs = bounds.tool_failure_loop?.window_ms ?? DEFAULT_WINDOW_MS;
 
-  let tripResolve: (error: DispatchGuardError) => void = () => undefined;
-  const tripped = new Promise<DispatchGuardError>((resolve) => {
-    tripResolve = resolve;
-  });
-
   const trip = (error: DispatchGuardError): void => {
     if (state.error !== null) return;
     state.error = error;
-    tripResolve(error);
     if (!controller.signal.aborted) controller.abort(error);
   };
 
@@ -151,6 +169,11 @@ export function createDispatchGuard(
   wallClockTimer?.unref?.();
 
   const observeFailure = (event: ToolCallUpdateNotification): void => {
+    const refusalLoopDetail = guardRefusalLoopDetail(event.output);
+    if (refusalLoopDetail !== null) {
+      trip(new DispatchGuardError("guard_refusal_loop", refusalLoopDetail));
+      return;
+    }
     if (event.toolCallId !== undefined) {
       if (state.failedToolCallIds.has(event.toolCallId)) return;
       state.failedToolCallIds.add(event.toolCallId);
@@ -191,18 +214,22 @@ export function createDispatchGuard(
 
   return {
     signal: controller.signal,
-    tripped,
     get error(): DispatchGuardError | null {
       return state.error;
     },
     observe(event: NotificationEvent): void {
       if (state.error !== null) return;
       if (event.kind === "usage_update" && bounds.max_tokens !== undefined) {
-        if (typeof event.used === "number" && event.used >= bounds.max_tokens) {
+        const cumulative =
+          typeof event.cumulative_used === "number" && Number.isFinite(event.cumulative_used)
+            ? event.cumulative_used
+            : state.cumulativeUsageTokens + (typeof event.used === "number" ? event.used : 0);
+        state.cumulativeUsageTokens = cumulative;
+        if (cumulative >= bounds.max_tokens) {
           trip(
             new DispatchGuardError(
               "max_tokens_exceeded",
-              `dispatch used ${String(event.used)} tokens; max_tokens=${String(bounds.max_tokens)}`,
+              `dispatch used ${String(cumulative)} cumulative tokens; max_tokens=${String(bounds.max_tokens)}`,
             ),
           );
         }

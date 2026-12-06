@@ -1843,6 +1843,7 @@ describe("StdioAcpAdapter", () => {
             used: 1234,
             size: 200000,
             cost: { amount: 0.05, currency: "USD" },
+            cumulative_used: 9876,
           },
         },
       }) + "\n",
@@ -1854,6 +1855,7 @@ describe("StdioAcpAdapter", () => {
       used: 1234,
       size: 200000,
       cost: { amount: 0.05, currency: "USD" },
+      cumulative_used: 9876,
     });
 
     // Cleanup: complete the prompt so dispatch resolves
@@ -1931,9 +1933,7 @@ describe("StdioAcpAdapter", () => {
       await flushMicrotasks();
       vi.advanceTimersByTime(100);
       if (!terminalCreateHandler) throw new Error("missing terminal/create handler");
-      const toolPromise = Promise.resolve(
-        terminalCreateHandler({ command: "echo hi" }),
-      ) as Promise<unknown>;
+      const toolPromise = Promise.resolve(terminalCreateHandler({ command: "echo hi" }));
       const toolRejection = toolPromise.catch((err: unknown) => err);
       await flushMicrotasks(30);
       expect(terminalCreateStarted).toBe(true);
@@ -1952,6 +1952,96 @@ describe("StdioAcpAdapter", () => {
       expect(settled.error?.message).toMatch(/no wire activity .* for 200ms/);
     } finally {
       realpathSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("measures the idle stall from the last non-failure session/update activity", async () => {
+    vi.useFakeTimers();
+    try {
+      const handle = makeMockAcpHandle({
+        exited: new Promise<number | null>(() => {
+          /* never resolves */
+        }),
+      });
+      const startServer: AcpStartServerMock = vi.fn(startStdioAcpServerStub);
+      startServer.mockResolvedValue(handle);
+      const adapter = new StdioAcpAdapter(
+        {
+          binary: "mock-acp",
+          requestTimeoutMs: 200,
+          mcpServers: [makePenumbraMcpServer()],
+        },
+        {
+          startServer,
+          createClient: (h: StdioAcpHandle): StdioAcpClient =>
+            new StdioAcpClient({ stdin: h.stdin, stdout: h.stdout }),
+        },
+      );
+
+      const dispatchPromise = dispatch(adapter, {
+        prompt: "hello",
+        signal: new AbortController().signal,
+      });
+      const settled: { error: Error | null } = { error: null };
+      void dispatchPromise.catch((err: unknown) => {
+        settled.error = err instanceof Error ? err : new Error(String(err));
+      });
+      const flushWire = async (): Promise<void> => {
+        await new Promise<void>((resolve) => {
+          process.nextTick(resolve);
+        });
+        await flushMicrotasks(30);
+      };
+      const writeUpdate = async (update: Record<string, unknown>): Promise<void> => {
+        handle.stdout.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { sessionId: "session-123", update },
+          }) + "\n",
+        );
+        await flushWire();
+      };
+
+      await flushWire();
+      handle.stdout.write(
+        JSON.stringify({ jsonrpc: "2.0", result: { protocolVersion: 1, authMethods: [] }, id: 1 }) +
+          "\n",
+      );
+      await flushWire();
+      handle.stdout.write(
+        JSON.stringify({ jsonrpc: "2.0", result: { sessionId: "session-123" }, id: 2 }) + "\n",
+      );
+      await flushWire();
+
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const toolCallId = `tc-idle-${String(attempt)}`;
+        await writeUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId,
+          title: "shell",
+          status: "pending",
+          rawInput: { command: "echo hi" },
+        });
+        vi.advanceTimersByTime(20);
+        await writeUpdate({
+          sessionUpdate: "tool_call_update",
+          toolCallId,
+          status: "failed",
+          rawOutput: { error: "tool failed" },
+        });
+        vi.advanceTimersByTime(20);
+      }
+
+      vi.advanceTimersByTime(79);
+      await flushWire();
+      expect(settled.error).toBeNull();
+
+      vi.advanceTimersByTime(1);
+      await flushWire();
+      expect(settled.error?.message).toMatch(/no wire activity .* for 200ms/);
+    } finally {
       vi.useRealTimers();
     }
   });

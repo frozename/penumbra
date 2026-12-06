@@ -1,9 +1,11 @@
 import { FsPathError } from "@penumbra/core";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, vi } from "bun:test";
 import { createHash } from "node:crypto";
+import * as fs from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import { mkdir, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import { DEFAULT_SANDBOX_CONFIG, type SandboxConfig } from "@src/worker/sandbox-config.js";
 import { SandboxUnavailableError } from "@src/worker/sandbox-spawn.js";
@@ -223,6 +225,50 @@ describe("WriteToolsExecutor.writeTextFile", () => {
 
       expect(err).toBeInstanceOf(FsPathError);
       expect((err as FsPathError).code).toBe("worktree_missing");
+    });
+  });
+
+  test("resolveMissingPath maps a racing worktree realpath failure to worktree_missing", async () => {
+    await withSandboxedExecutor(async ({ executor, worktreeRoot }) => {
+      const originalRealpath = fsPromises.realpath;
+      let worktreeRealpaths = 0;
+      function racingRealpath(input: fs.PathLike): Promise<string>;
+      function racingRealpath(
+        input: fs.PathLike,
+        options: fs.BufferEncodingOption,
+      ): Promise<Buffer<ArrayBuffer>>;
+      function racingRealpath(
+        input: fs.PathLike,
+        options?: fs.ObjectEncodingOptions | BufferEncoding | null,
+      ): Promise<string | Buffer>;
+      function racingRealpath(input: fs.PathLike): Promise<string | Buffer<ArrayBuffer>> {
+        if (String(input) === resolve(worktreeRoot)) {
+          worktreeRealpaths += 1;
+          if (worktreeRealpaths > 1) {
+            return Promise.reject(Object.assign(new Error("gone"), { code: "ENOENT" }));
+          }
+        }
+        return originalRealpath(input);
+      }
+      const realpathSpy = vi.spyOn(fsPromises, "realpath").mockImplementation(racingRealpath);
+      try {
+        const err = await captureRejection(
+          executor.writeTextFile(
+            { path: "missing/file.txt", content: "x" },
+            {
+              toolName: "fs.write_text_file",
+              rawInput: {},
+              dispatchId: "d-test",
+            },
+          ),
+        );
+
+        expect(worktreeRealpaths).toBeGreaterThan(1);
+        expect(err).toBeInstanceOf(FsPathError);
+        expect((err as FsPathError).code).toBe("worktree_missing");
+      } finally {
+        realpathSpy.mockRestore();
+      }
     });
   });
 
@@ -622,6 +668,27 @@ describe("WriteToolsExecutor.terminal* (one-shot)", () => {
       );
       expect(events.some((e) => e.type === "terminal.spawned")).toBe(false);
     });
+  });
+
+  test("default and dot terminal cwd surface worktree_missing after the worktree is removed", async () => {
+    for (const cwd of [undefined, "."] as const) {
+      await withSandboxedExecutor(async ({ executor, worktreeRoot }) => {
+        await rm(worktreeRoot, { recursive: true, force: true });
+        const err = await captureRejection(
+          executor.terminalCreate(
+            { argv: ["echo", "x"], ...(cwd === undefined ? {} : { cwd }) },
+            {
+              toolName: "terminal.create",
+              rawInput: {},
+              dispatchId: "d-test",
+            },
+          ),
+        );
+
+        expect(err).toBeInstanceOf(FsPathError);
+        expect((err as FsPathError).code).toBe("worktree_missing");
+      });
+    }
   });
 
   test("release before wait_for_exit cleans up running process", async () => {

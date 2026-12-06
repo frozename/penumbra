@@ -23,7 +23,10 @@ function completedTool(toolCallId: string, toolName: string): NotificationEvent 
   };
 }
 
-function makeGuard(bounds?: Parameters<typeof createDispatchGuard>[1]) {
+function makeGuard(bounds?: Parameters<typeof createDispatchGuard>[1]): {
+  parent: AbortController;
+  guard: ReturnType<typeof createDispatchGuard>;
+} {
   const parent = new AbortController();
   return {
     parent,
@@ -134,6 +137,37 @@ describe("createDispatchGuard tool failure loop breaker", () => {
     expect(guard.error?.code).toBe("tool_failure_loop");
     guard.dispose();
   });
+
+  test("trips at once on a guard_refusal_loop marker in failed output text", () => {
+    const { guard } = makeGuard({
+      tool_failure_loop: { consecutive_identical: 100, window_failures: 100, window_ms: 600_000 },
+    });
+
+    guard.observe(
+      failedTool("tc-1", "terminal/create", "guard_refusal_loop: the model repeated a refusal"),
+    );
+
+    expect(guard.error?.code).toBe("guard_refusal_loop");
+    expect(guard.error?.message).toBe("guard_refusal_loop: the model repeated a refusal");
+    expect(guard.signal.aborted).toBe(true);
+    guard.dispose();
+  });
+
+  test("finds a guard_refusal_loop marker nested in ACP content output", () => {
+    const { guard } = makeGuard({
+      tool_failure_loop: { consecutive_identical: 100, window_failures: 100, window_ms: 600_000 },
+    });
+
+    guard.observe(
+      failedTool("tc-1", "terminal/create", [
+        { type: "text", text: "guard_refusal_loop: stopped after repeated refusals" },
+      ]),
+    );
+
+    expect(guard.error?.code).toBe("guard_refusal_loop");
+    expect(guard.error?.message).toBe("guard_refusal_loop: stopped after repeated refusals");
+    guard.dispose();
+  });
 });
 
 describe("createDispatchGuard dispatch bounds", () => {
@@ -146,6 +180,31 @@ describe("createDispatchGuard dispatch bounds", () => {
 
     expect(guard.error?.code).toBe("max_tokens_exceeded");
     expect(guard.signal.aborted).toBe(true);
+    guard.dispose();
+  });
+
+  test("accumulates occupancy reports across a compaction drop", () => {
+    const { guard } = makeGuard({ max_tokens: 400_000 });
+
+    guard.observe({ kind: "usage_update", used: 100_000, size: 500_000 });
+    guard.observe({ kind: "usage_update", used: 150_000, size: 500_000 });
+    guard.observe({ kind: "usage_update", used: 90_000, size: 500_000 });
+    expect(guard.error).toBeNull();
+    guard.observe({ kind: "usage_update", used: 120_000, size: 500_000 });
+
+    expect(guard.error?.code).toBe("max_tokens_exceeded");
+    expect(guard.error?.message).toContain("460000");
+    guard.dispose();
+  });
+
+  test("uses an explicit cumulative usage total when the bridge supplies one", () => {
+    const { guard } = makeGuard({ max_tokens: 400_000 });
+
+    guard.observe({ kind: "usage_update", used: 100_000, size: 500_000, cumulative_used: 399_999 });
+    expect(guard.error).toBeNull();
+    guard.observe({ kind: "usage_update", used: 90_000, size: 500_000, cumulative_used: 400_000 });
+
+    expect(guard.error?.code).toBe("max_tokens_exceeded");
     guard.dispose();
   });
 

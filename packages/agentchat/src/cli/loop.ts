@@ -1,7 +1,7 @@
 import type { AgentChatConfig, LongLivedConfigWithPrecomputedAllowlist } from "../config/types.js";
 import type { Mention } from "../mention/parser.js";
 import type { Resolution } from "../mention/resolver.js";
-import type { Adapter, DispatchInput, DispatchOutput } from "../sdk/adapter.js";
+import type { Adapter, DispatchEvent, DispatchInput, DispatchOutput } from "../sdk/adapter.js";
 import type { WriteToolsExecutor } from "../worker/write-tools-executor.js";
 
 import { shutdownAllAcpWarmPools } from "../adapters/acp-warm-pool-registry.js";
@@ -12,7 +12,11 @@ import { parseMentions } from "../mention/parser.js";
 import { resolveMention } from "../mention/resolver.js";
 import { ensureDispatchStream } from "../sdk/stream-wrapper.js";
 import { CapturePort } from "../worker/capture-port.js";
-import { createDispatchGuard, type DispatchGuard } from "../worker/dispatch-guard.js";
+import {
+  createDispatchGuard,
+  type DispatchGuard,
+  type DispatchGuardError,
+} from "../worker/dispatch-guard.js";
 import {
   buildMaestroRedactorFromEnv,
   type MaestroOutputRedactor,
@@ -58,6 +62,9 @@ export interface ChatTurnInput {
   eventContext?: DispatchInput["eventContext"];
   onEvent?: DispatchInput["onEvent"];
   signal?: AbortSignal;
+  /** Shared per-handoff guard. Ownership stays with the caller so bounds and
+   *  failure counters survive in-worker turn retries. */
+  dispatchGuard?: DispatchGuard;
   buildAdapterOverride?: (
     kind: string,
     opts: Record<string, unknown>,
@@ -175,6 +182,7 @@ async function runAdapterDispatch(
   onChunk: ((delta: string) => void) | undefined,
   capturePort: CapturePort,
   guard: DispatchGuard,
+  disposeGuard: boolean,
 ): Promise<DispatchOutcome> {
   let outText = "";
   let outMeta: DispatchOutput["meta"] | undefined;
@@ -183,34 +191,56 @@ async function runAdapterDispatch(
   try {
     try {
       const iterator = ensureDispatchStream(adapter, dispatchInput)[Symbol.asyncIterator]();
-      const guardStep = guard.tripped.then((error) => ({ kind: "guard" as const, error }));
-      for (;;) {
-        if (guard.error) throw guard.error;
-        const nextPromise = iterator.next();
-        const step = await Promise.race([
-          nextPromise.then((result) => ({ kind: "next" as const, result })),
-          guardStep,
-        ]);
-        if (step.kind === "guard") {
-          void nextPromise.catch(() => undefined);
-          void iterator.return?.().catch(() => undefined);
-          throw step.error;
+      let resolveGuardStep: ((error: DispatchGuardError) => void) | null = null;
+      const onGuardAbort = (): void => {
+        if (guard.error !== null) resolveGuardStep?.(guard.error);
+      };
+      guard.signal.addEventListener("abort", onGuardAbort);
+      try {
+        for (;;) {
+          if (guard.error) throw guard.error;
+          const nextPromise = iterator.next();
+          const guardStep = new Promise<{ kind: "guard"; error: DispatchGuardError }>((resolve) => {
+            resolveGuardStep = (error): void => {
+              resolve({ kind: "guard", error });
+            };
+            if (guard.error !== null) resolve({ kind: "guard", error: guard.error });
+          });
+          let step:
+            | Awaited<typeof guardStep>
+            | { kind: "next"; result: IteratorResult<DispatchEvent> };
+          try {
+            step = await Promise.race([
+              nextPromise.then((result) => ({ kind: "next" as const, result })),
+              guardStep,
+            ]);
+          } finally {
+            resolveGuardStep = null;
+          }
+          if (step.kind === "guard") {
+            void nextPromise.catch(() => undefined);
+            void iterator.return?.().catch(() => undefined);
+            throw step.error;
+          }
+          if (step.result.done) break;
+          const ev = step.result.value;
+          if (ev.type === "delta") {
+            outText += ev.text;
+            onChunk?.(ev.text);
+          } else if (ev.type === "done") {
+            // 'done' carries the authoritative final text + meta. Trust it over the
+            // accumulated deltas in case the adapter sent a final-shaped result
+            // (e.g. one-shot adapters yield delta+done where delta == result.text).
+            outText = ev.result.text;
+            outMeta = ev.result.meta;
+          }
+          // tool_call / tool_result / tool_error are reserved; v1 adapters do not emit them.
         }
-        if (step.result.done) break;
-        const ev = step.result.value;
-        if (ev.type === "delta") {
-          outText += ev.text;
-          onChunk?.(ev.text);
-        } else if (ev.type === "done") {
-          // 'done' carries the authoritative final text + meta. Trust it over the
-          // accumulated deltas in case the adapter sent a final-shaped result
-          // (e.g. one-shot adapters yield delta+done where delta == result.text).
-          outText = ev.result.text;
-          outMeta = ev.result.meta;
-        }
-        // tool_call / tool_result / tool_error are reserved; v1 adapters do not emit them.
+        const terminalGuardError: DispatchGuardError | null = guard.error;
+        if (terminalGuardError !== null) throw terminalGuardError;
+      } finally {
+        guard.signal.removeEventListener("abort", onGuardAbort);
       }
-      if (guard.error) throw guard.error;
     } catch (err) {
       emitQuotaCooldown(capturePort, err);
       const rawMessage = err instanceof Error ? err.message : String(err);
@@ -221,7 +251,7 @@ async function runAdapterDispatch(
       if (classifierDecline) dispatchErrorMeta = classifierDecline;
     }
   } finally {
-    guard.dispose();
+    if (disposeGuard) guard.dispose();
     await capturePort.close();
     const stats = capturePort.getStats();
     console.error(`capture-port stats: sent=${String(stats.sent)} failed=${String(stats.failed)}`);
@@ -372,7 +402,9 @@ export async function runChatTurn(input: ChatTurnInput): Promise<ChatTurnResult>
     env: process.env,
     knownAgents,
   });
-  const dispatchGuard = createDispatchGuard(input.signal ?? new AbortController().signal, cfg);
+  const ownsDispatchGuard = input.dispatchGuard === undefined;
+  const dispatchGuard =
+    input.dispatchGuard ?? createDispatchGuard(input.signal ?? new AbortController().signal, cfg);
   const capturePort = new CapturePort({
     observe: input.observe,
     chainId: input.conversation.id,
@@ -402,6 +434,7 @@ export async function runChatTurn(input: ChatTurnInput): Promise<ChatTurnResult>
     input.onChunk,
     capturePort,
     dispatchGuard,
+    ownsDispatchGuard,
   );
   void outcome.outMeta; // observed via raw_response in v1; reserved for future direct surfacing
 

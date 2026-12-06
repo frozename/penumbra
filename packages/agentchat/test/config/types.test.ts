@@ -91,6 +91,21 @@ describe("AgentOptionsSchema — config single source of truth", () => {
         tool_failure_loop: { consecutive_identical: 0 },
       }),
     ).toThrow();
+
+    expect(
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        max_wall_clock_ms: 2_147_483_647,
+      }).max_wall_clock_ms,
+    ).toBe(2_147_483_647);
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        max_wall_clock_ms: 2_147_483_648,
+      }),
+    ).toThrow();
   });
 
   test("agentchat keeps the optional capacity_group on parsed agents", () => {
