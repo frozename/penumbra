@@ -304,6 +304,45 @@ describe("interpretTesthostExit", () => {
     ).toEqual({ ran: false, reason: "client_crashed" });
   });
 
+  test("colored (FORCE_COLOR) client tracebacks are still classified", async () => {
+    const { interpretTesthostExit } = await executor();
+    const m = (code: string, text: string): string => `\x1b[${code}m${text}\x1b[0m`;
+    const coloredClientCrash =
+      "remote check output\n" +
+      `${m("1;35", "Traceback")} (most recent call last):\n` +
+      `  File ${m("35", '"/x/testhost-run"')}, line ${m("35", "1287")}, in ${m("35", "<module>")}\n` +
+      "    sys.exit(main())\n" +
+      `${m("1;35", "KeyError")}: ${m("35", "'rc'")}\n`;
+    const coloredFrozenStartup =
+      "Traceback (most recent call last):\n" +
+      `  File ${m("35", '"<frozen site>"')}, line ${m("35", "626")}, in ${m("35", "<module>")}\n` +
+      `${m("1;35", "PermissionError")}: ${m("35", "[Errno 1] Operation not permitted")}\n`;
+    const coloredBareDenial = `${m("1;35", "PermissionError")}: ${m("35", "[Errno 1] Operation not permitted: '/Volumes/x'")}\n`;
+    for (const jobClass of ["test", "typecheck", "lint"] as const) {
+      expect(interpretTesthostExit(1, coloredClientCrash, jobClass)).toEqual({
+        ran: false,
+        reason: "client_crashed",
+      });
+      expect(interpretTesthostExit(1, coloredFrozenStartup, jobClass)).toEqual({
+        ran: false,
+        reason: "spawn_failed",
+      });
+      expect(interpretTesthostExit(1, coloredBareDenial, jobClass)).toEqual({
+        ran: false,
+        reason: "spawn_failed",
+      });
+    }
+  });
+
+  test("a nested testhost-run traceback followed by check output is a check result", async () => {
+    const { interpretTesthostExit } = await executor();
+    const nested =
+      "bun test v1.4.3\n(fail) runs the client\n" +
+      "Traceback (most recent call last):\n  File \"/remote/scripts/testhost-run\", line 12, in <module>\n    main()\nKeyError: 'rc'\n" +
+      "\n 0 pass\n 1 fail\nRan 1 test across 1 file. [40.00ms]\n";
+    expect(interpretTesthostExit(1, nested, "test")).toEqual({ ran: true, timedOut: false });
+  });
+
   test("a traceback emitted by the remote check itself is a check result", async () => {
     const { interpretTesthostExit } = await executor();
     const remoteTraceback =
@@ -610,6 +649,44 @@ describe("createTesthostRunner", () => {
       expect(alive).toBe(false);
     },
     8000,
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "pipe readers are cancelled when a grandchild outside the process group holds the pipes",
+    async () => {
+      const { createTesthostRunner } = await executor();
+      const dir = tempDir();
+      const childPidFile = join(dir, "escaped.pid");
+      const client = writeFakeClient(
+        dir,
+        `perl -e 'use POSIX; POSIX::setsid(); open(my $f, ">", "${childPidFile}"); print $f "$$\\n"; close $f; exec "sleep", "20"' &\necho done-out\nexit 0`,
+      );
+      const runner = createTesthostRunner(
+        () => ({ command: [client], terminals: true, reconciler: true, deadlineSlackMs: 50 }),
+        { env: { PATH: "/bin:/usr/bin" }, home: dir, log: quietLog },
+      );
+      const startedAt = Date.now();
+      try {
+        const result = await runner.run({
+          argv: ["bun", "test"],
+          cwd: dir,
+          worktreeRoot: dir,
+          jobClass: "test",
+          timeoutMs: 20_000,
+          tag: "tag-escaped-grandchild",
+        });
+        expect(result).toMatchObject({ ran: true, exitCode: 0, stdout: "done-out\n" });
+        expect(Date.now() - startedAt).toBeLessThan(6000);
+      } finally {
+        await waitForFile(childPidFile);
+        try {
+          process.kill(Number(readFileSync(childPidFile, "utf8").trim()), "SIGKILL");
+        } catch {
+          /* already gone */
+        }
+      }
+    },
+    12_000,
   );
 
   test("the outer deadline kills a stuck client and reports timed out", async () => {

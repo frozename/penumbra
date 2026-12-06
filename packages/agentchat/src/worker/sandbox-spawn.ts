@@ -13,6 +13,12 @@ import {
   type HeavyCommandClass,
 } from "./heavy-command-classifier.js";
 import {
+  processGroupAlive,
+  readStream,
+  signalSubprocessGroup,
+  type Subprocess,
+} from "./subprocess-io.js";
+import {
   buildTesthostArgv,
   buildTesthostEnv,
   interpretTesthostExit,
@@ -112,8 +118,6 @@ export interface SpawnSandboxedResult {
   executorFallbackReason?: string;
 }
 
-type Subprocess = ReturnType<typeof Bun.spawn>;
-
 const BASE_ENV_KEYS = ["PATH", "HOME", "CI", "TERM"] as const;
 const PASS_THROUGH_ENV_KEYS = ["LANG", "LC_ALL"] as const;
 
@@ -156,70 +160,10 @@ export function computeSandboxEnvKeys(envOverride?: Record<string, string>): str
   return [...keys];
 }
 
-function signalSpawnedProcess(proc: Subprocess, signal: NodeJS.Signals): void {
-  const pid = proc.pid;
-  if (pid && process.platform !== "win32") {
-    try {
-      process.kill(-pid, signal);
-      return;
-    } catch {
-      /* process group may already be gone */
-    }
-  }
-  try {
-    proc.kill(signal);
-  } catch {
-    /* signal delivery may race with natural exit */
-  }
-}
-
 const KILL_ESCALATION_MS = 2000;
-
-interface StreamRead {
-  done: Promise<void>;
-  cancel: () => void;
-}
-
-function readStream(s: ReadableStream<Uint8Array> | null, ingest: (c: string) => void): StreamRead {
-  if (!s) return { done: Promise.resolve(), cancel: (): void => undefined };
-  const reader = s.getReader();
-  const dec = new TextDecoder();
-  const done = (async (): Promise<void> => {
-    try {
-      for (;;) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        ingest(dec.decode(chunk.value, { stream: true }));
-      }
-      const tail = dec.decode();
-      if (tail) ingest(tail);
-    } finally {
-      try {
-        reader.releaseLock();
-      } catch {
-        /* releaseLock may throw if stream already finalized */
-      }
-    }
-  })();
-  return {
-    done,
-    cancel: (): void => {
-      void reader.cancel().catch(() => undefined);
-    },
-  };
-}
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function processGroupAlive(pid: number): boolean {
-  try {
-    process.kill(-pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code !== "ESRCH";
-  }
 }
 
 function killProcessGroup(pid: number, signal: NodeJS.Signals): void {
@@ -597,7 +541,7 @@ function installSpawnTermination(
   // outlived the leader may hold stdout/stderr open indefinitely.
   const forceKill = (): void => {
     clearEscalation();
-    signalSpawnedProcess(proc, "SIGKILL");
+    signalSubprocessGroup(proc, "SIGKILL");
     hooks.forceKill?.();
   };
   const hasLeaderExited = (): boolean => leaderExited || proc.exitCode !== null;
@@ -606,7 +550,7 @@ function installSpawnTermination(
       forceKill();
       return;
     }
-    signalSpawnedProcess(proc, "SIGTERM");
+    signalSubprocessGroup(proc, "SIGTERM");
     killEscalationHandle ??= setTimeout(forceKill, KILL_ESCALATION_MS);
   };
   const timeoutHandle = setTimeout(() => {
