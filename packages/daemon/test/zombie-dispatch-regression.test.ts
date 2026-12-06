@@ -327,7 +327,9 @@ test("stale sweeper startup wiring does not force-fail a worker with a fresh tok
   loadSqliteVec(db);
   migrate(db, { embeddingDim: 384 });
 
-  const dispatchStart = new Date("2026-05-19T05:10:00.000Z");
+  // About 41 min old: past the 30-min stale threshold, so the sweep reaches the
+  // liveness probe instead of skipping the row as too young.
+  const dispatchStart = new Date("2026-05-19T04:50:00.000Z");
   const now = new Date("2026-05-19T05:31:00.000Z");
   const services = makeRegressionServices(db, (): Date => now, "h-wiring", dispatchStart, []);
   insertOpenDispatchedHandoff(db, "h-wiring", "W-stale-live", dispatchStart);
@@ -340,6 +342,9 @@ test("stale sweeper startup wiring does not force-fail a worker with a fresh tok
   const watchdog = new WatchdogService(services);
   const sweeperOpts = createStaleHandoffSweeperOpts(services, watchdog, {
     PENUMBRA_STALE_SWEEP_LIVENESS_CHECK: "1",
+    // The default grace (30 min) equals the stale threshold, which would make the
+    // liveness branch unreachable; allow up to 1 h so the probe decides.
+    PENUMBRA_STALE_SWEEP_MAX_ALIVE_GRACE_MS: "3600000",
   });
   const result = runStaleHandoffSweep(
     sweeperOpts,
