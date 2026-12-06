@@ -214,6 +214,9 @@ export class OrphanHandoffRecoveryService {
             max_attempts: maxAttempts,
             from_worker_id: orphan.worker_id,
             handoff_id: orphan.handoff_id,
+            // A re-claim may adopt this attempt's worktree only with proof the
+            // attempt is gone; see services/prior-attempt-evidence.ts.
+            ...(knownDead.has(orphan.worker_id) ? { worker_known_dead: true } : {}),
             ...(orphanedTick ? { reason: "orphaned_long_lived_tick" } : {}),
           },
         });

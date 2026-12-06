@@ -94,6 +94,14 @@ export interface CreateOpts {
    * for a first attempt: two live claimers of one handoff must still collide.
    */
   reusePriorAttempt?: boolean;
+  /**
+   * The daemon's evidence (returned by the claim) that the prior attempt is
+   * gone: its session reported nothing within the stale threshold AND its
+   * worker is known dead or ended that dispatch. Adoption requires this to be
+   * exactly `true`; a falsely requeued session may still be working in the
+   * worktree, and adopting it would put two agents in one directory.
+   */
+  priorAttemptDead?: boolean;
 }
 
 export type ResolveProjectRoot = (project_id: string) => string | undefined;
@@ -687,11 +695,18 @@ export class WorktreeManager {
   }
 
   private assertNotTracked(handoffId: string, opts: CreateOpts | undefined): void {
-    // A restarted worker rediscovers the prior attempt's worktree at boot;
-    // a re-claim may still adopt it below.
-    if (opts?.reusePriorAttempt === true) return;
-    if (this.worktrees.has(handoffId)) {
+    const tracked = this.worktrees.get(handoffId);
+    if (tracked === undefined) return;
+    if (opts?.reusePriorAttempt !== true) {
       throw new Error(`Worktree for handoff ${handoffId} already exists`);
+    }
+    // A restarted worker rediscovers the prior attempt's worktree at boot and
+    // may adopt it below once the prior attempt is proven dead. Without that
+    // proof this worker may still be running the prior attempt itself.
+    if (opts.priorAttemptDead !== true) {
+      throw new Error(
+        `worktree_in_use_by_prior_attempt: ${tracked.path} (prior attempt not proven dead)`,
+      );
     }
   }
 
@@ -703,6 +718,14 @@ export class WorktreeManager {
   ): Promise<WorktreeHandle> {
     if (opts?.reusePriorAttempt !== true) {
       throw new Error(`worktree_path_exists: ${wtPath}`);
+    }
+    if (opts.priorAttemptDead !== true) {
+      // Non-destructive: the prior attempt's session may still be working in
+      // this worktree (a falsely requeued dispatch). The daemon hands the
+      // dispatch back to the prior worker when this failure is reported.
+      throw new Error(
+        `worktree_in_use_by_prior_attempt: ${wtPath} (prior attempt not proven dead)`,
+      );
     }
     return await this.adoptPriorAttemptWorktree(
       handoffId,

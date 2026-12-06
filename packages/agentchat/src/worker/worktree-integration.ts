@@ -38,6 +38,9 @@ export interface WorktreeOverrideHandoff {
   // prior attempt ran (a requeued handoff) and may have left its worktree
   // behind for the manager to adopt.
   dispatch_attempts?: number | null;
+  // Set from the claim response on a re-claim: the daemon's proof that the
+  // prior attempt is gone. Adoption of its worktree requires exactly true.
+  prior_attempt_dead?: boolean | null;
 }
 
 export function rewriteWorktreeHandoffMessage(
@@ -167,6 +170,7 @@ async function createWorktreeOverride(
       isolated_install: handoff.isolated_install === true || handoff.isolated_install === 1,
       signal: setupContext?.signal,
       reusePriorAttempt: (handoff.dispatch_attempts ?? 0) > 0,
+      priorAttemptDead: handoff.prior_attempt_dead === true,
     });
   } catch (err) {
     throw new Error(

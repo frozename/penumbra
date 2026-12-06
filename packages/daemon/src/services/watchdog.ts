@@ -27,7 +27,10 @@ const EVICTED_MEMORY_MULTIPLIER = 6;
 export class WatchdogService implements Watchdog {
   private lastHeartbeats = new Map<string, number>();
   private evictedLastSeen = new Map<string, number>();
+  // Last time the daemon's event loop was observed running (a tick or a
+  // staleness read); a long gap since then is a daemon stall.
   private lastTickAt: number | null = null;
+  private unreportedStallMs = 0;
   private readonly timeoutMs: number;
   private readonly tickIntervalMs: number;
 
@@ -67,6 +70,10 @@ export class WatchdogService implements Watchdog {
 
   getStaleHeartbeatAges(timeoutMs: number): { worker_id: string; last_seen_age_ms: number }[] {
     const now = Date.now();
+    // The orphan sweep runs on its own interval and can be due before the
+    // watchdog tick after a daemon stall: credit the stall here too, so a
+    // reader never sees heartbeat ages that include the daemon's own freeze.
+    this.unreportedStallMs += this.applyDaemonStallCredit(now);
     const stale = [];
     for (const [worker_id, lastSeen] of this.lastHeartbeats) {
       const last_seen_age_ms = now - lastSeen;
@@ -123,6 +130,12 @@ export class WatchdogService implements Watchdog {
    * every last-seen forward by the stall and report it; returns 0 otherwise.
    */
   private creditDaemonStall(now: number): number {
+    const stallMs = this.unreportedStallMs + this.applyDaemonStallCredit(now);
+    this.unreportedStallMs = 0;
+    return stallMs;
+  }
+
+  private applyDaemonStallCredit(now: number): number {
     const previous = this.lastTickAt;
     this.lastTickAt = now;
     if (previous === null) return 0;
@@ -131,6 +144,9 @@ export class WatchdogService implements Watchdog {
     const stallMs = gap - this.tickIntervalMs;
     for (const [worker_id, lastSeen] of this.lastHeartbeats) {
       this.lastHeartbeats.set(worker_id, Math.min(now, lastSeen + stallMs));
+    }
+    for (const [worker_id, lastSeen] of this.evictedLastSeen) {
+      this.evictedLastSeen.set(worker_id, Math.min(now, lastSeen + stallMs));
     }
     this.services.log.warn(
       { daemon_stall_ms: stallMs, tick_gap_ms: gap },

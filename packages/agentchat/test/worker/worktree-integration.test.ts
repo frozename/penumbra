@@ -515,10 +515,10 @@ test("guard text warns only when the worktree's git hooks are not installed", as
 });
 
 test("a re-claim of a requeued handoff asks the manager to reuse the prior attempt's worktree", async () => {
-  const seen: { id: string; reuse: boolean | undefined }[] = [];
+  const seen: { id: string; reuse: boolean | undefined; dead: boolean | undefined }[] = [];
   const wtm = asWorktreeManager({
     createWorktree: (id, opts) => {
-      seen.push({ id, reuse: opts?.reusePriorAttempt });
+      seen.push({ id, reuse: opts?.reusePriorAttempt, dead: opts?.priorAttemptDead });
       return Promise.resolve({
         handoffId: id,
         branchName: `agent/${id}`,
@@ -544,8 +544,24 @@ test("a re-claim of a requeued handoff asks the manager to reuse the prior attem
     wtm,
     mainRepoPath,
   );
+  await applyWorktreeOverride(
+    {
+      handoff_id: "proven",
+      to_agent: "gemini",
+      use_worktree: true,
+      dispatch_attempts: 1,
+      prior_attempt_dead: true,
+    },
+    baseConfig,
+    "/storage",
+    wtm,
+    mainRepoPath,
+  );
+  // Adoption needs the daemon's proof the prior attempt is gone; without it
+  // the manager must refuse rather than put two agents in one worktree.
   expect(seen).toEqual([
-    { id: "first", reuse: false },
-    { id: "again", reuse: true },
+    { id: "first", reuse: false, dead: false },
+    { id: "again", reuse: true, dead: false },
+    { id: "proven", reuse: true, dead: true },
   ]);
 });

@@ -3,8 +3,10 @@ import { TestEmbedder } from "@penumbra/core/testing";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
+import { setPrincipalForTest } from "@src/auth.js";
 import {
   handoffsApproveRoute,
+  handoffsClaimRoute,
   handoffsCreateRoute,
   handoffsFailRoute,
 } from "@src/routes/handoffs.js";
@@ -117,6 +119,43 @@ function recordSessionHeartbeat(
   });
 }
 
+// Requeue the way OrphanHandoffRecoveryService does: CAS plus the
+// worker.recovery.requeued event naming the worker that lost the attempt.
+function requeueFrom(
+  services: Services,
+  handoffId: string,
+  workerId: string,
+  opts?: { knownDead?: boolean },
+): void {
+  expect(services.handoffWriter.requeueOrphanedDispatch(handoffId, workerId)).toBe(true);
+  services.dispatchEventLog.record({
+    handoff_id: handoffId,
+    source: "daemon",
+    kind: "worker.recovery.requeued",
+    ts: new Date().toISOString(),
+    meta: {
+      from_worker_id: workerId,
+      handoff_id: handoffId,
+      ...(opts?.knownDead === true ? { worker_known_dead: true } : {}),
+    },
+  });
+}
+
+async function claimAs(
+  services: Services,
+  handoffId: string,
+  workerId: string,
+): Promise<{ status: string; prior_attempt_dead?: boolean }> {
+  const req = new Request("http://x", {
+    method: "POST",
+    body: JSON.stringify({ worker_id: workerId }),
+  });
+  setPrincipalForTest(req, { kind: "worker", worker_id: workerId, token_hash: `h-${workerId}` });
+  const res = await handoffsClaimRoute(req, handoffId, services as never);
+  expect(res.status).toBe(200);
+  return (await res.json()) as { status: string; prior_attempt_dead?: boolean };
+}
+
 function eventKinds(services: Services, handoffId: string): string[] {
   return services.dispatchEventLog.listByHandoff(handoffId).map((e) => e.kind);
 }
@@ -225,7 +264,7 @@ test("a re-claim that hits worktree_in_use_by_prior_attempt hands the dispatch b
   const prior = "prior-worker";
   const reclaimer = "reclaim-worker";
   const handoffId = await startedDispatch(services, prior);
-  services.handoffWriter.requeueOrphanedDispatch(handoffId, prior);
+  requeueFrom(services, handoffId, prior);
   services.handoffWriter.claimDispatch(handoffId, reclaimer);
   // The prior attempt's session is still alive.
   recordSessionHeartbeat(services, handoffId, prior, 100);
@@ -254,7 +293,7 @@ test("a re-claim that hits worktree_in_use_by_prior_attempt fails normally once 
   const prior = "prior-worker";
   const reclaimer = "reclaim-worker";
   const handoffId = await startedDispatch(services, prior);
-  services.handoffWriter.requeueOrphanedDispatch(handoffId, prior);
+  requeueFrom(services, handoffId, prior);
   services.handoffWriter.claimDispatch(handoffId, reclaimer);
 
   const res = await handoffsFailRoute(
@@ -270,4 +309,101 @@ test("a re-claim that hits worktree_in_use_by_prior_attempt fails normally once 
   );
   expect(((await res.json()) as { status: string }).status).toBe("failed");
   expect(services.handoffReader.get(handoffId)?.status).toBe("failed");
+});
+
+test("a re-claim of a falsely requeued handoff whose session is still live is told the prior attempt is not dead", async () => {
+  const { services } = setup();
+  const handoffId = await startedDispatch(services, "prior-worker");
+  requeueFrom(services, handoffId, "prior-worker");
+  recordSessionHeartbeat(services, handoffId, "prior-worker", 100);
+
+  const claim = await claimAs(services, handoffId, "reclaim-worker");
+  expect(claim.status).toBe("dispatched");
+  expect(claim.prior_attempt_dead).toBe(false);
+});
+
+test("a stale-heartbeat requeue without proof the worker died is not evidence the prior attempt is dead", async () => {
+  const { services } = setup();
+  const handoffId = await startedDispatch(services, "prior-worker");
+  requeueFrom(services, handoffId, "prior-worker");
+
+  const claim = await claimAs(services, handoffId, "reclaim-worker");
+  expect(claim.prior_attempt_dead).toBe(false);
+});
+
+test("a re-claim after the prior worker died and its session went quiet may adopt the worktree", async () => {
+  const { services } = setup();
+  const handoffId = await startedDispatch(services, "prior-worker");
+  // Older than the routes' default 90 s stale threshold.
+  recordSessionHeartbeat(services, handoffId, "prior-worker", 600_000);
+  requeueFrom(services, handoffId, "prior-worker", { knownDead: true });
+
+  const claim = await claimAs(services, handoffId, "reclaim-worker");
+  expect(claim.prior_attempt_dead).toBe(true);
+});
+
+test("a known-dead requeue whose session still reports is not evidence the prior attempt is dead", async () => {
+  const { services } = setup();
+  const handoffId = await startedDispatch(services, "prior-worker");
+  requeueFrom(services, handoffId, "prior-worker", { knownDead: true });
+  recordSessionHeartbeat(services, handoffId, "prior-worker", 100);
+
+  const claim = await claimAs(services, handoffId, "reclaim-worker");
+  expect(claim.prior_attempt_dead).toBe(false);
+});
+
+test("the recovery's requeue event records that the worker was known dead", async () => {
+  const { services, recovery } = setup();
+  const handoffId = await startedDispatch(services, "exited-worker");
+  recovery.recoverForWorker("exited-worker", { workerKnownDead: true });
+  const requeued = services.dispatchEventLog
+    .listByHandoff(handoffId)
+    .find((e) => e.kind === "worker.recovery.requeued");
+  const meta = JSON.parse(requeued?.meta_json ?? "{}") as { worker_known_dead?: boolean };
+  expect(meta.worker_known_dead).toBe(true);
+});
+
+test("a live prior attempt gets the dispatch back on the worker that held it, not the latest reporter", async () => {
+  const { services } = setup();
+  const handoffId = await startedDispatch(services, "first-worker");
+  requeueFrom(services, handoffId, "first-worker");
+  services.handoffWriter.claimDispatch(handoffId, "prior-worker");
+  requeueFrom(services, handoffId, "prior-worker");
+  services.handoffWriter.claimDispatch(handoffId, "reclaim-worker");
+  // Both earlier attempts reported recently; the first-worker most recently.
+  recordSessionHeartbeat(services, handoffId, "prior-worker", 300);
+  recordSessionHeartbeat(services, handoffId, "first-worker", 50);
+
+  const res = await handoffsFailRoute(
+    new Request("http://x", {
+      method: "POST",
+      body: JSON.stringify({
+        reason: `worktree creation failed for ${handoffId}: worktree_in_use_by_prior_attempt: /wt/${handoffId} (prior attempt not proven dead)`,
+        worker_id: "reclaim-worker",
+      }),
+    }),
+    handoffId,
+    services,
+  );
+  expect(((await res.json()) as { status: string }).status).toBe("dispatched");
+  expect(services.handoffReader.get(handoffId)?.worker_id).toBe("prior-worker");
+});
+
+test("the orphan sweep's staleness read credits a daemon stall before the watchdog tick does", async () => {
+  const { services, watchdog } = setup(90_000);
+  const workerId = "healthy-worker";
+  await watchdog.tick();
+  internals(watchdog).lastTickAt = Date.now() - 100_000;
+  internals(watchdog).lastHeartbeats.set(workerId, Date.now() - 95_000);
+
+  // recoverAll reads getStaleWorkers on its own interval, before the tick.
+  expect(watchdog.getStaleWorkers(90_000)).toEqual([]);
+
+  await watchdog.tick();
+  const tick = services.dispatchEventLog
+    .listByHandoff("")
+    .filter((e) => e.kind === "watchdog.tick")
+    .at(-1);
+  const meta = JSON.parse(tick?.meta_json ?? "{}") as { daemon_stall_ms?: number };
+  expect(meta.daemon_stall_ms ?? 0).toBeGreaterThan(0);
 });

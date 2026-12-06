@@ -358,7 +358,7 @@ export class PenumbraClient {
   async claimHandoff(
     id: string,
     worker_id: string,
-  ): Promise<{ handoff_id: string; status: string }> {
+  ): Promise<{ handoff_id: string; status: string; prior_attempt_dead?: boolean }> {
     return await this.postWorker(`/handoffs/${id}/claim`, { worker_id });
   }
   async fleetRequestReceipt(
