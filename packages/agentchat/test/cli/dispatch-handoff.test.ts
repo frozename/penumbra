@@ -1485,6 +1485,61 @@ test("max_wall_clock_ms is shared across in-worker turn retries", async () => {
   expect(elapsedMs).toBeLessThan(1_600);
 });
 
+test("a guard trip during retry backoff prevents another prompt", async () => {
+  let adapterAttempts = 0;
+  registerAdapter("mock-backoff-guard-trip", () => ({
+    kind: "mock-backoff-guard-trip",
+    dispatch(): Promise<{ text: string }> {
+      adapterAttempts += 1;
+      return Promise.reject(new Error("transient adapter failure"));
+    },
+  }));
+  const guardCfg = {
+    ...cfg,
+    agents: [
+      {
+        ...cfg.agents[0]!,
+        adapter: "mock-backoff-guard-trip",
+        max_wall_clock_ms: 25,
+      },
+      cfg.agents[1]!,
+    ],
+  };
+  const eventTypes: string[] = [];
+  let nextEventId = 0;
+  const observe = (event: Record<string, unknown>): Promise<ObserveResult> => {
+    if (typeof event.event_type === "string") eventTypes.push(event.event_type);
+    nextEventId += 1;
+    return Promise.resolve({ event_id: `e-${String(nextEventId)}` });
+  };
+  const delay = mock<DelayMockFn>().mockImplementation(async () => {
+    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+  });
+  const markFailed = mock().mockResolvedValue({ handoff_id: "h0", status: "failed" });
+
+  const res = await dispatchHandoff({
+    handoff: baseHandoff,
+    config: guardCfg,
+    conversation: mockConv,
+    transcript: [],
+    transcriptBudget: 1000,
+    hopsSoFar: 0,
+    maxHops: 5,
+    trustMode: "all",
+    observe,
+    createHandoff: mock(),
+    approve: mock(),
+    markFailed,
+    delay,
+  });
+
+  expect(res.terminatedReason).toBe("error");
+  expect(res.adapterError?.message).toContain("max_wall_clock_exceeded");
+  expect(adapterAttempts).toBe(1);
+  expect(eventTypes.filter((type) => type === "agent-prompt")).toHaveLength(1);
+  expect(markFailed.mock.calls[0]?.[1]).toContain("max_wall_clock_exceeded");
+});
+
 test("a stalled turn records one agent.turn_retry before its backoff (#322)", async () => {
   const order: string[] = [];
   const runChatTurn = mock<ChatTurnMockFn>()

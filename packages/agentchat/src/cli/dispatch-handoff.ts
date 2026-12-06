@@ -167,6 +167,27 @@ async function defaultDelay(ms: number): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, ms));
 }
 
+async function waitForBackoffOrGuard(
+  delay: (ms: number) => Promise<void>,
+  backoffMs: number,
+  signal: AbortSignal,
+): Promise<"elapsed" | "guard"> {
+  if (signal.aborted) return "guard";
+  let resolveGuard!: (value: "guard") => void;
+  const guardPromise = new Promise<"guard">((resolve) => {
+    resolveGuard = resolve;
+  });
+  const onAbort = (): void => {
+    resolveGuard("guard");
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    return await Promise.race([delay(backoffMs).then((): "elapsed" => "elapsed"), guardPromise]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 function extractTurnErrorMessage(turn: ChatTurnResult): string | null {
   return turn.error ? turn.error.message : null;
 }
@@ -449,7 +470,15 @@ async function runTurnWithRetry(
       const backoff = nextBackoffMs(attempt, result, state.stallFailures);
       if (backoff === undefined) break;
       emitTurnRetry(opts, attempt, backoff, result.errMsg ?? "");
-      await delay(backoff);
+      const backoffOutcome = await waitForBackoffOrGuard(delay, backoff, dispatchGuard.signal);
+      if (backoffOutcome === "guard") {
+        if (dispatchGuard.error === null) {
+          return { ok: false, result: cancelledRetryResult(targetAgent, state.lastErrMeta) };
+        }
+        state.lastErrMsg = dispatchGuard.error.message;
+        state.lastAdapterErrMsg = dispatchGuard.error.message;
+        break;
+      }
       turnPrompt = turnRetryPrompt(opts, promptText, attempt + 2, result.errMsg);
     }
 

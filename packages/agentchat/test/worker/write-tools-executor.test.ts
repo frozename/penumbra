@@ -272,6 +272,52 @@ describe("WriteToolsExecutor.writeTextFile", () => {
     });
   });
 
+  test("parent auto-create maps the second worktree realpath failure to worktree_missing", async () => {
+    await withSandboxedExecutor(async ({ executor, worktreeRoot }) => {
+      await mkdir(join(worktreeRoot, "real-dir"), { recursive: true });
+      await symlink(join(worktreeRoot, "real-dir"), join(worktreeRoot, "link"), "dir");
+      const originalRealpath = fsPromises.realpath;
+      let worktreeRealpaths = 0;
+      function racingRealpath(input: fs.PathLike): Promise<string>;
+      function racingRealpath(
+        input: fs.PathLike,
+        options: fs.BufferEncodingOption,
+      ): Promise<Buffer<ArrayBuffer>>;
+      function racingRealpath(
+        input: fs.PathLike,
+        options?: fs.ObjectEncodingOptions | BufferEncoding | null,
+      ): Promise<string | Buffer>;
+      function racingRealpath(input: fs.PathLike): Promise<string | Buffer<ArrayBuffer>> {
+        if (String(input) === resolve(worktreeRoot)) {
+          worktreeRealpaths += 1;
+          if (worktreeRealpaths > 2) {
+            return Promise.reject(Object.assign(new Error("gone"), { code: "ENOENT" }));
+          }
+        }
+        return originalRealpath(input);
+      }
+      const realpathSpy = vi.spyOn(fsPromises, "realpath").mockImplementation(racingRealpath);
+      try {
+        const err = await captureRejection(
+          executor.writeTextFile(
+            { path: "link/missing/file.txt", content: "x" },
+            {
+              toolName: "fs.write_text_file",
+              rawInput: {},
+              dispatchId: "d-test",
+            },
+          ),
+        );
+
+        expect(worktreeRealpaths).toBe(3);
+        expect(err).toBeInstanceOf(FsPathError);
+        expect((err as FsPathError).code).toBe("worktree_missing");
+      } finally {
+        realpathSpy.mockRestore();
+      }
+    });
+  });
+
   test("symlink-to-outside throws OutsideWorktreeError", async () => {
     await withSandboxedExecutor(async ({ executor, worktreeRoot }) => {
       await symlink("/etc", join(worktreeRoot, "escape"));
@@ -688,6 +734,47 @@ describe("WriteToolsExecutor.terminal* (one-shot)", () => {
         expect(err).toBeInstanceOf(FsPathError);
         expect((err as FsPathError).code).toBe("worktree_missing");
       });
+    }
+  });
+
+  test("default terminal cwd remains the spelled worktree root under a symlinked root", async () => {
+    const fixtureRoot = await mkdtemp(join(tmpdir(), "wte-symlinked-root-"));
+    const realWorktree = join(fixtureRoot, "real-worktree");
+    const symlinkedWorktree = join(fixtureRoot, "linked-worktree");
+    await mkdir(realWorktree, { recursive: true });
+    await symlink(realWorktree, symlinkedWorktree, "dir");
+    const events: CapturedEvent[] = [];
+    const executor = new WriteToolsExecutor({
+      worktreeRoot: symlinkedWorktree,
+      permissionCallback: (): Promise<"approve"> => Promise.resolve("approve"),
+      auditEmitter: {
+        emit: (type, payload): Promise<void> => {
+          events.push({ type, payload });
+          return Promise.resolve();
+        },
+      },
+      sandboxConfig: { ...DEFAULT_SANDBOX_CONFIG },
+      logger: { warn: noop, info: noop, debug: noop, error: noop },
+      handoffId: "h-test",
+      dispatchId: "d-test",
+    });
+
+    try {
+      const { terminal_id } = await executor.terminalCreate(
+        { argv: ["echo", "ok"] },
+        {
+          toolName: "terminal.create",
+          rawInput: {},
+          dispatchId: "d-test",
+        },
+      );
+
+      expect(executor.__oneShotTerminals.get(terminal_id)?.cwd).toBe(symlinkedWorktree);
+      await executor.terminalWaitForExit({ terminal_id });
+      await executor.terminalRelease({ terminal_id });
+    } finally {
+      await executor.dispose();
+      await rm(fixtureRoot, { recursive: true, force: true });
     }
   });
 

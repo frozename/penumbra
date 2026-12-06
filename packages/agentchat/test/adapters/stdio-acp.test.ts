@@ -540,6 +540,26 @@ describe("stdio-acp ACP tool payload capture (#341)", () => {
     expect(failedEvents[0]?.meta).not.toHaveProperty("output");
   });
 
+  it.each(["penumbra", "piAcp", "pi_acp"] as const)(
+    "reads cumulative usage from the _meta.%s nested key",
+    async (container) => {
+      const { adapter, captured } = createRawToolPayloadHarness([
+        {
+          sessionUpdate: "usage_update",
+          used: 100,
+          size: 100000,
+          _meta: { [container]: { cumulative_used: 9876 } },
+        },
+      ]);
+
+      await dispatch(adapter, { prompt: "hello", signal: new AbortController().signal });
+
+      expect(captured).toEqual([
+        { kind: "usage_update", used: 100, size: 100000, cumulative_used: 9876 },
+      ]);
+    },
+  );
+
   it("emits the ACP title or kind as toolName, and null when neither is sent", async () => {
     const { adapter, captured } = createRawToolPayloadHarness([
       { sessionUpdate: "tool_call", toolCallId: "tu_kind", kind: "execute", status: "pending" },
@@ -1952,6 +1972,97 @@ describe("StdioAcpAdapter", () => {
       expect(settled.error?.message).toMatch(/no wire activity .* for 200ms/);
     } finally {
       realpathSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not stall-kill immediately when a long-running pending tool reports failure", async () => {
+    vi.useFakeTimers();
+    try {
+      const handle = makeMockAcpHandle({
+        exited: new Promise<number | null>(() => {
+          /* never resolves */
+        }),
+      });
+      const startServer: AcpStartServerMock = vi.fn(startStdioAcpServerStub);
+      startServer.mockResolvedValue(handle);
+      const adapter = new StdioAcpAdapter(
+        {
+          binary: "mock-acp",
+          requestTimeoutMs: 200,
+          mcpServers: [makePenumbraMcpServer()],
+        },
+        {
+          startServer,
+          createClient: (h: StdioAcpHandle): StdioAcpClient =>
+            new StdioAcpClient({ stdin: h.stdin, stdout: h.stdout }),
+        },
+      );
+
+      const dispatchPromise = dispatch(adapter, {
+        prompt: "hello",
+        signal: new AbortController().signal,
+      });
+      const settled: { error: Error | null } = { error: null };
+      void dispatchPromise.catch((err: unknown) => {
+        settled.error = err instanceof Error ? err : new Error(String(err));
+      });
+      const flushWire = async (): Promise<void> => {
+        await new Promise<void>((resolve) => {
+          process.nextTick(resolve);
+        });
+        await flushMicrotasks(30);
+      };
+      const writeUpdate = async (update: Record<string, unknown>): Promise<void> => {
+        handle.stdout.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { sessionId: "session-123", update },
+          }) + "\n",
+        );
+        await flushWire();
+      };
+
+      await flushWire();
+      handle.stdout.write(
+        JSON.stringify({ jsonrpc: "2.0", result: { protocolVersion: 1, authMethods: [] }, id: 1 }) +
+          "\n",
+      );
+      await flushWire();
+      handle.stdout.write(
+        JSON.stringify({ jsonrpc: "2.0", result: { sessionId: "session-123" }, id: 2 }) + "\n",
+      );
+      await flushWire();
+
+      vi.advanceTimersByTime(50);
+      await writeUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-long-running",
+        title: "shell",
+        status: "pending",
+        rawInput: { command: "echo hi" },
+      });
+      vi.advanceTimersByTime(160);
+      await writeUpdate({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc-long-running",
+        status: "failed",
+        rawOutput: { error: "tool failed" },
+      });
+
+      vi.advanceTimersByTime(1);
+      await flushWire();
+      expect(settled.error).toBeNull();
+
+      vi.advanceTimersByTime(38);
+      await flushWire();
+      expect(settled.error).toBeNull();
+
+      vi.advanceTimersByTime(1);
+      await flushWire();
+      expect(settled.error?.message).toMatch(/no wire activity .* for 200ms/);
+    } finally {
       vi.useRealTimers();
     }
   });

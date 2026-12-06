@@ -112,6 +112,8 @@ interface GuardState {
   failedToolCallIds: Set<string>;
   toolNames: Map<string, string>;
   cumulativeUsageTokens: number;
+  bridgeCumulativeUsageBase: number;
+  lastBridgeCumulativeUsageTokens: number | null;
 }
 
 function nonEmptyToolName(toolName: string | null | undefined): string | null {
@@ -133,6 +135,8 @@ export function createDispatchGuard(
     failedToolCallIds: new Set(),
     toolNames: new Map(),
     cumulativeUsageTokens: 0,
+    bridgeCumulativeUsageBase: 0,
+    lastBridgeCumulativeUsageTokens: null,
   };
   const consecutiveLimit =
     bounds.tool_failure_loop?.consecutive_identical ?? DEFAULT_CONSECUTIVE_IDENTICAL;
@@ -220,10 +224,20 @@ export function createDispatchGuard(
     observe(event: NotificationEvent): void {
       if (state.error !== null) return;
       if (event.kind === "usage_update" && bounds.max_tokens !== undefined) {
-        const cumulative =
-          typeof event.cumulative_used === "number" && Number.isFinite(event.cumulative_used)
-            ? event.cumulative_used
-            : state.cumulativeUsageTokens + (typeof event.used === "number" ? event.used : 0);
+        let cumulative: number;
+        if (typeof event.cumulative_used === "number" && Number.isFinite(event.cumulative_used)) {
+          if (
+            state.lastBridgeCumulativeUsageTokens !== null &&
+            event.cumulative_used < state.lastBridgeCumulativeUsageTokens
+          ) {
+            state.bridgeCumulativeUsageBase += state.lastBridgeCumulativeUsageTokens;
+          }
+          state.lastBridgeCumulativeUsageTokens = event.cumulative_used;
+          cumulative = state.bridgeCumulativeUsageBase + event.cumulative_used;
+        } else {
+          cumulative =
+            state.cumulativeUsageTokens + (typeof event.used === "number" ? event.used : 0);
+        }
         state.cumulativeUsageTokens = cumulative;
         if (cumulative >= bounds.max_tokens) {
           trip(

@@ -583,11 +583,12 @@ export class WriteToolsExecutor {
   }
 
   private async resolveTerminalCwd(cwdArg?: string): Promise<string> {
-    const effectiveCwd =
-      !cwdArg || cwdArg === "." || cwdArg === "/" ? this.opts.worktreeRoot : cwdArg;
+    const useWorktreeRoot = !cwdArg || cwdArg === "." || cwdArg === "/";
+    const effectiveCwd = useWorktreeRoot ? this.opts.worktreeRoot : cwdArg;
 
     try {
-      return await resolveInsideWorktree(effectiveCwd, this.opts.worktreeRoot);
+      const resolved = await resolveInsideWorktree(effectiveCwd, this.opts.worktreeRoot);
+      return useWorktreeRoot ? this.opts.worktreeRoot : resolved;
     } catch (err) {
       if (err instanceof FsPathError) {
         if (err.code === "outside_worktree") throw new OutsideWorktreeError(err.message);

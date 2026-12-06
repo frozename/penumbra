@@ -208,6 +208,18 @@ describe("createDispatchGuard dispatch bounds", () => {
     guard.dispose();
   });
 
+  test("accumulates an explicit bridge cumulative total across a session reset", () => {
+    const { guard } = makeGuard({ max_tokens: 460_000 });
+
+    guard.observe({ kind: "usage_update", used: 450_000, size: 500_000, cumulative_used: 450_000 });
+    expect(guard.error).toBeNull();
+    guard.observe({ kind: "usage_update", used: 20_000, size: 500_000, cumulative_used: 20_000 });
+
+    expect(guard.error?.code).toBe("max_tokens_exceeded");
+    expect(guard.error?.message).toContain("470000");
+    guard.dispose();
+  });
+
   test("trips when max_wall_clock_ms elapses", async () => {
     const { guard } = makeGuard({ max_wall_clock_ms: 5 });
     await new Promise((resolve) => setTimeout(resolve, 25));

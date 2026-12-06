@@ -963,7 +963,10 @@ interface DispatchTurnContext {
   capturePort?: CapturePort;
   modelLabel: string;
   arm: () => void;
-  beginToolActivity: () => { commit: () => void; revoke: () => void };
+  beginToolActivity: () => {
+    commit: () => void;
+    revoke: (options?: { preserveActivityFloor?: boolean }) => void;
+  };
   markUpdate: () => void;
   accumulate: (text: string, phase?: string) => void;
   markSegmentBreak: () => void;
@@ -2354,7 +2357,7 @@ interface DispatchState {
 
 interface WireToolActivity {
   commit: () => void;
-  revoke: () => void;
+  revoke: (options?: { preserveActivityFloor?: boolean }) => void;
 }
 
 function createWireActivityTracker(armAt: (activityAt: number) => void): {
@@ -2362,10 +2365,15 @@ function createWireActivityTracker(armAt: (activityAt: number) => void): {
   beginToolActivity: () => WireToolActivity;
 } {
   let lastCommittedActivityAt: number | null = null;
+  let revokedFailureFloorAt: number | null = null;
+  let failureChainActive = false;
   let nextToken = 0;
   const pendingToolActivities = new Map<number, number>();
   const rearm = (): void => {
     let latest = lastCommittedActivityAt;
+    if (revokedFailureFloorAt !== null) {
+      latest = latest === null ? revokedFailureFloorAt : Math.max(latest, revokedFailureFloorAt);
+    }
     for (const activityAt of pendingToolActivities.values()) {
       latest = latest === null ? activityAt : Math.max(latest, activityAt);
     }
@@ -2374,6 +2382,7 @@ function createWireActivityTracker(armAt: (activityAt: number) => void): {
   return {
     activity(): void {
       lastCommittedActivityAt = Date.now();
+      failureChainActive = false;
       rearm();
     },
     beginToolActivity(): WireToolActivity {
@@ -2388,12 +2397,27 @@ function createWireActivityTracker(armAt: (activityAt: number) => void): {
           settled = true;
           pendingToolActivities.delete(token);
           lastCommittedActivityAt = Date.now();
+          failureChainActive = false;
           rearm();
         },
-        revoke(): void {
+        revoke(options?: { preserveActivityFloor?: boolean }): void {
           if (settled) return;
           settled = true;
+          const activityAt = pendingToolActivities.get(token);
           pendingToolActivities.delete(token);
+          // A failed update is not fresh activity, but the pending arrival was;
+          // keep only the first arrival in an unbroken failure chain as the floor.
+          if (
+            options?.preserveActivityFloor === true &&
+            activityAt !== undefined &&
+            !failureChainActive
+          ) {
+            revokedFailureFloorAt =
+              revokedFailureFloorAt === null
+                ? activityAt
+                : Math.max(revokedFailureFloorAt, activityAt);
+            failureChainActive = true;
+          }
           rearm();
         },
       };
@@ -2770,7 +2794,7 @@ function buildSessionUpdateHandler(
       provisionalToolActivities.get(toolCallId)?.revoke();
       provisionalToolActivities.set(toolCallId, turnCtx.beginToolActivity());
     } else if (update.sessionUpdate === "tool_call_update" && update.status === "failed") {
-      provisionalToolActivities.get(toolCallId)?.revoke();
+      provisionalToolActivities.get(toolCallId)?.revoke({ preserveActivityFloor: true });
       provisionalToolActivities.delete(toolCallId);
     } else if (update.sessionUpdate === "tool_call_update") {
       const provisional = provisionalToolActivities.get(toolCallId);
