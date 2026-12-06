@@ -1,4 +1,10 @@
-import { buildServices, loadSqliteVec, migrate, type Services } from "@penumbra/core";
+import {
+  buildServices,
+  loadSqliteVec,
+  migrate,
+  type Services,
+  WorkerTokenStore,
+} from "@penumbra/core";
 import { TestEmbedder } from "@penumbra/core/testing";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
@@ -406,4 +412,85 @@ test("the orphan sweep's staleness read credits a daemon stall before the watchd
     .at(-1);
   const meta = JSON.parse(tick?.meta_json ?? "{}") as { daemon_stall_ms?: number };
   expect(meta.daemon_stall_ms ?? 0).toBeGreaterThan(0);
+});
+
+function failWithWorktreeInUse(
+  services: Services,
+  handoffId: string,
+  workerId: string,
+): Promise<Response> {
+  return handoffsFailRoute(
+    new Request("http://x", {
+      method: "POST",
+      body: JSON.stringify({
+        reason: `worktree creation failed for ${handoffId}: worktree_in_use_by_prior_attempt: /wt/${handoffId} (prior attempt not proven dead)`,
+        worker_id: workerId,
+      }),
+    }),
+    handoffId,
+    services,
+  );
+}
+
+test("a seat that restarted under the same worker id may adopt its own prior attempt's worktree", async () => {
+  const { services } = setup();
+  const workerId = "restarted-worker";
+  const handoffId = await startedDispatch(services, workerId);
+  // The crashed process reported shortly before it died and was requeued.
+  recordSessionHeartbeat(services, handoffId, workerId, 100);
+  requeueFrom(services, handoffId, workerId);
+  // The seat's new process registers again after the requeue.
+  new WorkerTokenStore(services.db).issue({ worker_id: workerId }, Date.now() + 5);
+
+  const claim = await claimAs(services, handoffId, workerId);
+  expect(claim.status).toBe("dispatched");
+  expect(claim.prior_attempt_dead).toBe(true);
+});
+
+test("a re-claim by the prior attempt's own worker is never handed back to that worker", async () => {
+  const { services } = setup();
+  const workerId = "same-worker";
+  const handoffId = await startedDispatch(services, workerId);
+  requeueFrom(services, handoffId, workerId);
+  services.handoffWriter.claimDispatch(handoffId, workerId);
+  recordSessionHeartbeat(services, handoffId, workerId, 100);
+
+  const res = await failWithWorktreeInUse(services, handoffId, workerId);
+  expect(((await res.json()) as { status: string }).status).not.toBe("dispatched");
+  expect(services.handoffReader.get(handoffId)?.status).not.toBe("dispatched");
+  expect(eventKinds(services, handoffId)).not.toContain("watchdog.readopted_live_prior_attempt");
+});
+
+test("events a known-dead worker sent before its requeue are not liveness", async () => {
+  const { services } = setup();
+  const handoffId = await startedDispatch(services, "crashed-worker");
+  // Pre-crash events, still inside the stale window.
+  recordSessionHeartbeat(services, handoffId, "crashed-worker", 100);
+  requeueFrom(services, handoffId, "crashed-worker", { knownDead: true });
+
+  const claim = await claimAs(services, handoffId, "reclaim-worker");
+  expect(claim.prior_attempt_dead).toBe(true);
+});
+
+test("a known-dead prior worker's pre-crash events do not bounce the dispatch back to it", async () => {
+  const { services } = setup();
+  const handoffId = await startedDispatch(services, "crashed-worker");
+  recordSessionHeartbeat(services, handoffId, "crashed-worker", 100);
+  requeueFrom(services, handoffId, "crashed-worker", { knownDead: true });
+  services.handoffWriter.claimDispatch(handoffId, "reclaim-worker");
+
+  const res = await failWithWorktreeInUse(services, handoffId, "reclaim-worker");
+  expect(((await res.json()) as { status: string }).status).toBe("failed");
+  expect(services.handoffReader.get(handoffId)?.worker_id).not.toBe("crashed-worker");
+});
+
+test("pre-requeue events of a stale-heartbeat requeue do not hand the dispatch back", async () => {
+  const { services } = setup();
+  const handoffId = await startedDispatch(services, "prior-worker");
+  recordSessionHeartbeat(services, handoffId, "prior-worker", 100);
+  requeueFrom(services, handoffId, "prior-worker");
+  services.handoffWriter.claimDispatch(handoffId, "reclaim-worker");
+
+  const res = await failWithWorktreeInUse(services, handoffId, "reclaim-worker");
+  expect(((await res.json()) as { status: string }).status).toBe("failed");
 });

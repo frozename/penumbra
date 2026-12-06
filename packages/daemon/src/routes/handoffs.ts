@@ -1641,7 +1641,8 @@ export function handoffsStatusRoute(
  * that prior attempt's session is still reporting, the requeue was a false
  * positive: give the dispatch back to the worker that held the prior attempt
  * (the `from_worker_id` of the latest `worker.recovery.requeued`) instead of
- * failing work that is still running.
+ * failing work that is still running. Only activity reported after the
+ * requeue counts as live, and the reclaimer itself is never the target.
  */
 function readoptLivePriorAttempt(
   services: Services,
@@ -1654,6 +1655,10 @@ function readoptLivePriorAttempt(
   if (!reason.includes("worktree_in_use_by_prior_attempt")) return false;
   const evidence = priorAttemptEvidence(services, handoff_id, workerHeartbeatStaleMs());
   if (evidence.prior_worker_id === null || evidence.last_activity_ts === null) return false;
+  // Never hand the dispatch back to the worker that is re-claiming it: when
+  // a seat restarted under the same worker id, that worker is not running the
+  // prior attempt, and the row would sit dispatched with nothing recovering it.
+  if (evidence.prior_worker_id === reclaimerWorkerId) return false;
   const priorWorkerId = evidence.prior_worker_id;
   const won = services.handoffWriter.readoptDispatchedByPriorWorker(
     handoff_id,
