@@ -4,6 +4,13 @@ import { accessSync, constants } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, relative, resolve } from "node:path";
 
+import {
+  processGroupAlive,
+  readStream,
+  signalSubprocessGroup,
+  type Subprocess,
+} from "./subprocess-io.js";
+
 export type RemoteHeavyClass = "test" | "typecheck" | "lint";
 export const TESTHOST_NOT_RUN_EXIT = 75;
 export const TESTHOST_USAGE_EXIT = 64;
@@ -119,8 +126,94 @@ const DOCUMENTED_CHECK_EXIT_CODES: Record<RemoteHeavyClass, ReadonlySet<number>>
   lint: new Set([0, 1, 2]),
 };
 const PYTHON_OPEN_FAILURE_RE =
-  /python(?:\d(?:\.\d+)?)?(?:\.exe)?: can't open file .*\[Errno (?:2|13)\]/i;
-const PYTHON_TRACEBACK_RE = /^Traceback \(most recent call last\):/m;
+  /python(?:\d(?:\.\d+)?)?(?:\.exe)?: can't open file .*\[Errno (?:1|2|13)\]/i;
+// Interpreter-level startup failures printed before any client code runs, e.g. a
+// macOS TCC denial while Python initializes its import system or reads its cwd.
+const PYTHON_FATAL_STARTUP_RE =
+  /^(?:Fatal Python error: |(?:PermissionError|OSError): \[Errno (?:1|13)\] )/;
+const PYTHON_TRACEBACK_PREFIX = "Traceback (most recent call last):";
+const PYTHON_FRAME_RE = /^ {2}File "([^"\r\n]+)", line \d+, in /;
+const TESTHOST_SCRIPT_PATH_RE = /(?:^|[/\\])testhost-run(?:\.py)?$/;
+const PYTHON_STARTUP_WINDOW_CHARS = 2048;
+
+// Python 3.13+ colors tracebacks when FORCE_COLOR is set (it is forwarded), even under -I.
+const ANSI_SGR_RE = new RegExp(`${String.fromCodePoint(0x1b)}\\[[0-9;]*m`, "g");
+const PYTHON_EXCEPTION_LINE_RE = /^[A-Za-z_][\w.]*(?::(?: .*)?)?$/;
+
+function stripAnsi(text: string): string {
+  return text.replaceAll(ANSI_SGR_RE, "");
+}
+
+function isTracebackTailLine(line: string): boolean {
+  return (
+    line.trim().length === 0 ||
+    /^\s/.test(line) ||
+    line.startsWith("testhost-run:") ||
+    PYTHON_EXCEPTION_LINE_RE.test(line)
+  );
+}
+
+function startupLines(text: string): string[] {
+  return text
+    .slice(0, PYTHON_STARTUP_WINDOW_CHARS)
+    .split(/\r?\n/)
+    .filter((line) => line.trim().length > 0 && !line.startsWith("testhost-run:"));
+}
+
+function pythonOpenFailureAtStartup(text: string): boolean {
+  const first = startupLines(text)[0];
+  if (first === undefined) return false;
+  return PYTHON_OPEN_FAILURE_RE.test(first) || PYTHON_FATAL_STARTUP_RE.test(first);
+}
+
+function tracebackFrames(block: readonly string[]): string[] {
+  const frames: string[] = [];
+  for (const line of block) {
+    const frame = PYTHON_FRAME_RE.exec(line);
+    if (frame?.[1] !== undefined) frames.push(frame[1]);
+  }
+  return frames;
+}
+
+function pythonInterpreterStartupTraceback(block: readonly string[]): boolean {
+  if (!block.some((line) => /^(?:PermissionError|OSError): /.test(line))) return false;
+  const frames = tracebackFrames(block);
+  return frames.length > 0 && frames.every((frame) => frame.startsWith("<frozen "));
+}
+
+/**
+ * Only the client's own failure is classified: an interpreter startup traceback that opens
+ * the output (frozen bootstrap frames only, e.g. a macOS TCC PermissionError), or a final
+ * traceback whose outermost frame is the testhost-run script itself. A traceback printed
+ * by the remote check is check output and leaves the documented exit-code semantics intact.
+ */
+function pythonClientTracebackFailure(text: string): "spawn_failed" | "client_crashed" | null {
+  const startup = startupLines(text);
+  if (
+    startup[0]?.startsWith(PYTHON_TRACEBACK_PREFIX) === true &&
+    pythonInterpreterStartupTraceback(startup)
+  ) {
+    return "spawn_failed";
+  }
+  const lines = text.split(/\r?\n/);
+  let last = -1;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (lines[i]?.startsWith(PYTHON_TRACEBACK_PREFIX) === true) {
+      last = i;
+      break;
+    }
+  }
+  if (last < 0) return null;
+  const block = lines.slice(last);
+  // The client's own crash ends the output. A traceback followed by unindented,
+  // non-exception lines (e.g. a remote `bun test` summary after a nested testhost-run
+  // child crashed) is check output.
+  if (!block.slice(1).every(isTracebackTailLine)) return null;
+  const outermost = tracebackFrames(block)[0];
+  return outermost !== undefined && TESTHOST_SCRIPT_PATH_RE.test(outermost)
+    ? "client_crashed"
+    : null;
+}
 
 function unexpectedExit(exitCode: number): TesthostVerdict {
   return { ran: false, reason: `unexpected_exit:${String(exitCode)}` };
@@ -139,12 +232,11 @@ function interpretClientFailure(
   exitCode: number,
   stderrOrCombined: string,
 ): TesthostVerdict | null {
-  if (PYTHON_OPEN_FAILURE_RE.test(stderrOrCombined)) {
+  if (pythonOpenFailureAtStartup(stderrOrCombined)) {
     return { ran: false, reason: "spawn_failed" };
   }
-  if (PYTHON_TRACEBACK_RE.test(stderrOrCombined)) {
-    return { ran: false, reason: "client_crashed" };
-  }
+  const tracebackFailure = pythonClientTracebackFailure(stderrOrCombined);
+  if (tracebackFailure !== null) return { ran: false, reason: tracebackFailure };
   if (exitCode === 127 && stderrOrCombined.length === 0) {
     return { ran: false, reason: "spawn_failed" };
   }
@@ -160,9 +252,10 @@ function interpretTimeoutExit(exitCode: number, stderrOrCombined: string): Testh
 
 export function interpretTesthostExit(
   exitCode: number,
-  stderrOrCombined: string,
+  rawStderrOrCombined: string,
   jobClass?: RemoteHeavyClass,
 ): TesthostVerdict {
+  const stderrOrCombined = stripAnsi(rawStderrOrCombined);
   if (exitCode === TESTHOST_NOT_RUN_EXIT) return interpretNotRunExit(stderrOrCombined);
   if (exitCode === TESTHOST_USAGE_EXIT) return { ran: false, reason: "usage" };
   const clientFailure = interpretClientFailure(exitCode, stderrOrCombined);
@@ -244,50 +337,10 @@ export function remoteHeavyRunnerForConfig(
   return resolved?.reconciler === true ? runner : null;
 }
 
-type Subprocess = ReturnType<typeof Bun.spawn>;
-
-async function readTextStream(stream: ReadableStream<Uint8Array> | null): Promise<string> {
-  if (!stream) return "";
-  const reader = stream.getReader();
-  const decoder = new TextDecoder();
-  let text = "";
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      text += decoder.decode(value, { stream: true });
-    }
-    text += decoder.decode();
-    return text;
-  } finally {
-    try {
-      reader.releaseLock();
-    } catch {
-      /* releaseLock may throw if the stream is already finalized */
-    }
-  }
-}
-
-function signalSubprocess(proc: Subprocess, signal: NodeJS.Signals): void {
-  if (proc.pid && process.platform !== "win32") {
-    try {
-      process.kill(-proc.pid, signal);
-      return;
-    } catch {
-      /* the process group may already be gone */
-    }
-  }
-  try {
-    proc.kill(signal);
-  } catch {
-    /* signal delivery may race with natural exit */
-  }
-}
-
 function isSpawnFailure(err: unknown): boolean {
   if (typeof err !== "object" || err === null) return false;
   const code = (err as { code?: unknown }).code;
-  if (code === "ENOENT" || code === "EACCES") return true;
+  if (code === "ENOENT" || code === "EACCES" || code === "EPERM") return true;
   const message = (err as { message?: unknown }).message;
   return typeof message === "string" && /Executable not found/i.test(message);
 }
@@ -400,6 +453,39 @@ function spawnTesthostClient(
   }
 }
 
+// Once the client's process group is gone, give its pipes this long to drain before the
+// readers are cancelled: a grandchild that escaped the group (setsid) can hold them forever.
+// While the group is alive the deadline/abort termination owns the wait.
+const PIPE_DRAIN_GRACE_MS = 2000;
+const PIPE_POLL_MS = 100;
+
+async function drainPipes(
+  proc: Subprocess,
+  pipesDone: Promise<unknown>,
+  cancelReaders: () => void,
+): Promise<void> {
+  const drained = pipesDone.then(
+    () => true,
+    () => true,
+  );
+  let groupGoneAt: number | undefined;
+  for (;;) {
+    const done = await Promise.race([drained, Bun.sleep(PIPE_POLL_MS).then(() => false)]);
+    if (done) break;
+    const groupAlive = processGroupAlive(proc.pid);
+    if (groupAlive) {
+      groupGoneAt = undefined;
+      continue;
+    }
+    groupGoneAt ??= Date.now();
+    if (Date.now() - groupGoneAt >= PIPE_DRAIN_GRACE_MS) {
+      cancelReaders();
+      break;
+    }
+  }
+  await pipesDone.catch(() => undefined);
+}
+
 function installTermination(
   proc: Subprocess,
   req: RemoteHeavyRunRequest,
@@ -410,9 +496,9 @@ function installTermination(
   const terminate = (): void => {
     if (terminateInitiated) return;
     terminateInitiated = true;
-    signalSubprocess(proc, "SIGTERM");
+    signalSubprocessGroup(proc, "SIGTERM");
     const escalation = setTimeout(() => {
-      signalSubprocess(proc, "SIGKILL");
+      signalSubprocessGroup(proc, "SIGKILL");
     }, 5000);
     if (typeof escalation === "object") escalation.unref();
   };
@@ -443,19 +529,25 @@ async function captureTesthostRun(
   cfg: ResolvedRemoteHeavyConfig,
 ): Promise<TesthostCompletion> {
   const configuredTimeoutMs = req.timeoutMs ?? CLASS_CAP_MS[req.jobClass];
-  const termination = installTermination(proc, req, configuredTimeoutMs + cfg.deadlineSlackMs);
   let stdout = "";
   let stderr = "";
+  const stdoutRead = readStream(proc.stdout as ReadableStream<Uint8Array> | null, (chunk) => {
+    stdout += chunk;
+  });
+  const stderrRead = readStream(proc.stderr as ReadableStream<Uint8Array> | null, (chunk) => {
+    stderr += chunk;
+  });
+  const cancelReaders = (): void => {
+    stdoutRead.cancel();
+    stderrRead.cancel();
+  };
+  const termination = installTermination(proc, req, configuredTimeoutMs + cfg.deadlineSlackMs);
+  const pipesDone = Promise.all([stdoutRead.done, stderrRead.done]);
+  // Observed in drainPipes; this only prevents an unhandled rejection before proc.exited.
+  pipesDone.catch(() => undefined);
   try {
-    await Promise.all([
-      readTextStream(proc.stdout as ReadableStream<Uint8Array> | null).then((text) => {
-        stdout = text;
-      }),
-      readTextStream(proc.stderr as ReadableStream<Uint8Array> | null).then((text) => {
-        stderr = text;
-      }),
-      proc.exited,
-    ]);
+    await proc.exited;
+    await drainPipes(proc, pipesDone, cancelReaders);
   } finally {
     termination.cleanup();
   }

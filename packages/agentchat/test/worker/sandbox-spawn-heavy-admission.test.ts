@@ -62,6 +62,19 @@ function makeRemoteConfig(client: string): ResolvedRemoteHeavyConfig {
   return { command: [client], terminals: true, reconciler: true, deadlineSlackMs: 100 };
 }
 
+async function expectProcessDead(pid: number, timeoutMs = 1_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return;
+    }
+    await Bun.sleep(20);
+  }
+  throw new Error(`process ${String(pid)} is still alive`);
+}
+
 function admittedGate(calls: GateCalls): HeavyJobGate {
   return {
     enter: (label: string): ReturnType<HeavyJobGate["enter"]> => {
@@ -438,6 +451,122 @@ describe("spawnSandboxed remote heavy execution", () => {
     expect(result.exitCode).toBe(7);
     expect(result.output).toContain("local-bun");
   });
+
+  test("a macOS Python startup denial falls back instead of counting as a typecheck exit 2", async () => {
+    const client = writeExecutable(
+      join(cwd, "fake-testhost-tcc-denied"),
+      "echo \"/usr/bin/python3: can't open file '/protected/testhost-run': [Errno 1] Operation not permitted\" >&2\nexit 2",
+    );
+    const calls = gateCalls();
+    const result = await sb.spawnSandboxed(
+      spawnOpts({
+        argv: ["bun", "x", "tsc", "--noEmit"],
+        heavyJobGate: admittedGate(calls),
+        worktreeRoot: cwd,
+        remoteHeavy: () => makeRemoteConfig(client),
+        path: makeBinDir("bin-remote-tcc-denied"),
+      }),
+    );
+
+    expect(calls.enterLabels).toEqual(["terminal-typecheck"]);
+    expect(result.executor).toBe("local");
+    expect(result.executorFallbackReason).toBe("spawn_failed");
+    expect(result.exitCode).toBe(7);
+    expect(result.output).toContain("local-bun");
+  });
+
+  test("a traceback printed by the remote check remains a testhost check result", async () => {
+    const client = writeExecutable(
+      join(cwd, "fake-testhost-remote-traceback"),
+      "printf '%s\\n' 'Traceback (most recent call last):' '  File \"/remote/tests/test_check.py\", line 9, in test_check' '    assert False' 'AssertionError' >&2\nexit 2",
+    );
+    const calls = gateCalls();
+    const result = await sb.spawnSandboxed(
+      spawnOpts({
+        argv: ["bun", "x", "tsc", "--noEmit"],
+        heavyJobGate: admittedGate(calls),
+        worktreeRoot: cwd,
+        remoteHeavy: () => makeRemoteConfig(client),
+        path: makeBinDir("bin-remote-check-traceback"),
+      }),
+    );
+
+    expect(calls.enterLabels).toEqual([]);
+    expect(result.executor).toBe("testhost");
+    expect(result.exitCode).toBe(2);
+    expect(result.output).toContain('File "/remote/tests/test_check.py"');
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "the remote deadline SIGKILLs a pipe-holding grandchild after the client leader exits",
+    async () => {
+      const pidFile = join(cwd, "remote-pipe-grandchild.pid");
+      const client = writeExecutable(
+        join(cwd, "fake-testhost-pipe-grandchild"),
+        `(sh -c 'trap "" TERM; echo $$ > "${pidFile}"; while :; do sleep 5; done') &\nwhile [ ! -s "${pidFile}" ]; do sleep 0.01; done\nexit 0`,
+      );
+      const calls = gateCalls();
+      const startedAt = Date.now();
+      const result = await sb.spawnSandboxed(
+        spawnOpts({
+          argv: ["bun", "test", "x"],
+          heavyJobGate: admittedGate(calls),
+          worktreeRoot: cwd,
+          remoteHeavy: () => ({ ...makeRemoteConfig(client), deadlineSlackMs: 50 }),
+          path: makeBinDir("bin-remote-pipe-grandchild"),
+          timeoutMs: 400,
+        }),
+      );
+
+      expect(calls.enterLabels).toEqual([]);
+      expect(result.executor).toBe("testhost");
+      expect(result.exitCode).toBe(124);
+      expect(result.killReason).toBe("timeout");
+      expect(result.durationMs).toBeLessThan(1800);
+      const childPid = Number(readFileSync(pidFile, "utf8").trim());
+      await expectProcessDead(childPid);
+      expect(Date.now() - startedAt).toBeLessThan(1800);
+    },
+    4000,
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "aborting after the remote client leader exits still kills a pipe-holding grandchild",
+    async () => {
+      const pidFile = join(cwd, "remote-pipe-abort-grandchild.pid");
+      const client = writeExecutable(
+        join(cwd, "fake-testhost-pipe-abort-grandchild"),
+        `(sh -c 'trap "" TERM; echo $$ > "${pidFile}"; while :; do sleep 5; done') &\nwhile [ ! -s "${pidFile}" ]; do sleep 0.01; done\nexit 0`,
+      );
+      const controller = new AbortController();
+      const calls = gateCalls();
+      const done = sb.spawnSandboxed(
+        spawnOpts({
+          argv: ["bun", "test", "x"],
+          heavyJobGate: admittedGate(calls),
+          worktreeRoot: cwd,
+          remoteHeavy: () => makeRemoteConfig(client),
+          path: makeBinDir("bin-remote-pipe-abort-grandchild"),
+          timeoutMs: 10_000,
+          signal: controller.signal,
+        }),
+      );
+      const waitDeadline = Date.now() + 1500;
+      while (!existsSync(pidFile) && Date.now() < waitDeadline) await Bun.sleep(20);
+      if (!existsSync(pidFile)) throw new Error("pipe-holding grandchild did not start");
+      await Bun.sleep(100);
+      controller.abort();
+      const result = await done;
+
+      expect(result.executor).toBe("testhost");
+      expect(result.exitCode).toBe(130);
+      expect(result.killReason).toBe("cancelled");
+      expect(result.durationMs).toBeLessThan(1800);
+      const childPid = Number(readFileSync(pidFile, "utf8").trim());
+      await expectProcessDead(childPid);
+    },
+    4000,
+  );
 
   test.skipIf(process.platform === "win32")(
     "an externally killed remote client falls back locally",
