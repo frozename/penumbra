@@ -98,6 +98,52 @@ function insertHandoff(
   );
 }
 
+function markOpenDispatch(
+  db: Database,
+  handoff_id: string,
+  worker_id: string,
+  dispatchStartedAt: string,
+): void {
+  db.run(
+    `UPDATE handoffs
+        SET worker_id=?, last_dispatch_started_at=?
+      WHERE handoff_id=?`,
+    [worker_id, dispatchStartedAt, handoff_id],
+  );
+  db.run(
+    `INSERT INTO dispatch_events (handoff_id, worker_id, source, kind, ts, meta_json)
+     VALUES (?, ?, 'worker', 'dispatch.start', ?, NULL)`,
+    [handoff_id, worker_id, dispatchStartedAt],
+  );
+}
+
+function insertWorkerToken(
+  db: Database,
+  worker_id: string,
+  issuedAtMs: number,
+  lastSeenAtMs: number,
+): void {
+  db.run(
+    `INSERT INTO worker_tokens (token_hash, worker_id, issued_at, last_seen_at, revoked_at, metadata_json)
+     VALUES (?, ?, ?, ?, NULL, NULL)`,
+    [`token-${worker_id}`, worker_id, issuedAtMs, lastSeenAtMs],
+  );
+}
+
+function insertWorkerEvent(
+  db: Database,
+  handoff_id: string,
+  worker_id: string,
+  kind: string,
+  ts: string,
+): void {
+  db.run(
+    `INSERT INTO dispatch_events (handoff_id, worker_id, source, kind, ts, meta_json)
+     VALUES (?, ?, 'worker', ?, ?, NULL)`,
+    [handoff_id, worker_id, kind, ts],
+  );
+}
+
 function insertHandoffWithBranchBase(
   db: Database,
   handoff_id: string,
@@ -267,6 +313,111 @@ describe("runWorktreeGcTick", () => {
 
     expect(result.removed).toContain("h-expired");
     expect(teardownCalls).toContain("h-expired");
+  });
+
+  test("expired open dispatch with a fresh worker heartbeat is NOT removed", async () => {
+    const db = setupDb();
+    const resolvedAt = new Date(NOW.getTime() - 4 * 60 * 60_000).toISOString();
+    const dispatchStartedAt = new Date(NOW.getTime() - 5 * 60 * 60_000).toISOString();
+    insertHandoff(db, "h-zombie-live", "expired", resolvedAt);
+    markOpenDispatch(db, "h-zombie-live", "W-live", dispatchStartedAt);
+    insertWorkerToken(db, "W-live", Date.parse(dispatchStartedAt) - 1_000, NOW.getTime() - 10_000);
+
+    const teardownCalls: string[] = [];
+    const svc = makeServices(db, [makeHandle("h-zombie-live")], (id) => {
+      teardownCalls.push(id);
+      return Promise.resolve(undefined);
+    });
+
+    const result = await runWorktreeGcTick(
+      { services: svc, gracePeriodMs: GRACE_MS, branchLandedCheck: ALWAYS_LANDED },
+      NOW_FN,
+    );
+
+    expect(result.candidates).toEqual([]);
+    expect(result.removed).toEqual([]);
+    expect(teardownCalls).toEqual([]);
+  });
+
+  test("expired open dispatch with recent worker activity is NOT removed", async () => {
+    const db = setupDb();
+    const resolvedAt = new Date(NOW.getTime() - 4 * 60 * 60_000).toISOString();
+    const dispatchStartedAt = new Date(NOW.getTime() - 5 * 60 * 60_000).toISOString();
+    insertHandoff(db, "h-zombie-active", "expired", resolvedAt);
+    markOpenDispatch(db, "h-zombie-active", "W-active", dispatchStartedAt);
+    insertWorkerEvent(
+      db,
+      "h-zombie-active",
+      "W-active",
+      "agent.heartbeat",
+      new Date(NOW.getTime() - 30_000).toISOString(),
+    );
+
+    const teardownCalls: string[] = [];
+    const svc = makeServices(db, [makeHandle("h-zombie-active")], (id) => {
+      teardownCalls.push(id);
+      return Promise.resolve(undefined);
+    });
+
+    const result = await runWorktreeGcTick(
+      { services: svc, gracePeriodMs: GRACE_MS, branchLandedCheck: ALWAYS_LANDED },
+      NOW_FN,
+    );
+
+    expect(result.candidates).toEqual([]);
+    expect(result.removed).toEqual([]);
+    expect(teardownCalls).toEqual([]);
+  });
+
+  test("expired open dispatch without fresh worker evidence IS removed", async () => {
+    const db = setupDb();
+    const resolvedAt = new Date(NOW.getTime() - 4 * 60 * 60_000).toISOString();
+    const dispatchStartedAt = new Date(NOW.getTime() - 5 * 60 * 60_000).toISOString();
+    insertHandoff(db, "h-zombie-dead", "expired", resolvedAt);
+    markOpenDispatch(db, "h-zombie-dead", "W-dead", dispatchStartedAt);
+    insertWorkerToken(
+      db,
+      "W-dead",
+      Date.parse(dispatchStartedAt) - 1_000,
+      NOW.getTime() - 5 * 60_000,
+    );
+
+    const teardownCalls: string[] = [];
+    const svc = makeServices(db, [makeHandle("h-zombie-dead")], (id) => {
+      teardownCalls.push(id);
+      return Promise.resolve(undefined);
+    });
+
+    const result = await runWorktreeGcTick(
+      { services: svc, gracePeriodMs: GRACE_MS, branchLandedCheck: ALWAYS_LANDED },
+      NOW_FN,
+    );
+
+    expect(result.removed).toContain("h-zombie-dead");
+    expect(teardownCalls).toContain("h-zombie-dead");
+  });
+
+  test("live-dispatch protection ends at the 24h hard bound", async () => {
+    const db = setupDb();
+    const resolvedAt = new Date(NOW.getTime() - 4 * 60 * 60_000).toISOString();
+    const dispatchStartedAt = new Date(NOW.getTime() - 24 * 60 * 60_000 - 1).toISOString();
+    insertHandoff(db, "h-zombie-hard-bound", "expired", resolvedAt);
+    markOpenDispatch(db, "h-zombie-hard-bound", "W-live", dispatchStartedAt);
+    insertWorkerToken(db, "W-live", Date.parse(dispatchStartedAt) - 1_000, NOW.getTime() - 10_000);
+
+    const teardownCalls: string[] = [];
+    const svc = makeServices(db, [makeHandle("h-zombie-hard-bound")], (id) => {
+      teardownCalls.push(id);
+      return Promise.resolve(undefined);
+    });
+
+    const result = await runWorktreeGcTick(
+      { services: svc, gracePeriodMs: GRACE_MS, branchLandedCheck: ALWAYS_LANDED },
+      NOW_FN,
+    );
+
+    expect(result.removed).toContain("h-zombie-hard-bound");
+    expect(teardownCalls).toContain("h-zombie-hard-bound");
   });
 
   test("emits worktree.gc dispatch event with expected meta per removal", async () => {

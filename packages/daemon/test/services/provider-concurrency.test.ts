@@ -582,7 +582,7 @@ function sweepLikeStaleSweeper(services: Services, handoff_id: string, ts = SWEE
 function recordWorkerEvent(
   services: Services,
   handoff_id: string,
-  kind: "dispatch.start" | "dispatch.end",
+  kind: string,
   ts = "2026-05-21T10:00:05.000Z",
 ): void {
   services.dispatchEventLog.record({ handoff_id, worker_id: "W-A", source: "worker", kind, ts });
@@ -591,6 +591,55 @@ function recordWorkerEvent(
 // The heartbeat route touches worker_tokens.last_seen_at; issue() writes it as atMs.
 function heartbeatAt(services: Services, worker_id: string, atMs: number): void {
   new WorkerTokenStore(services.db).issue({ worker_id }, atMs);
+}
+
+function heartbeatIncarnationAt(
+  services: Services,
+  worker_id: string,
+  issuedAtMs: number,
+  lastSeenAtMs: number,
+): void {
+  const issued = new WorkerTokenStore(services.db).issue({ worker_id }, issuedAtMs);
+  services.db.run(`UPDATE worker_tokens SET last_seen_at=? WHERE token_hash=?`, [
+    lastSeenAtMs,
+    issued.token_hash,
+  ]);
+}
+
+function touchWorkerHeartbeat(services: Services, worker_id: string, lastSeenAtMs: number): void {
+  services.db.run(`UPDATE worker_tokens SET last_seen_at=? WHERE worker_id=?`, [
+    lastSeenAtMs,
+    worker_id,
+  ]);
+}
+
+function expireTerminalRow(
+  services: Services,
+  handoff_id: string,
+  status: "expired" | "failed",
+): void {
+  services.db.run(
+    `UPDATE handoffs
+        SET status=?, resolved_at=?, resolution_reason=?
+      WHERE handoff_id=?`,
+    [status, SWEEP_TS, `terminal test transition to ${status}`, handoff_id],
+  );
+}
+
+function prepareOpenTerminalDispatch(
+  services: Services,
+  handoff_id: string,
+  status: "expired" | "failed",
+): string {
+  claimed(services, handoff_id);
+  const dispatchStart = "2026-05-21T09:30:00.000Z";
+  services.db.run(`UPDATE handoffs SET last_dispatch_started_at=? WHERE handoff_id=?`, [
+    dispatchStart,
+    handoff_id,
+  ]);
+  recordWorkerEvent(services, handoff_id, "dispatch.start", dispatchStart);
+  expireTerminalRow(services, handoff_id, status);
+  return dispatchStart;
 }
 
 const count = (services: Services, seats: string[] = SEATS): number =>
@@ -1021,5 +1070,100 @@ describe("releaseSweptDrainHolds at worker boot reconcile (#236)", () => {
     expect(plan[0]).toContain("USING INDEX idx_dispatch_events_end_ts");
     expect(plan[1]).toContain("(handoff_id=?)");
     expect(plan.join("\n")).not.toContain("SCAN");
+  });
+});
+
+describe("countProviderInFlight live terminal dispatches", () => {
+  test("counts an expired open dispatch while the claiming worker incarnation is fresh", () => {
+    const services = tempServices();
+    const dispatchStart = prepareOpenTerminalDispatch(services, "h-expired-zombie", "expired");
+    heartbeatIncarnationAt(services, "W-A", Date.parse(dispatchStart) - 1_000, CLOCK_MS - 10_000);
+
+    expect(count(services)).toBe(1);
+
+    recordWorkerEvent(services, "h-expired-zombie", "dispatch.end", SWEEP_TS);
+    expect(count(services)).toBe(0);
+  });
+
+  test("counts a failed open dispatch even when the failure was not a stale sweep", () => {
+    const services = tempServices();
+    const dispatchStart = prepareOpenTerminalDispatch(services, "h-failed-zombie", "failed");
+    heartbeatIncarnationAt(services, "W-A", Date.parse(dispatchStart) - 1_000, CLOCK_MS - 10_000);
+
+    expect(count(services)).toBe(1);
+  });
+
+  test("counts an open dispatch with recent worker activity even without a fresh heartbeat", () => {
+    const services = tempServices();
+    prepareOpenTerminalDispatch(services, "h-active-zombie", "expired");
+    services.dispatchEventLog.record({
+      handoff_id: "h-active-zombie",
+      worker_id: "W-A",
+      source: "worker",
+      kind: "agent.heartbeat",
+      ts: new Date(CLOCK_MS - 30_000).toISOString(),
+    });
+
+    expect(count(services)).toBe(1);
+  });
+
+  test("does not count an open dispatch when the worker heartbeat is stale and activity is quiet", () => {
+    const services = tempServices();
+    const dispatchStart = prepareOpenTerminalDispatch(services, "h-dead-zombie", "expired");
+    heartbeatIncarnationAt(
+      services,
+      "W-A",
+      Date.parse(dispatchStart) - 1_000,
+      CLOCK_MS - workerHeartbeatStaleMs() - 1_000,
+    );
+
+    expect(count(services)).toBe(0);
+  });
+
+  test("does not count a fresh heartbeat from a worker incarnation created after the claim", () => {
+    const services = tempServices();
+    const dispatchStart = prepareOpenTerminalDispatch(services, "h-restarted-zombie", "expired");
+    heartbeatIncarnationAt(services, "W-A", Date.parse(dispatchStart) + 60_000, CLOCK_MS - 10_000);
+
+    expect(count(services)).toBe(0);
+  });
+
+  test("a live open dispatch still counts beyond the stale drain's 60 minute fallback", () => {
+    const services = tempServices();
+    const dispatchStart = prepareOpenTerminalDispatch(services, "h-long-zombie", "expired");
+    const dispatchStartMs = Date.parse(dispatchStart);
+    const twoHoursMs = dispatchStartMs + 2 * 60 * 60_000;
+
+    services.clock = (): Date => new Date(twoHoursMs);
+    heartbeatIncarnationAt(services, "W-A", dispatchStartMs - 1_000, twoHoursMs - 10_000);
+
+    expect(count(services)).toBe(1);
+  });
+
+  test("a stale-swept open dispatch with a live worker remains counted past the drain fallback", () => {
+    const services = tempServices();
+    const dispatchStart = "2026-05-21T09:30:00.000Z";
+    heartbeatIncarnationAt(services, "W-A", Date.parse(dispatchStart) - 1_000, CLOCK_MS - 10_000);
+    claimed(services, "h-swept-zombie");
+    services.db.run(`UPDATE handoffs SET last_dispatch_started_at=? WHERE handoff_id=?`, [
+      dispatchStart,
+      "h-swept-zombie",
+    ]);
+    recordWorkerEvent(services, "h-swept-zombie", "dispatch.start", dispatchStart);
+    sweepLikeStaleSweeper(services, "h-swept-zombie");
+
+    const pastDrainMs = CLOCK_MS + STALE_SWEEP_DRAIN_MAX_HOLD_MS + 1;
+    services.clock = (): Date => new Date(pastDrainMs);
+    touchWorkerHeartbeat(services, "W-A", pastDrainMs - 10_000);
+    expect(count(services)).toBe(1);
+
+    services.dispatchEventLog.record({
+      handoff_id: "h-swept-zombie",
+      worker_id: "W-A",
+      source: "daemon",
+      kind: "worker.recovery.drain_released",
+      ts: new Date(pastDrainMs).toISOString(),
+    });
+    expect(count(services)).toBe(0);
   });
 });

@@ -596,6 +596,7 @@ export {
 export { type Clock, systemClock } from "./utils/clock.js";
 export { safeParseJSON } from "./utils/json.js";
 export { systemUuid, type Uuid } from "./utils/uuid.js";
+export * from "./worker-heartbeat-stale.js";
 export { EXECUTE_OUTCOMES, type ExecuteOutcome, FAILURE_OUTCOMES } from "./workflows/outcomes.js";
 export type {
   BuildRegistryOpts,
@@ -619,12 +620,7 @@ export {
   resolveHandoffBranchName,
   slugifyBranchSegment,
 } from "./worktree/branch-name.js";
-export {
-  selectWorktreeGcCandidates,
-  type SelectWorktreeGcCandidatesOpts,
-  type WorktreeGcCandidate,
-  type WorktreeGcCandidateReason,
-} from "./worktree/gc-candidates.js";
+export * from "./worktree/gc-candidates.js";
 export {
   classifyGitHooks,
   type WorktreeGitHooks,

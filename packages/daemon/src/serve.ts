@@ -1754,7 +1754,17 @@ interface CronWorkerSet {
   sweeper: ReturnType<typeof createHandoffSweeperWorker>;
 }
 
-function createCronWorkerSet(opts: ServeOpts, dreamConfig: DreamConfig): CronWorkerSet {
+function workerHeartbeatFresh(watchdog: WatchdogService, workerId: string): boolean {
+  if (!watchdog.hasWorker(workerId)) return false;
+  const staleWorkers = new Set(watchdog.getStaleWorkers(workerHeartbeatStaleMs()));
+  return !staleWorkers.has(workerId);
+}
+
+function createCronWorkerSet(
+  opts: ServeOpts,
+  dreamConfig: DreamConfig,
+  watchdog: WatchdogService,
+): CronWorkerSet {
   const promotion = createT2PromotionWorker({
     services: opts.services,
     delayHours: opts.services.settings.t2PromotionDelayHours,
@@ -1781,6 +1791,7 @@ function createCronWorkerSet(opts: ServeOpts, dreamConfig: DreamConfig): CronWor
     }),
     sweeper: createHandoffSweeperWorker({
       services: opts.services,
+      isWorkerHeartbeatFresh: (workerId) => workerHeartbeatFresh(watchdog, workerId),
     }),
   };
 }
@@ -2031,11 +2042,7 @@ function setupRecoverySweepers(args: {
     resolveStaleAfterMs,
     livenessCheckEnabled: staleSweepLivenessCheckEnabled,
     maxAliveGraceMs: staleSweepMaxAliveGraceMs,
-    isWorkerHeartbeatFresh: (workerId: string): boolean => {
-      if (!watchdog.hasWorker(workerId)) return false;
-      const staleWorkers = new Set(watchdog.getStaleWorkers(heartbeatStaleMs));
-      return !staleWorkers.has(workerId);
-    },
+    isWorkerHeartbeatFresh: (workerId: string): boolean => workerHeartbeatFresh(watchdog, workerId),
   });
   const strictModeEnv = process.env.PENUMBRA_ORPHAN_HANDOFF_STRICT_MODE;
   if (strictModeEnv !== undefined) {
@@ -2598,7 +2605,7 @@ export function serve(opts: ServeOpts): DaemonHandle {
   // Signal ownership stays with CLI/embedding callers; log-only handlers here
   // would suppress the default SIGTERM/SIGINT process termination.
   const { lagSampler, watchdog } = setupBootDiagnostics(opts, daemonServices);
-  const cronWorkers = createCronWorkerSet(opts, dreamConfig);
+  const cronWorkers = createCronWorkerSet(opts, dreamConfig, watchdog);
   const { rollup, promotion, retention, dispatchEventsRetention, sessionEventsRetention, sweeper } =
     cronWorkers;
   const efficacyJobRunner = createEfficacyJobRunnerEntry(opts);

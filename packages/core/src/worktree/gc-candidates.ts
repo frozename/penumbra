@@ -1,10 +1,92 @@
+import type { Database } from "bun:sqlite";
+
 import { statSync } from "node:fs";
 
 import type { OrphanWorktreeHandle, WorktreeHandle } from "./manager.js";
 
+import { workerHeartbeatStaleMs } from "../worker-heartbeat-stale.js";
 import { resolveHandoffBranchName } from "./branch-name.js";
 
 const TERMINAL_STATUSES = new Set(["completed", "failed", "rejected", "expired"]);
+
+export const WORKTREE_GC_LIVE_DISPATCH_HARD_BOUND_MS = 24 * 60 * 60_000;
+
+export interface WorktreeGcDispatchLiveness {
+  hasOpenDispatch: boolean;
+  dispatchStartedAtMs: number | null;
+  hasRecentWorkerEvent: boolean;
+  hasFreshWorkerHeartbeat: boolean;
+}
+
+export interface WorktreeGcDispatchLivenessInput {
+  handoffId: string;
+  workerId: string | null | undefined;
+  dispatchClaimedAtMs: number | null;
+  nowMs: number;
+}
+
+export type WorktreeGcDispatchLivenessProbe = (
+  input: WorktreeGcDispatchLivenessInput,
+) => WorktreeGcDispatchLiveness;
+
+function parseIsoMs(value: string | null | undefined): number | null {
+  if (!value) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function freshWorkerHeartbeatMs(db: Database, workerId: string): number | null {
+  const row = db
+    .query<{ last_seen_at: number | null }, [string]>(
+      `SELECT MAX(last_seen_at) AS last_seen_at
+         FROM worker_tokens
+        WHERE worker_id=? AND revoked_at IS NULL`,
+    )
+    .get(workerId);
+  return row?.last_seen_at ?? null;
+}
+
+export function createWorktreeGcDispatchLivenessProbe(
+  db: Database,
+  opts: { recentActivityMs?: number } = {},
+): WorktreeGcDispatchLivenessProbe {
+  const recentActivityMs = opts.recentActivityMs ?? workerHeartbeatStaleMs();
+  return (input) => {
+    const events = db
+      .query<
+        {
+          dispatch_start_ts: string | null;
+          worker_end_ts: string | null;
+          last_worker_event_ts: string | null;
+        },
+        [string]
+      >(
+        `SELECT
+           MAX(CASE WHEN kind='dispatch.start' THEN ts END) AS dispatch_start_ts,
+           MAX(CASE WHEN kind='dispatch.end' AND source='worker' THEN ts END) AS worker_end_ts,
+           MAX(CASE WHEN source='worker' THEN ts END) AS last_worker_event_ts
+         FROM dispatch_events
+         WHERE handoff_id=?`,
+      )
+      .get(input.handoffId);
+
+    const dispatchStartTs = events?.dispatch_start_ts ?? null;
+    const workerEndTs = events?.worker_end_ts ?? null;
+    const dispatchStartedAtMs = parseIsoMs(dispatchStartTs);
+    const lastWorkerEventAtMs = parseIsoMs(events?.last_worker_event_ts ?? null);
+    const workerHeartbeatAtMs = input.workerId ? freshWorkerHeartbeatMs(db, input.workerId) : null;
+
+    return {
+      hasOpenDispatch:
+        dispatchStartTs !== null && (workerEndTs === null || workerEndTs < dispatchStartTs),
+      dispatchStartedAtMs,
+      hasRecentWorkerEvent:
+        lastWorkerEventAtMs !== null && input.nowMs - lastWorkerEventAtMs <= recentActivityMs,
+      hasFreshWorkerHeartbeat:
+        workerHeartbeatAtMs !== null && input.nowMs - workerHeartbeatAtMs <= recentActivityMs,
+    };
+  };
+}
 
 export type WorktreeGcCandidateReason =
   | "terminal_tracked"
@@ -27,8 +109,13 @@ interface HandoffLookup {
     branch_name?: string | null;
     status: string;
     resolved_at: string | null;
+    ts?: string;
+    worker_id?: string | null;
+    last_dispatch_started_at?: string | null;
   } | null;
 }
+
+type HandoffRowForGc = NonNullable<ReturnType<HandoffLookup["get"]>>;
 
 export interface SelectWorktreeGcCandidatesOpts {
   trackedHandles: WorktreeHandle[];
@@ -37,9 +124,34 @@ export interface SelectWorktreeGcCandidatesOpts {
   gracePeriodMs: number;
   nowMs: number;
   getFileMtime?: (targetPath: string) => number;
+  dispatchLiveness?: WorktreeGcDispatchLivenessProbe;
+  liveDispatchHardBoundMs?: number;
 }
 
 type TerminalHandoff = { status: string; resolved_at: string };
+
+function liveDispatchProtected(
+  handoff: HandoffRowForGc,
+  handoffId: string,
+  opts: SelectWorktreeGcCandidatesOpts,
+): boolean {
+  if (!opts.dispatchLiveness) return false;
+  const dispatchClaimedAtMs = parseIsoMs(handoff.last_dispatch_started_at ?? null);
+  const liveness = opts.dispatchLiveness({
+    handoffId,
+    workerId: handoff.worker_id ?? null,
+    dispatchClaimedAtMs,
+    nowMs: opts.nowMs,
+  });
+  if (!liveness.hasOpenDispatch) return false;
+  if (!liveness.hasRecentWorkerEvent && !liveness.hasFreshWorkerHeartbeat) return false;
+
+  const startedAtMs =
+    liveness.dispatchStartedAtMs ?? dispatchClaimedAtMs ?? parseIsoMs(handoff.ts ?? null);
+  const hardBoundMs = opts.liveDispatchHardBoundMs ?? WORKTREE_GC_LIVE_DISPATCH_HARD_BOUND_MS;
+  if (startedAtMs !== null && opts.nowMs - startedAtMs >= hardBoundMs) return false;
+  return true;
+}
 
 function terminalHandoffPastGrace(
   handoff: { status: string; resolved_at: string | null } | null,
@@ -62,6 +174,7 @@ function pushTrackedCandidate(
   const handoff = opts.handoffReader.get(handle.handoffId);
   const terminal = terminalHandoffPastGrace(handoff, opts.nowMs, opts.gracePeriodMs);
   if (!terminal) return;
+  if (handoff && liveDispatchProtected(handoff, handle.handoffId, opts)) return;
   candidates.push({
     handoff_id: handle.handoffId,
     branch: handle.branchName,
@@ -82,6 +195,7 @@ function pushOrphanCandidate(
   if (handoff) {
     const terminal = terminalHandoffPastGrace(handoff, opts.nowMs, opts.gracePeriodMs);
     if (!terminal) return;
+    if (liveDispatchProtected(handoff, orphan.handoffId, opts)) return;
     candidates.push({
       handoff_id: orphan.handoffId,
       branch: resolveHandoffBranchName({

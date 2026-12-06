@@ -12,12 +12,11 @@ export interface ProviderConcurrencyDecision {
 type ConcurrencyServices = Pick<Services, "db" | "agentchatConfig" | "providerQuotas"> &
   Partial<Pick<Services, "clock">>;
 
-// Fallback bound only. A stale-swept session releases its slot when its worker posts
-// dispatch.end, when that worker stops heartbeating, or when the worker reconciles orphans
-// with a claimed_before after the claim. stdio-acp's prompt timeout is an idle timer
-// (20 min default, re-armed by every session/update), so no wall bound matches a busy
-// session; this caps the slot leak when a live worker neither reports dispatch.end nor
-// reconciles (e.g. a supervisor-managed restart with PENUMBRA_BOOT_RECONCILE=0).
+// Fallback bound for the legacy sweeper drain arm only. A stale-swept session releases
+// its slot when its worker posts dispatch.end, when that worker stops heartbeating, or when
+// the worker reconciles orphans with a claimed_before after the claim. A row with an open
+// worker dispatch is instead bounded by the liveness evidence in the zombie arm below;
+// terminal rows without that proof still need this leak cap.
 export const STALE_SWEEP_DRAIN_MAX_HOLD_MS = 60 * 60_000;
 
 // Driven by the sweeper's own dispatch.end rows (written in the same transaction as the
@@ -61,6 +60,94 @@ export function sweeperDrainingCountSql(placeholders: string): string {
 
 export function sweeperDrainCutoffIso(now: Date): string {
   return new Date(now.getTime() - STALE_SWEEP_DRAIN_MAX_HOLD_MS).toISOString();
+}
+
+const OPEN_WORKER_DISPATCH_SQL = `EXISTS (
+             SELECT 1 FROM dispatch_events ds
+              WHERE ds.handoff_id = h.handoff_id
+                AND ds.kind = 'dispatch.start'
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM dispatch_events we
+              WHERE we.handoff_id = h.handoff_id
+                AND we.kind = 'dispatch.end'
+                AND we.source = 'worker'
+                AND we.ts >= (
+                  SELECT MAX(latest_start.ts)
+                    FROM dispatch_events latest_start
+                   WHERE latest_start.handoff_id = h.handoff_id
+                     AND latest_start.kind = 'dispatch.start'
+                )
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM dispatch_events released
+              WHERE released.handoff_id = h.handoff_id
+                AND released.kind = 'worker.recovery.drain_released'
+           )`;
+
+// Terminal rows do not normally hold a capacity slot. The exceptions are open worker
+// dispatches: the sweeper drain hold above, and expired/failed rows whose claiming worker
+// incarnation is still heartbeating (or whose session is still writing events) without a
+// worker dispatch.end. The UNION dedupes rows that satisfy both shapes. The heartbeat arm
+// compares token issue time with last_dispatch_started_at so a restarted worker using the
+// same worker_id does not keep a session that died with its previous process counted forever.
+// There is deliberately no wall-clock cap on this zombie arm: deleting the worktree at
+// the GC hard bound does not stop the model consumption, so liveness evidence is the bound.
+// Params: max-hold cutoff ISO, seats, worker-liveness cutoff ms, worker-liveness cutoff ms,
+// seats, recent-event cutoff ISO, seats.
+export function liveTerminalInFlightCountSql(placeholders: string): string {
+  return `SELECT COUNT(*) AS n
+            FROM (
+              SELECT h.handoff_id AS handoff_id
+                FROM dispatch_events s
+               CROSS JOIN handoffs h
+               WHERE s.kind = 'dispatch.end'
+                 AND s.ts >= ?
+                 AND s.source = 'sweeper'
+                 AND h.handoff_id = s.handoff_id
+                 AND h.to_agent IN (${placeholders})
+                 AND h.status = 'failed'
+                 AND h.resolved_by = 'stale-handoff-sweeper'
+                 AND NOT EXISTS (
+                   SELECT 1 FROM dispatch_events w
+                    WHERE w.handoff_id = h.handoff_id
+                      AND w.kind = 'dispatch.end'
+                      AND w.source = 'worker'
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM dispatch_events r
+                    WHERE r.handoff_id = h.handoff_id
+                      AND r.kind = 'worker.recovery.drain_released'
+                 )
+                 AND EXISTS (
+                   SELECT 1 FROM worker_tokens t
+                    WHERE t.worker_id = h.worker_id
+                      AND t.revoked_at IS NULL
+                      AND t.last_seen_at >= ?
+                 )
+              UNION
+              SELECT h.handoff_id AS handoff_id
+                FROM worker_tokens t
+                JOIN handoffs h ON h.worker_id = t.worker_id
+               WHERE t.revoked_at IS NULL
+                 AND t.last_seen_at >= ?
+                 AND h.status IN ('expired', 'failed')
+                 AND h.to_agent IN (${placeholders})
+                 AND (
+                   h.last_dispatch_started_at IS NULL
+                   OR t.issued_at <= CAST(strftime('%s', h.last_dispatch_started_at) AS INTEGER) * 1000
+                 )
+                 AND ${OPEN_WORKER_DISPATCH_SQL}
+              UNION
+              SELECT h.handoff_id AS handoff_id
+                FROM dispatch_events activity
+                JOIN handoffs h ON h.handoff_id = activity.handoff_id
+               WHERE activity.ts >= ?
+                 AND activity.source = 'worker'
+                 AND h.status IN ('expired', 'failed')
+                 AND h.to_agent IN (${placeholders})
+                 AND ${OPEN_WORKER_DISPATCH_SQL}
+            )`;
 }
 
 // A worker reconciles with claimed_before = its boot instant, so every session claimed
@@ -140,10 +227,19 @@ export function countProviderInFlight(
   const now = services.clock?.() ?? new Date();
   const cutoffIso = sweeperDrainCutoffIso(now);
   const workerLiveSinceMs = now.getTime() - workerHeartbeatStaleMs();
-  const draining = services.db
-    .query<{ n: number }, (string | number)[]>(sweeperDrainingCountSql(placeholders))
-    .get(cutoffIso, ...providerSeatNames, workerLiveSinceMs);
-  return (dispatched?.n ?? 0) + (draining?.n ?? 0);
+  const workerEventSinceIso = new Date(workerLiveSinceMs).toISOString();
+  const liveTerminal = services.db
+    .query<{ n: number }, (string | number)[]>(liveTerminalInFlightCountSql(placeholders))
+    .get(
+      cutoffIso,
+      ...providerSeatNames,
+      workerLiveSinceMs,
+      workerLiveSinceMs,
+      ...providerSeatNames,
+      workerEventSinceIso,
+      ...providerSeatNames,
+    );
+  return (dispatched?.n ?? 0) + (liveTerminal?.n ?? 0);
 }
 
 export function resolveProviderConcurrencyDecision(

@@ -326,7 +326,16 @@ export class HandoffWriter {
           const changes = this.db
             .query<unknown, [string, string | null, string, string, string]>(
               `UPDATE handoffs
-                  SET status='failed', resolution_reason=?, resolved_by=?, resolved_at=?
+                  SET status='failed',
+                      resolution_reason=CASE
+                        WHEN status='expired' AND resolution_reason IS NOT NULL THEN resolution_reason
+                        ELSE ?
+                      END,
+                      resolved_by=?,
+                      resolved_at=CASE
+                        WHEN status='expired' AND resolved_at IS NOT NULL THEN resolved_at
+                        ELSE ?
+                      END
                 WHERE handoff_id=? AND status NOT IN ('completed', 'rejected', 'failed', 'dispatched') AND worker_id=?`,
             )
             .run(opts.reason, opts.resolved_by ?? null, ts, handoff_id, opts.expected_worker_id);
@@ -335,7 +344,16 @@ export class HandoffWriter {
         const changes = this.db
           .query<unknown, [string, string | null, string, string]>(
             `UPDATE handoffs
-                SET status='failed', resolution_reason=?, resolved_by=?, resolved_at=?
+                SET status='failed',
+                    resolution_reason=CASE
+                      WHEN status='expired' AND resolution_reason IS NOT NULL THEN resolution_reason
+                      ELSE ?
+                    END,
+                    resolved_by=?,
+                    resolved_at=CASE
+                      WHEN status='expired' AND resolved_at IS NOT NULL THEN resolved_at
+                      ELSE ?
+                    END
               WHERE handoff_id=? AND status NOT IN ('completed', 'rejected', 'failed', 'dispatched')`,
           )
           .run(opts.reason, opts.resolved_by ?? null, ts, handoff_id);
