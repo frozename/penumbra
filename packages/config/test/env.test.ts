@@ -158,6 +158,11 @@ describe("ENV_REGISTRY", () => {
     expect(
       parseEnv({ PENUMBRA_STALE_SWEEP_LIVENESS_CHECK: "0" }).PENUMBRA_STALE_SWEEP_LIVENESS_CHECK,
     ).toBe(false);
+    expect(
+      parseEnv({ PENUMBRA_STALE_SWEEP_MAX_ALIVE_GRACE_MS: "1" })
+        .PENUMBRA_STALE_SWEEP_MAX_ALIVE_GRACE_MS,
+    ).toBe(1);
+    expect(() => parseEnv({ PENUMBRA_STALE_SWEEP_MAX_ALIVE_GRACE_MS: "0" })).toThrow();
   });
 
   test("dispatch capsule mode defaults to off and accepts shadow", () => {

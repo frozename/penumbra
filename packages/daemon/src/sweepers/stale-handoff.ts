@@ -39,6 +39,7 @@ interface StaleCandidate {
   handoff_id: string;
   handoff: NonNullable<ReturnType<Services["handoffReader"]["get"]>>;
   staleAfterMs: number;
+  effectiveAliveGraceMs: number;
   aliveGraceExceeded: boolean;
 }
 
@@ -126,19 +127,12 @@ function resolveDispatchStartMs(
     NonNullable<ReturnType<Services["handoffReader"]["get"]>>,
     "last_dispatch_started_at" | "ts"
   >,
-  latestDispatchStartTs: string | null,
 ): number {
-  const startEvidenceMs = [
-    parseIsoMs(handoff.last_dispatch_started_at),
-    parseIsoMs(latestDispatchStartTs),
-  ].filter((value): value is number => value !== null);
-  if (startEvidenceMs.length === 0) return new Date(handoff.ts).getTime();
-  return Math.max(...startEvidenceMs);
+  return parseIsoMs(handoff.last_dispatch_started_at) ?? new Date(handoff.ts).getTime();
 }
 
 interface DispatchedStartRow {
   handoff_id: string;
-  latest_dispatch_start_ts: string | null;
 }
 
 function collectStaleCandidate(
@@ -147,7 +141,7 @@ function collectStaleCandidate(
   config: StaleSweepConfig,
   row: DispatchedStartRow,
 ): StaleCandidate | null {
-  const { handoff_id, latest_dispatch_start_ts } = row;
+  const { handoff_id } = row;
   const last = state.lastSwept.get(handoff_id);
   if (last !== undefined && config.nowMs - last < config.cooldownMs) return null;
   state.lastSwept.set(handoff_id, config.nowMs);
@@ -156,17 +150,22 @@ function collectStaleCandidate(
   if (!handoff) return null;
 
   const staleAfterMs = config.resolveStaleAfterMsForHandoff(handoff.chain_task_type);
-  const dispatchAgeMs = config.nowMs - resolveDispatchStartMs(handoff, latest_dispatch_start_ts);
+  const effectiveAliveGraceMs = Math.max(config.maxAliveGraceMs, staleAfterMs);
+  const dispatchAgeMs = config.nowMs - resolveDispatchStartMs(handoff);
   if (dispatchAgeMs <= staleAfterMs) return null;
   const workerHeartbeatFresh =
     config.livenessCheckEnabled && hasFreshWorkerHeartbeat(opts, handoff_id, handoff.worker_id);
-  if (workerHeartbeatFresh && dispatchAgeMs < config.maxAliveGraceMs) return null;
+  if (workerHeartbeatFresh && dispatchAgeMs < effectiveAliveGraceMs) return null;
 
   return {
     handoff_id,
     handoff,
     staleAfterMs,
-    aliveGraceExceeded: workerHeartbeatFresh && dispatchAgeMs >= config.maxAliveGraceMs,
+    effectiveAliveGraceMs,
+    aliveGraceExceeded:
+      workerHeartbeatFresh &&
+      config.maxAliveGraceMs >= staleAfterMs &&
+      dispatchAgeMs >= effectiveAliveGraceMs,
   };
 }
 
@@ -180,11 +179,7 @@ function collectStaleCandidates(
   const sqlCutoffIso = new Date(config.nowMs - sqlCutoffMs).toISOString();
   const rows = services.db
     .query<DispatchedStartRow, [string]>(
-      `SELECT h.handoff_id,
-              (SELECT MAX(e.ts)
-                 FROM dispatch_events e
-                WHERE e.handoff_id = h.handoff_id
-                  AND e.kind = 'dispatch.start') AS latest_dispatch_start_ts
+      `SELECT h.handoff_id
          FROM handoffs h
         WHERE h.status='dispatched' AND h.ts < ?`,
     )
@@ -227,6 +222,30 @@ function readDispatchEventsByHandoff(
   return eventsByHandoff;
 }
 
+function normalizeActivityEvent(
+  event: { kind: string; ts: string },
+  nowMs: number,
+  dispatchStartMs: number,
+): { kind: string; ts: string } | null {
+  if (event.kind === "dispatch.start") {
+    return { ...event, ts: new Date(dispatchStartMs).toISOString() };
+  }
+  const eventMs = parseIsoMs(event.ts);
+  return eventMs !== null && eventMs <= nowMs ? event : null;
+}
+
+function isRecentActivityEvent(
+  event: { kind: string; ts: string },
+  activityCutoffMs: number,
+  nowMs: number,
+  dispatchStartMs: number,
+): boolean {
+  const normalized = normalizeActivityEvent(event, nowMs, dispatchStartMs);
+  if (!normalized) return false;
+  const eventMs = parseIsoMs(normalized.ts);
+  return eventMs !== null && eventMs >= activityCutoffMs && eventMs <= nowMs;
+}
+
 function isStillPastAliveGrace(
   services: Services,
   handoffId: string,
@@ -239,39 +258,64 @@ function isStillPastAliveGrace(
         ts: string;
         status: string;
         last_dispatch_started_at: string | null;
-        latest_dispatch_start_ts: string | null;
       },
       [string]
     >(
       `SELECT h.ts,
               h.status,
-              h.last_dispatch_started_at,
-              (SELECT MAX(e.ts)
-                 FROM dispatch_events e
-                WHERE e.handoff_id = h.handoff_id
-                  AND e.kind = 'dispatch.start') AS latest_dispatch_start_ts
+              h.last_dispatch_started_at
          FROM handoffs h
         WHERE h.handoff_id = ?`,
     )
     .get(handoffId);
   if (row?.status !== "dispatched") return false;
-  return nowMs - resolveDispatchStartMs(row, row.latest_dispatch_start_ts) >= maxAliveGraceMs;
+  return nowMs - resolveDispatchStartMs(row) >= maxAliveGraceMs;
+}
+
+function hasRecentActivityEvidence(
+  services: Services,
+  handoffId: string,
+  nowMs: number,
+  activityIdleMs: number,
+): boolean {
+  const handoffRow = services.db
+    .query<
+      { ts: string; last_dispatch_started_at: string | null },
+      [string]
+    >(`SELECT ts, last_dispatch_started_at FROM handoffs WHERE handoff_id = ?`)
+    .get(handoffId);
+  if (!handoffRow) return true;
+  const dispatchStartMs = resolveDispatchStartMs(handoffRow);
+  const activityCutoffMs = nowMs - activityIdleMs;
+  const recentEvents = services.db
+    .query<{ kind: string; ts: string }, [string, string, string]>(
+      `SELECT kind, ts FROM dispatch_events
+        WHERE handoff_id=?
+          AND ((ts >= ? AND ts <= ?) OR kind='dispatch.start')`,
+    )
+    .all(handoffId, new Date(activityCutoffMs).toISOString(), new Date(nowMs).toISOString());
+  return recentEvents.some((event) =>
+    isRecentActivityEvent(event, activityCutoffMs, nowMs, dispatchStartMs),
+  );
 }
 
 type ResolveStaleHandoffFn = (
   handoffId: string,
   tsIso: string,
-  opts?: { aliveGraceOverride?: boolean },
+  opts: { aliveGraceOverride: boolean; effectiveAliveGraceMs: number },
 ) => boolean;
 
 function makeResolveStaleHandoff(
   services: Services,
   nowMs: number,
   activityIdleMs: number,
-  maxAliveGraceMs: number,
 ): ResolveStaleHandoffFn {
   return services.db.transaction(
-    (handoffId: string, tsIso: string, opts?: { aliveGraceOverride?: boolean }): boolean => {
+    (
+      handoffId: string,
+      tsIso: string,
+      opts: { aliveGraceOverride: boolean; effectiveAliveGraceMs: number },
+    ): boolean => {
       const terminalCheck = services.db
         .query<
           { found: 1 },
@@ -280,16 +324,12 @@ function makeResolveStaleHandoff(
         .get(handoffId);
       if (terminalCheck) return false;
 
-      if (opts?.aliveGraceOverride === true) {
-        if (!isStillPastAliveGrace(services, handoffId, nowMs, maxAliveGraceMs)) return false;
-      } else {
-        const activeCheck = services.db
-          .query<
-            { found: 1 },
-            [string, string]
-          >(`SELECT 1 AS found FROM dispatch_events WHERE handoff_id=? AND ts >= ? LIMIT 1`)
-          .get(handoffId, new Date(nowMs - activityIdleMs).toISOString());
-        if (activeCheck) return false;
+      if (opts.aliveGraceOverride) {
+        if (!isStillPastAliveGrace(services, handoffId, nowMs, opts.effectiveAliveGraceMs)) {
+          return false;
+        }
+      } else if (hasRecentActivityEvidence(services, handoffId, nowMs, activityIdleMs)) {
+        return false;
       }
 
       services.db
@@ -396,6 +436,7 @@ function resolveCandidate(
   try {
     const didResolve = resolveStaleHandoff(candidate.handoff_id, tsIso, {
       aliveGraceOverride: candidate.aliveGraceExceeded,
+      effectiveAliveGraceMs: candidate.effectiveAliveGraceMs,
     });
     if (didResolve) emitStaleCancel(opts, candidate);
     return didResolve;
@@ -425,15 +466,15 @@ export function runStaleHandoffSweep(
   const { candidates, candidatesForDecision } = collectStaleCandidates(opts, state, config);
   const eventsByHandoff = readDispatchEventsByHandoff(services, candidatesForDecision);
   const activityIdleMs = opts.activityIdleMs ?? 300_000;
-  const resolveStaleHandoff = makeResolveStaleHandoff(
-    services,
-    config.nowMs,
-    activityIdleMs,
-    config.maxAliveGraceMs,
-  );
+  const resolveStaleHandoff = makeResolveStaleHandoff(services, config.nowMs, activityIdleMs);
 
   for (const candidate of candidatesForDecision) {
-    const events = eventsByHandoff.get(candidate.handoff_id) ?? [];
+    const recordedEvents = eventsByHandoff.get(candidate.handoff_id) ?? [];
+    const dispatchStartMs = resolveDispatchStartMs(candidate.handoff);
+    const events = recordedEvents.flatMap((event) => {
+      const normalized = normalizeActivityEvent(event, config.nowMs, dispatchStartMs);
+      return normalized ? [normalized] : [];
+    });
     const input = buildReliabilityInput({ candidate, events, nowDate, activityIdleMs });
     const report = classifyDispatchReliability(input);
 
@@ -441,7 +482,7 @@ export function runStaleHandoffSweep(
 
     // If a dispatch.end already exists, this is a "terminal-event-but-status-not-flipped"
     // bug, not a wedged dispatch. Leave it for a different recovery path.
-    if (events.some((event) => event.kind === "dispatch.end")) continue;
+    if (recordedEvents.some((event) => event.kind === "dispatch.end")) continue;
 
     if (resolveCandidate(opts, candidate, resolveStaleHandoff, nowDate.toISOString())) {
       resolved.push(candidate.handoff_id);

@@ -351,7 +351,14 @@ test("multiple stale candidates are classified consistently with batched dispatc
 test("review_adversarial dispatch running for 44m59s is not swept", () => {
   const db = setupDb();
   const services = makeServices(db);
-  insertDispatchedHandoff(db, "h-review", "2026-05-04T11:05:01.000Z", "review_adversarial");
+  insertDispatchedHandoff(
+    db,
+    "h-review",
+    "2026-05-04T11:05:01.000Z",
+    "review_adversarial",
+    null,
+    "2026-05-04T11:15:01.000Z",
+  );
   insertEvent(db, "h-review", "dispatch.start", "2026-05-04T11:15:01.000Z");
 
   const state = { lastSwept: new Map<string, number>() };
@@ -369,7 +376,14 @@ test("review_adversarial dispatch running for 44m59s is not swept", () => {
 test("plan_refine dispatch running for 44m59s is not swept", () => {
   const db = setupDb();
   const services = makeServices(db);
-  insertDispatchedHandoff(db, "h-plan", "2026-05-04T11:05:01.000Z", "plan_refine");
+  insertDispatchedHandoff(
+    db,
+    "h-plan",
+    "2026-05-04T11:05:01.000Z",
+    "plan_refine",
+    null,
+    "2026-05-04T11:15:01.000Z",
+  );
   insertEvent(db, "h-plan", "dispatch.start", "2026-05-04T11:15:01.000Z");
 
   const state = { lastSwept: new Map<string, number>() };
@@ -387,7 +401,14 @@ test("plan_refine dispatch running for 44m59s is not swept", () => {
 test("smoke_test dispatch running for 10m01s is swept", () => {
   const db = setupDb();
   const services = makeServices(db);
-  insertDispatchedHandoff(db, "h-smoke", "2026-05-04T11:49:49.000Z", "smoke_test");
+  insertDispatchedHandoff(
+    db,
+    "h-smoke",
+    "2026-05-04T11:49:49.000Z",
+    "smoke_test",
+    null,
+    "2026-05-04T11:49:59.000Z",
+  );
   insertEvent(db, "h-smoke", "dispatch.start", "2026-05-04T11:49:59.000Z");
 
   const state = { lastSwept: new Map<string, number>() };
@@ -404,7 +425,14 @@ test("smoke_test dispatch running for 10m01s is swept", () => {
 test("implement_small dispatch running for 60m01s is swept", () => {
   const db = setupDb();
   const services = makeServices(db);
-  insertDispatchedHandoff(db, "h-small", "2026-05-04T10:59:49.000Z", "implement_small");
+  insertDispatchedHandoff(
+    db,
+    "h-small",
+    "2026-05-04T10:59:49.000Z",
+    "implement_small",
+    null,
+    "2026-05-04T10:59:59.000Z",
+  );
   insertEvent(db, "h-small", "dispatch.start", "2026-05-04T10:59:59.000Z");
 
   const state = { lastSwept: new Map<string, number>() };
@@ -421,7 +449,14 @@ test("implement_small dispatch running for 60m01s is swept", () => {
 test("smoke_test dispatch running for 9m59s is not swept", () => {
   const db = setupDb();
   const services = makeServices(db);
-  insertDispatchedHandoff(db, "h-smoke-fresh", "2026-05-04T11:49:51.000Z", "smoke_test");
+  insertDispatchedHandoff(
+    db,
+    "h-smoke-fresh",
+    "2026-05-04T11:49:51.000Z",
+    "smoke_test",
+    null,
+    "2026-05-04T11:50:01.000Z",
+  );
   insertEvent(db, "h-smoke-fresh", "dispatch.start", "2026-05-04T11:50:01.000Z");
 
   const state = { lastSwept: new Map<string, number>() };
@@ -438,7 +473,14 @@ test("smoke_test dispatch running for 9m59s is not swept", () => {
 test("review_adversarial dispatch running for 45m01s is swept", () => {
   const db = setupDb();
   const services = makeServices(db);
-  insertDispatchedHandoff(db, "h-review-old", "2026-05-04T11:14:49.000Z", "review_adversarial");
+  insertDispatchedHandoff(
+    db,
+    "h-review-old",
+    "2026-05-04T11:14:49.000Z",
+    "review_adversarial",
+    null,
+    "2026-05-04T11:14:59.000Z",
+  );
   insertEvent(db, "h-review-old", "dispatch.start", "2026-05-04T11:14:59.000Z");
 
   const state = { lastSwept: new Map<string, number>() };
@@ -455,7 +497,14 @@ test("review_adversarial dispatch running for 45m01s is swept", () => {
 test("implement_small dispatch running for 59m59s is not swept", () => {
   const db = setupDb();
   const services = makeServices(db);
-  insertDispatchedHandoff(db, "h-small-fresh", "2026-05-04T10:59:51.000Z", "implement_small");
+  insertDispatchedHandoff(
+    db,
+    "h-small-fresh",
+    "2026-05-04T10:59:51.000Z",
+    "implement_small",
+    null,
+    "2026-05-04T11:00:01.000Z",
+  );
   insertEvent(db, "h-small-fresh", "dispatch.start", "2026-05-04T11:00:01.000Z");
 
   const state = { lastSwept: new Map<string, number>() };
@@ -595,7 +644,7 @@ test("cooldown holds → second sweep does not re-process the same handoff", () 
   expect(second.resolved).toEqual([]);
 });
 
-test("dispatch age starts at latest dispatch.start or claim timestamp, not handoff creation", () => {
+test("dispatch age starts at the daemon claim timestamp, not handoff creation or worker event time", () => {
   const db = setupDb();
   const services = makeServices(db);
   insertDispatchedHandoff(
@@ -623,9 +672,9 @@ test("dispatch age starts at latest dispatch.start or claim timestamp, not hando
     () => new Date("2026-05-04T12:00:00.000Z"),
   );
 
-  expect(result.candidates).toEqual([]);
-  expect(result.resolved).toEqual([]);
-  expect(services.handoffReader.get("h-event-start")?.status).toBe("dispatched");
+  expect(result.candidates).toEqual(["h-event-start"]);
+  expect(result.resolved).toEqual(["h-event-start"]);
+  expect(services.handoffReader.get("h-event-start")?.status).toBe("failed");
   expect(services.handoffReader.get("h-claim-start")?.status).toBe("dispatched");
 });
 
@@ -680,6 +729,37 @@ test("REGRESSION: queued live dispatch is deferred, while dead workers and the h
   expect(services.handoffReader.get("h-hard-bound")?.status).toBe("failed");
 });
 
+test("future worker-clock dispatch.start cannot extend age or count as recent activity", () => {
+  const db = setupDb();
+  const services = makeServices(db);
+  const createdAt = "2026-05-04T07:40:00.000Z";
+  const startedAt = "2026-05-04T07:50:00.000Z";
+  const futureStart = "2026-05-05T12:00:00.000Z";
+
+  for (const [handoffId, workerId] of [
+    ["h-future-live", "worker-live"],
+    ["h-future-dead", "worker-dead"],
+  ] as const) {
+    insertDispatchedHandoff(db, handoffId, createdAt, null, workerId, startedAt);
+    insertEvent(db, handoffId, "dispatch.start", futureStart);
+  }
+
+  const result = runStaleHandoffSweep(
+    {
+      services,
+      resolveStaleAfterMs: 5 * 60_000,
+      isWorkerHeartbeatFresh: (workerId: string) => workerId === "worker-live",
+    },
+    { lastSwept: new Map<string, number>() },
+    () => new Date("2026-05-04T12:00:00.000Z"),
+  );
+
+  expect(result.candidates.sort()).toEqual(["h-future-dead", "h-future-live"].sort());
+  expect(result.resolved.sort()).toEqual(["h-future-dead", "h-future-live"].sort());
+  expect(services.handoffReader.get("h-future-live")?.status).toBe("failed");
+  expect(services.handoffReader.get("h-future-dead")?.status).toBe("failed");
+});
+
 test("hard bound revalidates a newer dispatch start racing the force-resolve transaction", () => {
   const db = setupDb();
   const services = makeServices(db);
@@ -726,6 +806,10 @@ test("hard bound revalidates a newer dispatch start racing the force-resolve tra
   insertEvent(db, "h-hard-requeue-race", "dispatch.start", "2026-05-04T07:59:00.000Z");
   injectBeforeNextTransaction(db, () => {
     insertEvent(db, "h-hard-race", "dispatch.start", "2026-05-04T11:00:00.000Z");
+    db.run(`UPDATE handoffs SET last_dispatch_started_at=? WHERE handoff_id=?`, [
+      "2026-05-04T11:00:00.000Z",
+      "h-hard-race",
+    ]);
     db.run(`UPDATE handoffs SET status='approved', worker_id=NULL WHERE handoff_id=?`, [
       "h-hard-requeue-race",
     ]);
@@ -813,6 +897,46 @@ test("liveness gate ON still resolves fresh worker once grace is exceeded", () =
 
   expect(result.resolved).toEqual(["h-live-over-grace"]);
   expect(services.handoffReader.get("h-live-over-grace")?.status).toBe("failed");
+});
+
+test("grace below the stale threshold does not bypass live-worker activity checks", () => {
+  const db = setupDb();
+  const services = makeServices(db);
+  insertDispatchedHandoff(
+    db,
+    "h-low-grace-active",
+    "2026-05-04T11:50:00.000Z",
+    null,
+    "worker-live",
+    "2026-05-04T11:50:00.000Z",
+  );
+  insertEvent(db, "h-low-grace-active", "dispatch.start", "2026-05-04T11:50:01.000Z");
+  insertEvent(db, "h-low-grace-active", "agent.heartbeat", "2026-05-04T11:59:30.000Z");
+  insertDispatchedHandoff(
+    db,
+    "h-low-grace-inactive",
+    "2026-05-04T11:50:00.000Z",
+    null,
+    "worker-live",
+    "2026-05-04T11:50:00.000Z",
+  );
+  insertEvent(db, "h-low-grace-inactive", "dispatch.start", "2026-05-04T11:50:01.000Z");
+
+  const result = runStaleHandoffSweep(
+    {
+      services,
+      resolveStaleAfterMs: 5 * 60_000,
+      livenessCheckEnabled: true,
+      maxAliveGraceMs: 60_000,
+      isWorkerHeartbeatFresh: () => true,
+    },
+    { lastSwept: new Map<string, number>() },
+    () => new Date("2026-05-04T12:00:00.000Z"),
+  );
+
+  expect(result.resolved).toEqual(["h-low-grace-inactive"]);
+  expect(services.handoffReader.get("h-low-grace-active")?.status).toBe("dispatched");
+  expect(services.handoffReader.get("h-low-grace-inactive")?.status).toBe("failed");
 });
 
 test("liveness gate ON fail-closed resolves stale or unknown workers", () => {
