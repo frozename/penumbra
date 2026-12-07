@@ -1246,13 +1246,15 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
   },
   PENUMBRA_STALE_SWEEP_LIVENESS_CHECK: {
     schema: Bool,
-    default: false,
-    description: "Require worker liveness checks before stale handoff force-resolution.",
+    default: true,
+    description:
+      "Enable worker-liveness deferral before stale handoff force-resolution (set 0, false, or no to disable).",
   },
   PENUMBRA_STALE_SWEEP_MAX_ALIVE_GRACE_MS: {
     schema: NonNegInt,
-    default: 1_800_000,
-    description: "Maximum stale handoff grace period while the owning worker is alive.",
+    default: 14_400_000,
+    description:
+      "Maximum stale handoff grace period while the owning worker is alive, measured from the latest dispatch start.",
   },
   // ── isolated install ────────────────────────────────────────────────
   PENUMBRA_ISOLATED_INSTALL_AUTO: {

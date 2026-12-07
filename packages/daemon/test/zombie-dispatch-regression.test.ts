@@ -340,12 +340,7 @@ test("stale sweeper startup wiring does not force-fail a worker with a fresh tok
   );
 
   const watchdog = new WatchdogService(services);
-  const sweeperOpts = createStaleHandoffSweeperOpts(services, watchdog, {
-    PENUMBRA_STALE_SWEEP_LIVENESS_CHECK: "1",
-    // The default grace (30 min) equals the stale threshold, which would make the
-    // liveness branch unreachable; allow up to 1 h so the probe decides.
-    PENUMBRA_STALE_SWEEP_MAX_ALIVE_GRACE_MS: "3600000",
-  });
+  const sweeperOpts = createStaleHandoffSweeperOpts(services, watchdog, {});
   const result = runStaleHandoffSweep(
     sweeperOpts,
     { lastSwept: new Map<string, number>() },
@@ -353,6 +348,14 @@ test("stale sweeper startup wiring does not force-fail a worker with a fresh tok
   );
 
   expect(sweeperOpts.livenessCheckEnabled).toBe(true);
+  expect(sweeperOpts.maxAliveGraceMs).toBe(4 * 60 * 60_000);
   expect(result.resolved).toEqual([]);
   expect(services.handoffReader.get("h-wiring")?.status).toBe("dispatched");
+
+  const overriddenOpts = createStaleHandoffSweeperOpts(services, watchdog, {
+    PENUMBRA_STALE_SWEEP_LIVENESS_CHECK: "0",
+    PENUMBRA_STALE_SWEEP_MAX_ALIVE_GRACE_MS: "3600000",
+  });
+  expect(overriddenOpts.livenessCheckEnabled).toBe(false);
+  expect(overriddenOpts.maxAliveGraceMs).toBe(3_600_000);
 });

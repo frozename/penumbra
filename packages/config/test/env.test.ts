@@ -151,6 +151,15 @@ describe("ENV_REGISTRY", () => {
     expect(() => parseEnv({ PENUMBRA_DREAMING_P1_INPUT_CONTRACT: "v3" })).toThrow();
   });
 
+  test("stale sweep liveness defaults on with a four-hour hard bound", () => {
+    const env = parseEnv({});
+    expect(env.PENUMBRA_STALE_SWEEP_LIVENESS_CHECK).toBe(true);
+    expect(env.PENUMBRA_STALE_SWEEP_MAX_ALIVE_GRACE_MS).toBe(14_400_000);
+    expect(
+      parseEnv({ PENUMBRA_STALE_SWEEP_LIVENESS_CHECK: "0" }).PENUMBRA_STALE_SWEEP_LIVENESS_CHECK,
+    ).toBe(false);
+  });
+
   test("dispatch capsule mode defaults to off and accepts shadow", () => {
     expect(parseEnv({}).PENUMBRA_DISPATCH_CAPSULE_MODE).toBe("off");
     expect(
