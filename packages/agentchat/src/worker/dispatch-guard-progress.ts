@@ -1,4 +1,4 @@
-import { classifyShellArgv, classifyShellCommand } from "@penumbra/core";
+import { shellArgvMayWriteFiles, shellCommandMayWriteFiles } from "@penumbra/core";
 import { createHash } from "node:crypto";
 
 const MAX_TOOL_SIGNATURES = 256;
@@ -119,10 +119,10 @@ export function toolMayChangeFiles(toolName: string | null, input: unknown): boo
   if (!COMMAND_TOOL_NAMES.has(normalized)) return false;
   const candidates = commandCandidatesFromRawInput(input);
   for (const shell of candidates.shells) {
-    if (classifyShellCommand(shell).decision === "deny") return true;
+    if (shellCommandMayWriteFiles(shell)) return true;
   }
   for (const argv of candidates.argvs) {
-    if (classifyShellArgv(argv).decision === "deny") return true;
+    if (shellArgvMayWriteFiles(argv)) return true;
   }
   return false;
 }

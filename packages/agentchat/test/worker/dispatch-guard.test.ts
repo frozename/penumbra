@@ -426,17 +426,46 @@ describe("createDispatchGuard no-progress breaker", () => {
     }
   });
 
-  test("usage updates do not evaluate the no-progress window", () => {
-    const { guard, advanceMs } = makeTimedGuard({
-      no_progress_loop: { consecutive_identical_replies: 100, window_ms: 20 * 60_000 },
-    });
+  test("usage-only streams are armed lazily, kept alive, and never evaluated by usage", () => {
+    vi.useFakeTimers();
+    try {
+      let now = 0;
+      const parent = new AbortController();
+      const guard = createDispatchGuard(
+        parent.signal,
+        { no_progress_loop: { consecutive_identical_replies: 100, window_ms: 120 } },
+        { now: () => now },
+      );
+      const advanceBothClocks = (ms: number): void => {
+        const end = now + ms;
+        while (now < end) {
+          now += 5;
+          vi.advanceTimersByTime(5);
+        }
+      };
 
-    advanceMs(20 * 60_000 + 1);
-    guard.observe(usageUpdate(10_000));
+      advanceBothClocks(250);
+      expect(guard.error).toBeNull();
 
-    expect(guard.error).toBeNull();
-    expect(guard.signal.aborted).toBe(false);
-    guard.dispose();
+      let used = 100;
+      guard.observe(usageUpdate(used));
+      for (let i = 0; i < 9; i += 1) {
+        advanceBothClocks(25);
+        used += 100;
+        guard.observe(usageUpdate(used));
+        expect(guard.error).toBeNull();
+      }
+      advanceBothClocks(25);
+      expect(guard.error).toBeNull();
+
+      now += 121;
+      guard.observe(usageUpdate(used));
+      expect(guard.error).toBeNull();
+      expect(guard.signal.aborted).toBe(false);
+      guard.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test("regression: the recorded repeated successful-tool stream trips with default bounds", () => {
@@ -582,6 +611,162 @@ describe("createDispatchGuard no-progress breaker", () => {
 
     expect(guard.error?.code).toBe("no_progress_loop");
     guard.dispose();
+  });
+
+  test("repeated bun test commands do not count as file-changing progress", () => {
+    const { guard } = makeGuard();
+    const input = { command: "bun test x 2>&1 | tail -5" };
+    const output = { content: [{ type: "text", text: "1 pass" }] };
+
+    for (let i = 0; i < 19; i += 1) {
+      observeToolCycle(guard, `tc-bun-loop-${String(i)}`, input, output);
+      expect(guard.error).toBeNull();
+    }
+    observeToolCycle(guard, "tc-bun-loop-final", input, output);
+
+    expect(guard.error?.code).toBe("no_progress_loop");
+    guard.dispose();
+  });
+
+  test("repeated shell reads redirected only into /tmp do not count as file-changing progress", () => {
+    const { guard } = makeGuard();
+    const input = {
+      command: "grep -n needle packages/src/index.ts | sort -u > /tmp/a.txt; wc -l < /tmp/a.txt",
+    };
+    const output = { content: [{ type: "text", text: "42" }] };
+
+    for (let i = 0; i < 19; i += 1) {
+      observeToolCycle(guard, `tc-tmp-read-${String(i)}`, input, output);
+      expect(guard.error).toBeNull();
+    }
+    observeToolCycle(guard, "tc-tmp-read-final", input, output);
+
+    expect(guard.error?.code).toBe("no_progress_loop");
+    guard.dispose();
+  });
+
+  test("an edit tool call resets the repeated read-only command arm", () => {
+    const { guard } = makeGuard();
+    const input = { command: "bun test x 2>&1 | tail -5" };
+    const output = { content: [{ type: "text", text: "1 pass" }] };
+    const editInput = {
+      file_path: "packages/src/index.ts",
+      old_string: "const before = true;",
+      new_string: "const before = false;",
+    };
+
+    for (let i = 0; i < 10; i += 1) {
+      observeToolCycle(guard, `tc-before-edit-${String(i)}`, input, output);
+    }
+    observeToolCycle(
+      guard,
+      "tc-edit",
+      editInput,
+      { content: [{ type: "text", text: "edited" }] },
+      "edit",
+    );
+    for (let i = 0; i < 19; i += 1) {
+      observeToolCycle(guard, `tc-after-edit-${String(i)}`, input, output);
+      expect(guard.error).toBeNull();
+    }
+    observeToolCycle(guard, "tc-after-edit-final", input, output);
+
+    expect(guard.error?.code).toBe("no_progress_loop");
+    guard.dispose();
+  });
+
+  test("rising usage does not refresh progress after tool activity in the same attempt", () => {
+    const { guard, advanceMs } = makeTimedGuard({
+      no_progress_loop: { consecutive_identical_replies: 100, window_ms: 10 * 60_000 },
+    });
+    const input = { command: "grep -n needle packages/src/index.ts" };
+    const output = { content: [{ type: "text", text: "7:const needle = true;" }] };
+    let used = 10_000;
+
+    observeToolCycle(guard, "tc-usage-first", input, output);
+    guard.observe(usageUpdate(used));
+    for (let i = 0; i < 5; i += 1) {
+      advanceMs(2 * 60_000);
+      observeToolCycle(guard, `tc-usage-repeat-${String(i)}`, input, output);
+      used += 500;
+      guard.observe(usageUpdate(used));
+      expect(guard.error).toBeNull();
+    }
+    advanceMs(1_000);
+    guard.observe({ kind: "agent_heartbeat" });
+
+    expect(guard.error?.code).toBe("no_progress_loop");
+    expect(guard.error?.message).toContain("no progress signal");
+    guard.dispose();
+  });
+
+  test("resetProgress preserves cumulative failure and token bounds across retry attempts", () => {
+    const identical = makeGuard({
+      max_tokens: 1_000,
+      tool_failure_loop: { consecutive_identical: 2, window_failures: 100, window_ms: 600_000 },
+    });
+    const failureOutput = { error: { code: -32099 } };
+    identical.guard.observe(failedTool("tc-i1", "terminal/create", failureOutput));
+    identical.guard.resetProgress();
+    identical.guard.observe(failedTool("tc-i2", "terminal/create", failureOutput));
+    expect(identical.guard.error?.code).toBe("tool_failure_loop");
+    identical.guard.dispose();
+
+    const windowed = makeGuard({
+      max_tokens: 1_000,
+      tool_failure_loop: { consecutive_identical: 100, window_failures: 2, window_ms: 600_000 },
+    });
+    windowed.guard.observe(failedTool("tc-w1", "a", "x"));
+    windowed.guard.observe(failedTool("tc-w2", "b", "xx"));
+    windowed.guard.resetProgress();
+    windowed.guard.observe(failedTool("tc-w3", "c", "xxx"));
+    expect(windowed.guard.error?.code).toBe("tool_failure_loop");
+    windowed.guard.dispose();
+
+    const tokens = makeGuard({ max_tokens: 100 });
+    tokens.guard.observe(usageUpdate(60));
+    tokens.guard.resetProgress();
+    tokens.guard.observe(usageUpdate(40));
+    expect(tokens.guard.error?.code).toBe("max_tokens_exceeded");
+    tokens.guard.dispose();
+  });
+
+  test("assistant content signatures use LRU eviction rather than FIFO eviction", () => {
+    const primeSignatures = (guard: ReturnType<typeof createDispatchGuard>): void => {
+      for (let i = 0; i < 64; i += 1) {
+        guard.observe(messageChunk(`old-${String(i)}`));
+        guard.endTurn();
+      }
+      guard.observe(messageChunk("old-0"));
+      guard.endTurn();
+      for (let i = 0; i < 63; i += 1) {
+        guard.observe(messageChunk(`new-${String(i)}`));
+        guard.endTurn();
+      }
+    };
+    const bounds = {
+      no_progress_loop: { consecutive_identical_replies: 100, window_ms: 1_000 },
+    } satisfies Parameters<typeof createDispatchGuard>[1];
+
+    const retained = makeTimedGuard(bounds);
+    primeSignatures(retained.guard);
+    retained.advanceMs(900);
+    retained.guard.observe(messageChunk("old-0"));
+    retained.guard.endTurn();
+    retained.advanceMs(200);
+    retained.guard.observe({ kind: "agent_heartbeat" });
+    expect(retained.guard.error?.code).toBe("no_progress_loop");
+    retained.guard.dispose();
+
+    const evicted = makeTimedGuard(bounds);
+    primeSignatures(evicted.guard);
+    evicted.advanceMs(900);
+    evicted.guard.observe(messageChunk("old-63"));
+    evicted.guard.endTurn();
+    evicted.advanceMs(200);
+    evicted.guard.observe({ kind: "agent_heartbeat" });
+    expect(evicted.guard.error).toBeNull();
+    evicted.guard.dispose();
   });
 
   test("a 177-token reply streamed as token deltas trips when repeated at the default N", () => {

@@ -81,6 +81,8 @@ const DEFAULT_WINDOW_MS = 10 * 60_000;
 const DEFAULT_NO_PROGRESS_IDENTICAL_REPLIES = 20;
 const DEFAULT_NO_PROGRESS_WINDOW_MS = 20 * 60_000;
 const DEFAULT_REPEATED_TOOL_SIGNATURES = 20;
+const DEFAULT_WIRE_STALL_MS = 20 * 60_000;
+const WIRE_STALL_RACE_MARGIN_MS = 2 * 60_000;
 const MIN_IDENTICAL_REPLY_CHARS = 64;
 const MAX_ASSISTANT_CONTENT_SIGNATURES = 64;
 
@@ -194,6 +196,8 @@ interface GuardState {
   consecutiveIdenticalReplies: number;
   lastUsageProgressTokens: number | null;
   noProgressArmed: boolean;
+  lastWireActivityAt: number;
+  toolOrContentSeen: boolean;
 }
 
 interface GuardContext {
@@ -294,8 +298,9 @@ function observeUsageProgress(ctx: GuardContext, event: UsageUpdateNotification)
       : event.used;
   if (typeof tokens !== "number" || !Number.isFinite(tokens)) return;
   if (
-    (ctx.state.lastUsageProgressTokens === null && tokens > 0) ||
-    (ctx.state.lastUsageProgressTokens !== null && tokens > ctx.state.lastUsageProgressTokens)
+    !ctx.state.toolOrContentSeen &&
+    ((ctx.state.lastUsageProgressTokens === null && tokens > 0) ||
+      (ctx.state.lastUsageProgressTokens !== null && tokens > ctx.state.lastUsageProgressTokens))
   ) {
     ctx.state.lastProgressAt = ctx.now();
   }
@@ -458,8 +463,19 @@ function observeAssistantContent(ctx: GuardContext, event: AssistantContentNotif
 function evaluateNoProgressWindow(ctx: GuardContext): void {
   if (!ctx.state.noProgressArmed) return;
   if (ctx.state.pendingToolCallIds.size > 0) return;
-  const idleMs = ctx.now() - ctx.state.lastProgressAt;
+  const now = ctx.now();
+  const idleMs = now - ctx.state.lastProgressAt;
   if (idleMs <= ctx.noProgressWindowMs) return;
+  const wireIdleMs = now - ctx.state.lastWireActivityAt;
+  // A silent prompt belongs to the adapter's precise stall timer. Defer only
+  // around that deadline; the upper bound keeps a broken stall timer from
+  // making the no-progress fallback permanently blind.
+  if (
+    wireIdleMs + WIRE_STALL_RACE_MARGIN_MS >= DEFAULT_WIRE_STALL_MS &&
+    wireIdleMs < DEFAULT_WIRE_STALL_MS + WIRE_STALL_RACE_MARGIN_MS
+  ) {
+    return;
+  }
   ctx.trip(
     new DispatchGuardError(
       "no_progress_loop",
@@ -471,6 +487,7 @@ function evaluateNoProgressWindow(ctx: GuardContext): void {
 function observeGuardEvent(ctx: GuardContext, event: NotificationEvent): void {
   if (ctx.state.error !== null) return;
   ctx.state.noProgressArmed = true;
+  if (event.kind !== "agent_heartbeat") ctx.state.lastWireActivityAt = ctx.now();
   if (isUsageUpdateNotification(event)) {
     finalizeAssistantContent(ctx);
     const maxTokens = ctx.bounds.max_tokens;
@@ -483,15 +500,18 @@ function observeGuardEvent(ctx: GuardContext, event: NotificationEvent): void {
     return;
   }
   if (isAssistantContentNotification(event)) {
+    ctx.state.toolOrContentSeen = true;
     observeAssistantContent(ctx, event);
     return;
   }
   if (isToolCallNotification(event)) {
+    ctx.state.toolOrContentSeen = true;
     finalizeAssistantContent(ctx);
     observeToolCall(ctx, event);
     return;
   }
   if (!isToolCallUpdateNotification(event)) return;
+  ctx.state.toolOrContentSeen = true;
   finalizeAssistantContent(ctx);
   observeToolCallUpdate(ctx, event);
 }
@@ -507,6 +527,8 @@ function resetProgressState(ctx: GuardContext): void {
   resetIdenticalReplyTracking(ctx.state);
   ctx.state.lastUsageProgressTokens = null;
   ctx.state.noProgressArmed = false;
+  ctx.state.lastWireActivityAt = ctx.now();
+  ctx.state.toolOrContentSeen = false;
   ctx.completedToolSignatures.clear();
 }
 
@@ -538,6 +560,8 @@ export function createDispatchGuard(
     consecutiveIdenticalReplies: 0,
     lastUsageProgressTokens: null,
     noProgressArmed: false,
+    lastWireActivityAt: startedAt,
+    toolOrContentSeen: false,
   };
 
   const trip = (error: DispatchGuardError): void => {

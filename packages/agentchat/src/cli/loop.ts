@@ -211,10 +211,11 @@ async function consumeGuardedDispatchStream(
   accumulation: DispatchStreamAccumulation,
 ): Promise<void> {
   const iterator = ensureDispatchStream(adapter, dispatchInput)[Symbol.asyncIterator]();
-  let resolveGuardStep: ((error: DispatchGuardError) => void) | null = null;
+  type GuardStep = { kind: "guard"; error: DispatchGuardError } | { kind: "released" };
+  let resolveGuardStep: ((step: GuardStep) => void) | null = null;
   const onGuardAbort = (): void => {
     const error = currentGuardError(guard);
-    if (error !== null) resolveGuardStep?.(error);
+    if (error !== null) resolveGuardStep?.({ kind: "guard", error });
   };
   guard.signal.addEventListener("abort", onGuardAbort);
   try {
@@ -222,20 +223,21 @@ async function consumeGuardedDispatchStream(
       const existingGuardError = currentGuardError(guard);
       if (existingGuardError !== null) throw existingGuardError;
       const nextPromise = iterator.next();
-      const guardStep = new Promise<{ kind: "guard"; error: DispatchGuardError }>((resolve) => {
-        resolveGuardStep = (error): void => {
-          resolve({ kind: "guard", error });
-        };
+      let settleGuardStep!: (step: GuardStep) => void;
+      const guardStep = new Promise<GuardStep>((resolve) => {
+        settleGuardStep = resolve;
+        resolveGuardStep = resolve;
         const error = currentGuardError(guard);
         if (error !== null) resolve({ kind: "guard", error });
       });
-      let step: Awaited<typeof guardStep> | { kind: "next"; result: IteratorResult<DispatchEvent> };
+      let step: GuardStep | { kind: "next"; result: IteratorResult<DispatchEvent> };
       try {
         step = await Promise.race([
           nextPromise.then((result) => ({ kind: "next" as const, result })),
           guardStep,
         ]);
       } finally {
+        settleGuardStep({ kind: "released" });
         resolveGuardStep = null;
       }
       if (step.kind === "guard") {
@@ -243,6 +245,7 @@ async function consumeGuardedDispatchStream(
         void iterator.return?.().catch(() => undefined);
         throw step.error;
       }
+      if (step.kind === "released") throw new Error("guard race released before stream completion");
       if (step.result.done) {
         guard.endTurn();
         break;
