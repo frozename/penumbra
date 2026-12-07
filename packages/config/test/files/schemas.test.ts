@@ -148,6 +148,10 @@ describe("AgentsConfigSchema", () => {
         window_failures: 20,
         window_ms: 60_000,
       },
+      no_progress_loop: {
+        consecutive_identical_replies: 8,
+        window_ms: 120_000,
+      },
     });
     expect(parsed.max_wall_clock_ms).toBe(300_000);
     expect(parsed.max_tokens).toBe(12_000);
@@ -156,11 +160,16 @@ describe("AgentsConfigSchema", () => {
       window_failures: 20,
       window_ms: 60_000,
     });
+    expect(parsed.no_progress_loop).toEqual({
+      consecutive_identical_replies: 8,
+      window_ms: 120_000,
+    });
 
     const unset = AgentConfigSchema.parse({ name: "plain", adapter: "stdio-acp" });
     expect(unset.max_wall_clock_ms).toBeUndefined();
     expect(unset.max_tokens).toBeUndefined();
     expect(unset.tool_failure_loop).toBeUndefined();
+    expect(unset.no_progress_loop).toBeUndefined();
 
     for (const bad of [0, -1, 1.5, "1000"]) {
       expect(() =>
@@ -177,6 +186,27 @@ describe("AgentsConfigSchema", () => {
         tool_failure_loop: { consecutive_identical: 0 },
       }),
     ).toThrow();
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        no_progress_loop: { consecutive_identical_replies: 0 },
+      }),
+    ).toThrow();
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        no_progress_loop: { window_ms: 1.5 },
+      }),
+    ).toThrow();
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        no_progress_loop: { consecutive_identical_replies: 5, typo_threshold: 2 },
+      }),
+    ).toThrow(/typo_threshold/);
     expect(() =>
       AgentConfigSchema.parse({
         name: "a",

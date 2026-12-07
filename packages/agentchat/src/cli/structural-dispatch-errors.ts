@@ -27,6 +27,7 @@ export function isNonRetryableStructuralErrorMessage(message: string): boolean {
     message.startsWith("model_group_fenced:") ||
     message.startsWith("tool_failure_loop:") ||
     message.startsWith("guard_refusal_loop:") ||
+    message.startsWith("no_progress_loop:") ||
     message.startsWith("worktree_missing:") ||
     message.startsWith("max_wall_clock_exceeded:") ||
     message.startsWith("max_tokens_exceeded:")

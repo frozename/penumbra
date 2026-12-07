@@ -32,7 +32,8 @@ interface RegularNotificationEvent {
     | "agent_thought_chunk"
     | "tool_call"
     | "tool_call_update"
-    | "usage_update";
+    | "usage_update"
+    | "agent_heartbeat";
   toolCallId?: string;
   toolName?: string | null;
   status?: "pending" | "in_progress" | "completed" | "failed" | "canceled";
@@ -222,6 +223,8 @@ export class CapturePort {
           break;
         case "usage_update":
           this.handleUsageUpdate(ev);
+          break;
+        case "agent_heartbeat":
           break;
         case "capacity_error":
           this.handleCapacityError(ev);

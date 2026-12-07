@@ -1,8 +1,11 @@
+import { createHash } from "node:crypto";
+
 import type { NotificationEvent } from "./capture-port.js";
 
 export type DispatchGuardErrorCode =
   | "tool_failure_loop"
   | "guard_refusal_loop"
+  | "no_progress_loop"
   | "max_wall_clock_exceeded"
   | "max_tokens_exceeded";
 
@@ -24,11 +27,18 @@ export interface DispatchGuardBounds {
     window_failures?: number;
     window_ms?: number;
   };
+  no_progress_loop?: {
+    consecutive_identical_replies?: number;
+    window_ms?: number;
+  };
 }
 
 type ToolCallNotification = NotificationEvent & { kind: "tool_call" };
 type ToolCallUpdateNotification = NotificationEvent & { kind: "tool_call_update" };
 type UsageUpdateNotification = NotificationEvent & { kind: "usage_update" };
+type AssistantContentNotification = NotificationEvent & {
+  kind: "agent_message_chunk" | "agent_thought_chunk";
+};
 
 function isToolCallNotification(event: NotificationEvent): event is ToolCallNotification {
   return event.kind === "tool_call";
@@ -44,6 +54,12 @@ function isToolCallUpdateNotification(
   return event.kind === "tool_call_update";
 }
 
+function isAssistantContentNotification(
+  event: NotificationEvent,
+): event is AssistantContentNotification {
+  return event.kind === "agent_message_chunk" || event.kind === "agent_thought_chunk";
+}
+
 export interface DispatchGuard {
   readonly signal: AbortSignal;
   readonly error: DispatchGuardError | null;
@@ -54,6 +70,10 @@ export interface DispatchGuard {
 const DEFAULT_CONSECUTIVE_IDENTICAL = 25;
 const DEFAULT_WINDOW_FAILURES = 200;
 const DEFAULT_WINDOW_MS = 10 * 60_000;
+const DEFAULT_NO_PROGRESS_IDENTICAL_REPLIES = 20;
+const DEFAULT_NO_PROGRESS_WINDOW_MS = 20 * 60_000;
+const MIN_IDENTICAL_REPLY_CHARS = 64;
+const MAX_ASSISTANT_CONTENT_SIGNATURES = 64;
 
 function circularOutputReplacer(): (key: string, value: unknown) => unknown {
   const seen = new WeakSet<object>();
@@ -155,6 +175,11 @@ interface GuardState {
   cumulativeUsageTokens: number;
   bridgeCumulativeUsageBase: number;
   lastBridgeCumulativeUsageTokens: number | null;
+  lastProgressAt: number;
+  pendingToolCallIds: Set<string>;
+  assistantContentSignatures: Set<string>;
+  lastIdenticalReplySignature: string | null;
+  consecutiveIdenticalReplies: number;
 }
 
 interface GuardContext {
@@ -163,6 +188,8 @@ interface GuardContext {
   consecutiveLimit: number;
   windowFailureLimit: number;
   windowMs: number;
+  noProgressIdenticalReplyLimit: number;
+  noProgressWindowMs: number;
   bounds: DispatchGuardBounds;
   trip: (error: DispatchGuardError) => void;
 }
@@ -266,18 +293,115 @@ function observeToolCallUpdate(ctx: GuardContext, event: ToolCallUpdateNotificat
   }
 }
 
+interface AssistantContentSignature {
+  key: string;
+  textLength: number;
+}
+
+function signatureForAssistantContent(content: unknown): AssistantContentSignature | null {
+  if (typeof content !== "string") return null;
+  const normalized = content.normalize("NFKC").replaceAll(/\s+/g, " ").trim();
+  if (normalized.length === 0) return null;
+  const digest = createHash("sha256").update(normalized, "utf8").digest("hex");
+  return { key: `${String(normalized.length)}:${digest}`, textLength: normalized.length };
+}
+
+function terminalToolStatus(status: ToolCallUpdateNotification["status"]): boolean {
+  return status === "completed" || status === "failed" || status === "canceled";
+}
+
+function resetIdenticalReplyTracking(state: GuardState): void {
+  state.lastIdenticalReplySignature = null;
+  state.consecutiveIdenticalReplies = 0;
+}
+
+function observeToolActivity(
+  ctx: GuardContext,
+  event: ToolCallNotification | ToolCallUpdateNotification,
+): void {
+  ctx.state.lastProgressAt = ctx.now();
+  resetIdenticalReplyTracking(ctx.state);
+  if (event.toolCallId === undefined) return;
+  if (terminalToolStatus(event.status)) {
+    ctx.state.pendingToolCallIds.delete(event.toolCallId);
+  } else {
+    ctx.state.pendingToolCallIds.add(event.toolCallId);
+  }
+}
+
+function observeIdenticalReplies(
+  ctx: GuardContext,
+  event: AssistantContentNotification,
+  signature: AssistantContentSignature,
+): void {
+  if (event.kind !== "agent_message_chunk") return;
+  if (signature.textLength < MIN_IDENTICAL_REPLY_CHARS) return;
+  if (ctx.state.pendingToolCallIds.size > 0) return;
+
+  ctx.state.consecutiveIdenticalReplies =
+    signature.key === ctx.state.lastIdenticalReplySignature
+      ? ctx.state.consecutiveIdenticalReplies + 1
+      : 1;
+  ctx.state.lastIdenticalReplySignature = signature.key;
+  if (ctx.state.consecutiveIdenticalReplies < ctx.noProgressIdenticalReplyLimit) return;
+  ctx.trip(
+    new DispatchGuardError(
+      "no_progress_loop",
+      `${String(ctx.noProgressIdenticalReplyLimit)} consecutive identical model replies with no tool progress`,
+    ),
+  );
+}
+
+function observeAssistantContent(ctx: GuardContext, event: AssistantContentNotification): void {
+  const signature = signatureForAssistantContent(event.content);
+  if (signature === null) return;
+  if (!ctx.state.assistantContentSignatures.has(signature.key)) {
+    ctx.state.lastProgressAt = ctx.now();
+    ctx.state.assistantContentSignatures.add(signature.key);
+    if (ctx.state.assistantContentSignatures.size > MAX_ASSISTANT_CONTENT_SIGNATURES) {
+      const oldest = ctx.state.assistantContentSignatures.values().next().value;
+      if (oldest !== undefined) ctx.state.assistantContentSignatures.delete(oldest);
+    }
+  }
+  observeIdenticalReplies(ctx, event, signature);
+}
+
+function evaluateNoProgressWindow(ctx: GuardContext): void {
+  if (ctx.state.pendingToolCallIds.size > 0) return;
+  const idleMs = ctx.now() - ctx.state.lastProgressAt;
+  if (idleMs < ctx.noProgressWindowMs) return;
+  ctx.trip(
+    new DispatchGuardError(
+      "no_progress_loop",
+      `no progress signal for ${String(idleMs)}ms; no tool activity or new assistant content for ${String(ctx.noProgressWindowMs)}ms`,
+    ),
+  );
+}
+
 function observeGuardEvent(ctx: GuardContext, event: NotificationEvent): void {
   if (ctx.state.error !== null) return;
-  const maxTokens = ctx.bounds.max_tokens;
-  if (isUsageUpdateNotification(event) && maxTokens !== undefined) {
-    observeUsage(ctx, event, maxTokens);
+  if (isUsageUpdateNotification(event)) {
+    const maxTokens = ctx.bounds.max_tokens;
+    if (maxTokens !== undefined) observeUsage(ctx, event, maxTokens);
+    evaluateNoProgressWindow(ctx);
+    return;
+  }
+  if (event.kind === "agent_heartbeat") {
+    evaluateNoProgressWindow(ctx);
+    return;
+  }
+  if (isAssistantContentNotification(event)) {
+    observeAssistantContent(ctx, event);
+    evaluateNoProgressWindow(ctx);
     return;
   }
   if (isToolCallNotification(event)) {
+    observeToolActivity(ctx, event);
     observeToolCall(ctx.state, event);
     return;
   }
   if (!isToolCallUpdateNotification(event)) return;
+  observeToolActivity(ctx, event);
   observeToolCallUpdate(ctx, event);
 }
 
@@ -288,6 +412,7 @@ export function createDispatchGuard(
 ): DispatchGuard {
   const now = deps.now ?? Date.now;
   const controller = new AbortController();
+  const startedAt = now();
   const state: GuardState = {
     error: null,
     lastFailureSignature: null,
@@ -298,6 +423,11 @@ export function createDispatchGuard(
     cumulativeUsageTokens: 0,
     bridgeCumulativeUsageBase: 0,
     lastBridgeCumulativeUsageTokens: null,
+    lastProgressAt: startedAt,
+    pendingToolCallIds: new Set(),
+    assistantContentSignatures: new Set(),
+    lastIdenticalReplySignature: null,
+    consecutiveIdenticalReplies: 0,
   };
 
   const trip = (error: DispatchGuardError): void => {
@@ -312,6 +442,10 @@ export function createDispatchGuard(
       bounds.tool_failure_loop?.consecutive_identical ?? DEFAULT_CONSECUTIVE_IDENTICAL,
     windowFailureLimit: bounds.tool_failure_loop?.window_failures ?? DEFAULT_WINDOW_FAILURES,
     windowMs: bounds.tool_failure_loop?.window_ms ?? DEFAULT_WINDOW_MS,
+    noProgressIdenticalReplyLimit:
+      bounds.no_progress_loop?.consecutive_identical_replies ??
+      DEFAULT_NO_PROGRESS_IDENTICAL_REPLIES,
+    noProgressWindowMs: bounds.no_progress_loop?.window_ms ?? DEFAULT_NO_PROGRESS_WINDOW_MS,
     bounds,
     trip,
   };

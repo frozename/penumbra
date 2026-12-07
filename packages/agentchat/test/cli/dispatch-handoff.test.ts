@@ -662,6 +662,45 @@ test("quota-exhausted turn error stops after one attempt (#298)", async () => {
   expect(markFailed).toHaveBeenCalledWith("h0", AGY_QUOTA_MESSAGE);
 });
 
+test("no_progress_loop turn error is non-retryable and marks the handoff failed", async () => {
+  const message = "no_progress_loop: 20 consecutive identical model replies";
+  const runChatTurn = mock<ChatTurnMockFn>().mockResolvedValue({
+    text: "",
+    prompt_event_id: "p",
+    response_event_id: "r",
+    next_mention: null,
+    mentions: [],
+    error: { message },
+  });
+  const createHandoff = mock();
+  const markFailed = mock().mockResolvedValue({ handoff_id: "h0", status: "failed" });
+  const delay = mock<DelayMockFn>().mockResolvedValue(undefined);
+
+  const res = await dispatchHandoff({
+    handoff: baseHandoff,
+    config: cfg,
+    conversation: mockConv,
+    transcript: [],
+    transcriptBudget: 1000,
+    hopsSoFar: 0,
+    maxHops: 5,
+    trustMode: "all",
+    observe: observeStub,
+    createHandoff,
+    approve: mock(),
+    runChatTurn,
+    markFailed,
+    delay,
+  });
+
+  expect(res.terminatedReason).toBe("error");
+  expect(res.adapterError?.message).toBe(message);
+  expect(runChatTurn).toHaveBeenCalledTimes(1);
+  expect(delay).not.toHaveBeenCalled();
+  expect(markFailed).toHaveBeenCalledTimes(1);
+  expect(markFailed).toHaveBeenCalledWith("h0", message);
+});
+
 test("quota-exhausted thrown error stops after one attempt (#298)", async () => {
   const runChatTurn = mock<ChatTurnMockFn>().mockRejectedValue(new Error(AGY_QUOTA_MESSAGE));
   const createHandoff = mock();

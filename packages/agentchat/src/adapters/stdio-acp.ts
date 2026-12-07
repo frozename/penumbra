@@ -2177,6 +2177,7 @@ export class StdioAcpAdapter implements Adapter {
       args.lifecycleHandles.serverAliveRef,
       args.sessionId,
       args.adapterKind,
+      this.opts.capturePort,
     );
     try {
       const response = (await Promise.race([
@@ -2858,10 +2859,12 @@ function createHeartbeatTimer(
   serverAliveRef: { current: boolean },
   sessionId: string,
   adapterKind: string,
+  capturePort: CapturePort | undefined,
 ): ReturnType<typeof setInterval> {
   return setInterval(() => {
     if (!serverAliveRef.current) return;
     if (Date.now() - state.lastSessionUpdateTs < 45_000) return;
+    capturePort?.emit({ kind: "agent_heartbeat" });
     emitLifecycle(input, "agent.heartbeat", {
       adapter: adapterKind,
       idle_ms: Date.now() - state.lastSessionUpdateTs,

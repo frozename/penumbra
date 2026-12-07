@@ -44,6 +44,8 @@ export {
   HeavyJobsConfigSchema,
   type HeavyJobsRemoteConfig,
   HeavyJobsRemoteConfigSchema,
+  type NoProgressLoopConfig,
+  NoProgressLoopConfigSchema,
   refineAgentConfigAdapterOptions,
   sanitizeFleetRequestPayloadExtrasForRuntime,
   type ToolFailureLoopConfig,

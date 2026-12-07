@@ -9,6 +9,12 @@ test("guard_refusal_loop is a non-retryable structural dispatch error", () => {
   expect(isNonRetryableStructuralErrorMessage("guard_refusal_loop: repeated refusals")).toBe(true);
 });
 
+test("no_progress_loop is a non-retryable structural dispatch error", () => {
+  expect(isNonRetryableStructuralErrorMessage("no_progress_loop: repeated empty replies")).toBe(
+    true,
+  );
+});
+
 test("execution_group_fenced in a child stderr tail does not classify the primary error", () => {
   const message =
     "stdio-acp: no wire activity (session/update or onRequest) for 900000ms — agent stalled mid-turn" +

@@ -2976,6 +2976,12 @@ describe("StdioAcpAdapter", () => {
     vi.useFakeTimers();
     try {
       const events: DispatchEventInput[] = [];
+      const notifications: NotificationEvent[] = [];
+      const capturePort = makeMockCapturePort({
+        emit: (event: NotificationEvent): void => {
+          notifications.push(event);
+        },
+      });
       let resolvePrompt!: (value: { stopReason: string }) => void;
       const promptHang = new Promise<{ stopReason: string }>((resolve) => {
         resolvePrompt = resolve;
@@ -2990,7 +2996,7 @@ describe("StdioAcpAdapter", () => {
       startServer.mockResolvedValue(handle);
 
       const adapter = new StdioAcpAdapter(
-        { binary: "mock-acp" },
+        { binary: "mock-acp", capturePort },
         {
           startServer,
           createClient: (): StdioAcpClient =>
@@ -3026,6 +3032,7 @@ describe("StdioAcpAdapter", () => {
         meta: { adapter: "stdio-acp", session_id: "hb-session" },
       });
       expect(heartbeats[0]?.meta?.idle_ms).toBeGreaterThanOrEqual(45_000);
+      expect(notifications.filter((event) => event.kind === "agent_heartbeat")).toHaveLength(1);
 
       resolvePrompt({ stopReason: "end_turn" });
       await dispatchPromise;

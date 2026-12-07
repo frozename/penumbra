@@ -238,3 +238,140 @@ describe("createDispatchGuard dispatch bounds", () => {
     guard.dispose();
   });
 });
+
+function messageChunk(content: string): NotificationEvent {
+  return { kind: "agent_message_chunk", content };
+}
+
+function usageUpdate(used: number): NotificationEvent {
+  return { kind: "usage_update", used, size: 200_000 };
+}
+
+function makeTimedGuard(
+  bounds: Parameters<typeof createDispatchGuard>[1],
+  initialNow = 100_000,
+): {
+  guard: ReturnType<typeof createDispatchGuard>;
+  advanceMs: (ms: number) => void;
+} {
+  let now = initialNow;
+  const parent = new AbortController();
+  return {
+    guard: createDispatchGuard(parent.signal, bounds, { now: () => now }),
+    advanceMs: (ms: number): void => {
+      now += ms;
+    },
+  };
+}
+
+describe("createDispatchGuard no-progress breaker", () => {
+  test("trips after N consecutive identical model replies with no tool call", () => {
+    const { guard } = makeGuard({
+      no_progress_loop: { consecutive_identical_replies: 3, window_ms: 1_200_000 },
+    });
+    const repeated = "same model reply ".repeat(12);
+
+    guard.observe(messageChunk(repeated));
+    guard.observe(messageChunk(`\n${repeated}\n`));
+    expect(guard.error).toBeNull();
+
+    guard.observe(messageChunk(repeated.replaceAll(" ", "  ")));
+    expect(guard.error?.code).toBe("no_progress_loop");
+    expect(guard.error?.message).toContain("no_progress_loop");
+    expect(guard.signal.aborted).toBe(true);
+    guard.dispose();
+  });
+
+  test("varied replies with steady tool calls do not trip", () => {
+    const { guard } = makeGuard({
+      no_progress_loop: { consecutive_identical_replies: 3, window_ms: 1_200_000 },
+    });
+
+    for (let i = 0; i < 6; i += 1) {
+      guard.observe(messageChunk(`distinct reasoning reply ${String(i)} `.repeat(8)));
+      guard.observe({
+        kind: "tool_call",
+        toolCallId: `tc-${String(i)}`,
+        toolName: "fs/read_text_file",
+        status: "pending",
+      });
+      guard.observe(completedTool(`tc-${String(i)}`, "fs/read_text_file"));
+    }
+
+    expect(guard.error).toBeNull();
+    expect(guard.signal.aborted).toBe(false);
+    guard.dispose();
+  });
+
+  test("a long pending tool_call silent for 25 minutes does not trip", () => {
+    const { guard, advanceMs } = makeTimedGuard({
+      no_progress_loop: { consecutive_identical_replies: 3, window_ms: 20 * 60_000 },
+    });
+
+    guard.observe({
+      kind: "tool_call",
+      toolCallId: "tc-long",
+      toolName: "terminal/create",
+      status: "pending",
+    });
+    advanceMs(25 * 60_000);
+    guard.observe(usageUpdate(10_000));
+
+    expect(guard.error).toBeNull();
+    expect(guard.signal.aborted).toBe(false);
+    guard.dispose();
+  });
+
+  test("alternating duplicate assistant content does not count as new progress", () => {
+    const { guard, advanceMs } = makeTimedGuard({
+      no_progress_loop: { consecutive_identical_replies: 100, window_ms: 20 * 60_000 },
+    });
+    const first = "first repeated loop reply ".repeat(8);
+    const second = "second repeated loop reply ".repeat(8);
+
+    guard.observe(messageChunk(first));
+    guard.observe(messageChunk(second));
+    advanceMs(19 * 60_000);
+    guard.observe(messageChunk(first));
+    advanceMs(60_000);
+    guard.observe({ kind: "agent_heartbeat" });
+
+    expect(guard.error?.code).toBe("no_progress_loop");
+    guard.dispose();
+  });
+
+  test("the no-progress window trips when only heartbeats and usage arrive", () => {
+    const { guard, advanceMs } = makeTimedGuard({
+      no_progress_loop: { consecutive_identical_replies: 100, window_ms: 20 * 60_000 },
+    });
+
+    advanceMs(10 * 60_000);
+    guard.observe({ kind: "agent_heartbeat" });
+    expect(guard.error).toBeNull();
+    advanceMs(9 * 60_000);
+    guard.observe(usageUpdate(10_000));
+    expect(guard.error).toBeNull();
+    advanceMs(60_000);
+    guard.observe({ kind: "agent_heartbeat" });
+
+    expect(guard.error?.code).toBe("no_progress_loop");
+    expect(guard.error?.message).toContain("no progress");
+    expect(guard.signal.aborted).toBe(true);
+    guard.dispose();
+  });
+
+  test("regression: repeated 177-token message chunks with no tools trip at the default N", () => {
+    const { guard } = makeGuard();
+    const repeated177TokenReply = Array.from({ length: 177 }, () => "loop").join(" ");
+
+    for (let i = 0; i < 19; i += 1) {
+      guard.observe(messageChunk(repeated177TokenReply));
+      expect(guard.error).toBeNull();
+    }
+    guard.observe(messageChunk(repeated177TokenReply));
+
+    expect(guard.error?.code).toBe("no_progress_loop");
+    expect(guard.signal.aborted).toBe(true);
+    guard.dispose();
+  });
+});

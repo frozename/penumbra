@@ -511,6 +511,44 @@ test("runChatTurn ends a dispatch on repeated identical tool failures", async ()
   expect(result.error?.message).toContain("tool_failure_loop");
 });
 
+test("runChatTurn ends a dispatch on repeated identical replies with no tool use", async () => {
+  registerAdapter("mock-no-progress-loop", (opts) => ({
+    kind: "mock-no-progress-loop",
+    async dispatch(): Promise<{ text: string }> {
+      const capturePort = opts.capturePort as import("@src/worker/capture-port.js").CapturePort;
+      const repeated = "same model reply ".repeat(12);
+      for (let i = 0; i < 3; i++) {
+        capturePort.emit({ kind: "agent_message_chunk", content: repeated });
+        await Promise.resolve();
+      }
+      return { text: "completed anyway" };
+    },
+  }));
+
+  const noProgressCfg: AgentChatConfig = {
+    agents: [
+      {
+        name: "echo",
+        adapter: "mock-no-progress-loop",
+        options: {},
+        roles: ["planner"],
+        no_progress_loop: { consecutive_identical_replies: 3, window_ms: 1_200_000 },
+      },
+    ],
+    default_roles: { planner: "echo" },
+  };
+
+  const result = await runChatTurn({
+    config: noProgressCfg,
+    initialAgent: "echo",
+    userMessage: "go",
+    conversation: { id: "c-no-progress-loop", project_id: null },
+    observe: fakeObserve,
+  });
+
+  expect(result.error?.message).toContain("no_progress_loop");
+});
+
 test("runChatTurn ends a guard_refusal_loop failure even when the adapter later completes", async () => {
   registerAdapter("mock-guard-refusal-loop", (opts) => ({
     kind: "mock-guard-refusal-loop",
