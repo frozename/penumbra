@@ -14,6 +14,7 @@ import {
   ReviewPersonaSchema,
   ReviewSynthesizerSchema,
 } from "@src/config/types.js";
+import { createDispatchGuard } from "@src/worker/dispatch-guard.js";
 
 describe("AgentOptionsSchema — config single source of truth", () => {
   test("agentchat re-exports the canonical config schema object", () => {
@@ -136,6 +137,33 @@ describe("AgentOptionsSchema — config single source of truth", () => {
         max_wall_clock_ms: 2_147_483_648,
       }),
     ).toThrow();
+  });
+
+  test("parsed no_progress_loop values reach the dispatch guard", () => {
+    const parsed = AgentConfigSchema.parse({
+      name: "a",
+      adapter: "stdio-acp",
+      no_progress_loop: { consecutive_identical_replies: 2, window_ms: 120_000 },
+    });
+    const parent = new AbortController();
+    const guard = createDispatchGuard(parent.signal, parsed);
+    const reply = "assembled configured reply ".repeat(6);
+    const deltaCount = 10;
+    const deltaSize = Math.ceil(reply.length / deltaCount);
+
+    for (let i = 0; i < 2; i += 1) {
+      for (let offset = 0; offset < reply.length; offset += deltaSize) {
+        guard.observe({
+          kind: "agent_message_chunk",
+          content: reply.slice(offset, offset + deltaSize),
+        });
+      }
+      guard.observe({ kind: "usage_update", used: 100, size: 200 });
+    }
+
+    expect(guard.error?.code).toBe("no_progress_loop");
+    expect(guard.error?.message).toContain("2 consecutive identical");
+    guard.dispose();
   });
 
   test("agentchat keeps the optional capacity_group on parsed agents", () => {

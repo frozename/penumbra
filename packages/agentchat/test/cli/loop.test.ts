@@ -519,6 +519,7 @@ test("runChatTurn ends a dispatch on repeated identical replies with no tool use
       const repeated = "same model reply ".repeat(12);
       for (let i = 0; i < 3; i++) {
         capturePort.emit({ kind: "agent_message_chunk", content: repeated });
+        capturePort.emit({ kind: "usage_update", used: 100, size: 200 });
         await Promise.resolve();
       }
       return { text: "completed anyway" };
@@ -1419,4 +1420,99 @@ test("runChatTurn leaves permission_profile unset for unprofiled turns", async (
   });
 
   expect(seenInput!.permission_profile).toBeUndefined();
+});
+
+test("runChatTurn ends the recorded repeated successful-tool stream as no_progress_loop", async () => {
+  registerAdapter("mock-recorded-tool-loop", (opts) => ({
+    kind: "mock-recorded-tool-loop",
+    async dispatch(): Promise<{ text: string }> {
+      const capturePort = opts.capturePort as import("@src/worker/capture-port.js").CapturePort;
+      const input = {
+        command:
+          'cd /repo && grep -n "^import" packages/remote/src/workload/noderun-reconciler.ts; grep -rn "reconcileLoopMod" packages/remote/src/router.ts | head -3',
+      };
+      const output = {
+        content: [
+          {
+            type: "text",
+            text: '1:import type { NodeRun } from "./noderun-schema.js";\n733:  reconcileLoopMod,',
+          },
+        ],
+      };
+      let used = 18_000;
+      for (let i = 0; i < 21; i += 1) {
+        capturePort.emit({
+          kind: "tool_call",
+          toolCallId: `tc-${String(i)}`,
+          toolName: "bash",
+          status: "pending",
+          input,
+        });
+        capturePort.emit({
+          kind: "tool_call_update",
+          toolCallId: `tc-${String(i)}`,
+          toolName: "bash",
+          status: "completed",
+          input,
+          output,
+        });
+        capturePort.emit({ kind: "agent_message_chunk", content: "" });
+        await Promise.resolve();
+        used += 441;
+        capturePort.emit({ kind: "usage_update", used, size: 131_072 });
+      }
+      return { text: "completed anyway" };
+    },
+  }));
+
+  const incidentCfg: AgentChatConfig = {
+    agents: [{ name: "echo", adapter: "mock-recorded-tool-loop", options: {}, roles: ["planner"] }],
+    default_roles: { planner: "echo" },
+  };
+
+  const result = await runChatTurn({
+    config: incidentCfg,
+    initialAgent: "echo",
+    userMessage: "go",
+    conversation: { id: "c-recorded-tool-loop", project_id: null },
+    observe: fakeObserve,
+  });
+
+  expect(result.error?.message).toContain("no_progress_loop");
+});
+
+test("runChatTurn does not discard a usage-only completion that outlasts the progress window", async () => {
+  registerAdapter("mock-usage-only-slow", (opts) => ({
+    kind: "mock-usage-only-slow",
+    async dispatch(): Promise<{ text: string }> {
+      const capturePort = opts.capturePort as import("@src/worker/capture-port.js").CapturePort;
+      await new Promise<void>((resolve) => setTimeout(resolve, 25));
+      capturePort.emit({ kind: "usage_update", used: 500, size: 1_000 });
+      return { text: "slow but correct" };
+    },
+  }));
+
+  const usageOnlyCfg: AgentChatConfig = {
+    agents: [
+      {
+        name: "echo",
+        adapter: "mock-usage-only-slow",
+        options: {},
+        roles: ["planner"],
+        no_progress_loop: { consecutive_identical_replies: 20, window_ms: 2 },
+      },
+    ],
+    default_roles: { planner: "echo" },
+  };
+
+  const result = await runChatTurn({
+    config: usageOnlyCfg,
+    initialAgent: "echo",
+    userMessage: "go",
+    conversation: { id: "c-usage-only-slow", project_id: null },
+    observe: fakeObserve,
+  });
+
+  expect(result.error).toBeUndefined();
+  expect(result.text).toBe("slow but correct");
 });

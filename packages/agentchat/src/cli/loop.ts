@@ -243,7 +243,10 @@ async function consumeGuardedDispatchStream(
         void iterator.return?.().catch(() => undefined);
         throw step.error;
       }
-      if (step.result.done) break;
+      if (step.result.done) {
+        guard.endTurn();
+        break;
+      }
       applyDispatchStreamEvent(accumulation, step.result.value, onChunk);
       // tool_call / tool_result / tool_error are reserved; v1 adapters do not emit them.
     }

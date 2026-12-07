@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, vi } from "bun:test";
 
 import type { NotificationEvent } from "@src/worker/capture-port.js";
 import { createDispatchGuard } from "@src/worker/dispatch-guard.js";
@@ -264,18 +264,58 @@ function makeTimedGuard(
   };
 }
 
+function pendingTool(toolCallId: string, toolName: string, input: unknown): NotificationEvent {
+  return {
+    kind: "tool_call",
+    toolCallId,
+    toolName,
+    status: "pending",
+    input,
+  };
+}
+
+function completedToolWith(
+  toolCallId: string,
+  toolName: string,
+  input: unknown,
+  output: unknown,
+): NotificationEvent {
+  return {
+    kind: "tool_call_update",
+    toolCallId,
+    toolName,
+    status: "completed",
+    input,
+    output,
+  };
+}
+
+function observeToolCycle(
+  guard: ReturnType<typeof createDispatchGuard>,
+  toolCallId: string,
+  input: unknown,
+  output: unknown,
+  toolName = "bash",
+): void {
+  guard.observe(pendingTool(toolCallId, toolName, input));
+  guard.observe(completedToolWith(toolCallId, toolName, input, output));
+}
+
 describe("createDispatchGuard no-progress breaker", () => {
-  test("trips after N consecutive identical model replies with no tool call", () => {
+  test("trips after N consecutive identical assembled model replies with no tool call", () => {
     const { guard } = makeGuard({
       no_progress_loop: { consecutive_identical_replies: 3, window_ms: 1_200_000 },
     });
     const repeated = "same model reply ".repeat(12);
 
     guard.observe(messageChunk(repeated));
+    guard.observe(usageUpdate(1_000));
     guard.observe(messageChunk(`\n${repeated}\n`));
+    guard.observe(usageUpdate(1_000));
     expect(guard.error).toBeNull();
 
     guard.observe(messageChunk(repeated.replaceAll(" ", "  ")));
+    guard.observe(usageUpdate(1_000));
     expect(guard.error?.code).toBe("no_progress_loop");
     expect(guard.error?.message).toContain("no_progress_loop");
     expect(guard.signal.aborted).toBe(true);
@@ -315,14 +355,14 @@ describe("createDispatchGuard no-progress breaker", () => {
       status: "pending",
     });
     advanceMs(25 * 60_000);
-    guard.observe(usageUpdate(10_000));
+    guard.observe({ kind: "agent_heartbeat" });
 
     expect(guard.error).toBeNull();
     expect(guard.signal.aborted).toBe(false);
     guard.dispose();
   });
 
-  test("alternating duplicate assistant content does not count as new progress", () => {
+  test("alternating duplicate assistant replies do not count as new progress", () => {
     const { guard, advanceMs } = makeTimedGuard({
       no_progress_loop: { consecutive_identical_replies: 100, window_ms: 20 * 60_000 },
     });
@@ -330,48 +370,262 @@ describe("createDispatchGuard no-progress breaker", () => {
     const second = "second repeated loop reply ".repeat(8);
 
     guard.observe(messageChunk(first));
+    guard.observe(usageUpdate(10_000));
     guard.observe(messageChunk(second));
+    guard.observe(usageUpdate(10_000));
     advanceMs(19 * 60_000);
     guard.observe(messageChunk(first));
-    advanceMs(60_000);
+    guard.observe(usageUpdate(10_000));
+    advanceMs(60_001);
     guard.observe({ kind: "agent_heartbeat" });
 
     expect(guard.error?.code).toBe("no_progress_loop");
     guard.dispose();
   });
 
-  test("the no-progress window trips when only heartbeats and usage arrive", () => {
+  test("the default no-progress window is 20 minutes and only trips after it elapses", () => {
     const { guard, advanceMs } = makeTimedGuard({
-      no_progress_loop: { consecutive_identical_replies: 100, window_ms: 20 * 60_000 },
+      no_progress_loop: { consecutive_identical_replies: 100 },
     });
 
     advanceMs(10 * 60_000);
     guard.observe({ kind: "agent_heartbeat" });
     expect(guard.error).toBeNull();
     advanceMs(9 * 60_000);
-    guard.observe(usageUpdate(10_000));
+    guard.observe(usageUpdate(0));
     expect(guard.error).toBeNull();
     advanceMs(60_000);
     guard.observe({ kind: "agent_heartbeat" });
+    expect(guard.error).toBeNull();
 
+    advanceMs(1);
+    guard.observe({ kind: "agent_heartbeat" });
     expect(guard.error?.code).toBe("no_progress_loop");
     expect(guard.error?.message).toContain("no progress");
     expect(guard.signal.aborted).toBe(true);
     guard.dispose();
   });
 
-  test("regression: repeated 177-token message chunks with no tools trip at the default N", () => {
-    const { guard } = makeGuard();
-    const repeated177TokenReply = Array.from({ length: 177 }, () => "loop").join(" ");
+  test("timer ticks evaluate an active stream's no-progress window without a heartbeat", () => {
+    vi.useFakeTimers();
+    try {
+      const parent = new AbortController();
+      const guard = createDispatchGuard(parent.signal, {
+        no_progress_loop: { consecutive_identical_replies: 100, window_ms: 100 },
+      });
+      guard.observe(messageChunk(""));
+
+      vi.advanceTimersByTime(100);
+      expect(guard.error).toBeNull();
+      vi.advanceTimersByTime(100);
+      expect(guard.error?.code).toBe("no_progress_loop");
+      expect(guard.signal.aborted).toBe(true);
+      guard.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("usage updates do not evaluate the no-progress window", () => {
+    const { guard, advanceMs } = makeTimedGuard({
+      no_progress_loop: { consecutive_identical_replies: 100, window_ms: 20 * 60_000 },
+    });
+
+    advanceMs(20 * 60_000 + 1);
+    guard.observe(usageUpdate(10_000));
+
+    expect(guard.error).toBeNull();
+    expect(guard.signal.aborted).toBe(false);
+    guard.dispose();
+  });
+
+  test("regression: the recorded repeated successful-tool stream trips with default bounds", () => {
+    const { guard, advanceMs } = makeTimedGuard({});
+    const input = {
+      command:
+        'cd /repo && grep -n "^import" packages/remote/src/workload/noderun-reconciler.ts; grep -rn "reconcileLoopMod" packages/remote/src/router.ts | head -3',
+    };
+    const output = {
+      content: [
+        {
+          type: "text",
+          text: '1:import type { NodeRun } from "./noderun-schema.js";\n733:  reconcileLoopMod,',
+        },
+      ],
+    };
+    let used = 18_000;
 
     for (let i = 0; i < 19; i += 1) {
-      guard.observe(messageChunk(repeated177TokenReply));
+      observeToolCycle(guard, `tc-${String(i)}`, input, output);
+      guard.observe(messageChunk(""));
+      advanceMs(2_700);
+      used += 441;
+      guard.observe(usageUpdate(used));
       expect(guard.error).toBeNull();
     }
-    guard.observe(messageChunk(repeated177TokenReply));
+
+    observeToolCycle(guard, "tc-19", input, output);
+    expect(guard.error?.code).toBe("no_progress_loop");
+    expect(guard.signal.aborted).toBe(true);
+    guard.dispose();
+  });
+
+  test("a repeated completed-tool signature does not refresh last progress", () => {
+    const { guard, advanceMs } = makeTimedGuard({
+      no_progress_loop: { consecutive_identical_replies: 100, window_ms: 10 * 60_000 },
+    });
+    const input = { command: "grep -n needle packages/src/index.ts" };
+    const output = { content: [{ type: "text", text: "7:const needle = true;" }] };
+
+    observeToolCycle(guard, "tc-first", input, output);
+    advanceMs(9 * 60_000 + 50_000);
+    observeToolCycle(guard, "tc-repeat", input, output);
+    advanceMs(20_000);
+    guard.observe({ kind: "agent_heartbeat" });
+
+    expect(guard.error?.code).toBe("no_progress_loop");
+    guard.dispose();
+  });
+
+  test("distinct completed-tool inputs or outputs do not arm the repeat breaker", () => {
+    const { guard } = makeGuard();
+
+    for (let i = 0; i < 25; i += 1) {
+      observeToolCycle(
+        guard,
+        `tc-varied-input-${String(i)}`,
+        { command: `grep -n needle${String(i)} packages/src/index.ts` },
+        { content: [{ type: "text", text: "same output" }] },
+      );
+    }
+    for (let i = 0; i < 25; i += 1) {
+      observeToolCycle(
+        guard,
+        `tc-varied-output-${String(i)}`,
+        { command: "grep -n needle packages/src/index.ts" },
+        { content: [{ type: "text", text: `match ${String(i)}` }] },
+      );
+    }
+
+    expect(guard.error).toBeNull();
+    expect(guard.signal.aborted).toBe(false);
+    guard.dispose();
+  });
+
+  test("completed-tool input normalization ignores object key order", () => {
+    const { guard } = makeGuard();
+    const output = { content: [{ type: "text", text: "match" }] };
+
+    for (let i = 0; i < 19; i += 1) {
+      const input =
+        i % 2 === 0
+          ? { command: "grep -n needle packages/src/index.ts", timeout: 30 }
+          : { timeout: 30, command: "grep -n needle packages/src/index.ts" };
+      observeToolCycle(guard, `tc-normalized-${String(i)}`, input, output);
+      expect(guard.error).toBeNull();
+    }
+    observeToolCycle(
+      guard,
+      "tc-normalized-final",
+      { command: "grep -n needle packages/src/index.ts", timeout: 30 },
+      output,
+    );
+
+    expect(guard.error?.code).toBe("no_progress_loop");
+    guard.dispose();
+  });
+
+  test("windowed repeats of a few distinct read-only tool signatures cannot evict themselves", () => {
+    const { guard, advanceMs } = makeTimedGuard({});
+    const inputs = [
+      { command: "grep -n alpha packages/src/index.ts" },
+      { command: "grep -n beta packages/src/index.ts" },
+      { command: "grep -n gamma packages/src/index.ts" },
+    ];
+
+    for (let cycle = 0; cycle < 19; cycle += 1) {
+      for (const [index, input] of inputs.entries()) {
+        observeToolCycle(guard, `tc-${String(cycle)}-${String(index)}`, input, {
+          content: [{ type: "text", text: `match-${String(index)}` }],
+        });
+        advanceMs(1_000);
+        expect(guard.error).toBeNull();
+      }
+    }
+    observeToolCycle(guard, "tc-final", inputs[0]!, {
+      content: [{ type: "text", text: "match-0" }],
+    });
+
+    expect(guard.error?.code).toBe("no_progress_loop");
+    guard.dispose();
+  });
+
+  test("a file-changing command resets the repeated read-only tool arm", () => {
+    const { guard } = makeGuard();
+    const readInput = { command: "grep -n needle packages/src/index.ts" };
+    const readOutput = { content: [{ type: "text", text: "7:const needle = true;" }] };
+
+    for (let i = 0; i < 19; i += 1) {
+      observeToolCycle(guard, `tc-read-a-${String(i)}`, readInput, readOutput);
+    }
+    observeToolCycle(
+      guard,
+      "tc-write",
+      { command: "echo changed > packages/src/index.ts" },
+      { content: [{ type: "text", text: "" }] },
+    );
+    for (let i = 0; i < 19; i += 1) {
+      observeToolCycle(guard, `tc-read-b-${String(i)}`, readInput, readOutput);
+      expect(guard.error).toBeNull();
+    }
+    observeToolCycle(guard, "tc-read-final", readInput, readOutput);
+
+    expect(guard.error?.code).toBe("no_progress_loop");
+    guard.dispose();
+  });
+
+  test("a 177-token reply streamed as token deltas trips when repeated at the default N", () => {
+    const { guard } = makeGuard();
+    const tokens = Array.from({ length: 177 }, () => "loop");
+    let used = 1_000;
+
+    const emitReply = (): void => {
+      for (const [index, token] of tokens.entries()) {
+        guard.observe(messageChunk(index === tokens.length - 1 ? token : `${token} `));
+      }
+      used += 441;
+      guard.observe(usageUpdate(used));
+    };
+
+    for (let i = 0; i < 19; i += 1) {
+      emitReply();
+      expect(guard.error).toBeNull();
+    }
+    emitReply();
 
     expect(guard.error?.code).toBe("no_progress_loop");
     expect(guard.signal.aborted).toBe(true);
+    guard.dispose();
+  });
+
+  test("a reply with more than 64 distinct deltas cannot dodge detection through eviction", () => {
+    const { guard } = makeGuard();
+    const deltas = Array.from({ length: 70 }, (_, i) => `word${String(i)} `);
+    let used = 1_000;
+
+    const emitReply = (): void => {
+      for (const delta of deltas) guard.observe(messageChunk(delta));
+      used += 441;
+      guard.observe(usageUpdate(used));
+    };
+
+    for (let i = 0; i < 19; i += 1) {
+      emitReply();
+      expect(guard.error).toBeNull();
+    }
+    emitReply();
+
+    expect(guard.error?.code).toBe("no_progress_loop");
     guard.dispose();
   });
 });

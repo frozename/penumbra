@@ -2,6 +2,12 @@ import { createHash } from "node:crypto";
 
 import type { NotificationEvent } from "./capture-port.js";
 
+import {
+  completedToolSignature,
+  CompletedToolSignatureTracker,
+  toolMayChangeFiles,
+} from "./dispatch-guard-progress.js";
+
 export type DispatchGuardErrorCode =
   | "tool_failure_loop"
   | "guard_refusal_loop"
@@ -64,6 +70,8 @@ export interface DispatchGuard {
   readonly signal: AbortSignal;
   readonly error: DispatchGuardError | null;
   observe: (event: NotificationEvent) => void;
+  endTurn: () => void;
+  resetProgress: () => void;
   dispose: () => void;
 }
 
@@ -72,6 +80,7 @@ const DEFAULT_WINDOW_FAILURES = 200;
 const DEFAULT_WINDOW_MS = 10 * 60_000;
 const DEFAULT_NO_PROGRESS_IDENTICAL_REPLIES = 20;
 const DEFAULT_NO_PROGRESS_WINDOW_MS = 20 * 60_000;
+const DEFAULT_REPEATED_TOOL_SIGNATURES = 20;
 const MIN_IDENTICAL_REPLY_CHARS = 64;
 const MAX_ASSISTANT_CONTENT_SIGNATURES = 64;
 
@@ -172,14 +181,19 @@ interface GuardState {
   failureTimes: number[];
   failedToolCallIds: Set<string>;
   toolNames: Map<string, string>;
+  toolInputs: Map<string, unknown>;
   cumulativeUsageTokens: number;
   bridgeCumulativeUsageBase: number;
   lastBridgeCumulativeUsageTokens: number | null;
   lastProgressAt: number;
   pendingToolCallIds: Set<string>;
-  assistantContentSignatures: Set<string>;
+  assistantContentSignatures: Map<string, true>;
+  assistantBufferKind: AssistantContentNotification["kind"] | null;
+  assistantBufferText: string;
   lastIdenticalReplySignature: string | null;
   consecutiveIdenticalReplies: number;
+  lastUsageProgressTokens: number | null;
+  noProgressArmed: boolean;
 }
 
 interface GuardContext {
@@ -190,6 +204,8 @@ interface GuardContext {
   windowMs: number;
   noProgressIdenticalReplyLimit: number;
   noProgressWindowMs: number;
+  repeatedToolSignatureLimit: number;
+  completedToolSignatures: CompletedToolSignatureTracker;
   bounds: DispatchGuardBounds;
   trip: (error: DispatchGuardError) => void;
 }
@@ -271,25 +287,108 @@ function observeUsage(ctx: GuardContext, event: UsageUpdateNotification, maxToke
   );
 }
 
-function observeToolCall(state: GuardState, event: ToolCallNotification): void {
+function observeUsageProgress(ctx: GuardContext, event: UsageUpdateNotification): void {
+  const tokens =
+    typeof event.cumulative_used === "number" && Number.isFinite(event.cumulative_used)
+      ? event.cumulative_used
+      : event.used;
+  if (typeof tokens !== "number" || !Number.isFinite(tokens)) return;
+  if (
+    (ctx.state.lastUsageProgressTokens === null && tokens > 0) ||
+    (ctx.state.lastUsageProgressTokens !== null && tokens > ctx.state.lastUsageProgressTokens)
+  ) {
+    ctx.state.lastProgressAt = ctx.now();
+  }
+  ctx.state.lastUsageProgressTokens = tokens;
+}
+
+function rememberToolCall(state: GuardState, event: ToolCallNotification): void {
+  if (event.toolCallId === undefined) return;
   const toolName = nonEmptyToolName(event.toolName);
-  if (event.toolCallId !== undefined && toolName !== null) {
-    state.toolNames.set(event.toolCallId, toolName);
+  if (toolName !== null) state.toolNames.set(event.toolCallId, toolName);
+  state.toolInputs.set(event.toolCallId, event.input ?? null);
+}
+
+function mergeToolCallUpdate(state: GuardState, event: ToolCallUpdateNotification): void {
+  if (event.toolCallId === undefined) return;
+  const toolName = nonEmptyToolName(event.toolName);
+  if (toolName !== null) state.toolNames.set(event.toolCallId, toolName);
+  if (event.input !== undefined && event.input !== null) {
+    state.toolInputs.set(event.toolCallId, event.input);
   }
 }
 
+function terminalToolStatus(status: ToolCallUpdateNotification["status"]): boolean {
+  return status === "completed" || status === "failed" || status === "canceled";
+}
+
+function resetIdenticalReplyTracking(state: GuardState): void {
+  state.lastIdenticalReplySignature = null;
+  state.consecutiveIdenticalReplies = 0;
+}
+
+function resolveToolInput(state: GuardState, event: ToolCallUpdateNotification): unknown {
+  if (event.input !== undefined && event.input !== null) return event.input;
+  if (event.toolCallId !== undefined && state.toolInputs.has(event.toolCallId)) {
+    return state.toolInputs.get(event.toolCallId);
+  }
+  return null;
+}
+
+function observeCompletedTool(ctx: GuardContext, event: ToolCallUpdateNotification): void {
+  const toolName =
+    nonEmptyToolName(event.toolName) ??
+    (event.toolCallId === undefined ? null : (ctx.state.toolNames.get(event.toolCallId) ?? null));
+  const input = resolveToolInput(ctx.state, event);
+  const signature = completedToolSignature(toolName, input, event.output, event.status);
+  const fileChanging = toolMayChangeFiles(toolName, input);
+  const observation = ctx.completedToolSignatures.observe(signature, fileChanging, ctx.now());
+
+  if (observation.unseen || observation.fileChanging) {
+    ctx.state.lastProgressAt = ctx.now();
+    resetIdenticalReplyTracking(ctx.state);
+  }
+  if (observation.fileChanging) return;
+  if (
+    observation.consecutiveCount < ctx.repeatedToolSignatureLimit &&
+    observation.windowCount < ctx.repeatedToolSignatureLimit
+  ) {
+    return;
+  }
+  ctx.trip(
+    new DispatchGuardError(
+      "no_progress_loop",
+      `${String(ctx.repeatedToolSignatureLimit)} repeats of one completed tool signature with no file change`,
+    ),
+  );
+}
+
+function observeToolCall(ctx: GuardContext, event: ToolCallNotification): void {
+  if (event.toolCallId !== undefined) ctx.state.pendingToolCallIds.add(event.toolCallId);
+  rememberToolCall(ctx.state, event);
+}
+
 function observeToolCallUpdate(ctx: GuardContext, event: ToolCallUpdateNotification): void {
+  mergeToolCallUpdate(ctx.state, event);
+  if (!terminalToolStatus(event.status)) {
+    if (event.toolCallId !== undefined) ctx.state.pendingToolCallIds.add(event.toolCallId);
+    return;
+  }
+
+  if (event.toolCallId !== undefined) ctx.state.pendingToolCallIds.delete(event.toolCallId);
   if (event.status === "failed") {
     observeFailure(ctx, event);
-  } else if (event.status === "completed" || event.status === "canceled") {
+  } else if (event.status === "completed") {
+    ctx.state.lastFailureSignature = null;
+    ctx.state.consecutiveIdentical = 0;
+    observeCompletedTool(ctx, event);
+  } else if (event.status === "canceled") {
     ctx.state.lastFailureSignature = null;
     ctx.state.consecutiveIdentical = 0;
   }
-  if (
-    event.toolCallId !== undefined &&
-    (event.status === "failed" || event.status === "completed" || event.status === "canceled")
-  ) {
+  if (event.toolCallId !== undefined) {
     ctx.state.toolNames.delete(event.toolCallId);
+    ctx.state.toolInputs.delete(event.toolCallId);
   }
 }
 
@@ -306,38 +405,20 @@ function signatureForAssistantContent(content: unknown): AssistantContentSignatu
   return { key: `${String(normalized.length)}:${digest}`, textLength: normalized.length };
 }
 
-function terminalToolStatus(status: ToolCallUpdateNotification["status"]): boolean {
-  return status === "completed" || status === "failed" || status === "canceled";
-}
-
-function resetIdenticalReplyTracking(state: GuardState): void {
-  state.lastIdenticalReplySignature = null;
-  state.consecutiveIdenticalReplies = 0;
-}
-
-function observeToolActivity(
-  ctx: GuardContext,
-  event: ToolCallNotification | ToolCallUpdateNotification,
-): void {
-  ctx.state.lastProgressAt = ctx.now();
-  resetIdenticalReplyTracking(ctx.state);
-  if (event.toolCallId === undefined) return;
-  if (terminalToolStatus(event.status)) {
-    ctx.state.pendingToolCallIds.delete(event.toolCallId);
-  } else {
-    ctx.state.pendingToolCallIds.add(event.toolCallId);
+function rememberAssistantContentSignature(state: GuardState, key: string): boolean {
+  const unseen = !state.assistantContentSignatures.has(key);
+  if (!unseen) state.assistantContentSignatures.delete(key);
+  state.assistantContentSignatures.set(key, true);
+  while (state.assistantContentSignatures.size > MAX_ASSISTANT_CONTENT_SIGNATURES) {
+    const oldest = state.assistantContentSignatures.keys().next().value;
+    if (oldest === undefined) break;
+    state.assistantContentSignatures.delete(oldest);
   }
+  return unseen;
 }
 
-function observeIdenticalReplies(
-  ctx: GuardContext,
-  event: AssistantContentNotification,
-  signature: AssistantContentSignature,
-): void {
-  if (event.kind !== "agent_message_chunk") return;
+function observeIdenticalReply(ctx: GuardContext, signature: AssistantContentSignature): void {
   if (signature.textLength < MIN_IDENTICAL_REPLY_CHARS) return;
-  if (ctx.state.pendingToolCallIds.size > 0) return;
-
   ctx.state.consecutiveIdenticalReplies =
     signature.key === ctx.state.lastIdenticalReplySignature
       ? ctx.state.consecutiveIdenticalReplies + 1
@@ -352,24 +433,33 @@ function observeIdenticalReplies(
   );
 }
 
-function observeAssistantContent(ctx: GuardContext, event: AssistantContentNotification): void {
-  const signature = signatureForAssistantContent(event.content);
+function finalizeAssistantContent(ctx: GuardContext): void {
+  const kind = ctx.state.assistantBufferKind;
+  const text = ctx.state.assistantBufferText;
+  ctx.state.assistantBufferKind = null;
+  ctx.state.assistantBufferText = "";
+  if (kind === null || text.length === 0) return;
+  const signature = signatureForAssistantContent(text);
   if (signature === null) return;
-  if (!ctx.state.assistantContentSignatures.has(signature.key)) {
+  if (rememberAssistantContentSignature(ctx.state, signature.key)) {
     ctx.state.lastProgressAt = ctx.now();
-    ctx.state.assistantContentSignatures.add(signature.key);
-    if (ctx.state.assistantContentSignatures.size > MAX_ASSISTANT_CONTENT_SIGNATURES) {
-      const oldest = ctx.state.assistantContentSignatures.values().next().value;
-      if (oldest !== undefined) ctx.state.assistantContentSignatures.delete(oldest);
-    }
   }
-  observeIdenticalReplies(ctx, event, signature);
+  if (kind === "agent_message_chunk") observeIdenticalReply(ctx, signature);
+}
+
+function observeAssistantContent(ctx: GuardContext, event: AssistantContentNotification): void {
+  if (ctx.state.assistantBufferKind !== null && ctx.state.assistantBufferKind !== event.kind) {
+    finalizeAssistantContent(ctx);
+  }
+  ctx.state.assistantBufferKind = event.kind;
+  ctx.state.assistantBufferText += event.content ?? "";
 }
 
 function evaluateNoProgressWindow(ctx: GuardContext): void {
+  if (!ctx.state.noProgressArmed) return;
   if (ctx.state.pendingToolCallIds.size > 0) return;
   const idleMs = ctx.now() - ctx.state.lastProgressAt;
-  if (idleMs < ctx.noProgressWindowMs) return;
+  if (idleMs <= ctx.noProgressWindowMs) return;
   ctx.trip(
     new DispatchGuardError(
       "no_progress_loop",
@@ -380,10 +470,12 @@ function evaluateNoProgressWindow(ctx: GuardContext): void {
 
 function observeGuardEvent(ctx: GuardContext, event: NotificationEvent): void {
   if (ctx.state.error !== null) return;
+  ctx.state.noProgressArmed = true;
   if (isUsageUpdateNotification(event)) {
+    finalizeAssistantContent(ctx);
     const maxTokens = ctx.bounds.max_tokens;
     if (maxTokens !== undefined) observeUsage(ctx, event, maxTokens);
-    evaluateNoProgressWindow(ctx);
+    observeUsageProgress(ctx, event);
     return;
   }
   if (event.kind === "agent_heartbeat") {
@@ -392,17 +484,30 @@ function observeGuardEvent(ctx: GuardContext, event: NotificationEvent): void {
   }
   if (isAssistantContentNotification(event)) {
     observeAssistantContent(ctx, event);
-    evaluateNoProgressWindow(ctx);
     return;
   }
   if (isToolCallNotification(event)) {
-    observeToolActivity(ctx, event);
-    observeToolCall(ctx.state, event);
+    finalizeAssistantContent(ctx);
+    observeToolCall(ctx, event);
     return;
   }
   if (!isToolCallUpdateNotification(event)) return;
-  observeToolActivity(ctx, event);
+  finalizeAssistantContent(ctx);
   observeToolCallUpdate(ctx, event);
+}
+
+function resetProgressState(ctx: GuardContext): void {
+  ctx.state.lastProgressAt = ctx.now();
+  ctx.state.pendingToolCallIds.clear();
+  ctx.state.toolNames.clear();
+  ctx.state.toolInputs.clear();
+  ctx.state.assistantContentSignatures.clear();
+  ctx.state.assistantBufferKind = null;
+  ctx.state.assistantBufferText = "";
+  resetIdenticalReplyTracking(ctx.state);
+  ctx.state.lastUsageProgressTokens = null;
+  ctx.state.noProgressArmed = false;
+  ctx.completedToolSignatures.clear();
 }
 
 export function createDispatchGuard(
@@ -420,14 +525,19 @@ export function createDispatchGuard(
     failureTimes: [],
     failedToolCallIds: new Set(),
     toolNames: new Map(),
+    toolInputs: new Map(),
     cumulativeUsageTokens: 0,
     bridgeCumulativeUsageBase: 0,
     lastBridgeCumulativeUsageTokens: null,
     lastProgressAt: startedAt,
     pendingToolCallIds: new Set(),
-    assistantContentSignatures: new Set(),
+    assistantContentSignatures: new Map(),
+    assistantBufferKind: null,
+    assistantBufferText: "",
     lastIdenticalReplySignature: null,
     consecutiveIdenticalReplies: 0,
+    lastUsageProgressTokens: null,
+    noProgressArmed: false,
   };
 
   const trip = (error: DispatchGuardError): void => {
@@ -435,6 +545,8 @@ export function createDispatchGuard(
     state.error = error;
     if (!controller.signal.aborted) controller.abort(error);
   };
+  const noProgressWindowMs = bounds.no_progress_loop?.window_ms ?? DEFAULT_NO_PROGRESS_WINDOW_MS;
+  const repeatedToolSignatureLimit = DEFAULT_REPEATED_TOOL_SIGNATURES;
   const ctx: GuardContext = {
     state,
     now,
@@ -445,7 +557,12 @@ export function createDispatchGuard(
     noProgressIdenticalReplyLimit:
       bounds.no_progress_loop?.consecutive_identical_replies ??
       DEFAULT_NO_PROGRESS_IDENTICAL_REPLIES,
-    noProgressWindowMs: bounds.no_progress_loop?.window_ms ?? DEFAULT_NO_PROGRESS_WINDOW_MS,
+    noProgressWindowMs,
+    repeatedToolSignatureLimit,
+    completedToolSignatures: new CompletedToolSignatureTracker(
+      noProgressWindowMs,
+      repeatedToolSignatureLimit,
+    ),
     bounds,
     trip,
   };
@@ -473,6 +590,12 @@ export function createDispatchGuard(
         }, wallClockMs);
   wallClockTimer?.unref();
 
+  const progressTickMs = Math.min(60_000, Math.max(100, Math.floor(noProgressWindowMs / 4)));
+  const progressTimer = setInterval(() => {
+    if (state.error === null) evaluateNoProgressWindow(ctx);
+  }, progressTickMs);
+  progressTimer.unref();
+
   return {
     signal: controller.signal,
     get error(): DispatchGuardError | null {
@@ -481,8 +604,17 @@ export function createDispatchGuard(
     observe(event: NotificationEvent): void {
       observeGuardEvent(ctx, event);
     },
+    endTurn(): void {
+      if (state.error !== null) return;
+      finalizeAssistantContent(ctx);
+    },
+    resetProgress(): void {
+      if (state.error !== null) return;
+      resetProgressState(ctx);
+    },
     dispose(): void {
       if (wallClockTimer !== null) clearTimeout(wallClockTimer);
+      clearInterval(progressTimer);
       parent.removeEventListener("abort", onParentAbort);
     },
   };
