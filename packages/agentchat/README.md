@@ -103,6 +103,7 @@ Each agent can tune the no-progress breaker next to `tool_failure_loop`:
   options: { binary: pi-acp }
   no_progress_loop:
     consecutive_identical_replies: 20 # default
+    repeated_tool_signatures: 20 # default
     window_ms: 1200000 # default: 20 minutes
 ```
 

@@ -322,6 +322,184 @@ function inlineShellCommand(program: string, args: readonly string[]): string | 
   return index !== -1 && typeof command === "string" ? command : null;
 }
 
+interface WrapperOptionSpec {
+  flags: ReadonlySet<string>;
+  valueOptions: ReadonlySet<string>;
+  inlineValuePrefixes: readonly string[];
+  attachedValueRe?: RegExp;
+  skipAssignments?: boolean;
+  skipUnknownOptions: boolean;
+  positionalBeforeCommand?: number;
+}
+
+function isInlineWrapperOption(arg: string, spec: WrapperOptionSpec): boolean {
+  return (
+    spec.inlineValuePrefixes.some((prefix) => arg.startsWith(prefix)) ||
+    spec.attachedValueRe?.test(arg) === true
+  );
+}
+
+type WrapperTokenAction =
+  | { kind: "command" }
+  | { kind: "endOptions" }
+  | { kind: "invalid" }
+  | { count: number; kind: "skip" };
+
+function wrapperTokenAction(arg: string, spec: WrapperOptionSpec): WrapperTokenAction {
+  if (arg === "--") return { kind: "endOptions" };
+  if (spec.skipAssignments === true && ENV_ASSIGNMENT_RE.test(arg)) {
+    return { count: 1, kind: "skip" };
+  }
+  if (spec.valueOptions.has(arg)) return { count: 2, kind: "skip" };
+  if (spec.flags.has(arg) || isInlineWrapperOption(arg, spec)) {
+    return { count: 1, kind: "skip" };
+  }
+  if (arg.startsWith("-"))
+    return spec.skipUnknownOptions ? { count: 1, kind: "skip" } : { kind: "invalid" };
+  return { kind: "command" };
+}
+
+function consumeWrapperOptions(args: readonly string[], spec: WrapperOptionSpec): number | null {
+  let i = 0;
+  while (i < args.length) {
+    const action = wrapperTokenAction(args[i] ?? "", spec);
+    if (action.kind === "endOptions") return i + 1;
+    if (action.kind === "invalid") return null;
+    if (action.kind === "command") break;
+    i += action.count;
+  }
+  return i;
+}
+
+function commandFromWrapperSpec(args: readonly string[], spec: WrapperOptionSpec): string[] | null {
+  const optionsEnd = consumeWrapperOptions(args, spec);
+  if (optionsEnd === null) return null;
+  const commandStart = optionsEnd + (spec.positionalBeforeCommand ?? 0);
+  if (commandStart >= args.length) return null;
+  return args.slice(commandStart);
+}
+
+const ENV_WRAPPER_SPEC: WrapperOptionSpec = {
+  flags: new Set(["-i", "-0", "--ignore-environment", "--null"]),
+  valueOptions: new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"]),
+  inlineValuePrefixes: ["--unset=", "--chdir=", "--split-string="],
+  skipAssignments: true,
+  skipUnknownOptions: false,
+};
+
+const NICE_WRAPPER_SPEC: WrapperOptionSpec = {
+  flags: new Set<string>(),
+  valueOptions: new Set(["-n", "--adjustment"]),
+  inlineValuePrefixes: ["--adjustment="],
+  attachedValueRe: /^-(?:\d+|n\d+)$/,
+  skipUnknownOptions: false,
+};
+
+const TIMEOUT_WRAPPER_SPEC: WrapperOptionSpec = {
+  flags: new Set(["--preserve-status", "--foreground", "-v", "--verbose"]),
+  valueOptions: new Set(["-k", "--kill-after", "-s", "--signal"]),
+  inlineValuePrefixes: ["--kill-after=", "--signal="],
+  skipUnknownOptions: false,
+  positionalBeforeCommand: 1,
+};
+
+const XARGS_WRAPPER_SPEC: WrapperOptionSpec = {
+  flags: new Set<string>(),
+  valueOptions: new Set([
+    "-I",
+    "-L",
+    "-n",
+    "-P",
+    "-s",
+    "-E",
+    "-e",
+    "-d",
+    "-a",
+    "--replace",
+    "--max-lines",
+    "--max-args",
+    "--max-procs",
+    "--buffer",
+    "--eof",
+    "--delimiter",
+    "--arg-file",
+  ]),
+  inlineValuePrefixes: [],
+  attachedValueRe: /^-[ILnPsEe]\S/,
+  skipUnknownOptions: true,
+};
+
+const PACKAGE_RUNNER_WRAPPER_SPEC: WrapperOptionSpec = {
+  flags: new Set<string>(),
+  valueOptions: new Set(["-p", "--package", "--node-options", "--shell"]),
+  inlineValuePrefixes: [],
+  skipUnknownOptions: true,
+};
+
+function wrappedCommand(program: string, args: readonly string[]): string[] | null {
+  if (program === "env") return commandFromWrapperSpec(args, ENV_WRAPPER_SPEC);
+  if (program === "nice") return commandFromWrapperSpec(args, NICE_WRAPPER_SPEC);
+  if (program === "timeout") return commandFromWrapperSpec(args, TIMEOUT_WRAPPER_SPEC);
+  if (program === "xargs") return commandFromWrapperSpec(args, XARGS_WRAPPER_SPEC);
+  if (program === "npx" || program === "bunx") {
+    return commandFromWrapperSpec(args, PACKAGE_RUNNER_WRAPPER_SPEC);
+  }
+  return null;
+}
+
+function hasShortFlag(args: readonly string[], flag: string): boolean {
+  return args.some(
+    (arg) => arg.startsWith("-") && !arg.startsWith("--") && arg.slice(1).includes(flag),
+  );
+}
+
+function inlineEditorMayWriteFiles(args: readonly string[]): boolean {
+  if (!hasShortFlag(args, "i")) return false;
+  let scriptSkipped = false;
+  for (const arg of args) {
+    if (arg.startsWith("-")) continue;
+    if (!scriptSkipped) {
+      scriptSkipped = true;
+      continue;
+    }
+    if (!isTemporaryPath(arg)) return true;
+  }
+  return false;
+}
+
+function findExecsRm(args: readonly string[]): boolean {
+  for (const [index, arg] of args.entries()) {
+    if (arg !== "-exec" && arg !== "-execdir") continue;
+    if (basenameOf(args[index + 1] ?? "") === "rm") return true;
+  }
+  return false;
+}
+
+function findTargets(args: readonly string[]): string[] {
+  let start = 0;
+  while (start < args.length) {
+    const arg = args[start] ?? "";
+    if (["-H", "-L", "-P", "-E", "-X", "-s"].includes(arg) || /^-O\S/.test(arg)) {
+      start += 1;
+      continue;
+    }
+    if (arg === "-D" || arg === "-f") {
+      start += 2;
+      continue;
+    }
+    break;
+  }
+  const end = args.findIndex((arg, index) => index >= start && arg.startsWith("-"));
+  return args.slice(start, end === -1 ? args.length : end);
+}
+
+function findMayWriteFiles(args: readonly string[]): boolean {
+  if (!args.includes("-delete") && !findExecsRm(args)) return false;
+  const targets = findTargets(args);
+  if (targets.length === 0) return true;
+  return targets.some((target) => target !== "" && !isTemporaryPath(target));
+}
+
 const CONDITIONAL_WRITE_DETECTORS: Record<string, (args: readonly string[]) => boolean> = {
   "7z": sevenZipMayWriteFiles,
   "7za": sevenZipMayWriteFiles,
@@ -329,10 +507,13 @@ const CONDITIONAL_WRITE_DETECTORS: Record<string, (args: readonly string[]) => b
   compress: compressionMayWriteFiles,
   cpio: cpioMayWriteFiles,
   dd: ddMayWriteFiles,
+  find: findMayWriteFiles,
   gunzip: compressionMayWriteFiles,
   gzip: compressionMayWriteFiles,
   patch: patchMayWriteFiles,
+  perl: inlineEditorMayWriteFiles,
   rsync: rsyncMayWriteFiles,
+  ruby: inlineEditorMayWriteFiles,
   sed: sedMayWriteFiles,
   sort: sortMayWriteFiles,
   tar: tarMayWriteFiles,
@@ -350,6 +531,10 @@ function argvMayWriteFiles(argv: readonly string[], depth: number): boolean {
   const inline = inlineShellCommand(program, args);
   if (inline !== null && depth < MAX_SUBSTITUTION_DEPTH) {
     return shellCommandMayWriteFilesImpl(inline, depth + 1);
+  }
+  const unwrapped = wrappedCommand(program, args);
+  if (unwrapped !== null && depth < MAX_SUBSTITUTION_DEPTH) {
+    return argvMayWriteFiles(unwrapped, depth + 1);
   }
   if (DIRECT_WRITE_PROGRAMS.has(program)) return true;
   const detector = CONDITIONAL_WRITE_DETECTORS[program];

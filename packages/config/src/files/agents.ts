@@ -356,6 +356,7 @@ export type ToolFailureLoopConfig = z.infer<typeof ToolFailureLoopConfigSchema>;
 export const NoProgressLoopConfigSchema = z
   .object({
     consecutive_identical_replies: z.number().int().positive().optional(),
+    repeated_tool_signatures: z.number().int().positive().optional(),
     window_ms: z.number().int().positive().optional(),
   })
   .strict();

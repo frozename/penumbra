@@ -1,11 +1,47 @@
 import { shellArgvMayWriteFiles, shellCommandMayWriteFiles } from "@penumbra/core";
 import { createHash } from "node:crypto";
+import os from "node:os";
 
 const MAX_TOOL_SIGNATURES = 256;
 const MAX_SIGNATURE_TIMES = 64;
+const TMP_PATH_RE = /(?:\/private)?\/(?:tmp|var\/folders\/[^\s'"\\]+?\/T)\/[^\s'"\\<>|;&)]+/g;
+const MKTEMP_TOKEN_RE = /\btmp\.[A-Za-z0-9]{10}\b/g;
+const TMP_PATH_PLACEHOLDER = "/tmp/__TMP__";
+
+function escapeRegExp(value: string): string {
+  return value.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function temporaryPathReplacement(match: string): string {
+  const basename = match.split("/").pop() ?? "";
+  const dotAt = basename.lastIndexOf(".");
+  const extension = dotAt > 0 ? basename.slice(dotAt + 1) : "";
+  return /^[A-Za-z0-9_-]{1,5}$/.test(extension)
+    ? `${TMP_PATH_PLACEHOLDER}.${extension}`
+    : TMP_PATH_PLACEHOLDER;
+}
+
+function osTmpdirPathRe(): RegExp | null {
+  const root = os.tmpdir().replaceAll("\\", "/").replaceAll(/\/+$/g, "");
+  if (!root.startsWith("/")) return null;
+  return new RegExp(`${escapeRegExp(root)}/[^\\s'"\\\\<>|;&)]+`, "g");
+}
+
+const OS_TMPDIR_PATH_RE = osTmpdirPathRe();
+
+function normalizeTemporaryPathTokens(value: string): string {
+  const withOsTmp =
+    OS_TMPDIR_PATH_RE === null
+      ? value
+      : value.replaceAll(OS_TMPDIR_PATH_RE, temporaryPathReplacement);
+  return withOsTmp
+    .replaceAll(TMP_PATH_RE, temporaryPathReplacement)
+    .replaceAll(MKTEMP_TOKEN_RE, TMP_PATH_PLACEHOLDER);
+}
 
 function canonicalize(value: unknown, seen = new WeakSet<object>()): unknown {
   if (typeof value === "bigint") return value.toString();
+  if (typeof value === "string") return normalizeTemporaryPathTokens(value);
   if (typeof value !== "object" || value === null) return value;
   if (seen.has(value)) return "[Circular]";
   seen.add(value);

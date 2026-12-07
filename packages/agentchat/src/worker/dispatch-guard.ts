@@ -35,7 +35,11 @@ export interface DispatchGuardBounds {
   };
   no_progress_loop?: {
     consecutive_identical_replies?: number;
+    repeated_tool_signatures?: number;
     window_ms?: number;
+  };
+  options?: {
+    requestTimeoutMs?: number;
   };
 }
 
@@ -83,8 +87,10 @@ const DEFAULT_NO_PROGRESS_WINDOW_MS = 20 * 60_000;
 const DEFAULT_REPEATED_TOOL_SIGNATURES = 20;
 const DEFAULT_WIRE_STALL_MS = 20 * 60_000;
 const WIRE_STALL_RACE_MARGIN_MS = 2 * 60_000;
+const RECENT_WIRE_ACTIVITY_MS = 2 * 60_000;
 const MIN_IDENTICAL_REPLY_CHARS = 64;
 const MAX_ASSISTANT_CONTENT_SIGNATURES = 64;
+const MAX_ASSISTANT_BUFFER_CHARS = 128_000;
 
 function circularOutputReplacer(): (key: string, value: unknown) => unknown {
   const seen = new WeakSet<object>();
@@ -209,6 +215,7 @@ interface GuardContext {
   noProgressIdenticalReplyLimit: number;
   noProgressWindowMs: number;
   repeatedToolSignatureLimit: number;
+  wireStallMs: number;
   completedToolSignatures: CompletedToolSignatureTracker;
   bounds: DispatchGuardBounds;
   trip: (error: DispatchGuardError) => void;
@@ -452,12 +459,25 @@ function finalizeAssistantContent(ctx: GuardContext): void {
   if (kind === "agent_message_chunk") observeIdenticalReply(ctx, signature);
 }
 
+function boundedAssistantBufferText(existing: string, addition: string): string {
+  const combined = existing + addition;
+  if (combined.length <= MAX_ASSISTANT_BUFFER_CHARS) return combined;
+  const prefixChars = Math.ceil(MAX_ASSISTANT_BUFFER_CHARS / 2);
+  const suffixChars = Math.floor(MAX_ASSISTANT_BUFFER_CHARS / 2);
+  return combined.slice(0, prefixChars) + combined.slice(combined.length - suffixChars);
+}
+
 function observeAssistantContent(ctx: GuardContext, event: AssistantContentNotification): void {
   if (ctx.state.assistantBufferKind !== null && ctx.state.assistantBufferKind !== event.kind) {
     finalizeAssistantContent(ctx);
   }
   ctx.state.assistantBufferKind = event.kind;
-  ctx.state.assistantBufferText += event.content ?? "";
+  const content = event.content ?? "";
+  if (content.length === 0) return;
+  ctx.state.assistantBufferText = boundedAssistantBufferText(
+    ctx.state.assistantBufferText,
+    content,
+  );
 }
 
 function evaluateNoProgressWindow(ctx: GuardContext): void {
@@ -467,12 +487,11 @@ function evaluateNoProgressWindow(ctx: GuardContext): void {
   const idleMs = now - ctx.state.lastProgressAt;
   if (idleMs <= ctx.noProgressWindowMs) return;
   const wireIdleMs = now - ctx.state.lastWireActivityAt;
-  // A silent prompt belongs to the adapter's precise stall timer. Defer only
-  // around that deadline; the upper bound keeps a broken stall timer from
-  // making the no-progress fallback permanently blind.
+  // A silent prompt belongs to the adapter's precise stall timer. The upper
+  // bound stays as the backstop for a broken stall timer.
   if (
-    wireIdleMs + WIRE_STALL_RACE_MARGIN_MS >= DEFAULT_WIRE_STALL_MS &&
-    wireIdleMs < DEFAULT_WIRE_STALL_MS + WIRE_STALL_RACE_MARGIN_MS
+    wireIdleMs >= RECENT_WIRE_ACTIVITY_MS &&
+    wireIdleMs < ctx.wireStallMs + WIRE_STALL_RACE_MARGIN_MS
   ) {
     return;
   }
@@ -500,7 +519,7 @@ function observeGuardEvent(ctx: GuardContext, event: NotificationEvent): void {
     return;
   }
   if (isAssistantContentNotification(event)) {
-    ctx.state.toolOrContentSeen = true;
+    if ((event.content ?? "").length > 0) ctx.state.toolOrContentSeen = true;
     observeAssistantContent(ctx, event);
     return;
   }
@@ -570,7 +589,15 @@ export function createDispatchGuard(
     if (!controller.signal.aborted) controller.abort(error);
   };
   const noProgressWindowMs = bounds.no_progress_loop?.window_ms ?? DEFAULT_NO_PROGRESS_WINDOW_MS;
-  const repeatedToolSignatureLimit = DEFAULT_REPEATED_TOOL_SIGNATURES;
+  const repeatedToolSignatureLimit =
+    bounds.no_progress_loop?.repeated_tool_signatures ?? DEFAULT_REPEATED_TOOL_SIGNATURES;
+  const configuredWireStallMs = bounds.options?.requestTimeoutMs;
+  const wireStallMs =
+    typeof configuredWireStallMs === "number" &&
+    Number.isFinite(configuredWireStallMs) &&
+    configuredWireStallMs > 0
+      ? configuredWireStallMs
+      : DEFAULT_WIRE_STALL_MS;
   const ctx: GuardContext = {
     state,
     now,
@@ -583,6 +610,7 @@ export function createDispatchGuard(
       DEFAULT_NO_PROGRESS_IDENTICAL_REPLIES,
     noProgressWindowMs,
     repeatedToolSignatureLimit,
+    wireStallMs,
     completedToolSignatures: new CompletedToolSignatureTracker(
       noProgressWindowMs,
       repeatedToolSignatureLimit,

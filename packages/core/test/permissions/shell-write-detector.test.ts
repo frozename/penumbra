@@ -47,8 +47,30 @@ describe("shellCommandMayWriteFiles", () => {
     ["7z l artifact.7z", false],
     ["7z x artifact.7z", true],
     ["bash -c 'echo changed > packages/src/index.ts'", true],
+    ["env PENUMBRA_PROBE=1 sed -i 's/a/b/' packages/src/index.ts", true],
+    ["nice -n 5 sed -i 's/a/b/' packages/src/index.ts", true],
+    ["timeout 30 sed -i 's/a/b/' packages/src/index.ts", true],
+    ["printf '%s\n' packages/src/index.ts | xargs rm", true],
+    ["npx prettier --write packages/src/index.ts", true],
+    ["bunx eslint --fix packages/src/index.ts", true],
+    ["env PENUMBRA_PROBE=1 nice -n 5 timeout 30 npx prettier --write packages/src/index.ts", true],
   ])("%s", (command, expected) => {
     expect(shellCommandMayWriteFiles(command)).toBe(expected);
+  });
+
+  test("in-place editors and find actions count only non-temporary targets", () => {
+    expect(shellCommandMayWriteFiles("perl -pi -e 's/a/b/' packages/src/index.ts")).toBe(true);
+    expect(shellCommandMayWriteFiles("perl -pi -e 's/a/b/' /tmp/probe.txt")).toBe(false);
+    expect(shellCommandMayWriteFiles("ruby -i -pe 'sub(/a/, \"b\")' packages/src/index.ts")).toBe(
+      true,
+    );
+    expect(shellCommandMayWriteFiles("ruby -i -pe 'sub(/a/, \"b\")' /tmp/probe.txt")).toBe(false);
+    expect(shellCommandMayWriteFiles("find packages -name '*.tmp' -delete")).toBe(true);
+    expect(shellCommandMayWriteFiles("find /tmp -name '*.tmp' -delete")).toBe(false);
+    expect(shellCommandMayWriteFiles("find -L packages -name '*.tmp' -delete")).toBe(true);
+    expect(shellCommandMayWriteFiles("find -L /tmp -name '*.tmp' -delete")).toBe(false);
+    expect(shellCommandMayWriteFiles("find packages -name '*.tmp' -exec rm {} \\;")).toBe(true);
+    expect(shellCommandMayWriteFiles("find /tmp -name '*.tmp' -exec rm {} \\;")).toBe(false);
   });
 
   test("argv probes stay read-only while shell writes and file mutations count", () => {
@@ -57,6 +79,12 @@ describe("shellCommandMayWriteFiles", () => {
     expect(shellArgvMayWriteFiles(["tee", "packages/out.txt"])).toBe(true);
     expect(shellArgvMayWriteFiles(["mv", "before", "after"])).toBe(true);
     expect(shellArgvMayWriteFiles(["bash", "-c", "echo changed > packages/out.txt"])).toBe(true);
+    expect(shellArgvMayWriteFiles(["env", "A=1", "mv", "before", "after"])).toBe(true);
+    expect(shellArgvMayWriteFiles(["nice", "-n", "5", "mv", "before", "after"])).toBe(true);
+    expect(shellArgvMayWriteFiles(["timeout", "30", "mv", "before", "after"])).toBe(true);
+    expect(shellArgvMayWriteFiles(["xargs", "rm"])).toBe(true);
+    expect(shellArgvMayWriteFiles(["npx", "prettier", "--write", "packages/out.txt"])).toBe(true);
+    expect(shellArgvMayWriteFiles(["bunx", "eslint", "--fix", "packages/out.txt"])).toBe(true);
   });
 
   test("treats the platform temporary directory like /tmp", () => {

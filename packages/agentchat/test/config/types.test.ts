@@ -65,6 +65,7 @@ describe("AgentOptionsSchema — config single source of truth", () => {
       },
       no_progress_loop: {
         consecutive_identical_replies: 8,
+        repeated_tool_signatures: 6,
         window_ms: 120_000,
       },
     });
@@ -77,6 +78,7 @@ describe("AgentOptionsSchema — config single source of truth", () => {
     });
     expect(parsed.no_progress_loop).toEqual({
       consecutive_identical_replies: 8,
+      repeated_tool_signatures: 6,
       window_ms: 120_000,
     });
 
@@ -113,6 +115,13 @@ describe("AgentOptionsSchema — config single source of truth", () => {
         name: "a",
         adapter: "stdio-acp",
         no_progress_loop: { window_ms: 1.5 },
+      }),
+    ).toThrow();
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        no_progress_loop: { repeated_tool_signatures: 0 },
       }),
     ).toThrow();
     expect(() =>

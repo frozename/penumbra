@@ -1,6 +1,7 @@
 import { describe, expect, test, vi } from "bun:test";
 
 import type { NotificationEvent } from "@src/worker/capture-port.js";
+import { CompletedToolSignatureTracker } from "@src/worker/dispatch-guard-progress.js";
 import { createDispatchGuard } from "@src/worker/dispatch-guard.js";
 
 function failedTool(toolCallId: string, toolName: string, output: unknown): NotificationEvent {
@@ -383,6 +384,78 @@ describe("createDispatchGuard no-progress breaker", () => {
     guard.dispose();
   });
 
+  test("wire silence past the recent-activity threshold defers until the stall upper bound", () => {
+    const { guard, advanceMs } = makeTimedGuard({});
+    const input = { command: "grep -n needle packages/src/index.ts" };
+    const output = { content: [{ type: "text", text: "7:const needle = true;" }] };
+
+    observeToolCycle(guard, "tc-stall-upper-first", input, output);
+    advanceMs(15 * 60_000);
+    guard.observe(usageUpdate(0));
+    advanceMs(5 * 60_000 + 1);
+    guard.observe({ kind: "agent_heartbeat" });
+    expect(guard.error).toBeNull();
+
+    advanceMs(17 * 60_000 - 1);
+    guard.observe({ kind: "agent_heartbeat" });
+    expect(guard.error?.code).toBe("no_progress_loop");
+    guard.dispose();
+  });
+
+  test("the seat requestTimeoutMs sets the wire-stall upper bound", () => {
+    const { guard, advanceMs } = makeTimedGuard({
+      options: { requestTimeoutMs: 10 * 60_000 },
+      no_progress_loop: { consecutive_identical_replies: 100, window_ms: 4 * 60_000 },
+    });
+
+    guard.observe(usageUpdate(0));
+    advanceMs(11 * 60_000 + 59_999);
+    guard.observe({ kind: "agent_heartbeat" });
+    expect(guard.error).toBeNull();
+
+    advanceMs(1);
+    guard.observe({ kind: "agent_heartbeat" });
+    expect(guard.error?.code).toBe("no_progress_loop");
+    guard.dispose();
+  });
+
+  test("rising usage plus empty assistant chunks does not trip in 60 minutes", () => {
+    const { guard, advanceMs } = makeTimedGuard({
+      no_progress_loop: { consecutive_identical_replies: 100, window_ms: 20 * 60_000 },
+    });
+    let used = 1_000;
+
+    guard.observe(messageChunk(""));
+    guard.observe(usageUpdate(used));
+    for (let minute = 0; minute < 60; minute += 1) {
+      advanceMs(60_000);
+      guard.observe(messageChunk(""));
+      used += 250;
+      guard.observe(usageUpdate(used));
+      guard.observe({ kind: "agent_heartbeat" });
+    }
+
+    expect(guard.error).toBeNull();
+    expect(guard.signal.aborted).toBe(false);
+    guard.dispose();
+  });
+
+  test("the repeated completed-tool signature limit is configurable", () => {
+    const { guard } = makeGuard({
+      no_progress_loop: { consecutive_identical_replies: 100, repeated_tool_signatures: 3 },
+    });
+    const input = { command: "grep -n needle packages/src/index.ts" };
+    const output = { content: [{ type: "text", text: "7:const needle = true;" }] };
+
+    observeToolCycle(guard, "tc-configured-repeat-1", input, output);
+    observeToolCycle(guard, "tc-configured-repeat-2", input, output);
+    expect(guard.error).toBeNull();
+    observeToolCycle(guard, "tc-configured-repeat-3", input, output);
+
+    expect(guard.error?.code).toBe("no_progress_loop");
+    guard.dispose();
+  });
+
   test("the default no-progress window is 20 minutes and only trips after it elapses", () => {
     const { guard, advanceMs } = makeTimedGuard({
       no_progress_loop: { consecutive_identical_replies: 100 },
@@ -559,6 +632,85 @@ describe("createDispatchGuard no-progress breaker", () => {
       { command: "grep -n needle packages/src/index.ts", timeout: 30 },
       output,
     );
+
+    expect(guard.error?.code).toBe("no_progress_loop");
+    guard.dispose();
+  });
+
+  test("temporary script path normalization keeps the db699aa8 repeated-write loop identical", () => {
+    const { guard } = makeGuard();
+    const suffixes = ["a1b2c3", "d4e5f6", "g7h8i9"];
+    for (const [index, suffix] of suffixes.entries()) {
+      const path = `/tmp/dbg${suffix}.ts`;
+      observeToolCycle(
+        guard,
+        `tc-temp-normalized-${String(index)}`,
+        { command: `printf 'console.log(1)' > ${path} && bun ${path}` },
+        { content: [{ type: "text", text: `wrote ${path}\n1` }] },
+      );
+    }
+    for (let i = suffixes.length; i < 19; i += 1) {
+      const path = `/tmp/dbgtmp${String(i)}.ts`;
+      observeToolCycle(
+        guard,
+        `tc-temp-normalized-${String(i)}`,
+        { command: `printf 'console.log(1)' > ${path} && bun ${path}` },
+        { content: [{ type: "text", text: `wrote ${path}\n1` }] },
+      );
+      expect(guard.error).toBeNull();
+    }
+    const finalPath = "/tmp/dbgz9y8x7.ts";
+    observeToolCycle(
+      guard,
+      "tc-temp-normalized-final",
+      { command: `printf 'console.log(1)' > ${finalPath} && bun ${finalPath}` },
+      { content: [{ type: "text", text: `wrote ${finalPath}\n1` }] },
+    );
+
+    expect(guard.error?.code).toBe("no_progress_loop");
+    guard.dispose();
+  });
+
+  test("temporary path normalization preserves short extensions", () => {
+    const matching = makeGuard();
+    for (let i = 0; i < 20; i += 1) {
+      const path = `/tmp/dbgext${String(i)}.ts`;
+      observeToolCycle(
+        matching.guard,
+        `tc-temp-ext-match-${String(i)}`,
+        { command: `printf 'console.log(1)' > ${path} && bun ${path}` },
+        { content: [{ type: "text", text: "1" }] },
+      );
+    }
+    expect(matching.guard.error?.code).toBe("no_progress_loop");
+    matching.guard.dispose();
+
+    const varied = makeGuard();
+    for (let i = 0; i < 20; i += 1) {
+      const extension = i % 2 === 0 ? "ts" : "py";
+      const path = `/tmp/dbgext${String(i)}.${extension}`;
+      observeToolCycle(
+        varied.guard,
+        `tc-temp-ext-varied-${String(i)}`,
+        { command: `printf 'print(1)' > ${path} && bun ${path}` },
+        { content: [{ type: "text", text: "1" }] },
+      );
+    }
+    expect(varied.guard.error).toBeNull();
+    varied.guard.dispose();
+  });
+
+  test("mktemp-style output tokens normalize in completed-tool signatures", () => {
+    const { guard } = makeGuard({
+      no_progress_loop: { consecutive_identical_replies: 100, repeated_tool_signatures: 3 },
+    });
+    const input = { command: "printf 'console.log(1)' > /tmp/probe.ts && bun /tmp/probe.ts" };
+
+    for (const [index, token] of ["tmp.abcdef1234", "tmp.zyxwvu0987", "tmp.qwerty5678"].entries()) {
+      observeToolCycle(guard, `tc-mktemp-${String(index)}`, input, {
+        content: [{ type: "text", text: `created ${token}` }],
+      });
+    }
 
     expect(guard.error?.code).toBe("no_progress_loop");
     guard.dispose();
@@ -767,6 +919,16 @@ describe("createDispatchGuard no-progress breaker", () => {
     evicted.guard.observe({ kind: "agent_heartbeat" });
     expect(evicted.guard.error).toBeNull();
     evicted.guard.dispose();
+  });
+
+  test("completed tool signatures use LRU eviction rather than FIFO eviction", () => {
+    const tracker = new CompletedToolSignatureTracker(60_000, 20);
+    for (let i = 0; i < 256; i += 1) tracker.observe(`sig-${String(i)}`, false, 0);
+    expect(tracker.observe("sig-0", false, 1).unseen).toBe(false);
+    for (let i = 0; i < 255; i += 1) tracker.observe(`new-${String(i)}`, false, 2);
+
+    expect(tracker.observe("sig-0", false, 3).unseen).toBe(false);
+    expect(tracker.observe("sig-1", false, 4).unseen).toBe(true);
   });
 
   test("a 177-token reply streamed as token deltas trips when repeated at the default N", () => {

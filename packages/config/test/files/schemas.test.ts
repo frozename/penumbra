@@ -150,6 +150,7 @@ describe("AgentsConfigSchema", () => {
       },
       no_progress_loop: {
         consecutive_identical_replies: 8,
+        repeated_tool_signatures: 6,
         window_ms: 120_000,
       },
     });
@@ -162,6 +163,7 @@ describe("AgentsConfigSchema", () => {
     });
     expect(parsed.no_progress_loop).toEqual({
       consecutive_identical_replies: 8,
+      repeated_tool_signatures: 6,
       window_ms: 120_000,
     });
 
@@ -198,6 +200,13 @@ describe("AgentsConfigSchema", () => {
         name: "a",
         adapter: "stdio-acp",
         no_progress_loop: { window_ms: 1.5 },
+      }),
+    ).toThrow();
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        no_progress_loop: { repeated_tool_signatures: 0 },
       }),
     ).toThrow();
     expect(() =>
