@@ -335,6 +335,7 @@ import { startReconcilerSweeper } from "./sweepers/reconciler-sweep.js";
 import { createRefiningStuckRecoverySweeper } from "./sweepers/refining-stuck-recovery.js";
 import { resolveStaleAfterMs } from "./sweepers/stale-handoff-thresholds.js";
 import {
+  DEFAULT_MAX_ALIVE_GRACE_MS,
   type StaleHandoffSweeperOpts,
   startStaleHandoffSweeper,
 } from "./sweepers/stale-handoff.js";
@@ -1757,6 +1758,16 @@ interface CronWorkerSet {
   sweeper: ReturnType<typeof createHandoffSweeperWorker>;
 }
 
+function staleSweepLivenessEnabled(raw: string | undefined): boolean {
+  if (raw === undefined || raw.trim() === "") return true;
+  return !["0", "false", "no"].includes(raw.trim().toLowerCase());
+}
+
+function staleSweepMaxAliveGraceMs(raw: string | undefined): number {
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_ALIVE_GRACE_MS;
+}
+
 export function createStaleHandoffSweeperOpts(
   services: CoreServices,
   watchdog: WatchdogService,
@@ -1765,8 +1776,8 @@ export function createStaleHandoffSweeperOpts(
   return {
     services,
     resolveStaleAfterMs,
-    livenessCheckEnabled: env.PENUMBRA_STALE_SWEEP_LIVENESS_CHECK === "1",
-    maxAliveGraceMs: Number(env.PENUMBRA_STALE_SWEEP_MAX_ALIVE_GRACE_MS) || 30 * 60_000,
+    livenessCheckEnabled: staleSweepLivenessEnabled(env.PENUMBRA_STALE_SWEEP_LIVENESS_CHECK),
+    maxAliveGraceMs: staleSweepMaxAliveGraceMs(env.PENUMBRA_STALE_SWEEP_MAX_ALIVE_GRACE_MS),
     isWorkerHeartbeatFresh: createWorkerHeartbeatFreshProbe(services, watchdog),
   };
 }
