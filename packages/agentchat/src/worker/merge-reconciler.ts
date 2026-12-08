@@ -2281,6 +2281,24 @@ async function runBunTestBaseline(
   }
 }
 
+async function waitForSharedBaseline(
+  pending: Promise<BunTestCommandOutcome>,
+  signal?: AbortSignal,
+): Promise<BunTestCommandOutcome> {
+  if (!signal) return await pending;
+  throwIfCancelled(signal);
+  const interrupted = Promise.withResolvers<never>();
+  const onAbort = (): void => {
+    interrupted.reject(new ReconcileCancelled());
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    return await Promise.race([pending, interrupted.promise]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 async function getCachedBunTestBaseline(
   ctx: ReconcileCtx,
   testArgs: string[],
@@ -2292,16 +2310,17 @@ async function getCachedBunTestBaseline(
   };
   for (;;) {
     throwIfCancelled(ctx.signal);
-    let pending = testBaselineCache.get(key);
-    if (!pending) {
-      pending = runBunTestBaseline(ctx, testArgs, timeoutSeconds);
-      testBaselineCache.set(key, pending);
-    }
+    const shared = testBaselineCache.get(key);
+    const pending = shared ?? runBunTestBaseline(ctx, testArgs, timeoutSeconds);
+    if (!shared) testBaselineCache.set(key, pending);
+    // Only the owner needs to wait for baseline cleanup on cancellation.
+    const waiterSignal = shared && ctx.signal;
     try {
-      const outcome = await pending;
+      const outcome = await waitForSharedBaseline(pending, waiterSignal);
       if (outcome.envFailure || outcome.timedOut) evict(pending);
       return outcome;
     } catch (err) {
+      throwIfCancelled(waiterSignal);
       evict(pending);
       if (!(err instanceof ReconcileCancelled)) throw err;
       // A shared run uses its owner's signal. Still-active waiters retry.

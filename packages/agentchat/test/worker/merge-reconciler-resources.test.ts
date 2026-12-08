@@ -10,6 +10,7 @@ import {
   WorktreeManager,
 } from "@penumbra/core";
 import { afterAll, afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
+import { getEventListeners } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1096,9 +1097,19 @@ test("kills mutations omitting the baseline install signal or cancelling its git
   expect(existsSync(scratchPath)).toBe(false);
 });
 
-test("kills mutation rethrowing the shared baseline owner's cancellation in a live waiter", async () => {
-  const ownerId = "h-baseline-aborted-owner";
-  const waiterId = "h-baseline-live-waiter";
+function prepareSharedBaseline(
+  ownerId: string,
+  waiterId: string,
+): {
+  reconcile: ReturnType<typeof createMergeReconciler>;
+  owner: AbortController;
+  waiter: AbortController;
+  ownerTesting: Promise<undefined>;
+  waitForWaiterLookup: () => Promise<void>;
+  releaseOwner: () => void;
+  baselineRuns: string[];
+  progress: Record<string, unknown>[];
+} {
   prepareOwnedWorktree(ownerId);
   prepareOwnedWorktree(waiterId);
   const { deps, progress } = recordCancellationDeps();
@@ -1126,32 +1137,119 @@ test("kills mutation rethrowing the shared baseline owner's cancellation in a li
     return await execMock(argv, opts);
   };
 
-  const reconcile = createMergeReconciler(deps);
-  const ownerRun = reconcile(ownerId, owner.signal);
-  try {
-    await ownerTesting.promise;
-    const waiterRun = reconcile(waiterId, waiter.signal);
-    try {
+  return {
+    reconcile: createMergeReconciler(deps),
+    owner,
+    waiter,
+    ownerTesting: ownerTesting.promise,
+    waitForWaiterLookup: async (): Promise<void> => {
       await waiterKeyRead.promise;
       // Let the waiter reach the pending cache entry after its final key lookup.
       await new Promise<void>((resolve) => setImmediate(resolve));
+    },
+    releaseOwner: (): void => {
+      releaseOwner.resolve(undefined);
+    },
+    baselineRuns,
+    progress,
+  };
+}
+
+test("kills mutations directly awaiting the shared baseline, evicting it on waiter abort, or skipping abort listener removal", async () => {
+  const ownerId = "h-baseline-live-owner";
+  const waiterId = "h-baseline-aborted-waiter";
+  const nextId = "h-baseline-next-waiter";
+  const {
+    reconcile,
+    owner,
+    waiter,
+    ownerTesting,
+    waitForWaiterLookup,
+    releaseOwner,
+    baselineRuns,
+  } = prepareSharedBaseline(ownerId, waiterId);
+  prepareOwnedWorktree(nextId);
+  const ownerBaseline = join(root, "rebase-scratch", "test-baseline", ownerId);
+  const removeListener = spyOn(waiter.signal, "removeEventListener");
+  const ownerRun = reconcile(ownerId, owner.signal);
+  try {
+    await ownerTesting;
+    const waiterRun = reconcile(waiterId, waiter.signal);
+    try {
+      await waitForWaiterLookup();
+      expect(baselineRuns).toEqual([ownerBaseline]);
+      const listeners = getEventListeners(waiter.signal, "abort");
+      waiter.abort();
+      const timeout = Promise.withResolvers<never>();
+      const timer = setTimeout(() => {
+        timeout.reject(new Error("waiter stayed blocked"));
+      }, 1000);
+      try {
+        expect((await Promise.race([waiterRun, timeout.promise])).status).toBe("cancelled");
+      } finally {
+        clearTimeout(timer);
+      }
+      expect(listeners).toHaveLength(1);
+      expect(removeListener).toHaveBeenCalledWith("abort", listeners[0]);
+      expect(getEventListeners(waiter.signal, "abort")).toEqual([]);
+      expect(owner.signal.aborted).toBe(false);
+      expect(captured.map(({ handoffId }) => handoffId)).toEqual([waiterId]);
+    } finally {
+      releaseOwner();
+      await waiterRun;
+    }
+
+    expect((await ownerRun).status).toBe("verified");
+    expect((await reconcile(nextId)).status).toBe("verified");
+    expect(baselineRuns).toEqual([ownerBaseline]);
+  } finally {
+    releaseOwner();
+    await ownerRun;
+    removeListener.mockRestore();
+  }
+});
+
+test("kills mutations rethrowing the shared baseline owner's cancellation in a live waiter or leaking its abort listener on rejection", async () => {
+  const ownerId = "h-baseline-aborted-owner";
+  const waiterId = "h-baseline-live-waiter";
+  const {
+    reconcile,
+    owner,
+    waiter,
+    ownerTesting,
+    waitForWaiterLookup,
+    releaseOwner,
+    baselineRuns,
+    progress,
+  } = prepareSharedBaseline(ownerId, waiterId);
+  const ownerRun = reconcile(ownerId, owner.signal);
+  try {
+    await ownerTesting;
+    const waiterRun = reconcile(waiterId, waiter.signal);
+    try {
+      await waitForWaiterLookup();
       expect(baselineRuns).toEqual([join(root, "rebase-scratch", "test-baseline", ownerId)]);
       expect(captured).toEqual([]);
 
       owner.abort();
-      releaseOwner.resolve(undefined);
+      releaseOwner();
       const [ownerResult, waiterResult] = await Promise.all([ownerRun, waiterRun]);
       expect(ownerResult.status).toBe("cancelled");
       expect(waiterResult.status).toBe("verified");
+      expect(baselineRuns).toEqual([
+        join(root, "rebase-scratch", "test-baseline", ownerId),
+        join(root, "rebase-scratch", "test-baseline", waiterId),
+      ]);
+      expect(getEventListeners(waiter.signal, "abort")).toEqual([]);
       expect(progress.filter((event) => event.status === "cancelled")).toEqual([
         { type: "merge-result", handoff_id: ownerId, status: "cancelled" },
       ]);
     } finally {
-      releaseOwner.resolve(undefined);
+      releaseOwner();
       await waiterRun;
     }
   } finally {
-    releaseOwner.resolve(undefined);
+    releaseOwner();
     await ownerRun;
   }
 });
