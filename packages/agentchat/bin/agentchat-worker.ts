@@ -459,6 +459,7 @@ async function maybePostDiscordChainEnd(handoff: HandoffRow, reason: string): Pr
 
 const MERGE_STATUS_MAP = {
   verified: "verified",
+  red_confirmed: "red_confirmed",
   pr_opened: "pr_opened",
   pr_creation_failed: "pr_creation_failed",
   typecheck_failed: "typecheck_failed",
@@ -466,12 +467,18 @@ const MERGE_STATUS_MAP = {
 
 function mergeResultDiscordStatus(
   status: MergeResult["status"],
-): "verified" | "pr_opened" | "pr_creation_failed" | "typecheck_failed" | "test_failed" {
+):
+  | "verified"
+  | "red_confirmed"
+  | "pr_opened"
+  | "pr_creation_failed"
+  | "typecheck_failed"
+  | "test_failed" {
   return (
     (
       MERGE_STATUS_MAP as Record<
         string,
-        "verified" | "pr_opened" | "pr_creation_failed" | "typecheck_failed"
+        "verified" | "red_confirmed" | "pr_opened" | "pr_creation_failed" | "typecheck_failed"
       >
     )[status] ?? "test_failed"
   );

@@ -91,7 +91,13 @@ export type DiscordNotificationEvent =
     })
   | (EventBase & {
       kind: "merge_result";
-      status: "verified" | "pr_opened" | "pr_creation_failed" | "typecheck_failed" | "test_failed";
+      status:
+        | "verified"
+        | "red_confirmed"
+        | "pr_opened"
+        | "pr_creation_failed"
+        | "typecheck_failed"
+        | "test_failed";
       regression_summary?: string;
     })
   | (EventBase & {
@@ -138,7 +144,9 @@ function colorForEvent(event: DiscordNotificationEvent): number {
     case "adapter_retry_exhausted":
     case "merge_result":
       return event.kind === "merge_result" &&
-        (event.status === "pr_opened" || event.status === "verified")
+        (event.status === "pr_opened" ||
+          event.status === "verified" ||
+          event.status === "red_confirmed")
         ? COLOR_GREEN
         : COLOR_RED;
     case "claim_retry":
