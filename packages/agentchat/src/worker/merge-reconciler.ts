@@ -1752,6 +1752,9 @@ async function runDeclaredStage(
   };
   const outcome = await runDeclaredCommands(ctx, commands, timeout);
   if (outcome.kind === "pass") {
+    if (stage === "tests" && isRedPhaseReconcile(ctx)) {
+      return await emitTestFailure(ctx, "RED-phase tests unexpectedly passed");
+    }
     setStatus("pass");
     return null;
   }
@@ -1772,6 +1775,9 @@ async function runDeclaredStage(
     };
     await emitResult(ctx, result);
     return result;
+  }
+  if (outcome.kind === "fail" && stage === "tests" && isRedPhaseReconcile(ctx)) {
+    return await emitRedConfirmed(ctx);
   }
   setStatus("fail");
   const result: MergeResult =
