@@ -12,6 +12,7 @@ import {
 import type { RoutingBias } from "@src/readers/routing-bias.js";
 import type { AgentRankOutput } from "@src/schemas/agent-performance.js";
 import type { RouteAgentInput, RouteAgentOutput } from "@src/services/agent-routing.js";
+import { SUCCESS_OUTCOME_VALUES } from "@src/services/agent-routing.js";
 import { AgentPerformanceWriter } from "@src/writers/agent-performance.js";
 
 if (process.platform === "darwin") {
@@ -1604,6 +1605,105 @@ describe("routeAgent", () => {
     expect(summaryAgent.gate_verdict_coverage).toBeCloseTo(1.0, 6);
     expect(summaryAgent.success_rate).toBeCloseTo(rankAgent.success_rate, 6);
     expect(summaryAgent.gate_verdict_coverage).toBeCloseTo(rankAgent.gate_verdict_coverage, 6);
+  });
+
+  test("red_confirmed is a successful outcome", () => {
+    // Kills removing red_confirmed from SUCCESS_OUTCOME_VALUES.
+    expect(SUCCESS_OUTCOME_VALUES).toContain("red_confirmed");
+  });
+
+  test("red_confirmed receives the same in-memory outcome score as merged", () => {
+    // Kills removing the red_confirmed case from rowOutcomeScore.
+    const writer = new AgentPerformanceWriter(db);
+    const baseRow = {
+      project_id: "proj",
+      task_type: "implement_substantial" as const,
+      rounds: 1,
+      smoke_pass: "y" as const,
+      reviewer_findings: 0,
+      maestro_score: null,
+      cost_usd: null,
+      tokens_used: null,
+      latency_ms: 1000,
+      source: "manual_seed" as const,
+      notes: null,
+      metadata_json: "{}",
+    };
+    for (const [agentName, outcome] of [
+      ["red-score", "red_confirmed"],
+      ["merged-score", "merged"],
+    ] as const) {
+      writer.upsert({
+        ...baseRow,
+        performance_id: `${agentName}-row`,
+        ts: "2026-04-30T10:00:00Z",
+        handoff_id: `${agentName}-handoff`,
+        conversation_id: `${agentName}-conversation`,
+        agent_name: agentName,
+        outcome,
+      });
+    }
+
+    const out = routeAgent({
+      db,
+      detail: "rank",
+      taskType: "implement_substantial",
+      since: "2026-04-29T00:00:00Z",
+      agentRegistry: ["red-score", "merged-score"],
+      now: NOW,
+    });
+
+    expect(findCandidate(out, "red-score").score).toBe(findCandidate(out, "merged-score").score);
+  });
+
+  test("SQL summary counts red_confirmed as a success like in-memory rank", () => {
+    // Kills removing red_confirmed from SUCCESS_OUTCOME_VALUES used by SQL.
+    const writer = new AgentPerformanceWriter(db);
+    writer.upsert({
+      performance_id: "red-confirmed-sql",
+      ts: "2026-04-30T10:00:00Z",
+      handoff_id: "red-confirmed-sql-handoff",
+      conversation_id: "red-confirmed-sql-conversation",
+      project_id: "proj",
+      agent_name: "red-confirmed-sql-agent",
+      task_type: "implement_substantial",
+      outcome: "red_confirmed",
+      rounds: 1,
+      smoke_pass: "y",
+      reviewer_findings: 0,
+      maestro_score: null,
+      cost_usd: null,
+      tokens_used: null,
+      latency_ms: 1000,
+      source: "manual_seed",
+      notes: null,
+      metadata_json: "{}",
+    });
+
+    const rankOut = routeAgent({
+      db,
+      detail: "rank",
+      taskType: "implement_substantial",
+      since: "2026-04-29T00:00:00Z",
+      agentRegistry: ["red-confirmed-sql-agent"],
+      now: NOW,
+    });
+    const summaryOut = routeAgent({
+      db,
+      detail: "summary",
+      taskType: "implement_substantial",
+      windowDays: 30,
+      agentRegistry: ["red-confirmed-sql-agent"],
+      now: NOW,
+    });
+    if (summaryOut.detail !== "summary") throw new Error("expected summary");
+
+    const summaryAgent = summaryOut.recommendations.find(
+      (candidate) => candidate.agent_name === "red-confirmed-sql-agent",
+    );
+    expect(summaryAgent).toBeDefined();
+    expect(summaryAgent?.success_rate).toBe(1);
+    expect(findCandidate(rankOut, "red-confirmed-sql-agent").success_rate).toBe(1);
   });
 
   test("environment-failure rows do not count as routing failures or success-rate samples", () => {
