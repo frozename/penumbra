@@ -57,6 +57,7 @@ export const MERGE_RESULT_STATUSES = Object.freeze([
   "rebased",
   "rebase_conflict",
   "verified",
+  "red_confirmed",
   "test_failed",
   "typecheck_failed",
   "pr_opened",
@@ -176,6 +177,13 @@ export class HeavyGateAdmissionError extends Error {
   constructor(readonly reason: string) {
     super(reason);
     this.name = "HeavyGateAdmissionError";
+  }
+}
+
+class TestStageDeadlineExhaustedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TestStageDeadlineExhaustedError";
   }
 }
 
@@ -450,7 +458,7 @@ async function runCommand(
   timeoutSeconds?: number,
 ): Promise<CommandResult & { timedOut?: boolean }> {
   const run = startCommand(argv, cwd, log, exec);
-  if (!timeoutSeconds) {
+  if (timeoutSeconds === undefined) {
     return await run.promise;
   }
 
@@ -658,7 +666,10 @@ async function execCmd(
   argv: CommandArgs,
   cwd: string,
   timeoutSeconds?: number,
+  deadline?: TestStageDeadline,
 ): Promise<CmdResultWithTimeout> {
+  const timeoutForCommand = (): number | undefined =>
+    deadline === undefined ? timeoutSeconds : remainingStageSeconds(deadline);
   const remoteCommand = remoteReconcileCommandFor(ctx, argv, cwd);
   if (remoteCommand !== null) {
     const remoteResult = await tryRemoteReconcileCommand(
@@ -666,12 +677,21 @@ async function execCmd(
       remoteCommand,
       argv,
       cwd,
-      timeoutSeconds,
+      timeoutForCommand(),
     );
     if (remoteResult !== null) return remoteResult;
+    if (deadline !== undefined && remainingStageMs(deadline) <= 0) {
+      throw new TestStageDeadlineExhaustedError(
+        `test deadline exhausted before local fallback for ${argv.join(" ")}`,
+      );
+    }
   }
-  if (ctx.heavyStage !== undefined && argv[0] !== "git") await ctx.heavyStage.ensureLocal();
-  return await runCommand(argv, cwd, ctx.deps.log, ctx.deps.exec, timeoutSeconds);
+  if (ctx.heavyStage !== undefined && argv[0] !== "git") {
+    const admissionStartedAtMs = Date.now();
+    await ctx.heavyStage.ensureLocal();
+    if (deadline !== undefined) deadline.expiresAtMs += Date.now() - admissionStartedAtMs;
+  }
+  return await runCommand(argv, cwd, ctx.deps.log, ctx.deps.exec, timeoutForCommand());
 }
 
 async function execGit(
@@ -1889,14 +1909,26 @@ function didBunTestCommandPass(exitCode: number, report: BunTestReport): boolean
   return isKnownBunTeardownPanicPass(report);
 }
 
+function isRunnerCrashWithoutSummary(info: CommandErrorInfo, report: BunTestReport): boolean {
+  if (report.reachedSummary) return false;
+  const output = `${info.stdout}\n${info.stderr}`;
+  return (
+    info.exitCode === 133 ||
+    info.exitCode === 139 ||
+    info.signal === "SIGSEGV" ||
+    info.signal === "SIGABRT" ||
+    /Bun has crashed|Segmentation fault/i.test(output)
+  );
+}
+
 async function runParsedBunCommand(
   ctx: ReconcileCtx,
   argv: CommandArgs,
   cwd: string,
-  timeout: number,
+  deadline: TestStageDeadline,
 ): Promise<BunTestCommandOutcome> {
   try {
-    const res = await execCmd(ctx, argv, cwd, timeout);
+    const res = await execCmd(ctx, argv, cwd, undefined, deadline);
     const stdout = res.stdout;
     const stderr = res.stderr;
     const report = parseBunTestReport(`${stdout}${stderr}`);
@@ -1912,11 +1944,13 @@ async function runParsedBunCommand(
     };
   } catch (err: unknown) {
     if (err instanceof HeavyGateAdmissionError) throw err;
+    if (err instanceof TestStageDeadlineExhaustedError) return environmentFailureOutcome(err);
     const info = commandErrorInfo(err);
     const report = parseBunTestReport(`${info.stdout}${info.stderr}`);
     return {
       timedOut: false,
-      envFailure: isVerificationEnvironmentFailure(info),
+      envFailure:
+        isVerificationEnvironmentFailure(info) || isRunnerCrashWithoutSummary(info, report),
       resourceKilled: isResourceKilledCommand(info),
       passed: didBunTestCommandPass(info.exitCode, report),
       exitCode: info.exitCode,
@@ -1931,9 +1965,9 @@ async function runBunTestCommand(
   ctx: ReconcileCtx,
   testArgs: string[],
   cwd: string,
-  timeout: number,
+  deadline: TestStageDeadline,
 ): Promise<BunTestCommandOutcome> {
-  return await runParsedBunCommand(ctx, toCommandArgs("bun", ["test", ...testArgs]), cwd, timeout);
+  return await runParsedBunCommand(ctx, toCommandArgs("bun", ["test", ...testArgs]), cwd, deadline);
 }
 
 // The repo's real gate shards root-level tests (test/, scripts/) through this
@@ -2099,7 +2133,7 @@ interface TestStageDeadline {
 }
 
 function remainingStageMs(deadline: TestStageDeadline): number {
-  return Math.max(1, deadline.expiresAtMs - Date.now());
+  return deadline.expiresAtMs - Date.now();
 }
 
 function remainingStageSeconds(deadline: TestStageDeadline): number {
@@ -2109,13 +2143,14 @@ function remainingStageSeconds(deadline: TestStageDeadline): number {
 async function runBunTestBaseline(
   ctx: ReconcileCtx,
   testArgs: string[],
-  deadline: TestStageDeadline,
+  timeoutSeconds: number,
 ): Promise<BunTestCommandOutcome> {
   const { deps, handoffId } = ctx;
   const snapshot = requireSnapshot(ctx);
   const scratchRoot = deps.rebaseScratchRoot ?? join(homedir(), ".penumbra", "rebase-scratch");
   const scratchPath = join(scratchRoot, "test-baseline", safePathToken(handoffId));
   await ctx.heavyStage?.ensureLocal();
+  const deadline = { expiresAtMs: Date.now() + timeoutSeconds * 1000 };
   await mkdir(dirname(scratchPath), { recursive: true });
   await execGitSafe(ctx, ["worktree", "remove", "--force", scratchPath], ctx.repoDir);
   await rm(scratchPath, { recursive: true, force: true }).catch(noop);
@@ -2128,14 +2163,19 @@ async function runBunTestBaseline(
     const provisioning = isolatedProvisioning();
     provisioning.prepareEscapingFileDependencyLinks(ctx.repoDir, scratchPath);
     provisioning.provisionLocalCache(ctx.repoDir, scratchPath);
+    const installRemainingMs = remainingStageMs(deadline);
+    if (installRemainingMs <= 0) throw new Error("baseline deadline exhausted before install");
     await provisioning.runIsolatedInstall(scratchPath, {
       runner: coreInstallRunner(ctx),
-      timeoutMs: remainingStageMs(deadline),
+      timeoutMs: installRemainingMs,
       packageManager: ctx.deps.packageManagerFor?.(ctx.projectId),
     });
     provisioning.materializeWorkspaceLinks(scratchPath);
     await assertOwnedTestNodeModules(scratchPath, "baseline");
-    return await runBunTestCommand(ctx, testArgs, scratchPath, remainingStageSeconds(deadline));
+    if (remainingStageMs(deadline) <= 0) {
+      throw new Error("baseline deadline exhausted before test run");
+    }
+    return await runBunTestCommand(ctx, testArgs, scratchPath, deadline);
   } catch (err) {
     if (err instanceof HeavyGateAdmissionError) throw err;
     return environmentFailureOutcome(err);
@@ -2148,17 +2188,17 @@ async function runBunTestBaseline(
 async function getCachedBunTestBaseline(
   ctx: ReconcileCtx,
   testArgs: string[],
-  deadline: TestStageDeadline,
+  timeoutSeconds: number,
 ): Promise<BunTestCommandOutcome> {
   const key = await testBaselineCacheKey(ctx, testArgs);
   let pending = testBaselineCache.get(key);
   if (!pending) {
-    pending = runBunTestBaseline(ctx, testArgs, deadline);
+    pending = runBunTestBaseline(ctx, testArgs, timeoutSeconds);
     testBaselineCache.set(key, pending);
   }
   try {
     const outcome = await pending;
-    if (outcome.envFailure && testBaselineCache.get(key) === pending) {
+    if ((outcome.envFailure || outcome.timedOut) && testBaselineCache.get(key) === pending) {
       testBaselineCache.delete(key);
     }
     return outcome;
@@ -2237,6 +2277,7 @@ async function emitTestFailure(
 async function emitTestEnvironmentError(
   ctx: ReconcileCtx,
   regressionSummary: string,
+  opts: { timedOut?: boolean } = {},
 ): Promise<MergeResult> {
   ctx.state.testStatus = "error";
   ctx.deps.log.warn(
@@ -2247,6 +2288,7 @@ async function emitTestEnvironmentError(
     status: "test_failed",
     regression_summary: `verification environment error (tests): ${regressionSummary}`,
     verification_environment_error: true,
+    ...(opts.timedOut === true ? { timed_out: true } : {}),
   };
   await emitResult(ctx, result);
   return result;
@@ -2342,35 +2384,29 @@ async function runHeavyStage(
   }
 }
 
-async function evaluateBunTestOutcome(
+function isRedPhaseReconcile(ctx: ReconcileCtx): boolean {
+  return [ctx.handoff?.branch_name, ctx.wt.branchName].some(
+    (branch) => branch?.startsWith("test/red-") === true,
+  );
+}
+
+async function emitRedConfirmed(ctx: ReconcileCtx): Promise<MergeResult> {
+  ctx.state.testStatus = "pass";
+  const result: MergeResult = {
+    status: "red_confirmed",
+    regression_summary: "RED-phase tests failed as expected",
+  };
+  await emitResult(ctx, result);
+  return result;
+}
+
+async function compareOutcomeAgainstBaseline(
   ctx: ReconcileCtx,
   testArgs: string[],
-  deadline: TestStageDeadline,
+  timeoutSeconds: number,
   outcome: BunTestCommandOutcome,
 ): Promise<MergeResult | null> {
-  if (outcome.timedOut) {
-    return await emitTestFailure(ctx, "tests timed out", true);
-  }
-  if (outcome.resourceKilled) {
-    return await emitResourceEnvironmentError(
-      ctx,
-      "tests",
-      RESOURCE_KILL_DETAIL,
-      "resource_killed",
-    );
-  }
-  if (outcome.envFailure) {
-    return await emitTestEnvironmentError(ctx, "empty stdout/stderr from test command");
-  }
-  if (outcome.passed) {
-    ctx.state.testStatus = "pass";
-    return null;
-  }
-  if (!canCompareAgainstBaseline(outcome)) {
-    return await emitTestFailure(ctx, testOutcomeOutput(outcome) || "tests failed");
-  }
-
-  const baseline = await getCachedBunTestBaseline(ctx, testArgs, deadline);
+  const baseline = await getCachedBunTestBaseline(ctx, testArgs, timeoutSeconds);
   if (baseline.timedOut) {
     return await emitTestEnvironmentError(ctx, "baseline tests timed out");
   }
@@ -2412,6 +2448,46 @@ async function evaluateBunTestOutcome(
   return await emitTestFailure(ctx, formatNewTestFailures(newFailureKeys, outcome));
 }
 
+async function evaluateBunTestOutcome(
+  ctx: ReconcileCtx,
+  testArgs: string[],
+  timeoutSeconds: number,
+  outcome: BunTestCommandOutcome,
+  opts: { deferRedPass?: boolean } = {},
+): Promise<MergeResult | null> {
+  if (outcome.timedOut) {
+    return await emitTestEnvironmentError(ctx, "tests timed out", { timedOut: true });
+  }
+  if (outcome.resourceKilled) {
+    return await emitResourceEnvironmentError(
+      ctx,
+      "tests",
+      RESOURCE_KILL_DETAIL,
+      "resource_killed",
+    );
+  }
+  if (outcome.envFailure) {
+    return await emitTestEnvironmentError(
+      ctx,
+      testOutcomeOutput(outcome) || "empty stdout/stderr from test command",
+    );
+  }
+  const redPhase = isRedPhaseReconcile(ctx);
+  if (outcome.passed) {
+    if (redPhase && opts.deferRedPass !== true) {
+      return await emitTestFailure(ctx, "RED-phase tests unexpectedly passed");
+    }
+    if (!redPhase) ctx.state.testStatus = "pass";
+    return null;
+  }
+  if (redPhase) return await emitRedConfirmed(ctx);
+  if (!canCompareAgainstBaseline(outcome)) {
+    return await emitTestFailure(ctx, testOutcomeOutput(outcome) || "tests failed");
+  }
+
+  return await compareOutcomeAgainstBaseline(ctx, testArgs, timeoutSeconds, outcome);
+}
+
 async function runTestsStage(ctx: ReconcileCtx): Promise<MergeResult | null> {
   if (ctx.verify) return await runDeclaredTestsStage(ctx, ctx.verify.tests);
   const { deps, wt, handoffId, state } = ctx;
@@ -2435,8 +2511,8 @@ async function runTestsStage(ctx: ReconcileCtx): Promise<MergeResult | null> {
       return await evaluateBunTestOutcome(
         ctx,
         [],
-        deadline,
-        await runBunTestCommand(ctx, [], wt.path, remainingStageSeconds(deadline)),
+        timeout,
+        await runBunTestCommand(ctx, [], wt.path, deadline),
       );
     }
     if (affectedPackages.length === 0 && !state.runRootTestShard) {
@@ -2466,7 +2542,7 @@ async function runTestsStage(ctx: ReconcileCtx): Promise<MergeResult | null> {
     }
     // Deliberate check-then-run TOCTOU: filesystem tampering after this point
     // is outside the reconciler's threat model.
-    return await runDiffScopedShards(ctx, scopedTestPaths, deadline);
+    return await runDiffScopedShards(ctx, scopedTestPaths, deadline, timeout);
   } catch (err: unknown) {
     return await emitTestsStageError(ctx, err);
   }
@@ -2511,6 +2587,7 @@ async function runDiffScopedShards(
   ctx: ReconcileCtx,
   scopedTestPaths: string[],
   deadline: TestStageDeadline,
+  timeoutSeconds: number,
 ): Promise<MergeResult | null> {
   const commandsUsed: string[] = [];
   if (scopedTestPaths.length > 0) {
@@ -2519,25 +2596,26 @@ async function runDiffScopedShards(
     const scopedResult = await evaluateBunTestOutcome(
       ctx,
       scopedTestPaths,
-      deadline,
-      await runBunTestCommand(ctx, scopedTestPaths, ctx.wt.path, remainingStageSeconds(deadline)),
+      timeoutSeconds,
+      await runBunTestCommand(ctx, scopedTestPaths, ctx.wt.path, deadline),
+      { deferRedPass: true },
     );
     if (scopedResult) return scopedResult;
   }
   if (ctx.state.runRootTestShard) {
     commandsUsed.push(ROOT_TEST_SHARD_COMMAND.join(" "));
     ctx.state.testCommandUsed = commandsUsed.join(" && ");
-    return await evaluateBunTestOutcome(
+    const rootResult = await evaluateBunTestOutcome(
       ctx,
       [...ROOT_TEST_SHARD_TEST_ARGS],
-      deadline,
-      await runParsedBunCommand(
-        ctx,
-        ROOT_TEST_SHARD_COMMAND,
-        ctx.wt.path,
-        remainingStageSeconds(deadline),
-      ),
+      timeoutSeconds,
+      await runParsedBunCommand(ctx, ROOT_TEST_SHARD_COMMAND, ctx.wt.path, deadline),
+      { deferRedPass: true },
     );
+    if (rootResult) return rootResult;
+  }
+  if (isRedPhaseReconcile(ctx)) {
+    return await emitTestFailure(ctx, "RED-phase tests unexpectedly passed");
   }
   return null;
 }
