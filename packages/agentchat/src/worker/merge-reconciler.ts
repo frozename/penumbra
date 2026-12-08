@@ -585,6 +585,7 @@ interface ReconcileCtx {
   repoDir: string;
   snapshot: ReconcileSnapshot | null;
   startedAtMs: number;
+  signal?: AbortSignal;
   packageJsonCache: Map<string, WorkspacePackageJson | null>;
   state: ReconcileState;
   heavyStage?: {
@@ -638,13 +639,17 @@ function remoteCommandResult(
   });
 }
 
+type RemoteReconcileAttempt =
+  | { ran: true; result: CmdResultWithTimeout }
+  | { ran: false; reason: string };
+
 async function tryRemoteReconcileCommand(
   ctx: ReconcileCtx,
   command: RemoteReconcileCommand,
   argv: CommandArgs,
   cwd: string,
   timeoutSeconds?: number,
-): Promise<CmdResultWithTimeout | null> {
+): Promise<RemoteReconcileAttempt> {
   const remote = await command.runner.run({
     argv: command.remoteArgv,
     cwd,
@@ -652,13 +657,11 @@ async function tryRemoteReconcileCommand(
     jobClass: command.jobClass,
     timeoutMs: timeoutSeconds ? timeoutSeconds * 1000 : undefined,
     tag: `penumbra:reconcile:${ctx.handoffId}:${command.stage}`,
+    signal: ctx.signal,
   });
-  if (remote.ran) return remoteCommandResult(remote, argv);
-  ctx.deps.log.info(
-    { handoffId: ctx.handoffId, stage: command.stage, reason: remote.reason },
-    "remote heavy check did not run; falling back to local execution",
-  );
-  return null;
+  return remote.ran
+    ? { ran: true, result: remoteCommandResult(remote, argv) }
+    : { ran: false, reason: remote.reason };
 }
 
 async function execCmd(
@@ -671,16 +674,22 @@ async function execCmd(
   const timeoutForCommand = (): number | undefined =>
     deadline === undefined ? timeoutSeconds : remainingStageSeconds(deadline);
   const remoteCommand = remoteReconcileCommandFor(ctx, argv, cwd);
+  let remoteFallback: { stage: "tests" | "typecheck"; reason: string } | null = null;
   if (remoteCommand !== null) {
-    const remoteResult = await tryRemoteReconcileCommand(
+    const remoteAttempt = await tryRemoteReconcileCommand(
       ctx,
       remoteCommand,
       argv,
       cwd,
       timeoutForCommand(),
     );
-    if (remoteResult !== null) return remoteResult;
+    if (remoteAttempt.ran) return remoteAttempt.result;
+    remoteFallback = { stage: remoteCommand.stage, reason: remoteAttempt.reason };
     if (deadline !== undefined && remainingStageMs(deadline) <= 0) {
+      ctx.deps.log.info(
+        { handoffId: ctx.handoffId, stage: remoteCommand.stage, reason: remoteAttempt.reason },
+        "remote heavy check did not run; falling back to local execution",
+      );
       throw new TestStageDeadlineExhaustedError(
         `test deadline exhausted before local fallback for ${argv.join(" ")}`,
       );
@@ -688,8 +697,23 @@ async function execCmd(
   }
   if (ctx.heavyStage !== undefined && argv[0] !== "git") {
     const admissionStartedAtMs = Date.now();
-    await ctx.heavyStage.ensureLocal();
-    if (deadline !== undefined) deadline.expiresAtMs += Date.now() - admissionStartedAtMs;
+    try {
+      await ctx.heavyStage.ensureLocal();
+    } finally {
+      const gateWaitMs = Date.now() - admissionStartedAtMs;
+      if (deadline !== undefined) deadline.expiresAtMs += gateWaitMs;
+      if (remoteFallback !== null) {
+        ctx.deps.log.info(
+          {
+            handoffId: ctx.handoffId,
+            stage: remoteFallback.stage,
+            reason: remoteFallback.reason,
+            gate_wait_ms: gateWaitMs,
+          },
+          "remote heavy check did not run; falling back to local execution",
+        );
+      }
+    }
   }
   return await runCommand(argv, cwd, ctx.deps.log, ctx.deps.exec, timeoutForCommand());
 }
@@ -2701,8 +2725,11 @@ async function runPrCreationStage(ctx: ReconcileCtx): Promise<MergeResult> {
 
 export function createMergeReconciler(
   deps: ReconcilerDeps,
-): (handoffId: string) => Promise<MergeResult> {
-  return async function reconcileWorktree(handoffId: string): Promise<MergeResult> {
+): (handoffId: string, signal?: AbortSignal) => Promise<MergeResult> {
+  return async function reconcileWorktree(
+    handoffId: string,
+    signal?: AbortSignal,
+  ): Promise<MergeResult> {
     const wt = deps.worktreeManager.getWorktree(handoffId);
     if (!wt) {
       deps.log.debug({ handoffId }, "no worktree found for reconciliation, skipping");
@@ -2735,6 +2762,7 @@ export function createMergeReconciler(
       baseRef,
       repoDir,
       startedAtMs,
+      signal,
       snapshot: null,
       packageJsonCache: new Map<string, WorkspacePackageJson | null>(),
       state: {

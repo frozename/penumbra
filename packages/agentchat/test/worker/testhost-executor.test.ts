@@ -33,7 +33,13 @@ async function waitForFile(path: string, timeoutMs = 1_000): Promise<void> {
 function resolvedConfig(
   command: string[],
 ): import("@src/worker/testhost-executor.js").ResolvedRemoteHeavyConfig {
-  return { command, terminals: true, reconciler: true, deadlineSlackMs: 420_000 };
+  return {
+    backend: "testhost",
+    command,
+    terminals: true,
+    reconciler: true,
+    deadlineSlackMs: 420_000,
+  };
 }
 
 function writeFakeClient(dir: string, body: string, name = "fake-testhost"): string {
@@ -422,10 +428,51 @@ describe("resolveRemoteHeavyConfig", () => {
       resolveRemoteHeavyConfig({ remote: { enabled: false, command: ["runner"] } }),
     ).toBeNull();
     expect(resolveRemoteHeavyConfig({ remote: { enabled: true, command: ["runner"] } })).toEqual({
+      backend: "testhost",
       command: ["runner"],
       terminals: true,
       reconciler: true,
       deadlineSlackMs: 420_000,
+    });
+  });
+
+  test("a config without backend resolves exactly as the testhost backend", async () => {
+    // Kills mutation: "default backend = llamactl".
+    const { resolveRemoteHeavyConfig } = await executor();
+    const resolved = resolveRemoteHeavyConfig({ remote: { enabled: true, command: ["runner"] } });
+    expect(resolved).toMatchObject({ backend: "testhost", command: ["runner"] });
+  });
+
+  test("llamactl resolves sandbox_command as its client command", async () => {
+    // Kills mutation: "llamactl resolves command instead of sandbox_command".
+    const { resolveRemoteHeavyConfig } = await executor();
+    expect(
+      resolveRemoteHeavyConfig({
+        remote: { enabled: true, backend: "llamactl", sandbox_command: ["sandbox-run"] },
+      }),
+    ).toMatchObject({
+      backend: "llamactl",
+      command: ["sandbox-run"],
+      sandboxCommand: ["sandbox-run"],
+    });
+  });
+
+  test("shadow keeps the testhost command authoritative and resolves the reserved sandbox command", async () => {
+    // Kills mutation: "shadow resolves sandbox_command as the authoritative command".
+    const { resolveRemoteHeavyConfig } = await executor();
+    expect(
+      resolveRemoteHeavyConfig({
+        remote: {
+          enabled: true,
+          backend: "shadow",
+          command: ["runner"],
+          sandbox_command: ["sandbox-run"],
+        },
+      }),
+    ).toMatchObject({
+      backend: "shadow",
+      command: ["runner"],
+      sandboxCommand: ["sandbox-run"],
     });
   });
 });
@@ -495,6 +542,33 @@ describe("createTesthostRunner", () => {
       tag: "tag-usage",
     });
     expect(result).toMatchObject({ ran: false, reason: "usage" });
+  });
+
+  test("the per-call log line includes the resolved backend", async () => {
+    // Kills mutation: "omit backend from the testhost remote heavy execution log".
+    const { createTesthostRunner } = await executor();
+    const dir = tempDir();
+    const client = writeFakeClient(dir, "exit 0");
+    const infos: unknown[] = [];
+    const runner = createTesthostRunner(() => resolvedConfig([client]), {
+      env: { PATH: "/bin:/usr/bin" },
+      home: dir,
+      log: {
+        info: (meta: unknown): void => {
+          infos.push(meta);
+        },
+        warn: (): void => undefined,
+      },
+    });
+    const result = await runner.run({
+      argv: ["bun", "test"],
+      cwd: dir,
+      worktreeRoot: dir,
+      jobClass: "test",
+      tag: "tag-backend-log",
+    });
+    expect(result).toMatchObject({ ran: true, exitCode: 0 });
+    expect(infos[0]).toMatchObject({ backend: "testhost", tag: "tag-backend-log" });
   });
 
   test("a missing client is a spawn failure", async () => {
@@ -620,7 +694,13 @@ describe("createTesthostRunner", () => {
         `(sh -c 'trap "" TERM; echo $$ > "${childPidFile}"; exec sleep 10') &\nexit 0`,
       );
       const runner = createTesthostRunner(
-        () => ({ command: [client], terminals: true, reconciler: true, deadlineSlackMs: 50 }),
+        () => ({
+          backend: "testhost",
+          command: [client],
+          terminals: true,
+          reconciler: true,
+          deadlineSlackMs: 50,
+        }),
         { env: { PATH: "/bin:/usr/bin" }, home: dir, log: quietLog },
       );
       const startedAt = Date.now();
@@ -662,7 +742,13 @@ describe("createTesthostRunner", () => {
         `perl -e 'use POSIX; POSIX::setsid(); open(my $f, ">", "${childPidFile}"); print $f "$$\\n"; close $f; exec "sleep", "20"' &\necho done-out\nexit 0`,
       );
       const runner = createTesthostRunner(
-        () => ({ command: [client], terminals: true, reconciler: true, deadlineSlackMs: 50 }),
+        () => ({
+          backend: "testhost",
+          command: [client],
+          terminals: true,
+          reconciler: true,
+          deadlineSlackMs: 50,
+        }),
         { env: { PATH: "/bin:/usr/bin" }, home: dir, log: quietLog },
       );
       const startedAt = Date.now();
@@ -694,7 +780,13 @@ describe("createTesthostRunner", () => {
     const dir = tempDir();
     const client = writeFakeClient(dir, "sleep 10");
     const runner = createTesthostRunner(
-      () => ({ command: [client], terminals: true, reconciler: true, deadlineSlackMs: 50 }),
+      () => ({
+        backend: "testhost",
+        command: [client],
+        terminals: true,
+        reconciler: true,
+        deadlineSlackMs: 50,
+      }),
       { env: { PATH: "/bin:/usr/bin" }, home: dir, log: quietLog },
     );
     const result = await runner.run({
@@ -713,7 +805,13 @@ describe("createTesthostRunner", () => {
     const dir = tempDir();
     const client = writeFakeClient(dir, "sleep 10");
     const runner = createTesthostRunner(
-      () => ({ command: [client], terminals: true, reconciler: true, deadlineSlackMs: 50 }),
+      () => ({
+        backend: "testhost",
+        command: [client],
+        terminals: true,
+        reconciler: true,
+        deadlineSlackMs: 50,
+      }),
       { env: { PATH: "/bin:/usr/bin" }, home: dir, log: quietLog },
     );
     const controller = new AbortController();

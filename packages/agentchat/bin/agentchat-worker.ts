@@ -1101,6 +1101,7 @@ const thoughtAnalyzerDeps: ThoughtAnalyzerDeps = {
 };
 
 const workerRemoteHeavy = createAgentchatWorkerRemoteHeavy(() => config.heavy_jobs, { log });
+const reconcileAbort = new AbortController();
 
 const reconcileWorktree = createMergeReconciler({
   worktreeManager,
@@ -1618,12 +1619,14 @@ const dispatcher = createWorkerDispatcher({
     );
     if (reason === "completed") {
       // Trigger the merge reconciler asynchronously without blocking completion
-      void reconcileWorktree(typedHandoff.handoff_id).catch((err: unknown) => {
-        log.error(
-          { handoff_id: typedHandoff.handoff_id, err: String(err) },
-          "worktree reconciliation failed",
-        );
-      });
+      void reconcileWorktree(typedHandoff.handoff_id, reconcileAbort.signal).catch(
+        (err: unknown) => {
+          log.error(
+            { handoff_id: typedHandoff.handoff_id, err: String(err) },
+            "worktree reconciliation failed",
+          );
+        },
+      );
     }
   },
   onClaimRetryable: (id) => eventSourceRef?.forget(id),
@@ -1890,6 +1893,7 @@ const shutdown = createWorkerShutdown({
   controlAbort,
   heartbeatLoop,
   prewarmAbort,
+  reconcileAbort,
   prewarmLoop,
   getPrewarmLoop: () => prewarmLoop,
   usagePoller,

@@ -12,6 +12,7 @@ import {
 } from "./subprocess-io.js";
 
 export type RemoteHeavyClass = "test" | "typecheck" | "lint";
+export type RemoteHeavyBackend = "testhost" | "llamactl" | "shadow";
 export const TESTHOST_NOT_RUN_EXIT = 75;
 export const TESTHOST_USAGE_EXIT = 64;
 export const TESTHOST_FORWARDED_ENV = [
@@ -37,7 +38,9 @@ const CLASS_CAP_MS: Record<RemoteHeavyClass, number> = {
 };
 
 export interface ResolvedRemoteHeavyConfig {
+  backend: RemoteHeavyBackend;
   command: string[];
+  sandboxCommand?: string[];
   terminals: boolean;
   reconciler: boolean;
   deadlineSlackMs: number;
@@ -46,7 +49,9 @@ export interface ResolvedRemoteHeavyConfig {
 interface RemoteHeavyConfigInput {
   remote?: {
     enabled?: boolean;
+    backend?: RemoteHeavyBackend;
     command?: string[];
+    sandbox_command?: string[];
     terminals?: boolean;
     reconciler?: boolean;
     deadline_slack_s?: number;
@@ -57,11 +62,21 @@ export function resolveRemoteHeavyConfig(
   raw: RemoteHeavyConfigInput | undefined,
 ): ResolvedRemoteHeavyConfig | null {
   const remote = raw?.remote;
-  if (remote?.enabled !== true || remote.command === undefined || remote.command.length === 0) {
-    return null;
-  }
+  if (remote?.enabled !== true) return null;
+  const backend = remote.backend ?? "testhost";
+  const sandboxCommand =
+    remote.sandbox_command === undefined ? undefined : [...remote.sandbox_command];
+  const command =
+    backend === "llamactl"
+      ? sandboxCommand
+      : remote.command === undefined
+        ? undefined
+        : [...remote.command];
+  if (command === undefined || command.length === 0) return null;
   return {
-    command: [...remote.command],
+    backend,
+    command,
+    ...(sandboxCommand === undefined ? {} : { sandboxCommand }),
     terminals: remote.terminals ?? true,
     reconciler: remote.reconciler ?? true,
     deadlineSlackMs: (remote.deadline_slack_s ?? 420) * 1000,
@@ -220,7 +235,7 @@ function unexpectedExit(exitCode: number): TesthostVerdict {
 }
 
 function interpretNotRunExit(stderrOrCombined: string): TesthostVerdict {
-  const defer = /^testhost-run: DEFER (.*)$/m.exec(stderrOrCombined);
+  const defer = /^(?:testhost-run|llamactl sandbox): DEFER (.*)$/m.exec(stderrOrCombined);
   if (defer?.[1] !== undefined) return { ran: false, reason: `defer:${defer[1].trim()}` };
   if (/^testhost-run: heavy-job lock .* not acquired/m.test(stderrOrCombined)) {
     return { ran: false, reason: "lock_not_acquired" };
@@ -245,7 +260,7 @@ function interpretClientFailure(
 
 function interpretTimeoutExit(exitCode: number, stderrOrCombined: string): TesthostVerdict | null {
   if (exitCode !== 124) return null;
-  return /^testhost-exec: \S+ timed out after/m.test(stderrOrCombined)
+  return /^(?:testhost-exec|sandbox-exec): \S+ timed out after/m.test(stderrOrCombined)
     ? { ran: true, timedOut: true }
     : unexpectedExit(exitCode);
 }
@@ -606,6 +621,7 @@ function logTesthostResult(
 ): void {
   const summary = {
     tag: req.tag,
+    backend: cfg?.backend ?? null,
     argv0: cfg?.command[0] ?? null,
     ran: result.ran,
     ...(result.ran

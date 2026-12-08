@@ -1,6 +1,6 @@
 # Remote heavy jobs
 
-Penumbra can delegate eligible read-only heavy checks to the `testhost-run` executor instead of running them under the host-wide local heavy-job gate. The feature is off by default.
+Penumbra can delegate eligible read-only heavy checks to a remote executor instead of running them under the host-wide local heavy-job gate. The feature is off by default.
 
 ## Configuration
 
@@ -10,13 +10,16 @@ Add the optional `heavy_jobs.remote` block to `agents.yaml`:
 heavy_jobs:
   remote:
     enabled: true
+    backend: testhost
     command: ["/usr/bin/python3", "-I", "/Volumes/AI-DATA/maestro/scripts/testhost/testhost-run"]
     terminals: true
     reconciler: true
     deadline_slack_s: 420
 ```
 
-Defaults: `enabled: false`, `terminals: true`, `reconciler: true`, and `deadline_slack_s: 420`. `command` is required when `enabled` is true. `deadline_slack_s` must be an integer from 0 through 3600 and covers remote slot waiting, sync, and prepare time outside the check's own timeout. The worker reads the config through its normal reload path, so a daemon config reload applies changes without editing the running worker.
+Defaults: `enabled: false`, `backend: testhost`, `terminals: true`, `reconciler: true`, and `deadline_slack_s: 420`. `command` is required when `enabled` is true for the default `testhost` backend. `deadline_slack_s` must be an integer from 0 through 3600 and covers remote slot waiting, sync, and prepare time outside the check's own timeout. The worker reads the config through its normal reload path, so a daemon config reload applies changes without editing the running worker.
+
+`backend: llamactl` prepares the runner for the sandbox-contract client. It does not use `command`; set `sandbox_command` instead, for example `sandbox_command: ["/usr/local/bin/llamactl", "sandbox"]`, so Penumbra invokes `<sandbox_command> run ...` with the same arguments it passes to `testhost-run`. A config that selects `llamactl` without `sandbox_command` is rejected. `backend: shadow` is reserved for the future sampled testhost-versus-sandbox comparison: the schema accepts it and resolution exposes both commands, but this build never runs a job twice. In shadow mode the testhost `command` is the authoritative command and `sandbox_command` is only the reserved comparison command.
 
 ## What routes remotely
 
@@ -28,9 +31,11 @@ The merge reconciler routes branch-scoped `bun test` commands in the tests stage
 
 ## Fallback and final results
 
-Penumbra always invokes `testhost-run` with `--local defer --shadow never`. Only when the client did not run the check — any exit 75, any usage exit 64, a missing/unspawnable client, a Python client startup failure (including a macOS TCC `[Errno 1] Operation not permitted` while the interpreter starts), a client traceback, a client killed by an outside signal, a heavy-job lock refusal, or an exit code outside the documented set for the check class — does Penumbra discard the client output and use the pre-existing local path (`HeavyJobGate.enter` plus the unchanged local spawn). A client traceback is one whose outermost frame is the `testhost-run` script (or an interpreter bootstrap traceback with only `<frozen ...>` frames at the start of the output); a traceback emitted by the remote check itself, or one followed by further check output (such as a `bun test` summary after a nested `testhost-run` child crashed), remains part of the check result. ANSI color codes (Python 3.13+ colors tracebacks under the forwarded `FORCE_COLOR`) are stripped before classification. If the client leader exits while a descendant still holds its output pipes, the outer deadline or cancellation kills the process group and stops waiting on those pipes; once the process group is gone, pipes still held by a process that left the group are read for a two-second grace and then cancelled.
+Penumbra always invokes the configured remote client with `--local defer --shadow never`. Only when the client did not run the check — any exit 75, any usage exit 64, a missing/unspawnable client, a Python client startup failure (including a macOS TCC `[Errno 1] Operation not permitted` while the interpreter starts), a client traceback, a client killed by an outside signal, a heavy-job lock refusal, or an exit code outside the documented set for the check class — does Penumbra discard the client output and use the pre-existing local path (`HeavyJobGate.enter` plus the unchanged local spawn). A client traceback is one whose outermost frame is the `testhost-run` script (or an interpreter bootstrap traceback with only `<frozen ...>` frames at the start of the output); a traceback emitted by the remote check itself, or one followed by further check output (such as a `bun test` summary after a nested `testhost-run` child crashed), remains part of the check result. ANSI color codes (Python 3.13+ colors tracebacks under the forwarded `FORCE_COLOR`) are stripped before classification. If the client leader exits while a descendant still holds its output pipes, the outer deadline or cancellation kills the process group and stops waiting on those pipes; once the process group is gone, pipes still held by a process that left the group are read for a two-second grace and then cancelled.
 
-A non-zero remote check exit is the check's real verdict only when it is documented for that check (`bun test` 0/1; `tsc` and `eslint` 0/1/2). A remote timeout (exit 124 with the `testhost-exec` timeout line, or the outer client deadline) is also final. Neither is retried locally.
+A non-zero remote check exit is the check's real verdict only when it is documented for that check (`bun test` 0/1; `tsc` and `eslint` 0/1/2). A remote timeout (exit 124 with the `testhost-exec` or `sandbox-exec` timeout line, or the outer client deadline) is also final. Neither is retried locally.
+
+The sandbox-contract v1 markers are accepted alongside the testhost markers. Marker lines count only on stderr (or the combined stream in the terminal path), at column 0, and only with their contracted exit code: `llamactl sandbox: DEFER <reason>` with exit 75 means the check did not run and Penumbra falls back with reason `defer:<reason>`; `sandbox-exec: <argv0> timed out after <s>s` with exit 124 means the check ran and timed out. Exit 75 is never a check result, even without a DEFER line. Exit 124 without a timeout marker is `unexpected_exit:124` and falls back locally. Cancellation of a reconcile aborts the client process group rather than starting a second local copy of the check.
 
 ## Containment model
 
@@ -42,7 +47,7 @@ The `testhost-run` client is intentionally not wrapped in `sandbox-exec` or the 
 
 ## Observability and rollback
 
-Remote jobs are tagged in `jobs.jsonl` as `penumbra:terminal:<handoff>` or `penumbra:reconcile:<handoff>:<stage>`. The worker also logs one `testhost remote heavy execution` line per runner call with the tag, verdict, exit code/timeout state or fallback reason, and duration.
+Remote jobs are tagged in `jobs.jsonl` as `penumbra:terminal:<handoff>` or `penumbra:reconcile:<handoff>:<stage>`. The worker also logs one `testhost remote heavy execution` line per runner call with the tag, resolved backend, verdict, exit code/timeout state or fallback reason, and duration. When a remote check does not run and the reconciler falls back locally, the fallback log includes `gate_wait_ms`, the time spent waiting for admission to the local heavy-job gate.
 
 Instant kill switches:
 

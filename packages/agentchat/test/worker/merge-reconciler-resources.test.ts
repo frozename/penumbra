@@ -8,7 +8,7 @@ import {
   WorktreeManager,
 } from "@penumbra/core";
 import { afterAll, afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -19,6 +19,7 @@ import {
 } from "@src/worker/merge-reconciler.js";
 import { createAgentchatWorkerRemoteHeavy } from "@src/worker/remote-heavy-wiring.js";
 import {
+  createTesthostRunner,
   type RemoteHeavyRunner,
   type RemoteHeavyRunRequest,
   type RemoteHeavyRunResult,
@@ -461,6 +462,80 @@ test("a disabled heavy_jobs config uses the eager gate and emits no remote logs"
   expect(infoMessages).not.toContain("testhost remote heavy execution");
 });
 
+async function waitForPath(path: string): Promise<void> {
+  const deadline = Date.now() + 2_000;
+  while (Date.now() < deadline) {
+    if (existsSync(path)) return;
+    await Bun.sleep(10);
+  }
+  throw new Error(`timed out waiting for ${path}`);
+}
+
+function processGroupExists(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test.skipIf(process.platform === "win32")(
+  "aborting a reconcile terminates the remote client process group within five seconds",
+  async () => {
+    // Kills mutation: "drop signal from the runner.run({...}) object".
+    prepareOwnedWorktree("h-remote-abort");
+    const dir = mkdtempSync(join(root, "remote-abort-client-"));
+    const pidFile = join(dir, "client.pid");
+    const client = join(dir, "fake-client");
+    writeFileSync(client, `#!/bin/sh\necho $$ > "${pidFile}"\nsleep 30\n`, { mode: 0o755 });
+    const runner = createTesthostRunner(
+      () => ({
+        backend: "testhost",
+        command: [client],
+        terminals: true,
+        reconciler: true,
+        deadlineSlackMs: 30_000,
+      }),
+      { env: { PATH: "/bin:/usr/bin" }, home: dir, log: quietLog },
+    );
+    const controller = new AbortController();
+    const startedAt = Date.now();
+    const pending = createMergeReconciler(makeDeps(undefined, () => runner))(
+      "h-remote-abort",
+      controller.signal,
+    );
+    let result: MergeResult | undefined;
+    const settled = pending.then(
+      (value) => {
+        result = value;
+        return "settled" as const;
+      },
+      () => "rejected" as const,
+    );
+    await waitForPath(pidFile);
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    controller.abort();
+    const outcome = await Promise.race([
+      settled,
+      Bun.sleep(5_000).then(() => "still-running" as const),
+    ]);
+    if (outcome === "still-running") {
+      try {
+        process.kill(-pid, "SIGKILL");
+      } catch {
+        // already gone
+      }
+      await settled;
+    }
+    expect(outcome).toBe("settled");
+    expect(Date.now() - startedAt).toBeLessThan(5_000);
+    expect(processGroupExists(pid)).toBe(false);
+    expect(result?.status).toBe("typecheck_failed");
+  },
+  9_000,
+);
+
 test("a remote bun test pass skips the tests-stage gate and local exec", async () => {
   prepareOwnedWorktree("h-remote-pass");
   const { runner, requests } = recordingRemoteRunner(
@@ -482,6 +557,42 @@ test("a remote bun test pass skips the tests-stage gate and local exec", async (
   expect(branchTest?.tag).toBe("penumbra:reconcile:h-remote-pass:tests");
   expect(requests.some((req) => req.tag === "penumbra:reconcile:h-remote-pass:typecheck")).toBe(
     true,
+  );
+});
+
+test("a remote fallback records how long local gate admission waited", async () => {
+  // Kills mutation: "omit gate_wait_ms from the remote-fallback local-admission log".
+  useFakeNow(1_000_000);
+  prepareOwnedWorktree("h-remote-fallback-gate-wait");
+  const { runner } = recordingRemoteRunner(
+    remotePassthroughOrTypecheckDefer((req) => remoteSuccess(req)),
+  );
+  const gateState = countingGate();
+  const gate: HeavyJobGate = {
+    enter: (label: string): ReturnType<HeavyJobGate["enter"]> => {
+      if (label === "reconcile-typecheck") advanceFakeNow(275);
+      return gateState.gate.enter(label);
+    },
+  };
+  const deps = makeDeps(gate, () => runner);
+  const infos: unknown[] = [];
+  deps.log = {
+    ...deps.log,
+    info: mock((meta: unknown) => {
+      infos.push(meta);
+    }),
+  };
+
+  const result = await createMergeReconciler(deps)("h-remote-fallback-gate-wait");
+
+  expect(result.status).toBe("verified");
+  expect(infos).toContainEqual(
+    expect.objectContaining({
+      handoffId: "h-remote-fallback-gate-wait",
+      stage: "typecheck",
+      reason: "defer:class:tsc_build_emits",
+      gate_wait_ms: 275,
+    }),
   );
 });
 

@@ -59,7 +59,13 @@ function makeBinDir(name: string, bunBody = "echo local-bun\nexit 7"): string {
 }
 
 function makeRemoteConfig(client: string): ResolvedRemoteHeavyConfig {
-  return { command: [client], terminals: true, reconciler: true, deadlineSlackMs: 100 };
+  return {
+    backend: "testhost",
+    command: [client],
+    terminals: true,
+    reconciler: true,
+    deadlineSlackMs: 100,
+  };
 }
 
 async function expectProcessDead(pid: number, timeoutMs = 1_000): Promise<void> {

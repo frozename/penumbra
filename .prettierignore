@@ -5,3 +5,4 @@ bun.lock
 .penumbra
 docs/**
 .claude/workflows/*.js
+packages/agentchat/test/fixtures/sandbox-v1/exit-table.json

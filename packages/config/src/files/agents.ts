@@ -649,18 +649,29 @@ export type ShellConfig = z.infer<typeof ShellConfigSchema>;
 export const HeavyJobsRemoteConfigSchema = z
   .object({
     enabled: z.boolean().optional(),
+    backend: z.enum(["testhost", "llamactl", "shadow"]).optional(),
     command: z.array(z.string().min(1)).min(1).optional(),
+    sandbox_command: z.array(z.string().min(1)).min(1).optional(),
     terminals: z.boolean().optional(),
     reconciler: z.boolean().optional(),
     deadline_slack_s: z.number().int().min(0).max(3600).optional(),
   })
   .strict()
   .superRefine((data, ctx) => {
-    if (data.enabled === true && data.command === undefined) {
+    const backend = data.backend ?? "testhost";
+    if (data.enabled === true && backend === "testhost" && data.command === undefined) {
       ctx.addIssue({
         code: "custom",
         path: ["command"],
-        message: "heavy_jobs.remote.command is required when heavy_jobs.remote.enabled is true",
+        message:
+          "heavy_jobs.remote.command is required when heavy_jobs.remote.enabled is true and backend is testhost",
+      });
+    }
+    if (backend === "llamactl" && data.sandbox_command === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["sandbox_command"],
+        message: "heavy_jobs.remote.sandbox_command is required when backend is llamactl",
       });
     }
   });

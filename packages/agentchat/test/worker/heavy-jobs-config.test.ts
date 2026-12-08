@@ -26,6 +26,44 @@ describe("heavy_jobs config schema parity", () => {
       true,
     ],
     ["enabled without command", { heavy_jobs: { remote: { enabled: true } } }, false],
+    [
+      "testhost backend with command",
+      {
+        heavy_jobs: {
+          remote: { enabled: true, backend: "testhost", command: ["runner"] },
+        },
+      },
+      true,
+    ],
+    [
+      "llamactl backend with sandbox_command",
+      {
+        heavy_jobs: {
+          remote: { enabled: true, backend: "llamactl", sandbox_command: ["sandbox-run"] },
+        },
+      },
+      true,
+    ],
+    [
+      "llamactl backend without sandbox_command",
+      { heavy_jobs: { remote: { enabled: true, backend: "llamactl" } } },
+      false,
+    ],
+    [
+      "shadow backend with both commands",
+      {
+        heavy_jobs: {
+          remote: {
+            enabled: true,
+            backend: "shadow",
+            command: ["runner"],
+            sandbox_command: ["sandbox-run"],
+          },
+        },
+      },
+      true,
+    ],
+    ["unknown backend", { heavy_jobs: { remote: { enabled: false, backend: "cell" } } }, false],
     ["unknown heavy_jobs key", { heavy_jobs: { surprise: true } }, false],
     ["unknown remote key", { heavy_jobs: { remote: { enabled: false, surprise: true } } }, false],
     [
