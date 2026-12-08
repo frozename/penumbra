@@ -4,7 +4,9 @@ import {
   type HandoffRow,
   type HeavyJobGate,
   HeavyJobLock,
+  isNeutralPerformanceOutcome,
   type Logger,
+  mapMergeStatusToAgentOutcome,
   WorktreeManager,
 } from "@penumbra/core";
 import { afterAll, afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
@@ -877,30 +879,55 @@ test("a typecheck DEFER uses reconcile-typecheck once and preserves local typech
   ).toBe(true);
 });
 
-test("kills mutation allowing an already cancelled reconcile to run local checks", async () => {
+function recordCancellationDeps(): {
+  deps: ReconcilerDeps;
+  progress: Record<string, unknown>[];
+} {
+  const deps = makeDeps();
+  const progress: Record<string, unknown>[] = [];
+  deps.postProgress = (_id, payload): Promise<void> => {
+    progress.push(payload);
+    return Promise.resolve();
+  };
+  return { deps, progress };
+}
+
+function expectCancelled(
+  handoffId: string,
+  result: MergeResult,
+  progress: Record<string, unknown>[],
+): void {
+  expect(result).toEqual({ status: "cancelled", progressReported: true });
+  expect(progress).toEqual([{ type: "merge-result", handoff_id: handoffId, status: "cancelled" }]);
+  expect(captured).toEqual([{ handoffId, result }]);
+  const outcome = mapMergeStatusToAgentOutcome(captured[0]?.result.status ?? "");
+  expect(outcome).toBe("cancelled");
+  expect(isNeutralPerformanceOutcome({ outcome })).toBe(true);
+}
+
+test("kills mutation bypassing emitResult on the pre-aborted entry path", async () => {
   prepareOwnedWorktree("h-cancel-before");
+  const { deps, progress } = recordCancellationDeps();
   const controller = new AbortController();
   controller.abort();
-  const result = await createMergeReconciler(makeDeps(undefined, () => null))(
-    "h-cancel-before",
-    controller.signal,
-  );
-  expect(result.status).toBe("cancelled");
-  expect(execHistory.some((cmd) => cmd.startsWith("bun tsc") || cmd.startsWith("bun test"))).toBe(
-    false,
-  );
-  expect(captured).toHaveLength(0);
+  const result = await createMergeReconciler(deps)("h-cancel-before", controller.signal);
+  expectCancelled("h-cancel-before", result, progress);
+  expect(execHistory).toEqual([]);
 });
 
-test("kills mutation converting an aborted remote exit 130 into an agent failure", async () => {
+test("kills mutations bypassing emitResult during checks or treating remote exit 130 as failure", async () => {
   prepareOwnedWorktree("h-cancel-remote");
+  const { deps, progress } = recordCancellationDeps();
   const controller = new AbortController();
+  const readExitCode = mock(() => 130);
   const runner: RemoteHeavyRunner = {
     run: () => {
       controller.abort();
       return Promise.resolve({
         ran: true,
-        exitCode: 130,
+        get exitCode(): number {
+          return readExitCode();
+        },
         stdout: "",
         stderr: "",
         timedOut: false,
@@ -908,16 +935,208 @@ test("kills mutation converting an aborted remote exit 130 into an agent failure
       });
     },
   };
-  const result = await createMergeReconciler(makeDeps(undefined, () => runner))(
-    "h-cancel-remote",
-    controller.signal,
-  );
-  expect(result.status).toBe("cancelled");
+  deps.remoteHeavyRunner = (): RemoteHeavyRunner => runner;
+  const result = await createMergeReconciler(deps)("h-cancel-remote", controller.signal);
+  expectCancelled("h-cancel-remote", result, progress);
+  expect(readExitCode).not.toHaveBeenCalled();
   expect(execHistory.some((cmd) => cmd.startsWith("bun tsc") || cmd.startsWith("bun test"))).toBe(
     false,
   );
-  expect(captured).toHaveLength(0);
 });
+
+test.each(["typecheck", "tests"] as const)(
+  "kills mutation interpreting a local %s failure after abort",
+  async (stage) => {
+    const handoffId = `h-local-cancel-${stage}`;
+    prepareOwnedWorktree(handoffId);
+    const { deps, progress } = recordCancellationDeps();
+    const controller = new AbortController();
+    const checks: string[] = [];
+    const afterAbort: string[] = [];
+    const readDiagnostic = mock(() => FAILING_BUN_OUTPUT);
+    let checkSignal: AbortSignal | undefined;
+    deps.exec = async (argv, opts): Promise<ExecResult> => {
+      const command = argv.slice(0, 2).join(" ");
+      if (controller.signal.aborted) afterAbort.push(argv.join(" "));
+      if (command === "bun tsc" || command === "bun test") {
+        checks.push(command);
+        if (command === (stage === "typecheck" ? "bun tsc" : "bun test")) {
+          checkSignal = opts.signal;
+          controller.abort();
+          const failure = new ExecCommandError({ code: 1 });
+          Object.defineProperty(failure, "stderr", { get: readDiagnostic });
+          throw failure;
+        }
+      }
+      return await execMock(argv, opts);
+    };
+
+    const result = await createMergeReconciler(deps)(handoffId, controller.signal);
+    expectCancelled(handoffId, result, progress);
+    expect(checks).toEqual(stage === "typecheck" ? ["bun tsc"] : ["bun tsc", "bun test"]);
+    expect(afterAbort).toEqual([]);
+    expect(checkSignal).toBe(controller.signal);
+    expect(readDiagnostic).not.toHaveBeenCalled();
+  },
+);
+
+test.each(["initial diff", "PR diff"] as const)(
+  "kills mutation treating the docs-only %s result as success after abort",
+  async (abortAt) => {
+    const handoffId = `h-docs-cancel-${abortAt === "initial diff" ? "initial" : "pr"}`;
+    prepareOwnedWorktree(handoffId);
+    const { deps, progress } = recordCancellationDeps();
+    const controller = new AbortController();
+    const commands: string[] = [];
+    const afterAbort: string[] = [];
+    const readAbortedDiff = mock(() => "docs/guide.md\n");
+    let diffs = 0;
+    deps.exec = async (argv, opts): Promise<ExecResult> => {
+      const command = argv.join(" ");
+      commands.push(command);
+      if (controller.signal.aborted) afterAbort.push(command);
+      if (command.startsWith("git diff --name-only")) {
+        diffs += 1;
+        if (diffs === (abortAt === "initial diff" ? 1 : 2)) {
+          controller.abort();
+          return {
+            get stdout(): string {
+              return readAbortedDiff();
+            },
+            stderr: "",
+          };
+        }
+        return { stdout: "docs/guide.md\n", stderr: "" };
+      }
+      return await execMock(argv, opts);
+    };
+    deps.getHandoff = (id): Promise<HandoffRow> =>
+      Promise.resolve({ ...makeHandoffRow(id), open_pr_on_review: abortAt === "PR diff" });
+    const createPr = mock(() => Promise.resolve({ url: "https://example.test/pull/1", number: 1 }));
+    deps.createDispatchPR = createPr;
+
+    const result = await createMergeReconciler(deps)(handoffId, controller.signal);
+    expectCancelled(handoffId, result, progress);
+    expect(afterAbort).toEqual([]);
+    expect(readAbortedDiff).not.toHaveBeenCalled();
+    expect(commands.every((command) => command.startsWith("git "))).toBe(true);
+    expect(createPr).not.toHaveBeenCalled();
+  },
+);
+
+test.each(["local", "remote fallback"] as const)(
+  "kills mutation omitting the signal from the %s heavy gate",
+  async (mode) => {
+    const handoffId = `h-gate-cancel-${mode === "local" ? "local" : "fallback"}`;
+    prepareOwnedWorktree(handoffId);
+    const { deps, progress } = recordCancellationDeps();
+    const controller = new AbortController();
+    const entered = Promise.withResolvers<undefined>();
+    const releaseWait = Promise.withResolvers<undefined>();
+    const enter = mock(
+      async (label: string, signal?: AbortSignal): ReturnType<HeavyJobGate["enter"]> => {
+        const aborted = Promise.withResolvers<undefined>();
+        signal?.addEventListener(
+          "abort",
+          () => {
+            aborted.resolve(undefined);
+          },
+          { once: true },
+        );
+        const wait = signal ? aborted.promise : releaseWait.promise;
+        entered.resolve(undefined);
+        await wait;
+        return { ok: false as const, reason: label };
+      },
+    );
+    deps.heavyStageGate = { enter };
+    if (mode === "remote fallback") {
+      const { runner } = recordingRemoteRunner(remotePassthroughOrTypecheckDefer(remoteSuccess));
+      deps.remoteHeavyRunner = (): RemoteHeavyRunner => runner;
+    }
+
+    const pending = createMergeReconciler(deps)(handoffId, controller.signal);
+    await entered.promise;
+    controller.abort();
+    releaseWait.resolve(undefined);
+    const result = await pending;
+    expect(enter.mock.calls).toEqual([["reconcile-typecheck", controller.signal]]);
+    expectCancelled(handoffId, result, progress);
+    expect(execHistory.every((command) => command.startsWith("git "))).toBe(true);
+  },
+);
+
+test("kills mutations omitting the baseline install signal or cancelling its git cleanup", async () => {
+  const handoffId = "h-cancel-baseline-install";
+  prepareOwnedWorktree(handoffId);
+  const { deps, progress } = recordCancellationDeps();
+  const controller = new AbortController();
+  const afterAbort: { command: string; signal?: AbortSignal }[] = [];
+  let installSignal: AbortSignal | undefined;
+  bunTestBehaviour = (): Promise<ExecResult> =>
+    Promise.reject(new ExecCommandError({ stderr: FAILING_BUN_OUTPUT, code: 1 }));
+  deps.exec = async (argv, opts): Promise<ExecResult> => {
+    const command = argv.join(" ");
+    if (controller.signal.aborted) afterAbort.push({ command, signal: opts.signal });
+    if (command.startsWith("git show ")) return { stdout: handoffId, stderr: "" };
+    if (command.startsWith("bun install")) {
+      installSignal = opts.signal;
+      controller.abort();
+    }
+    return await execMock(argv, opts);
+  };
+
+  const result = await createMergeReconciler(deps)(handoffId, controller.signal);
+  const scratchPath = join(root, "rebase-scratch", "test-baseline", handoffId);
+  expectCancelled(handoffId, result, progress);
+  expect(installSignal).toBe(controller.signal);
+  expect(afterAbort).toEqual([
+    { command: `git worktree remove --force ${scratchPath}`, signal: undefined },
+  ]);
+  expect(existsSync(scratchPath)).toBe(false);
+});
+
+test.skipIf(process.platform === "win32")(
+  "kills mutation leaving the local typecheck process group alive after abort",
+  async () => {
+    const handoffId = "h-cancel-local-group";
+    const wt = prepareOwnedWorktree(handoffId);
+    const pidFile = join(wt, "pid");
+    const finished = join(wt, "finished");
+    const originalPath = process.env.PATH;
+    writeFileSync(
+      join(wt, "git"),
+      '#!/bin/sh\ncase "$1" in\nrev-parse) echo "$2";;\nmerge-base) echo merge-base;;\ndiff) echo tsconfig.json;;\nesac\n',
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      join(wt, "bun"),
+      `#!/bin/sh\n(sleep 3; touch "${finished}") &\necho $$ > "${pidFile}"\nwait\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    const { deps, progress } = recordCancellationDeps();
+    delete deps.exec;
+    deps.mainRepoDir = wt;
+    const controller = new AbortController();
+    process.env.PATH = `${wt}:/bin:/usr/bin`;
+    const pending = createMergeReconciler(deps)(handoffId, controller.signal);
+    try {
+      await waitForPath(pidFile);
+      const pid = Number(readFileSync(pidFile, "utf8"));
+      controller.abort();
+      const result = await pending;
+      expect(existsSync(finished)).toBe(false);
+      expect(processGroupExists(pid)).toBe(false);
+      expectCancelled(handoffId, result, progress);
+    } finally {
+      controller.abort();
+      await pending;
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+    }
+  },
+  8000,
+);
 
 test.skipIf(process.platform === "win32")(
   "kills mutation exiting shutdown before a SIGTERM-ignoring client group is gone",

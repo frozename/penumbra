@@ -1,4 +1,5 @@
 import type { DiscordEmbed, DiscordEmbedsPayload, DiscordField } from "./discord-notifier.js";
+import type { MergeResult } from "./merge-reconciler.js";
 
 const COLOR_GREEN = 0x00cc66;
 const COLOR_RED = 0xcc0000;
@@ -92,6 +93,7 @@ export type DiscordNotificationEvent =
   | (EventBase & {
       kind: "merge_result";
       status:
+        | "cancelled"
         | "verified"
         | "red_confirmed"
         | "pr_opened"
@@ -108,6 +110,21 @@ export type DiscordNotificationEvent =
       budget_usd?: number;
       usage_summary?: string;
     });
+
+type MergeDiscordStatus = Extract<DiscordNotificationEvent, { kind: "merge_result" }>["status"];
+
+const MERGE_STATUS_MAP: Partial<Record<MergeResult["status"], MergeDiscordStatus>> = {
+  cancelled: "cancelled",
+  verified: "verified",
+  red_confirmed: "red_confirmed",
+  pr_opened: "pr_opened",
+  pr_creation_failed: "pr_creation_failed",
+  typecheck_failed: "typecheck_failed",
+};
+
+export function mergeResultDiscordStatus(status: MergeResult["status"]): MergeDiscordStatus {
+  return MERGE_STATUS_MAP[status] ?? "test_failed";
+}
 
 export interface RenderDiscordEventOptions {
   promptPolicy: PromptPolicy;
@@ -142,11 +159,12 @@ function colorForEvent(event: DiscordNotificationEvent): number {
     case "dispatch_failure":
     case "watchdog_failure":
     case "adapter_retry_exhausted":
+      return COLOR_RED;
     case "merge_result":
-      return event.kind === "merge_result" &&
-        (event.status === "pr_opened" ||
-          event.status === "verified" ||
-          event.status === "red_confirmed")
+      if (event.status === "cancelled") return COLOR_BLUE;
+      return event.status === "pr_opened" ||
+        event.status === "verified" ||
+        event.status === "red_confirmed"
         ? COLOR_GREEN
         : COLOR_RED;
     case "claim_retry":

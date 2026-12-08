@@ -70,7 +70,11 @@ import {
 } from "../src/worker/code-staleness.js";
 import { handleAgentchatReload } from "../src/worker/config-reload.js";
 import { runWorkerControlListener } from "../src/worker/control-listener.js";
-import { type DiscordNotificationEvent, renderDiscordEvent } from "../src/worker/discord-events.js";
+import {
+  type DiscordNotificationEvent,
+  mergeResultDiscordStatus,
+  renderDiscordEvent,
+} from "../src/worker/discord-events.js";
 import { postToDiscord } from "../src/worker/discord-notifier.js";
 import { createDiscordRateLimiter } from "../src/worker/discord-rate-limit.js";
 import { buildDispatchHandoffInput } from "../src/worker/dispatch-handoff-input.js";
@@ -455,33 +459,6 @@ async function maybePostDiscordChainEnd(handoff: HandoffRow, reason: string): Pr
       "discord chain-end notification failed",
     );
   }
-}
-
-const MERGE_STATUS_MAP = {
-  verified: "verified",
-  red_confirmed: "red_confirmed",
-  pr_opened: "pr_opened",
-  pr_creation_failed: "pr_creation_failed",
-  typecheck_failed: "typecheck_failed",
-} as const;
-
-function mergeResultDiscordStatus(
-  status: MergeResult["status"],
-):
-  | "verified"
-  | "red_confirmed"
-  | "pr_opened"
-  | "pr_creation_failed"
-  | "typecheck_failed"
-  | "test_failed" {
-  return (
-    (
-      MERGE_STATUS_MAP as Record<
-        string,
-        "verified" | "red_confirmed" | "pr_opened" | "pr_creation_failed" | "typecheck_failed"
-      >
-    )[status] ?? "test_failed"
-  );
 }
 
 async function maybePostDiscordMergeResult(handoffId: string, result: MergeResult): Promise<void> {
