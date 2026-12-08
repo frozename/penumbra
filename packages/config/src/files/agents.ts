@@ -659,7 +659,7 @@ export const HeavyJobsRemoteConfigSchema = z
   .strict()
   .superRefine((data, ctx) => {
     const backend = data.backend ?? "testhost";
-    if (data.enabled === true && backend === "testhost" && data.command === undefined) {
+    if (data.enabled === true && backend !== "llamactl" && data.command === undefined) {
       ctx.addIssue({
         code: "custom",
         path: ["command"],
@@ -667,11 +667,11 @@ export const HeavyJobsRemoteConfigSchema = z
           "heavy_jobs.remote.command is required when heavy_jobs.remote.enabled is true and backend is testhost",
       });
     }
-    if (backend === "llamactl" && data.sandbox_command === undefined) {
+    if (backend !== "testhost" && data.sandbox_command === undefined) {
       ctx.addIssue({
         code: "custom",
         path: ["sandbox_command"],
-        message: "heavy_jobs.remote.sandbox_command is required when backend is llamactl",
+        message: "heavy_jobs.remote.sandbox_command is required when backend is llamactl or shadow",
       });
     }
   });

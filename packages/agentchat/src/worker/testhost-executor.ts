@@ -66,6 +66,7 @@ export function resolveRemoteHeavyConfig(
   const backend = remote.backend ?? "testhost";
   const sandboxCommand =
     remote.sandbox_command === undefined ? undefined : [...remote.sandbox_command];
+  if (backend !== "testhost" && (!sandboxCommand || sandboxCommand.length === 0)) return null;
   const command =
     backend === "llamactl"
       ? sandboxCommand
@@ -234,12 +235,14 @@ function unexpectedExit(exitCode: number): TesthostVerdict {
   return { ran: false, reason: `unexpected_exit:${String(exitCode)}` };
 }
 
-function interpretNotRunExit(stderrOrCombined: string): TesthostVerdict {
-  const defer = /^(?:testhost-run|llamactl sandbox): DEFER (.*)$/m.exec(stderrOrCombined);
+function interpretNotRunExit(stderrOrCombined: string, markerStderr: string): TesthostVerdict {
+  const defer = /^testhost-run: DEFER (.*)$/m.exec(stderrOrCombined);
   if (defer?.[1] !== undefined) return { ran: false, reason: `defer:${defer[1].trim()}` };
   if (/^testhost-run: heavy-job lock .* not acquired/m.test(stderrOrCombined)) {
     return { ran: false, reason: "lock_not_acquired" };
   }
+  const sandboxDefer = /^llamactl sandbox: DEFER (\S(?:.*\S)?)\r?$/m.exec(markerStderr);
+  if (sandboxDefer?.[1] !== undefined) return { ran: false, reason: `defer:${sandboxDefer[1]}` };
   return { ran: false, reason: "not_run" };
 }
 
@@ -258,9 +261,14 @@ function interpretClientFailure(
   return null;
 }
 
-function interpretTimeoutExit(exitCode: number, stderrOrCombined: string): TesthostVerdict | null {
+function interpretTimeoutExit(
+  exitCode: number,
+  stderrOrCombined: string,
+  markerStderr: string,
+): TesthostVerdict | null {
   if (exitCode !== 124) return null;
-  return /^(?:testhost-exec|sandbox-exec): \S+ timed out after/m.test(stderrOrCombined)
+  return /^testhost-exec: \S+ timed out after/m.test(stderrOrCombined) ||
+    /^sandbox-exec: \S+ timed out after \d+(?:\.\d+)?s\r?$/m.test(markerStderr)
     ? { ran: true, timedOut: true }
     : unexpectedExit(exitCode);
 }
@@ -269,13 +277,16 @@ export function interpretTesthostExit(
   exitCode: number,
   rawStderrOrCombined: string,
   jobClass?: RemoteHeavyClass,
+  rawMarkerStderr = rawStderrOrCombined,
 ): TesthostVerdict {
   const stderrOrCombined = stripAnsi(rawStderrOrCombined);
-  if (exitCode === TESTHOST_NOT_RUN_EXIT) return interpretNotRunExit(stderrOrCombined);
+  const markerStderr = stripAnsi(rawMarkerStderr);
+  if (exitCode === TESTHOST_NOT_RUN_EXIT)
+    return interpretNotRunExit(stderrOrCombined, markerStderr);
   if (exitCode === TESTHOST_USAGE_EXIT) return { ran: false, reason: "usage" };
   const clientFailure = interpretClientFailure(exitCode, stderrOrCombined);
   if (clientFailure !== null) return clientFailure;
-  const timeout = interpretTimeoutExit(exitCode, stderrOrCombined);
+  const timeout = interpretTimeoutExit(exitCode, stderrOrCombined, markerStderr);
   if (timeout !== null) return timeout;
   const documented =
     jobClass === undefined
@@ -508,22 +519,25 @@ function installTermination(
 ): { lifecycle: TesthostLifecycle; cleanup: () => void } {
   const lifecycle: TesthostLifecycle = { timedOutByDeadline: false, aborted: false };
   let terminateInitiated = false;
-  const terminate = (): void => {
-    if (terminateInitiated) return;
-    terminateInitiated = true;
-    signalSubprocessGroup(proc, "SIGTERM");
-    const escalation = setTimeout(() => {
+  let escalation: ReturnType<typeof setTimeout> | undefined;
+  const terminate = (delayMs: number): void => {
+    if (!terminateInitiated) {
+      terminateInitiated = true;
+      signalSubprocessGroup(proc, "SIGTERM");
+    } else if (delayMs !== 1000) return;
+    if (escalation) clearTimeout(escalation);
+    escalation = setTimeout(() => {
       signalSubprocessGroup(proc, "SIGKILL");
-    }, 5000);
+    }, delayMs);
     if (typeof escalation === "object") escalation.unref();
   };
   const deadline = setTimeout(() => {
     lifecycle.timedOutByDeadline = true;
-    terminate();
+    terminate(5000);
   }, timeoutMs);
   const onAbort = (): void => {
     lifecycle.aborted = true;
-    terminate();
+    terminate(1000);
   };
   if (req.signal) {
     if (req.signal.aborted) onAbort();
@@ -562,6 +576,10 @@ async function captureTesthostRun(
   pipesDone.catch(() => undefined);
   try {
     await proc.exited;
+    if (termination.lifecycle.aborted) {
+      const deadline = Date.now() + 2500;
+      while (processGroupAlive(proc.pid) && Date.now() < deadline) await Bun.sleep(50);
+    }
     await drainPipes(proc, pipesDone, cancelReaders);
   } finally {
     termination.cleanup();

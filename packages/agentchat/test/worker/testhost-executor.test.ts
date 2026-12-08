@@ -852,3 +852,57 @@ describe("createTesthostRunner", () => {
     expect(client).not.toBe("");
   });
 });
+
+test("kills mutations changing legacy precedence and accepting malformed sandbox markers", async () => {
+  const { interpretTesthostExit, resolveRemoteHeavyConfig } = await executor();
+  expect(
+    interpretTesthostExit(
+      75,
+      "llamactl sandbox: DEFER new\ntesthost-run: heavy-job lock x not acquired\n",
+    ),
+  ).toEqual({ ran: false, reason: "lock_not_acquired" });
+  expect(
+    interpretTesthostExit(75, "llamactl sandbox: DEFER new\ntesthost-run: DEFER old\n"),
+  ).toEqual({ ran: false, reason: "defer:old" });
+  expect(interpretTesthostExit(75, "llamactl sandbox: DEFER busy\n")).toEqual({
+    ran: false,
+    reason: "defer:busy",
+  });
+  expect(interpretTesthostExit(124, "sandbox-exec: bun timed out after 3s\n")).toEqual({
+    ran: true,
+    timedOut: true,
+  });
+  expect(interpretTesthostExit(124, "sandbox-exec: bun timed out after 3s\n", "test", "")).toEqual({
+    ran: false,
+    reason: "unexpected_exit:124",
+  });
+  expect(interpretTesthostExit(75, " llamactl sandbox: DEFER bad\n")).toEqual({
+    ran: false,
+    reason: "not_run",
+  });
+  expect(interpretTesthostExit(124, "sandbox-exec: bun timed out afterwards\n")).toEqual({
+    ran: false,
+    reason: "unexpected_exit:124",
+  });
+  expect(interpretTesthostExit(124, " sandbox-exec: bun timed out after 3s\n")).toEqual({
+    ran: false,
+    reason: "unexpected_exit:124",
+  });
+  expect(
+    resolveRemoteHeavyConfig({
+      remote: {
+        enabled: true,
+        backend: "shadow",
+        command: ["runner"],
+        sandbox_command: ["sandbox"],
+      },
+    })?.command,
+  ).toEqual(["runner"]);
+});
+
+test("kills mutation resolving an invalid shadow without a comparison command", async () => {
+  const { resolveRemoteHeavyConfig } = await executor();
+  expect(
+    resolveRemoteHeavyConfig({ remote: { enabled: true, backend: "shadow", command: ["runner"] } }),
+  ).toBeNull();
+});

@@ -793,3 +793,20 @@ describe("spawnSandboxed background heavy gating", () => {
     );
   });
 });
+
+test("kills mutation interpreting a stdout-only sandbox marker as stderr evidence", async () => {
+  const client = writeExecutable(
+    join(cwd, "fake-stdout-marker"),
+    "echo 'sandbox-exec: bun timed out after 3s'\nexit 124",
+  );
+  const result = await sb.spawnSandboxed(
+    spawnOpts({
+      argv: ["bun", "test", "x"],
+      worktreeRoot: cwd,
+      remoteHeavy: () => makeRemoteConfig(client),
+      path: makeBinDir("bin-stdout-marker"),
+    }),
+  );
+  expect(result.executor).toBe("local");
+  expect(result.executorFallbackReason).toBe("unexpected_exit:124");
+});

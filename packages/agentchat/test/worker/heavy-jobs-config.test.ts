@@ -105,3 +105,14 @@ describe("heavy_jobs split config loading", () => {
     });
   });
 });
+
+test("kills mutation allowing shadow without either authoritative or comparison command", () => {
+  for (const remote of [
+    { enabled: true, backend: "shadow", command: ["runner"] },
+    { enabled: true, backend: "shadow", sandbox_command: ["sandbox"] },
+  ]) {
+    expect(
+      AgentsConfigSchema.safeParse({ agents: baseAgents, heavy_jobs: { remote } }).success,
+    ).toBe(false);
+  }
+});

@@ -53,6 +53,7 @@ import {
 } from "./thought-analyzer.js";
 
 export const MERGE_RESULT_STATUSES = Object.freeze([
+  "cancelled",
   "merged",
   "rebased",
   "rebase_conflict",
@@ -597,6 +598,16 @@ interface ReconcileCtx {
 
 type CmdResultWithTimeout = CommandResult & { timedOut?: boolean };
 
+class ReconcileCancelled extends Error {}
+
+function throwIfCancelled(ctx: ReconcileCtx): void {
+  if (ctx.signal?.aborted) throw new ReconcileCancelled();
+}
+
+function throwIfCheckCancelled(ctx: ReconcileCtx, argv: CommandArgs): void {
+  if (argv[0] !== "git") throwIfCancelled(ctx);
+}
+
 interface RemoteReconcileCommand {
   runner: RemoteHeavyRunner;
   jobClass: RemoteHeavyClass;
@@ -650,6 +661,7 @@ async function tryRemoteReconcileCommand(
   cwd: string,
   timeoutSeconds?: number,
 ): Promise<RemoteReconcileAttempt> {
+  throwIfCancelled(ctx);
   const remote = await command.runner.run({
     argv: command.remoteArgv,
     cwd,
@@ -659,6 +671,7 @@ async function tryRemoteReconcileCommand(
     tag: `penumbra:reconcile:${ctx.handoffId}:${command.stage}`,
     signal: ctx.signal,
   });
+  throwIfCancelled(ctx);
   return remote.ran
     ? { ran: true, result: remoteCommandResult(remote, argv) }
     : { ran: false, reason: remote.reason };
@@ -671,6 +684,7 @@ async function execCmd(
   timeoutSeconds?: number,
   deadline?: TestStageDeadline,
 ): Promise<CmdResultWithTimeout> {
+  throwIfCheckCancelled(ctx, argv);
   const timeoutForCommand = (): number | undefined =>
     deadline === undefined ? timeoutSeconds : remainingStageSeconds(deadline);
   const remoteCommand = remoteReconcileCommandFor(ctx, argv, cwd);
@@ -715,6 +729,7 @@ async function execCmd(
       }
     }
   }
+  throwIfCheckCancelled(ctx, argv);
   return await runCommand(argv, cwd, ctx.deps.log, ctx.deps.exec, timeoutForCommand());
 }
 
@@ -1753,7 +1768,7 @@ async function runDeclaredCommands(
       const res = await execCmd(ctx, argv, ctx.wt.path, remainingStageSeconds(deadline));
       if (res.timedOut) return { kind: "timeout", command };
     } catch (err: unknown) {
-      if (err instanceof HeavyGateAdmissionError) throw err;
+      if (err instanceof HeavyGateAdmissionError || err instanceof ReconcileCancelled) throw err;
       return declaredCommandErrorOutcome(command, err);
     }
   }
@@ -1893,7 +1908,7 @@ async function handleTypecheckStageError(
   err: unknown,
   affectedPackages: string[] | null,
 ): Promise<MergeResult | null> {
-  if (err instanceof HeavyGateAdmissionError) throw err;
+  if (err instanceof HeavyGateAdmissionError || err instanceof ReconcileCancelled) throw err;
   const info = commandErrorInfo(err);
   if (isResourceKilledCommand(info)) {
     return await emitResourceEnvironmentError(
@@ -1922,6 +1937,7 @@ async function runTypecheckStage(ctx: ReconcileCtx): Promise<MergeResult | null>
   try {
     return await runBuiltInTypecheck(ctx, affectedPackages, timeout);
   } catch (err: unknown) {
+    if (err instanceof ReconcileCancelled) throw err;
     return await handleTypecheckStageError(ctx, err, affectedPackages);
   }
 }
@@ -1967,7 +1983,7 @@ async function runParsedBunCommand(
       report,
     };
   } catch (err: unknown) {
-    if (err instanceof HeavyGateAdmissionError) throw err;
+    if (err instanceof HeavyGateAdmissionError || err instanceof ReconcileCancelled) throw err;
     if (err instanceof TestStageDeadlineExhaustedError) return environmentFailureOutcome(err);
     const info = commandErrorInfo(err);
     const report = parseBunTestReport(`${info.stdout}${info.stderr}`);
@@ -2201,7 +2217,7 @@ async function runBunTestBaseline(
     }
     return await runBunTestCommand(ctx, testArgs, scratchPath, deadline);
   } catch (err) {
-    if (err instanceof HeavyGateAdmissionError) throw err;
+    if (err instanceof HeavyGateAdmissionError || err instanceof ReconcileCancelled) throw err;
     return environmentFailureOutcome(err);
   } finally {
     await execGitSafe(ctx, ["worktree", "remove", "--force", scratchPath], ctx.repoDir);
@@ -2228,7 +2244,7 @@ async function getCachedBunTestBaseline(
     return outcome;
   } catch (err) {
     if (testBaselineCache.get(key) === pending) testBaselineCache.delete(key);
-    if (err instanceof HeavyGateAdmissionError) throw err;
+    if (err instanceof HeavyGateAdmissionError || err instanceof ReconcileCancelled) throw err;
     throw err;
   }
 }
@@ -2573,7 +2589,7 @@ async function runTestsStage(ctx: ReconcileCtx): Promise<MergeResult | null> {
 }
 
 async function emitTestsStageError(ctx: ReconcileCtx, err: unknown): Promise<MergeResult> {
-  if (err instanceof HeavyGateAdmissionError) throw err;
+  if (err instanceof HeavyGateAdmissionError || err instanceof ReconcileCancelled) throw err;
   const { deps, handoffId, state } = ctx;
   const info = commandErrorInfo(err);
   if (isResourceKilledCommand(info)) {
@@ -2723,6 +2739,19 @@ async function runPrCreationStage(ctx: ReconcileCtx): Promise<MergeResult> {
   }
 }
 
+async function runReconcileChecks(ctx: ReconcileCtx): Promise<MergeResult | null> {
+  if (ctx.mode === "git-only") return null;
+  try {
+    const typecheck = await runHeavyStage(ctx, "typecheck", () => runTypecheckStage(ctx));
+    if (typecheck) return typecheck;
+    return await runHeavyStage(ctx, "tests", () => runTestsStage(ctx));
+  } catch (err) {
+    if (!(err instanceof ReconcileCancelled)) throw err;
+    ctx.deps.log.info({ handoffId: ctx.handoffId }, "reconciliation cancelled");
+    return { status: "cancelled" };
+  }
+}
+
 export function createMergeReconciler(
   deps: ReconcilerDeps,
 ): (handoffId: string, signal?: AbortSignal) => Promise<MergeResult> {
@@ -2730,6 +2759,7 @@ export function createMergeReconciler(
     handoffId: string,
     signal?: AbortSignal,
   ): Promise<MergeResult> {
+    if (signal?.aborted) return { status: "cancelled" };
     const wt = deps.worktreeManager.getWorktree(handoffId);
     if (!wt) {
       deps.log.debug({ handoffId }, "no worktree found for reconciliation, skipping");
@@ -2812,13 +2842,8 @@ export function createMergeReconciler(
     }
     await gatherChangedFiles(ctx);
 
-    if (ctx.mode !== "git-only") {
-      const typecheckResult = await runHeavyStage(ctx, "typecheck", () => runTypecheckStage(ctx));
-      if (typecheckResult) return typecheckResult;
-
-      const testResult = await runHeavyStage(ctx, "tests", () => runTestsStage(ctx));
-      if (testResult) return testResult;
-    }
+    const checksResult = await runReconcileChecks(ctx);
+    if (checksResult) return checksResult;
 
     return await globalMergeLock.withLock(async () => {
       return await runPrCreationStage(ctx);

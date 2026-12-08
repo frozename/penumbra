@@ -7,6 +7,7 @@ export interface WorkerShutdownDeps {
   heartbeatLoop: { stop(): void };
   prewarmAbort: { abort(reason?: unknown): void };
   reconcileAbort?: { abort(reason?: unknown): void };
+  reconcileIdle?: () => Promise<void>;
   prewarmLoop?: { stop(): void } | null;
   getPrewarmLoop?: () => { stop(): void } | null;
   usagePoller?: { stop(): void } | null;
@@ -43,6 +44,7 @@ export function createWorkerShutdown(deps: WorkerShutdownDeps): (sig: string) =>
       deps.terminalOutbox?.stop();
       deps.dispatcher.stop();
       await deps.dispatcher.idle();
+      await deps.reconcileIdle?.();
       deps.heartbeatLoop.stop();
       await deps.eventQueue.stop();
       if (!timedOut) deps.exit(0);

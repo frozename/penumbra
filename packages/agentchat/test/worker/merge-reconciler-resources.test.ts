@@ -531,7 +531,7 @@ test.skipIf(process.platform === "win32")(
     expect(outcome).toBe("settled");
     expect(Date.now() - startedAt).toBeLessThan(5_000);
     expect(processGroupExists(pid)).toBe(false);
-    expect(result?.status).toBe("typecheck_failed");
+    expect(result?.status).toBe("cancelled");
   },
   9_000,
 );
@@ -876,3 +876,110 @@ test("a typecheck DEFER uses reconcile-typecheck once and preserves local typech
     ),
   ).toBe(true);
 });
+
+test("kills mutation allowing an already cancelled reconcile to run local checks", async () => {
+  prepareOwnedWorktree("h-cancel-before");
+  const controller = new AbortController();
+  controller.abort();
+  const result = await createMergeReconciler(makeDeps(undefined, () => null))(
+    "h-cancel-before",
+    controller.signal,
+  );
+  expect(result.status).toBe("cancelled");
+  expect(execHistory.some((cmd) => cmd.startsWith("bun tsc") || cmd.startsWith("bun test"))).toBe(
+    false,
+  );
+  expect(captured).toHaveLength(0);
+});
+
+test("kills mutation converting an aborted remote exit 130 into an agent failure", async () => {
+  prepareOwnedWorktree("h-cancel-remote");
+  const controller = new AbortController();
+  const runner: RemoteHeavyRunner = {
+    run: () => {
+      controller.abort();
+      return Promise.resolve({
+        ran: true,
+        exitCode: 130,
+        stdout: "",
+        stderr: "",
+        timedOut: false,
+        durationMs: 0,
+      });
+    },
+  };
+  const result = await createMergeReconciler(makeDeps(undefined, () => runner))(
+    "h-cancel-remote",
+    controller.signal,
+  );
+  expect(result.status).toBe("cancelled");
+  expect(execHistory.some((cmd) => cmd.startsWith("bun tsc") || cmd.startsWith("bun test"))).toBe(
+    false,
+  );
+  expect(captured).toHaveLength(0);
+});
+
+test.skipIf(process.platform === "win32")(
+  "kills mutation exiting shutdown before a SIGTERM-ignoring client group is gone",
+  async () => {
+    const { createWorkerShutdown } = await import("@src/worker/shutdown.js");
+    prepareOwnedWorktree("h-shutdown-stubborn");
+    const dir = mkdtempSync(join(root, "shutdown-client-"));
+    const pidFile = join(dir, "pid");
+    const client = join(dir, "client");
+    writeFileSync(
+      client,
+      `#!/bin/sh\ntrap '' TERM\necho $$ > "${pidFile}"\nwhile :; do sleep 1; done\n`,
+      { mode: 0o755 },
+    );
+    const runner = createTesthostRunner(
+      () => ({
+        backend: "testhost",
+        command: [client],
+        terminals: true,
+        reconciler: true,
+        deadlineSlackMs: 30000,
+      }),
+      { env: { PATH: "/bin:/usr/bin" }, home: dir, log: quietLog },
+    );
+    const controller = new AbortController();
+    const pending = createMergeReconciler(makeDeps(undefined, () => runner))(
+      "h-shutdown-stubborn",
+      controller.signal,
+    );
+    await waitForPath(pidFile);
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    const noop = (): void => {
+      /* test stub */
+    };
+    const shutdown = createWorkerShutdown({
+      log: { info: noop },
+      controlAbort: { abort: noop },
+      prewarmAbort: { abort: noop },
+      reconcileAbort: controller,
+      reconcileIdle: async () => {
+        await pending;
+      },
+      heartbeatLoop: { stop: noop },
+      shutdownAllAcpWarmPools: noop,
+      eventSource: { stop: noop },
+      permissionDaemonClient: { stop: noop },
+      dispatcher: { stop: noop, idle: noop },
+      eventQueue: { stop: noop },
+      exit: noop,
+      shutdownTimeoutMs: 4000,
+    });
+    try {
+      await shutdown("SIGTERM");
+      expect(processGroupExists(pid)).toBe(false);
+    } finally {
+      try {
+        process.kill(-pid, "SIGKILL");
+      } catch {
+        /* already gone */
+      }
+      await pending;
+    }
+  },
+  8000,
+);
