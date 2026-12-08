@@ -82,7 +82,8 @@ test("loadProjectRegistry returns an empty registry for a missing file", () => {
   expect(reg.list().length).toBe(0);
 });
 
-test("POST /agentchat/reload refreshes the project registry snapshot", async () => {
+// kills a captured registry snapshot
+test("POST /agentchat/reload refreshes the project registry and the worktree manager resolves added project roots", async () => {
   const services = makeServices();
   const daemonSvc = services as unknown as DaemonServices;
   const path = writeRegistry(`projects:\n  - project_id: penumbra\n    root_path: /tmp/penumbra\n`);
@@ -121,4 +122,5 @@ test("POST /agentchat/reload refreshes the project registry snapshot", async () 
       .map((entry) => entry.project_id)
       .sort(),
   ).toEqual(["penumbra", "sirius"]);
+  expect(services.worktreeManager.projectRootFor("sirius")).toBe("/tmp/sirius");
 });
