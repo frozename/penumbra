@@ -1329,19 +1329,21 @@ function registerPermissionHandler(ctx: DispatchTurnContext, opts: StdioAcpOptio
 }
 
 function resolveToolName(update: AcpSessionUpdate, toolNames: Map<string, string>): string | null {
+  if (typeof update.toolCallId === "string") {
+    const cached = toolNames.get(update.toolCallId);
+    if (cached !== undefined) return cached;
+  }
   if (typeof update.title === "string" && update.title.length > 0) return update.title;
   if (typeof update.kind === "string" && update.kind.length > 0) return update.kind;
-  if (typeof update.toolCallId === "string") {
-    return toolNames.get(update.toolCallId) ?? null;
-  }
   return null;
 }
 
 function resolveToolKind(update: AcpSessionUpdate, toolKinds: Map<string, string>): string | null {
-  if (typeof update.kind === "string" && update.kind.length > 0) return update.kind;
   if (typeof update.toolCallId === "string") {
-    return toolKinds.get(update.toolCallId) ?? null;
+    const cached = toolKinds.get(update.toolCallId);
+    if (cached !== undefined) return cached;
   }
+  if (typeof update.kind === "string" && update.kind.length > 0) return update.kind;
   return null;
 }
 
@@ -1351,8 +1353,14 @@ function rememberToolMetadata(ctx: DispatchTurnContext, update: AcpSessionUpdate
     (typeof update.title === "string" && update.title) ||
     (typeof update.kind === "string" && update.kind) ||
     null;
-  if (toolName !== null) ctx.toolNames.set(update.toolCallId, toolName);
-  if (typeof update.kind === "string" && update.kind.length > 0) {
+  if (toolName !== null && !ctx.toolNames.has(update.toolCallId)) {
+    ctx.toolNames.set(update.toolCallId, toolName);
+  }
+  if (
+    typeof update.kind === "string" &&
+    update.kind.length > 0 &&
+    !ctx.toolKinds.has(update.toolCallId)
+  ) {
     ctx.toolKinds.set(update.toolCallId, update.kind);
   }
 }

@@ -2,6 +2,7 @@ import { describe, expect, test, vi } from "bun:test";
 
 import type { NotificationEvent } from "@src/worker/capture-port.js";
 import {
+  classifyToolWait,
   CompletedToolSignatureTracker,
   toolMayChangeFiles,
 } from "@src/worker/dispatch-guard-progress.js";
@@ -1289,6 +1290,31 @@ describe("createDispatchGuard no-progress breaker", () => {
     expect(toolMayChangeFiles("Wrote /repo/packages/src/index.ts", null)).toBe(true);
     expect(toolMayChangeFiles("Ran git commit -m update", null, "execute")).toBe(true);
     expect(toolMayChangeFiles("Read /repo/packages/src/index.ts", null, "read")).toBe(false);
+    expect(toolMayChangeFiles("Ran rm -rf build", null, "read")).toBe(false);
+    expect(toolMayChangeFiles("bash", { command: "rm -rf build" }, "search")).toBe(false);
+    expect(toolMayChangeFiles("Ran rm -rf build", null, "execute")).toBe(true);
+  });
+
+  test("read and search kinds prevent misleading ACP titles from resetting repeats", () => {
+    // Kills the mutation that accepts a write-like title regardless of ACP kind.
+    for (const kind of ["read", "search"]) {
+      const { guard } = makeGuard();
+      for (let i = 0; i < 20; i += 1) {
+        observeToolCycle(guard, `${kind}-${String(i)}`, null, "same", "Created report", kind);
+      }
+      expect(guard.error?.code).toBe("no_progress_loop");
+      guard.dispose();
+    }
+    expect(toolMayChangeFiles("Created report", null)).toBe(true);
+  });
+
+  test("Devin command titles alone do not identify deliberate waits", () => {
+    // Kills the mutation that includes the Ran title in wait command candidates.
+    expect(classifyToolWait("Ran sleep", null, 0, "execute")).toBeNull();
+    expect(classifyToolWait("Ran sleep 30", null, 0, "execute")).toBeNull();
+    expect(classifyToolWait("Ran sleep", { command: "sleep 30" }, 0, "execute")).toBe(
+      "command_wait",
+    );
   });
 
   test("a Devin ACP edit resets the repeated read-only command arm", () => {
