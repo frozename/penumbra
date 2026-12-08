@@ -468,37 +468,99 @@ describe("createDispatchGuard no-progress breaker", () => {
     guard.dispose();
   });
 
-  test("sleep polling with identical output does not arm the repeat breaker", () => {
+  test("identical sleep polling trips only after the default wait idle budget", () => {
     const { guard, advanceMs } = makeTimedGuard({});
     const input = { command: "sleep 30; gh pr checks 123" };
     const output = { content: [{ type: "text", text: "all checks pass" }] };
 
-    for (let i = 0; i < 60; i += 1) {
-      observeToolCycle(guard, `tc-sleep-poll-${String(i)}`, input, output);
-      advanceMs(30_000);
+    observeToolCycle(guard, "tc-sleep-poll-first", input, output);
+    for (let minute = 0; minute < 45; minute += 1) {
+      advanceMs(60_000);
+      observeToolCycle(guard, `tc-sleep-poll-${String(minute)}`, input, output);
       guard.observe({ kind: "agent_heartbeat" });
       expect(guard.error).toBeNull();
     }
 
-    expect(guard.signal.aborted).toBe(false);
+    advanceMs(1);
+    guard.observe({ kind: "agent_heartbeat" });
+    expect(guard.error?.code).toBe("no_progress_loop");
+    expect(guard.signal.aborted).toBe(true);
     guard.dispose();
   });
 
-  test("one-minute sleep polling does not trip in 60 minutes", () => {
-    const { guard, advanceMs } = makeTimedGuard({});
-    const input = { command: "sleep 60; gh pr checks 123" };
+  test("the wait idle budget is configurable", () => {
+    const { guard, advanceMs } = makeTimedGuard({
+      no_progress_loop: { consecutive_identical_replies: 100, wait_idle_ms: 2 * 60_000 },
+    });
+    const input = { command: "sleep 30; gh pr checks 123" };
     const output = { content: [{ type: "text", text: "all checks pass" }] };
 
-    for (let i = 0; i < 60; i += 1) {
-      observeToolCycle(guard, `tc-minute-poll-${String(i)}`, input, output);
-      advanceMs(60_000);
-      guard.observe({ kind: "agent_heartbeat" });
-      expect(guard.error).toBeNull();
-    }
+    observeToolCycle(guard, "tc-custom-wait-first", input, output);
+    advanceMs(2 * 60_000);
+    observeToolCycle(guard, "tc-custom-wait-repeat", input, output);
+    guard.observe({ kind: "agent_heartbeat" });
+    expect(guard.error).toBeNull();
 
-    expect(guard.signal.aborted).toBe(false);
+    advanceMs(1);
+    guard.observe({ kind: "agent_heartbeat" });
+    expect(guard.error?.code).toBe("no_progress_loop");
     guard.dispose();
   });
+
+  test("a repeated deliberate wait does not reset identical reply tracking", () => {
+    const { guard } = makeGuard({
+      no_progress_loop: { consecutive_identical_replies: 2, window_ms: 1_200_000 },
+    });
+    const input = { command: "sleep 30; gh pr checks 123" };
+    const output = { content: [{ type: "text", text: "all checks pass" }] };
+    const reply = "waiting for the same CI result ".repeat(5);
+
+    observeToolCycle(guard, "tc-wait-reply-seed", input, output);
+    guard.observe(messageChunk(reply));
+    guard.observe(usageUpdate(1_000));
+    observeToolCycle(guard, "tc-wait-reply-repeat", input, output);
+    guard.observe(messageChunk(reply));
+    guard.observe(usageUpdate(1_000));
+
+    expect(guard.error?.code).toBe("no_progress_loop");
+    expect(guard.error?.message).toContain("consecutive identical model replies");
+    guard.dispose();
+  });
+
+  test.each(["gh pr checks 123 --watch", "gh run watch 123"])(
+    "changing output from %s never trips in 120 minutes, then repeated output ages out",
+    (command) => {
+      const { guard, advanceMs } = makeTimedGuard({});
+      const input = { command };
+
+      for (let minute = 0; minute < 120; minute += 1) {
+        observeToolCycle(guard, `tc-changing-${command}-${String(minute)}`, input, {
+          content: [{ type: "text", text: `check update ${String(minute)}` }],
+        });
+        advanceMs(60_000);
+        guard.observe({ kind: "agent_heartbeat" });
+        expect(guard.error).toBeNull();
+      }
+      expect(guard.signal.aborted).toBe(false);
+
+      const unchangedOutput = { content: [{ type: "text", text: "check update 119" }] };
+      for (let minute = 0; minute < 44; minute += 1) {
+        advanceMs(60_000);
+        observeToolCycle(
+          guard,
+          `tc-unchanging-${command}-${String(minute)}`,
+          input,
+          unchangedOutput,
+        );
+        guard.observe({ kind: "agent_heartbeat" });
+        expect(guard.error).toBeNull();
+      }
+      advanceMs(1);
+      guard.observe({ kind: "agent_heartbeat" });
+      expect(guard.error?.code).toBe("no_progress_loop");
+      guard.dispose();
+    },
+  );
 
   test("watch-shaped polling commands with identical output do not arm the repeat breaker", () => {
     const commands = [
@@ -539,6 +601,52 @@ describe("createDispatchGuard no-progress breaker", () => {
     guard.dispose();
   });
 
+  test("an identical 25 second command loop trips at the runtime-exempt repeat ceiling", () => {
+    const { guard, advanceMs } = makeTimedGuard({});
+    const input = { command: "bun test x.test.ts" };
+    const output = { content: [{ type: "text", text: "1 pass" }] };
+    let elapsedMs = 0;
+
+    for (let i = 0; i < 59; i += 1) {
+      guard.observe(pendingTool(`tc-runtime-exempt-${String(i)}`, "bash", input));
+      advanceMs(25_000);
+      elapsedMs += 25_000;
+      guard.observe(completedToolWith(`tc-runtime-exempt-${String(i)}`, "bash", input, output));
+      expect(guard.error).toBeNull();
+    }
+    guard.observe(pendingTool("tc-runtime-exempt-final", "bash", input));
+    advanceMs(25_000);
+    elapsedMs += 25_000;
+    guard.observe(completedToolWith("tc-runtime-exempt-final", "bash", input, output));
+
+    expect(elapsedMs).toBe(60 * 25_000);
+    expect(guard.error?.code).toBe("no_progress_loop");
+    expect(guard.error?.message).toContain("60 consecutive runtime-exempt repeats");
+    guard.dispose();
+  });
+
+  test("a non-command tool running 25 seconds is not runtime exempt", () => {
+    const { guard, advanceMs } = makeTimedGuard({});
+    const input = { file_path: "packages/src/index.ts" };
+    const output = { content: [{ type: "text", text: "same file contents" }] };
+
+    for (let i = 0; i < 19; i += 1) {
+      guard.observe(pendingTool(`tc-slow-read-${String(i)}`, "fs/read_text_file", input));
+      advanceMs(25_000);
+      guard.observe(
+        completedToolWith(`tc-slow-read-${String(i)}`, "fs/read_text_file", input, output),
+      );
+      expect(guard.error).toBeNull();
+    }
+    guard.observe(pendingTool("tc-slow-read-final", "fs/read_text_file", input));
+    advanceMs(25_000);
+    guard.observe(completedToolWith("tc-slow-read-final", "fs/read_text_file", input, output));
+
+    expect(guard.error?.code).toBe("no_progress_loop");
+    expect(guard.error?.message).toContain("20 repeats");
+    guard.dispose();
+  });
+
   test("a fast identical grep loop still trips at 20 repeats", () => {
     const { guard } = makeGuard();
     const input = { command: "grep -n needle packages/src/index.ts" };
@@ -554,6 +662,25 @@ describe("createDispatchGuard no-progress breaker", () => {
     expect(guard.signal.aborted).toBe(true);
     guard.dispose();
   });
+
+  test.each(["grep -rn -- --watch src", "rg -- --watch packages", "rg -e --watch packages"])(
+    "watch-looking search command %s trips at 20 identical repeats",
+    (command) => {
+      const { guard } = makeGuard();
+      const input = { command };
+      const output = { content: [{ type: "text", text: "packages/a.ts:7:--watch" }] };
+
+      for (let i = 0; i < 19; i += 1) {
+        observeToolCycle(guard, `tc-search-watch-${command}-${String(i)}`, input, output);
+        expect(guard.error).toBeNull();
+      }
+      observeToolCycle(guard, `tc-search-watch-${command}-final`, input, output);
+
+      expect(guard.error?.code).toBe("no_progress_loop");
+      expect(guard.signal.aborted).toBe(true);
+      guard.dispose();
+    },
+  );
 
   test("the default no-progress window is 20 minutes and only trips after it elapses", () => {
     const { guard, advanceMs } = makeTimedGuard({

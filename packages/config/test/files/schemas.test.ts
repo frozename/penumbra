@@ -152,6 +152,7 @@ describe("AgentsConfigSchema", () => {
         consecutive_identical_replies: 8,
         repeated_tool_signatures: 6,
         window_ms: 120_000,
+        wait_idle_ms: 300_000,
       },
     });
     expect(parsed.max_wall_clock_ms).toBe(300_000);
@@ -165,6 +166,7 @@ describe("AgentsConfigSchema", () => {
       consecutive_identical_replies: 8,
       repeated_tool_signatures: 6,
       window_ms: 120_000,
+      wait_idle_ms: 300_000,
     });
 
     const unset = AgentConfigSchema.parse({ name: "plain", adapter: "stdio-acp" });
@@ -207,6 +209,20 @@ describe("AgentsConfigSchema", () => {
         name: "a",
         adapter: "stdio-acp",
         no_progress_loop: { repeated_tool_signatures: 0 },
+      }),
+    ).toThrow();
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        no_progress_loop: { wait_idle_ms: 0 },
+      }),
+    ).toThrow();
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        no_progress_loop: { wait_idle_ms: 1.5 },
       }),
     ).toThrow();
     expect(() =>

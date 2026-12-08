@@ -358,6 +358,7 @@ export const NoProgressLoopConfigSchema = z
     consecutive_identical_replies: z.number().int().positive().optional(),
     repeated_tool_signatures: z.number().int().positive().optional(),
     window_ms: z.number().int().positive().optional(),
+    wait_idle_ms: z.number().int().positive().optional(),
   })
   .strict();
 export type NoProgressLoopConfig = z.infer<typeof NoProgressLoopConfigSchema>;

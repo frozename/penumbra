@@ -207,22 +207,24 @@ export function toolMayChangeFiles(
   );
 }
 
-export function toolIsDeliberateWait(
+export type ToolWaitClassification = "command_wait" | "long_runtime";
+
+export function classifyToolWait(
   toolName: string | null,
   input: unknown,
   runtimeMs: number | null,
   toolKind?: string | null,
-): boolean {
-  if (runtimeMs !== null && runtimeMs >= DELIBERATE_WAIT_RUNTIME_MS) return true;
-  if (!isCommandTool(toolName, toolKind)) return false;
+): ToolWaitClassification | null {
+  if (!isCommandTool(toolName, toolKind)) return null;
   const candidates = commandCandidates(toolName, input);
   for (const shell of candidates.shells) {
-    if (shellCommandHasDeliberateWait(shell)) return true;
+    if (shellCommandHasDeliberateWait(shell)) return "command_wait";
   }
   for (const argv of candidates.argvs) {
-    if (shellArgvHasDeliberateWait(argv)) return true;
+    if (shellArgvHasDeliberateWait(argv)) return "command_wait";
   }
-  return false;
+  if (runtimeMs !== null && runtimeMs >= DELIBERATE_WAIT_RUNTIME_MS) return "long_runtime";
+  return null;
 }
 
 export interface ToolSignatureObservation {
@@ -248,20 +250,32 @@ export class CompletedToolSignatureTracker {
     now: number,
     countRepeat = true,
   ): ToolSignatureObservation {
-    if (!countRepeat) {
-      return { unseen: false, consecutiveCount: 0, windowCount: 0, fileChanging };
-    }
-    if (fileChanging) {
-      const unseen = !this.entries.has(signature);
-      for (const [key] of this.entries) this.entries.set(key, []);
-      if (!unseen) this.entries.delete(signature);
-      this.entries.set(signature, []);
-      this.evictOldest();
-      this.lastSignature = null;
-      this.consecutiveCount = 0;
-      return { unseen, consecutiveCount: 0, windowCount: 0, fileChanging };
-    }
+    if (!countRepeat) return this.observeExempt(signature, fileChanging);
+    if (fileChanging) return this.observeFileChanging(signature);
+    return this.observeCounted(signature, now);
+  }
 
+  private observeExempt(signature: string, fileChanging: boolean): ToolSignatureObservation {
+    const existing = this.entries.get(signature);
+    const unseen = existing === undefined;
+    if (!unseen) this.entries.delete(signature);
+    this.entries.set(signature, existing ?? []);
+    this.evictOldest();
+    return { unseen, consecutiveCount: 0, windowCount: 0, fileChanging };
+  }
+
+  private observeFileChanging(signature: string): ToolSignatureObservation {
+    const unseen = !this.entries.has(signature);
+    for (const [key] of this.entries) this.entries.set(key, []);
+    if (!unseen) this.entries.delete(signature);
+    this.entries.set(signature, []);
+    this.evictOldest();
+    this.lastSignature = null;
+    this.consecutiveCount = 0;
+    return { unseen, consecutiveCount: 0, windowCount: 0, fileChanging: true };
+  }
+
+  private observeCounted(signature: string, now: number): ToolSignatureObservation {
     const existing = this.entries.get(signature);
     const unseen = existing === undefined;
     if (existing !== undefined) this.entries.delete(signature);
@@ -278,7 +292,7 @@ export class CompletedToolSignatureTracker {
       unseen,
       consecutiveCount: this.consecutiveCount,
       windowCount: times.length,
-      fileChanging,
+      fileChanging: false,
     };
   }
 

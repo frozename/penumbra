@@ -2,10 +2,11 @@ import { createHash } from "node:crypto";
 
 import type { NotificationEvent } from "./capture-port.js";
 
+import { failureSignature } from "./dispatch-guard-output.js";
 import {
+  classifyToolWait,
   completedToolSignature,
   CompletedToolSignatureTracker,
-  toolIsDeliberateWait,
   toolMayChangeFiles,
 } from "./dispatch-guard-progress.js";
 
@@ -38,6 +39,7 @@ export interface DispatchGuardBounds {
     consecutive_identical_replies?: number;
     repeated_tool_signatures?: number;
     window_ms?: number;
+    wait_idle_ms?: number;
   };
   options?: {
     requestTimeoutMs?: number;
@@ -85,6 +87,7 @@ const DEFAULT_WINDOW_FAILURES = 200;
 const DEFAULT_WINDOW_MS = 10 * 60_000;
 const DEFAULT_NO_PROGRESS_IDENTICAL_REPLIES = 20;
 const DEFAULT_NO_PROGRESS_WINDOW_MS = 20 * 60_000;
+const DEFAULT_NO_PROGRESS_WAIT_IDLE_MS = 45 * 60_000;
 const DEFAULT_REPEATED_TOOL_SIGNATURES = 20;
 const DEFAULT_WIRE_STALL_MS = 20 * 60_000;
 const WIRE_STALL_RACE_MARGIN_MS = 2 * 60_000;
@@ -92,74 +95,6 @@ const RECENT_WIRE_ACTIVITY_MS = 2 * 60_000;
 const MIN_IDENTICAL_REPLY_CHARS = 64;
 const MAX_ASSISTANT_CONTENT_SIGNATURES = 64;
 const MAX_ASSISTANT_BUFFER_CHARS = 128_000;
-
-function circularOutputReplacer(): (key: string, value: unknown) => unknown {
-  const seen = new WeakSet<object>();
-  return (_key, value) => {
-    if (typeof value === "bigint") return value.toString();
-    if (typeof value !== "object" || value === null) return value;
-    if (seen.has(value)) return "[Circular]";
-    seen.add(value);
-    return value;
-  };
-}
-
-function primitiveOutputString(output: unknown): string | null {
-  if (typeof output === "string") return output;
-  if (typeof output === "number" || typeof output === "boolean" || typeof output === "bigint") {
-    return String(output);
-  }
-  return null;
-}
-
-function fallbackOutputString(output: unknown): string {
-  if (typeof output === "function" || typeof output === "symbol") return String(output);
-  if (typeof output === "object" && output !== null) return Object.prototype.toString.call(output);
-  return "";
-}
-
-function stringifyOutput(output: unknown): string {
-  const primitive = primitiveOutputString(output);
-  if (primitive !== null) return primitive;
-  try {
-    const serialized: unknown = JSON.stringify(output, circularOutputReplacer());
-    return typeof serialized === "string" ? serialized : "";
-  } catch {
-    return fallbackOutputString(output);
-  }
-}
-
-function outputSize(output: unknown): number {
-  if (output === undefined || output === null) return 0;
-  return Buffer.byteLength(stringifyOutput(output), "utf8");
-}
-
-function extractErrorCode(value: unknown, depth = 0, seen = new Set<object>()): string | null {
-  if (typeof value !== "object" || value === null || depth > 4 || seen.has(value)) return null;
-  seen.add(value);
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      const found = extractErrorCode(item, depth + 1, seen);
-      if (found !== null) return found;
-    }
-    return null;
-  }
-  const record = value as Record<string, unknown>;
-  const direct = record.code;
-  if (typeof direct === "string" || typeof direct === "number") return String(direct);
-  for (const item of Object.values(record)) {
-    const found = extractErrorCode(item, depth + 1, seen);
-    if (found !== null) return found;
-  }
-  return null;
-}
-
-function failureSignature(toolName: string | null | undefined, output: unknown): string {
-  const tool = toolName && toolName.length > 0 ? toolName : "<unknown>";
-  const code = extractErrorCode(output);
-  const signature = code === null ? `size:${String(outputSize(output))}` : `code:${code}`;
-  return `${tool}\0${signature}`;
-}
 
 const GUARD_REFUSAL_LOOP_MARKER = "guard_refusal_loop:";
 
@@ -197,6 +132,9 @@ interface GuardState {
   bridgeCumulativeUsageBase: number;
   lastBridgeCumulativeUsageTokens: number | null;
   lastProgressAt: number;
+  lastCompletedToolWasWait: boolean;
+  lastRuntimeExemptSignature: string | null;
+  consecutiveRuntimeExemptRepeats: number;
   pendingToolCallIds: Set<string>;
   assistantContentSignatures: Map<string, true>;
   assistantBufferKind: AssistantContentNotification["kind"] | null;
@@ -217,6 +155,7 @@ interface GuardContext {
   windowMs: number;
   noProgressIdenticalReplyLimit: number;
   noProgressWindowMs: number;
+  noProgressWaitIdleMs: number;
   repeatedToolSignatureLimit: number;
   wireStallMs: number;
   completedToolSignatures: CompletedToolSignatureTracker;
@@ -371,6 +310,33 @@ function toolRuntimeMs(
   return startedAt === undefined ? null : Math.max(0, now - startedAt);
 }
 
+function observeRuntimeExemptRepeat(
+  ctx: GuardContext,
+  signature: string,
+  waitClassification: ReturnType<typeof classifyToolWait>,
+  fileChanging: boolean,
+): boolean {
+  if (waitClassification !== "long_runtime" || fileChanging) {
+    ctx.state.lastRuntimeExemptSignature = null;
+    ctx.state.consecutiveRuntimeExemptRepeats = 0;
+    return false;
+  }
+  ctx.state.consecutiveRuntimeExemptRepeats =
+    signature === ctx.state.lastRuntimeExemptSignature
+      ? ctx.state.consecutiveRuntimeExemptRepeats + 1
+      : 1;
+  ctx.state.lastRuntimeExemptSignature = signature;
+  const ceiling = ctx.repeatedToolSignatureLimit * 3;
+  if (ctx.state.consecutiveRuntimeExemptRepeats < ceiling) return false;
+  ctx.trip(
+    new DispatchGuardError(
+      "no_progress_loop",
+      `${String(ceiling)} consecutive runtime-exempt repeats of one completed tool signature with no file change`,
+    ),
+  );
+  return true;
+}
+
 function observeCompletedTool(ctx: GuardContext, event: ToolCallUpdateNotification): void {
   const toolName =
     nonEmptyToolName(event.toolName) ??
@@ -380,7 +346,7 @@ function observeCompletedTool(ctx: GuardContext, event: ToolCallUpdateNotificati
   const toolKind = resolveToolKind(ctx.state, event);
   const fileChanging = toolMayChangeFiles(toolName, input, toolKind);
   const at = ctx.now();
-  const deliberateWait = toolIsDeliberateWait(
+  const waitClassification = classifyToolWait(
     toolName,
     input,
     toolRuntimeMs(ctx.state, event, at),
@@ -390,10 +356,12 @@ function observeCompletedTool(ctx: GuardContext, event: ToolCallUpdateNotificati
     signature,
     fileChanging,
     at,
-    !deliberateWait || fileChanging,
+    waitClassification === null || fileChanging,
   );
+  ctx.state.lastCompletedToolWasWait = waitClassification !== null;
+  if (observeRuntimeExemptRepeat(ctx, signature, waitClassification, fileChanging)) return;
 
-  if (observation.unseen || observation.fileChanging || deliberateWait) {
+  if (observation.unseen || observation.fileChanging) {
     ctx.state.lastProgressAt = at;
     resetIdenticalReplyTracking(ctx.state);
   }
@@ -547,7 +515,10 @@ function evaluateNoProgressWindow(ctx: GuardContext): void {
   if (ctx.state.pendingToolCallIds.size > 0) return;
   const now = ctx.now();
   const idleMs = now - ctx.state.lastProgressAt;
-  if (idleMs <= ctx.noProgressWindowMs) return;
+  const idleBudgetMs = ctx.state.lastCompletedToolWasWait
+    ? ctx.noProgressWaitIdleMs
+    : ctx.noProgressWindowMs;
+  if (idleMs <= idleBudgetMs) return;
   const wireIdleMs = now - ctx.state.lastWireActivityAt;
   // A silent prompt belongs to the adapter's precise stall timer. The upper
   // bound stays as the backstop for a broken stall timer.
@@ -560,7 +531,7 @@ function evaluateNoProgressWindow(ctx: GuardContext): void {
   ctx.trip(
     new DispatchGuardError(
       "no_progress_loop",
-      `no progress signal for ${String(idleMs)}ms; no tool activity or new assistant content for ${String(ctx.noProgressWindowMs)}ms`,
+      `no progress signal for ${String(idleMs)}ms; no tool activity or new assistant content for ${String(idleBudgetMs)}ms`,
     ),
   );
 }
@@ -599,6 +570,9 @@ function observeGuardEvent(ctx: GuardContext, event: NotificationEvent): void {
 
 function resetProgressState(ctx: GuardContext): void {
   ctx.state.lastProgressAt = ctx.now();
+  ctx.state.lastCompletedToolWasWait = false;
+  ctx.state.lastRuntimeExemptSignature = null;
+  ctx.state.consecutiveRuntimeExemptRepeats = 0;
   ctx.state.pendingToolCallIds.clear();
   ctx.state.toolNames.clear();
   ctx.state.toolKinds.clear();
@@ -615,15 +589,8 @@ function resetProgressState(ctx: GuardContext): void {
   ctx.completedToolSignatures.clear();
 }
 
-export function createDispatchGuard(
-  parent: AbortSignal,
-  bounds: DispatchGuardBounds = {},
-  deps: { now?: () => number } = {},
-): DispatchGuard {
-  const now = deps.now ?? Date.now;
-  const controller = new AbortController();
-  const startedAt = now();
-  const state: GuardState = {
+function initialGuardState(startedAt: number): GuardState {
+  return {
     error: null,
     lastFailureSignature: null,
     consecutiveIdentical: 0,
@@ -637,6 +604,9 @@ export function createDispatchGuard(
     bridgeCumulativeUsageBase: 0,
     lastBridgeCumulativeUsageTokens: null,
     lastProgressAt: startedAt,
+    lastCompletedToolWasWait: false,
+    lastRuntimeExemptSignature: null,
+    consecutiveRuntimeExemptRepeats: 0,
     pendingToolCallIds: new Set(),
     assistantContentSignatures: new Map(),
     assistantBufferKind: null,
@@ -648,6 +618,16 @@ export function createDispatchGuard(
     lastWireActivityAt: startedAt,
     toolOrContentSeen: false,
   };
+}
+
+export function createDispatchGuard(
+  parent: AbortSignal,
+  bounds: DispatchGuardBounds = {},
+  deps: { now?: () => number } = {},
+): DispatchGuard {
+  const now = deps.now ?? Date.now;
+  const controller = new AbortController();
+  const state = initialGuardState(now());
 
   const trip = (error: DispatchGuardError): void => {
     if (state.error !== null) return;
@@ -655,6 +635,8 @@ export function createDispatchGuard(
     if (!controller.signal.aborted) controller.abort(error);
   };
   const noProgressWindowMs = bounds.no_progress_loop?.window_ms ?? DEFAULT_NO_PROGRESS_WINDOW_MS;
+  const noProgressWaitIdleMs =
+    bounds.no_progress_loop?.wait_idle_ms ?? DEFAULT_NO_PROGRESS_WAIT_IDLE_MS;
   const repeatedToolSignatureLimit =
     bounds.no_progress_loop?.repeated_tool_signatures ?? DEFAULT_REPEATED_TOOL_SIGNATURES;
   const configuredWireStallMs = bounds.options?.requestTimeoutMs;
@@ -675,6 +657,7 @@ export function createDispatchGuard(
       bounds.no_progress_loop?.consecutive_identical_replies ??
       DEFAULT_NO_PROGRESS_IDENTICAL_REPLIES,
     noProgressWindowMs,
+    noProgressWaitIdleMs,
     repeatedToolSignatureLimit,
     wireStallMs,
     completedToolSignatures: new CompletedToolSignatureTracker(
@@ -708,7 +691,10 @@ export function createDispatchGuard(
         }, wallClockMs);
   wallClockTimer?.unref();
 
-  const progressTickMs = Math.min(60_000, Math.max(100, Math.floor(noProgressWindowMs / 4)));
+  const progressTickMs = Math.min(
+    60_000,
+    Math.max(100, Math.floor(Math.min(noProgressWindowMs, noProgressWaitIdleMs) / 4)),
+  );
   const progressTimer = setInterval(() => {
     if (state.error === null) evaluateNoProgressWindow(ctx);
   }, progressTickMs);
