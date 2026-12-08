@@ -391,13 +391,17 @@ function startCommand(argv: CommandArgs, cwd: string, options: LocalCommandOptio
     detached: process.platform !== "win32",
   });
   const cancel = (): void => {
-    if (!proc.pid) return;
-    try {
-      if (process.platform !== "win32") process.kill(-proc.pid, "SIGKILL");
-      else proc.kill("SIGKILL");
-    } catch {
-      // The process group may have already exited.
+    if (proc.pid) {
+      try {
+        if (process.platform !== "win32") process.kill(-proc.pid, "SIGKILL");
+        else proc.kill("SIGKILL");
+      } catch {
+        // The process group may have already exited.
+      }
     }
+    // An escaped descendant can keep these pipes open after the kill.
+    proc.stdout.destroy();
+    proc.stderr.destroy();
   };
 
   let stdout = "";
@@ -420,10 +424,8 @@ function startCommand(argv: CommandArgs, cwd: string, options: LocalCommandOptio
   return {
     pid: proc.pid,
     promise: new Promise<CommandResult>((resolve, reject) => {
-      proc.on("close", (code, signal) => {
-        if (options.signal?.aborted) {
-          reject(new ReconcileCancelled());
-        } else if (stdoutBytes > maxBuffer || stderrBytes > maxBuffer) {
+      proc.once("close", (code, signal) => {
+        if (stdoutBytes > maxBuffer || stderrBytes > maxBuffer) {
           reject(new Error(`Command exceeded maxBuffer: ${argv.join(" ")}`));
         } else if (code === 0) {
           resolve({ stdout, stderr });
@@ -440,7 +442,7 @@ function startCommand(argv: CommandArgs, cwd: string, options: LocalCommandOptio
         }
       });
 
-      proc.on("error", (err) => {
+      proc.once("error", (err) => {
         reject(err);
       });
     }),
@@ -461,48 +463,31 @@ async function runCommand(
     const run: CommandRun = exec
       ? { promise: exec(argv, { cwd, ...(signal ? { signal } : {}) }), cancel: noop }
       : startCommand(argv, cwd, options);
-    signal?.addEventListener("abort", run.cancel, { once: true });
-    if (signal?.aborted) run.cancel();
-    try {
-      if (timeoutSeconds === undefined) return await run.promise;
-      return await runWithTimeout(run, timeoutSeconds, () => {
-        log.warn({ cmd: argv.join(" "), pid: run.pid }, "command timed out, killing process group");
-      });
-    } finally {
-      signal?.removeEventListener("abort", run.cancel);
-    }
-  });
-}
-
-async function runWithTimeout(
-  run: CommandRun,
-  timeoutSeconds: number,
-  onTimeout: () => void,
-): Promise<CmdResultWithTimeout> {
-  return await new Promise((resolve, reject) => {
-    let settled = false;
-    const timeout = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      onTimeout();
+    if (!signal && timeoutSeconds === undefined) return await run.promise;
+    const interrupted = Promise.withResolvers<CmdResultWithTimeout>();
+    const onAbort = (): void => {
       run.cancel();
-      resolve({ stdout: "", stderr: "", timedOut: true });
-    }, timeoutSeconds * 1000);
-
-    run.promise.then(
-      (res) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timeout);
-        resolve(res);
-      },
-      (err: unknown) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timeout);
-        reject(err instanceof Error ? err : new Error(String(err)));
-      },
-    );
+      interrupted.reject(new ReconcileCancelled());
+    };
+    const timeout =
+      timeoutSeconds === undefined
+        ? undefined
+        : setTimeout(() => {
+            log.warn(
+              { cmd: argv.join(" "), pid: run.pid },
+              "command timed out, killing process group",
+            );
+            run.cancel();
+            interrupted.resolve({ stdout: "", stderr: "", timedOut: true });
+          }, timeoutSeconds * 1000);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      if (signal?.aborted) onAbort();
+      return await Promise.race([run.promise, interrupted.promise]);
+    } finally {
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", onAbort);
+    }
   });
 }
 
@@ -2302,21 +2287,25 @@ async function getCachedBunTestBaseline(
   timeoutSeconds: number,
 ): Promise<BunTestCommandOutcome> {
   const key = await testBaselineCacheKey(ctx, testArgs);
-  let pending = testBaselineCache.get(key);
-  if (!pending) {
-    pending = runBunTestBaseline(ctx, testArgs, timeoutSeconds);
-    testBaselineCache.set(key, pending);
-  }
-  try {
-    const outcome = await pending;
-    if ((outcome.envFailure || outcome.timedOut) && testBaselineCache.get(key) === pending) {
-      testBaselineCache.delete(key);
-    }
-    return outcome;
-  } catch (err) {
+  const evict = (pending: Promise<BunTestCommandOutcome>): void => {
     if (testBaselineCache.get(key) === pending) testBaselineCache.delete(key);
-    if (err instanceof HeavyGateAdmissionError || err instanceof ReconcileCancelled) throw err;
-    throw err;
+  };
+  for (;;) {
+    throwIfCancelled(ctx.signal);
+    let pending = testBaselineCache.get(key);
+    if (!pending) {
+      pending = runBunTestBaseline(ctx, testArgs, timeoutSeconds);
+      testBaselineCache.set(key, pending);
+    }
+    try {
+      const outcome = await pending;
+      if (outcome.envFailure || outcome.timedOut) evict(pending);
+      return outcome;
+    } catch (err) {
+      evict(pending);
+      if (!(err instanceof ReconcileCancelled)) throw err;
+      // A shared run uses its owner's signal. Still-active waiters retry.
+    }
   }
 }
 

@@ -1096,6 +1096,66 @@ test("kills mutations omitting the baseline install signal or cancelling its git
   expect(existsSync(scratchPath)).toBe(false);
 });
 
+test("kills mutation rethrowing the shared baseline owner's cancellation in a live waiter", async () => {
+  const ownerId = "h-baseline-aborted-owner";
+  const waiterId = "h-baseline-live-waiter";
+  prepareOwnedWorktree(ownerId);
+  prepareOwnedWorktree(waiterId);
+  const { deps, progress } = recordCancellationDeps();
+  const owner = new AbortController();
+  const waiter = new AbortController();
+  const ownerTesting = Promise.withResolvers<undefined>();
+  const waiterKeyRead = Promise.withResolvers<undefined>();
+  const releaseOwner = Promise.withResolvers<undefined>();
+  const baselineRuns: string[] = [];
+  deps.exec = async (argv, opts): Promise<ExecResult> => {
+    if (argv[0] === "git" && argv[1] === "show") {
+      if (opts.signal === waiter.signal) waiterKeyRead.resolve(undefined);
+      return { stdout: ownerId, stderr: "" };
+    }
+    if (argv[0] === "bun" && argv[1] === "test") {
+      if (opts.cwd.includes("test-baseline")) {
+        baselineRuns.push(opts.cwd);
+        if (opts.cwd.endsWith(ownerId)) {
+          ownerTesting.resolve(undefined);
+          await releaseOwner.promise;
+        }
+      }
+      throw new ExecCommandError({ stderr: FAILING_BUN_OUTPUT, code: 1 });
+    }
+    return await execMock(argv, opts);
+  };
+
+  const reconcile = createMergeReconciler(deps);
+  const ownerRun = reconcile(ownerId, owner.signal);
+  try {
+    await ownerTesting.promise;
+    const waiterRun = reconcile(waiterId, waiter.signal);
+    try {
+      await waiterKeyRead.promise;
+      // Let the waiter reach the pending cache entry after its final key lookup.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(baselineRuns).toEqual([join(root, "rebase-scratch", "test-baseline", ownerId)]);
+      expect(captured).toEqual([]);
+
+      owner.abort();
+      releaseOwner.resolve(undefined);
+      const [ownerResult, waiterResult] = await Promise.all([ownerRun, waiterRun]);
+      expect(ownerResult.status).toBe("cancelled");
+      expect(waiterResult.status).toBe("verified");
+      expect(progress.filter((event) => event.status === "cancelled")).toEqual([
+        { type: "merge-result", handoff_id: ownerId, status: "cancelled" },
+      ]);
+    } finally {
+      releaseOwner.resolve(undefined);
+      await waiterRun;
+    }
+  } finally {
+    releaseOwner.resolve(undefined);
+    await ownerRun;
+  }
+});
+
 test.skipIf(process.platform === "win32")(
   "kills mutation leaving the local typecheck process group alive after abort",
   async () => {
@@ -1136,6 +1196,67 @@ test.skipIf(process.platform === "win32")(
     }
   },
   8000,
+);
+
+test.skipIf(process.platform === "win32")(
+  "kills mutation waiting for inherited stdout and stderr to close after abort",
+  async () => {
+    const handoffId = "h-cancel-escaped-pipe-holder";
+    const wt = prepareOwnedWorktree(handoffId);
+    const pidFile = join(wt, "escaped-pid");
+    const fixture = join(wt, "pipe-holder.js");
+    const originalPath = process.env.PATH;
+    writeFileSync(
+      fixture,
+      `import { renameSync, writeFileSync } from "node:fs";
+if (process.argv[2] === "hold") {
+  const pidFile = ${JSON.stringify(pidFile)};
+  writeFileSync(pidFile + ".tmp", String(process.pid));
+  renameSync(pidFile + ".tmp", pidFile);
+} else {
+  Bun.spawn([process.execPath, import.meta.path, "hold"], {
+    detached: true, stdout: "inherit", stderr: "inherit",
+  });
+}
+setTimeout(() => process.exit(0), 8000);
+`,
+    );
+    writeFileSync(join(wt, "git"), `#!/bin/sh\nexec "${process.execPath}" "${fixture}"\n`, {
+      mode: 0o755,
+    });
+    const { deps, progress } = recordCancellationDeps();
+    delete deps.exec;
+    deps.mainRepoDir = wt;
+    const controller = new AbortController();
+    process.env.PATH = `${wt}:/bin:/usr/bin`;
+    const pending = createMergeReconciler(deps)(handoffId, controller.signal);
+    try {
+      await waitForPath(pidFile);
+      const escapedPid = Number(readFileSync(pidFile, "utf8"));
+      expect(processGroupExists(escapedPid)).toBe(true);
+      controller.abort();
+      const result = await Promise.race([
+        pending,
+        Bun.sleep(2_000).then(() => "still-running" as const),
+      ]);
+      expect(result).not.toBe("still-running");
+      if (result !== "still-running") expectCancelled(handoffId, result, progress);
+      expect(processGroupExists(escapedPid)).toBe(true);
+    } finally {
+      controller.abort();
+      if (existsSync(pidFile)) {
+        try {
+          process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL");
+        } catch {
+          // The fixture may have exited on its own.
+        }
+      }
+      await pending;
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+    }
+  },
+  10_000,
 );
 
 test.skipIf(process.platform === "win32")(
