@@ -382,6 +382,7 @@ export const SUCCESS_OUTCOME_VALUES = [
   "pr_opened",
   "merged_with_concerns",
   "completed_with_output",
+  "red_confirmed",
 ] as const;
 // Single source for outcomes that should NOT count toward success_rate
 // denominators. The SQL summary path (buildRecommendations) and the in-memory
@@ -488,6 +489,7 @@ function rowOutcomeScore(row: PerformanceRow): number {
     case "merged":
     case "pr_opened":
     case "completed_with_output":
+    case "red_confirmed":
       return 1;
     case "merged_with_concerns":
       return 0.85;

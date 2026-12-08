@@ -70,6 +70,7 @@ export const MergeResultEventSchema = z.object({
     "rebased",
     "rebase_conflict",
     "verified",
+    "red_confirmed",
     "test_failed",
     "typecheck_failed",
     "pr_opened",

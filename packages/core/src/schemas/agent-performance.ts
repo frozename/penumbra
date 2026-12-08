@@ -24,6 +24,7 @@ export const AgentOutcomeSchema = z.enum([
   "partial",
   "bypassed",
   "completed_with_output",
+  "red_confirmed",
 ]);
 
 export const AgentSmokePassSchema = z.enum(["y", "n", "partial", "n/a"]);
@@ -145,6 +146,7 @@ export const MergeResultStatusSchema = z.enum([
   "rebase_conflict",
   "no_changes",
   "verified",
+  "red_confirmed",
 ]);
 
 export const AgentPerformanceCaptureFromReconcilerSchema = z.object({
@@ -285,6 +287,8 @@ export function mapMergeStatusToAgentOutcome(status: string): AgentOutcome {
       return "merged";
     case "verified":
       return "completed_with_output";
+    case "red_confirmed":
+      return "red_confirmed";
     case "rebase_conflict":
       return "failed";
     default:
