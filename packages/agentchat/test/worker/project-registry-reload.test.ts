@@ -157,7 +157,8 @@ function makeThoughtsAgentchatConfig(poolAgents: string[]): ParsedAgentChatConfi
   });
 }
 
-test("dispatch reload race kills removing the unknown project retry", async () => {
+// kills: removing the unknown-project retry
+test("dispatch resolves a project added to projects.yaml after worker start by reloading the registry", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "penumbra-registry-race-"));
   try {
     const { yamlPath, projXRoot } = makeProjectsYaml(dir);

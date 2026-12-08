@@ -198,7 +198,8 @@ test("buildServices with an empty projectRegistry keeps legacy worktree fallback
   expect(manager.baseFor("whatever")).toBe(rootDir);
 });
 
-test("buildServices worktree project resolution kills a captured registry snapshot", () => {
+// kills a captured registry snapshot
+test("buildServices worktree project resolution follows a reloaded projectRegistry", () => {
   const db = new Database(":memory:");
   loadSqliteVec(db);
   migrate(db, { embeddingDim: 384 });
