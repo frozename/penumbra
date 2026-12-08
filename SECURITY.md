@@ -94,11 +94,14 @@ workflow:
 bun audit \
   --ignore=GHSA-fc5q-39xc-vjpf \
   --ignore=GHSA-25mm-r35j-6hgm \
+  --ignore=GHSA-343g-5v7x-x325 \
   --ignore=GHSA-3wwj-8j6r-q339 \
   --ignore=GHSA-4pf9-5fpx-xmr6 \
+  --ignore=GHSA-5qxq-cgm8-6j7r \
   --ignore=GHSA-6wwr-g865-f46r \
   --ignore=GHSA-72fp-85cc-g945 \
   --ignore=GHSA-7c32-79xj-j3jp \
+  --ignore=GHSA-9239-v992-p74f \
   --ignore=GHSA-98v3-7xjr-fg83 \
   --ignore=GHSA-9hmx-4f52-v64x \
   --ignore=GHSA-ffhw-4r4q-5cwv \
