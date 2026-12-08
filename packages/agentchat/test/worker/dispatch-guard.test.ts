@@ -1290,6 +1290,9 @@ describe("createDispatchGuard no-progress breaker", () => {
     expect(toolMayChangeFiles("Wrote /repo/packages/src/index.ts", null)).toBe(true);
     expect(toolMayChangeFiles("Ran git commit -m update", null, "execute")).toBe(true);
     expect(toolMayChangeFiles("Read /repo/packages/src/index.ts", null, "read")).toBe(false);
+    expect(toolMayChangeFiles("Ran rm -rf build", null, "read")).toBe(false);
+    expect(toolMayChangeFiles("bash", { command: "rm -rf build" }, "search")).toBe(false);
+    expect(toolMayChangeFiles("Ran rm -rf build", null, "execute")).toBe(true);
   });
 
   test("read and search kinds prevent misleading ACP titles from resetting repeats", () => {

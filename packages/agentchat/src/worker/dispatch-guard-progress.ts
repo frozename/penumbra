@@ -1,8 +1,9 @@
-import { shellArgvMayWriteFiles, shellCommandMayWriteFiles } from "@penumbra/core";
 import {
   shellArgvHasDeliberateWait,
+  shellArgvMayWriteFiles,
   shellCommandHasDeliberateWait,
-} from "@penumbra/core/permissions/shell-wait-detector";
+  shellCommandMayWriteFiles,
+} from "@penumbra/core";
 import { createHash } from "node:crypto";
 import os from "node:os";
 
