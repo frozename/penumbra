@@ -257,6 +257,7 @@ function makeTimedGuard(
 ): {
   guard: ReturnType<typeof createDispatchGuard>;
   advanceMs: (ms: number) => void;
+  nowMs: () => number;
 } {
   let now = initialNow;
   const parent = new AbortController();
@@ -265,6 +266,7 @@ function makeTimedGuard(
     advanceMs: (ms: number): void => {
       now += ms;
     },
+    nowMs: (): number => now,
   };
 }
 
@@ -312,6 +314,55 @@ function observeToolCycle(
 ): void {
   guard.observe(pendingTool(toolCallId, toolName, input, toolKind));
   guard.observe(completedToolWith(toolCallId, toolName, input, output, toolKind));
+}
+
+interface ScheduledHeartbeats {
+  intervalMs: number;
+  nextAtMs: number;
+}
+
+function advanceWithScheduledHeartbeats(
+  guard: ReturnType<typeof createDispatchGuard>,
+  advanceMs: (ms: number) => void,
+  nowMs: () => number,
+  durationMs: number,
+  schedule: ScheduledHeartbeats,
+): void {
+  const endAtMs = nowMs() + durationMs;
+  while (schedule.nextAtMs < endAtMs) {
+    if (schedule.nextAtMs < nowMs()) {
+      throw new Error("heartbeat schedule fell behind the virtual clock");
+    }
+    advanceMs(schedule.nextAtMs - nowMs());
+    guard.observe({ kind: "agent_heartbeat" });
+    schedule.nextAtMs += schedule.intervalMs;
+  }
+  advanceMs(endAtMs - nowMs());
+}
+
+function observeBlockingToolCycle(
+  guard: ReturnType<typeof createDispatchGuard>,
+  advanceMs: (ms: number) => void,
+  nowMs: () => number,
+  toolCallId: string,
+  input: unknown,
+  output: unknown,
+  runtimeMs: number,
+  gapMs: number,
+  heartbeats: ScheduledHeartbeats,
+): number {
+  const completionAtMs = nowMs() + runtimeMs;
+  guard.observe(pendingTool(toolCallId, "bash", input));
+  advanceWithScheduledHeartbeats(guard, advanceMs, nowMs, runtimeMs, heartbeats);
+  guard.observe(completedToolWith(toolCallId, "bash", input, output));
+  if (gapMs > 0) {
+    const gapEndAtMs = nowMs() + gapMs;
+    if (heartbeats.nextAtMs < gapEndAtMs) {
+      throw new Error("heartbeat schedule entered the inter-call gap");
+    }
+    advanceMs(gapMs);
+  }
+  return completionAtMs;
 }
 
 describe("createDispatchGuard no-progress breaker", () => {
@@ -488,6 +539,127 @@ describe("createDispatchGuard no-progress breaker", () => {
     guard.dispose();
   });
 
+  test("long blocking identical sleep polling trips at the first completion past the wait idle budget", () => {
+    const { guard, advanceMs, nowMs } = makeTimedGuard({}, 0);
+    const input = { command: "sleep 300; gh pr checks 1" };
+    const output = { content: [{ type: "text", text: "all checks pass" }] };
+    const heartbeats = { intervalMs: 60_000, nextAtMs: 30_000 };
+    let firstCompletionAtMs = 0;
+
+    for (let i = 0; i < 9; i += 1) {
+      const completionAtMs = observeBlockingToolCycle(
+        guard,
+        advanceMs,
+        nowMs,
+        `tc-blocking-sleep-${String(i)}`,
+        input,
+        output,
+        300_000,
+        500,
+        heartbeats,
+      );
+      if (i === 0) firstCompletionAtMs = completionAtMs;
+      expect(guard.error).toBeNull();
+    }
+    const tripAtMs = observeBlockingToolCycle(
+      guard,
+      advanceMs,
+      nowMs,
+      "tc-blocking-sleep-final",
+      input,
+      output,
+      300_000,
+      500,
+      heartbeats,
+    );
+
+    expect(firstCompletionAtMs).toBe(300_000);
+    expect(guard.error?.code).toBe("no_progress_loop");
+    expect(guard.error?.message).toContain("no progress signal");
+    expect(tripAtMs - firstCompletionAtMs).toBeGreaterThan(45 * 60_000);
+    expect(tripAtMs - firstCompletionAtMs).toBeLessThan(46 * 60_000);
+    guard.dispose();
+  });
+
+  test.each([
+    { label: "60-second", runtimeMs: 60_000 },
+    { label: "120-second", runtimeMs: 120_000 },
+  ])(
+    "a $label identical blocking wait cycle aligned with heartbeats trips on completion",
+    ({ runtimeMs }) => {
+      const { guard, advanceMs, nowMs } = makeTimedGuard({}, 0);
+      const input = { command: `sleep ${String(runtimeMs / 1000)}; gh pr checks 1` };
+      const output = { content: [{ type: "text", text: "all checks pass" }] };
+      const heartbeats = { intervalMs: 60_000, nextAtMs: 30_000 };
+      let firstCompletionAtMs: number | null = null;
+      let idleAtTripMs: number | null = null;
+
+      for (let cycle = 0; cycle < 50; cycle += 1) {
+        const completionAtMs = observeBlockingToolCycle(
+          guard,
+          advanceMs,
+          nowMs,
+          `tc-aligned-${String(runtimeMs)}-${String(cycle)}`,
+          input,
+          output,
+          runtimeMs,
+          0,
+          heartbeats,
+        );
+        firstCompletionAtMs ??= completionAtMs;
+        if (guard.error !== null) {
+          idleAtTripMs = completionAtMs - firstCompletionAtMs;
+          break;
+        }
+      }
+
+      expect(guard.error?.code).toBe("no_progress_loop");
+      expect(guard.error?.message).toContain("no progress signal");
+      expect(idleAtTripMs).toBe(46 * 60_000);
+      guard.dispose();
+    },
+  );
+
+  test("one unseen 50 minute long-runtime completion is progress and does not trip", () => {
+    const { guard, advanceMs, nowMs } = makeTimedGuard({}, 0);
+    const input = { command: "gh pr view 1" };
+    const output = { content: [{ type: "text", text: "a fresh pull request result" }] };
+    const heartbeats = { intervalMs: 60_000, nextAtMs: 30_000 };
+
+    observeBlockingToolCycle(
+      guard,
+      advanceMs,
+      nowMs,
+      "tc-single-long-runtime",
+      input,
+      output,
+      50 * 60_000,
+      0,
+      heartbeats,
+    );
+
+    expect(guard.error).toBeNull();
+    expect(guard.signal.aborted).toBe(false);
+    guard.dispose();
+  });
+
+  test("sixty identical short sleep polls inside the wait idle budget do not trip", () => {
+    const { guard, advanceMs } = makeTimedGuard({}, 0);
+    const input = { command: "sleep 30; gh pr checks 123" };
+    const output = { content: [{ type: "text", text: "all checks pass" }] };
+
+    for (let i = 0; i < 60; i += 1) {
+      guard.observe(pendingTool(`tc-short-sleep-${String(i)}`, "bash", input));
+      advanceMs(30_000);
+      guard.observe(completedToolWith(`tc-short-sleep-${String(i)}`, "bash", input, output));
+      expect(guard.error).toBeNull();
+      advanceMs(5_000);
+    }
+
+    expect(guard.signal.aborted).toBe(false);
+    guard.dispose();
+  });
+
   test("the wait idle budget is configurable", () => {
     const { guard, advanceMs } = makeTimedGuard({
       no_progress_loop: { consecutive_identical_replies: 100, wait_idle_ms: 2 * 60_000 },
@@ -622,6 +794,63 @@ describe("createDispatchGuard no-progress breaker", () => {
     expect(elapsedMs).toBe(60 * 25_000);
     expect(guard.error?.code).toBe("no_progress_loop");
     expect(guard.error?.message).toContain("60 consecutive runtime-exempt repeats");
+    guard.dispose();
+  });
+
+  test("alternating long-runtime commands do not refresh progress and trip on the wait idle arm", () => {
+    const { guard, advanceMs, nowMs } = makeTimedGuard({}, 0);
+    const inputA = { command: "gh pr view 1" };
+    const inputB = { command: "gh run view 1" };
+    const output = { content: [{ type: "text", text: "the same command output" }] };
+    let lastUnseenCompletionAtMs = 0;
+    let idleAtTripMs: number | null = null;
+
+    for (let cycle = 0; cycle < 120; cycle += 1) {
+      const input = cycle % 2 === 0 ? inputA : inputB;
+      const toolCallId = `tc-alternating-runtime-${String(cycle)}`;
+      guard.observe(pendingTool(toolCallId, "bash", input));
+      advanceMs(25_000);
+      const completionAtMs = nowMs();
+      guard.observe(completedToolWith(toolCallId, "bash", input, output));
+      if (cycle === 1) lastUnseenCompletionAtMs = completionAtMs;
+      if (guard.error !== null) {
+        idleAtTripMs = completionAtMs - lastUnseenCompletionAtMs;
+        break;
+      }
+    }
+
+    expect(lastUnseenCompletionAtMs).toBe(50_000);
+    expect(guard.error?.code).toBe("no_progress_loop");
+    expect(guard.error?.message).toContain("no progress signal");
+    expect(idleAtTripMs).toBeGreaterThan(45 * 60_000);
+    expect(idleAtTripMs).toBeLessThan(46 * 60_000);
+    guard.dispose();
+  });
+
+  test("identical long-runtime completions do not reset consecutive identical model replies", () => {
+    const { guard, advanceMs } = makeTimedGuard({});
+    const input = { command: "gh pr view 1" };
+    const output = { content: [{ type: "text", text: "the same command output" }] };
+    const reply = "the same model reply while checks are still pending ".repeat(2);
+
+    for (let i = 0; i < 19; i += 1) {
+      const toolCallId = `tc-runtime-reply-${String(i)}`;
+      guard.observe(pendingTool(toolCallId, "bash", input));
+      advanceMs(25_000);
+      guard.observe(completedToolWith(toolCallId, "bash", input, output));
+      guard.observe(messageChunk(reply));
+      guard.endTurn();
+      expect(guard.error).toBeNull();
+    }
+    guard.observe(pendingTool("tc-runtime-reply-final", "bash", input));
+    advanceMs(25_000);
+    guard.observe(completedToolWith("tc-runtime-reply-final", "bash", input, output));
+    guard.observe(messageChunk(reply));
+    guard.endTurn();
+
+    expect(reply.length).toBeGreaterThanOrEqual(64);
+    expect(guard.error?.code).toBe("no_progress_loop");
+    expect(guard.error?.message).toContain("20 consecutive identical model replies");
     guard.dispose();
   });
 

@@ -276,7 +276,9 @@ function mergeToolCallUpdate(state: GuardState, event: ToolCallUpdateNotificatio
   }
 }
 
-function terminalToolStatus(status: ToolCallUpdateNotification["status"]): boolean {
+function terminalToolStatus(
+  status: ToolCallUpdateNotification["status"],
+): status is "completed" | "failed" | "canceled" {
   return status === "completed" || status === "failed" || status === "canceled";
 }
 
@@ -403,21 +405,28 @@ function observeToolCallUpdate(ctx: GuardContext, event: ToolCallUpdateNotificat
   }
 
   if (event.toolCallId !== undefined) ctx.state.pendingToolCallIds.delete(event.toolCallId);
-  if (event.status === "failed") {
-    observeFailure(ctx, event);
-  } else if (event.status === "completed") {
-    ctx.state.lastFailureSignature = null;
-    ctx.state.consecutiveIdentical = 0;
-    observeCompletedTool(ctx, event);
-  } else if (event.status === "canceled") {
-    ctx.state.lastFailureSignature = null;
-    ctx.state.consecutiveIdentical = 0;
+  switch (event.status) {
+    case "failed":
+      observeFailure(ctx, event);
+      break;
+    case "completed":
+      ctx.state.lastFailureSignature = null;
+      ctx.state.consecutiveIdentical = 0;
+      observeCompletedTool(ctx, event);
+      break;
+    case "canceled":
+      ctx.state.lastFailureSignature = null;
+      ctx.state.consecutiveIdentical = 0;
+      break;
   }
   if (event.toolCallId !== undefined) {
     ctx.state.toolNames.delete(event.toolCallId);
     ctx.state.toolKinds.delete(event.toolCallId);
     ctx.state.toolInputs.delete(event.toolCallId);
     ctx.state.toolStartedAt.delete(event.toolCallId);
+  }
+  if (ctx.state.error === null && ctx.state.pendingToolCallIds.size === 0) {
+    evaluateNoProgressWindow(ctx);
   }
 }
 
