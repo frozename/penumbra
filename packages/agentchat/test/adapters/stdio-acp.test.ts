@@ -560,17 +560,51 @@ describe("stdio-acp ACP tool payload capture (#341)", () => {
     },
   );
 
-  it("emits the ACP title or kind as toolName, and null when neither is sent", async () => {
+  it("emits the ACP title as toolName and carries the cached ACP kind separately", async () => {
     const { adapter, captured } = createRawToolPayloadHarness([
       { sessionUpdate: "tool_call", toolCallId: "tu_kind", kind: "execute", status: "pending" },
       { sessionUpdate: "tool_call_update", toolCallId: "tu_kind", status: "completed" },
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "tu_edit",
+        title: "Edited /repo/file.ts",
+        kind: "edit",
+        status: "pending",
+      },
+      { sessionUpdate: "tool_call_update", toolCallId: "tu_edit", status: "completed" },
       { sessionUpdate: "tool_call", toolCallId: "tu_anon", status: "pending" },
       { sessionUpdate: "tool_call_update", toolCallId: "tu_anon", status: "completed" },
     ]);
     await dispatch(adapter, { prompt: "hello", signal: new AbortController().signal });
     expect(captured).toEqual([
-      { kind: "tool_call", toolCallId: "tu_kind", toolName: "execute", status: "pending" },
-      { kind: "tool_call_update", toolCallId: "tu_kind", toolName: "execute", status: "completed" },
+      {
+        kind: "tool_call",
+        toolCallId: "tu_kind",
+        toolName: "execute",
+        toolKind: "execute",
+        status: "pending",
+      },
+      {
+        kind: "tool_call_update",
+        toolCallId: "tu_kind",
+        toolName: "execute",
+        toolKind: "execute",
+        status: "completed",
+      },
+      {
+        kind: "tool_call",
+        toolCallId: "tu_edit",
+        toolName: "Edited /repo/file.ts",
+        toolKind: "edit",
+        status: "pending",
+      },
+      {
+        kind: "tool_call_update",
+        toolCallId: "tu_edit",
+        toolName: "Edited /repo/file.ts",
+        toolKind: "edit",
+        status: "completed",
+      },
       { kind: "tool_call", toolCallId: "tu_anon", toolName: null, status: "pending" },
       { kind: "tool_call_update", toolCallId: "tu_anon", toolName: null, status: "completed" },
     ]);

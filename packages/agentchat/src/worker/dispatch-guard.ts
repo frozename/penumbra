@@ -5,6 +5,7 @@ import type { NotificationEvent } from "./capture-port.js";
 import {
   completedToolSignature,
   CompletedToolSignatureTracker,
+  toolIsDeliberateWait,
   toolMayChangeFiles,
 } from "./dispatch-guard-progress.js";
 
@@ -189,7 +190,9 @@ interface GuardState {
   failureTimes: number[];
   failedToolCallIds: Set<string>;
   toolNames: Map<string, string>;
+  toolKinds: Map<string, string>;
   toolInputs: Map<string, unknown>;
+  toolStartedAt: Map<string, number>;
   cumulativeUsageTokens: number;
   bridgeCumulativeUsageBase: number;
   lastBridgeCumulativeUsageTokens: number | null;
@@ -318,6 +321,8 @@ function rememberToolCall(state: GuardState, event: ToolCallNotification): void 
   if (event.toolCallId === undefined) return;
   const toolName = nonEmptyToolName(event.toolName);
   if (toolName !== null) state.toolNames.set(event.toolCallId, toolName);
+  const toolKind = nonEmptyToolName(event.toolKind);
+  if (toolKind !== null) state.toolKinds.set(event.toolCallId, toolKind);
   state.toolInputs.set(event.toolCallId, event.input ?? null);
 }
 
@@ -325,6 +330,8 @@ function mergeToolCallUpdate(state: GuardState, event: ToolCallUpdateNotificatio
   if (event.toolCallId === undefined) return;
   const toolName = nonEmptyToolName(event.toolName);
   if (toolName !== null) state.toolNames.set(event.toolCallId, toolName);
+  const toolKind = nonEmptyToolName(event.toolKind);
+  if (toolKind !== null) state.toolKinds.set(event.toolCallId, toolKind);
   if (event.input !== undefined && event.input !== null) {
     state.toolInputs.set(event.toolCallId, event.input);
   }
@@ -347,17 +354,47 @@ function resolveToolInput(state: GuardState, event: ToolCallUpdateNotification):
   return null;
 }
 
+function resolveToolKind(state: GuardState, event: ToolCallUpdateNotification): string | null {
+  return (
+    nonEmptyToolName(event.toolKind) ??
+    (event.toolCallId === undefined ? null : (state.toolKinds.get(event.toolCallId) ?? null))
+  );
+}
+
+function toolRuntimeMs(
+  state: GuardState,
+  event: ToolCallUpdateNotification,
+  now: number,
+): number | null {
+  if (event.toolCallId === undefined) return null;
+  const startedAt = state.toolStartedAt.get(event.toolCallId);
+  return startedAt === undefined ? null : Math.max(0, now - startedAt);
+}
+
 function observeCompletedTool(ctx: GuardContext, event: ToolCallUpdateNotification): void {
   const toolName =
     nonEmptyToolName(event.toolName) ??
     (event.toolCallId === undefined ? null : (ctx.state.toolNames.get(event.toolCallId) ?? null));
   const input = resolveToolInput(ctx.state, event);
   const signature = completedToolSignature(toolName, input, event.output, event.status);
-  const fileChanging = toolMayChangeFiles(toolName, input);
-  const observation = ctx.completedToolSignatures.observe(signature, fileChanging, ctx.now());
+  const toolKind = resolveToolKind(ctx.state, event);
+  const fileChanging = toolMayChangeFiles(toolName, input, toolKind);
+  const at = ctx.now();
+  const deliberateWait = toolIsDeliberateWait(
+    toolName,
+    input,
+    toolRuntimeMs(ctx.state, event, at),
+    toolKind,
+  );
+  const observation = ctx.completedToolSignatures.observe(
+    signature,
+    fileChanging,
+    at,
+    !deliberateWait || fileChanging,
+  );
 
-  if (observation.unseen || observation.fileChanging) {
-    ctx.state.lastProgressAt = ctx.now();
+  if (observation.unseen || observation.fileChanging || deliberateWait) {
+    ctx.state.lastProgressAt = at;
     resetIdenticalReplyTracking(ctx.state);
   }
   if (observation.fileChanging) return;
@@ -376,14 +413,24 @@ function observeCompletedTool(ctx: GuardContext, event: ToolCallUpdateNotificati
 }
 
 function observeToolCall(ctx: GuardContext, event: ToolCallNotification): void {
-  if (event.toolCallId !== undefined) ctx.state.pendingToolCallIds.add(event.toolCallId);
+  if (event.toolCallId !== undefined) {
+    ctx.state.pendingToolCallIds.add(event.toolCallId);
+    if (!ctx.state.toolStartedAt.has(event.toolCallId)) {
+      ctx.state.toolStartedAt.set(event.toolCallId, ctx.now());
+    }
+  }
   rememberToolCall(ctx.state, event);
 }
 
 function observeToolCallUpdate(ctx: GuardContext, event: ToolCallUpdateNotification): void {
   mergeToolCallUpdate(ctx.state, event);
   if (!terminalToolStatus(event.status)) {
-    if (event.toolCallId !== undefined) ctx.state.pendingToolCallIds.add(event.toolCallId);
+    if (event.toolCallId !== undefined) {
+      ctx.state.pendingToolCallIds.add(event.toolCallId);
+      if (!ctx.state.toolStartedAt.has(event.toolCallId)) {
+        ctx.state.toolStartedAt.set(event.toolCallId, ctx.now());
+      }
+    }
     return;
   }
 
@@ -400,7 +447,9 @@ function observeToolCallUpdate(ctx: GuardContext, event: ToolCallUpdateNotificat
   }
   if (event.toolCallId !== undefined) {
     ctx.state.toolNames.delete(event.toolCallId);
+    ctx.state.toolKinds.delete(event.toolCallId);
     ctx.state.toolInputs.delete(event.toolCallId);
+    ctx.state.toolStartedAt.delete(event.toolCallId);
   }
 }
 
@@ -409,9 +458,13 @@ interface AssistantContentSignature {
   textLength: number;
 }
 
+function normalizedAssistantContent(content: string): string {
+  return content.normalize("NFKC").replaceAll(/\s+/g, " ").trim();
+}
+
 function signatureForAssistantContent(content: unknown): AssistantContentSignature | null {
   if (typeof content !== "string") return null;
-  const normalized = content.normalize("NFKC").replaceAll(/\s+/g, " ").trim();
+  const normalized = normalizedAssistantContent(content);
   if (normalized.length === 0) return null;
   const digest = createHash("sha256").update(normalized, "utf8").digest("hex");
   return { key: `${String(normalized.length)}:${digest}`, textLength: normalized.length };
@@ -466,6 +519,15 @@ function boundedAssistantBufferText(existing: string, addition: string): string 
   const suffixChars = Math.floor(MAX_ASSISTANT_BUFFER_CHARS / 2);
   return combined.slice(0, prefixChars) + combined.slice(combined.length - suffixChars);
 }
+
+export const dispatchGuardTestHooks = {
+  assistantBufferTextFromChunks(chunks: readonly string[]): string {
+    let buffer = "";
+    for (const chunk of chunks) buffer = boundedAssistantBufferText(buffer, chunk);
+    return buffer;
+  },
+  maxAssistantBufferChars: MAX_ASSISTANT_BUFFER_CHARS,
+};
 
 function observeAssistantContent(ctx: GuardContext, event: AssistantContentNotification): void {
   if (ctx.state.assistantBufferKind !== null && ctx.state.assistantBufferKind !== event.kind) {
@@ -539,7 +601,9 @@ function resetProgressState(ctx: GuardContext): void {
   ctx.state.lastProgressAt = ctx.now();
   ctx.state.pendingToolCallIds.clear();
   ctx.state.toolNames.clear();
+  ctx.state.toolKinds.clear();
   ctx.state.toolInputs.clear();
+  ctx.state.toolStartedAt.clear();
   ctx.state.assistantContentSignatures.clear();
   ctx.state.assistantBufferKind = null;
   ctx.state.assistantBufferText = "";
@@ -566,7 +630,9 @@ export function createDispatchGuard(
     failureTimes: [],
     failedToolCallIds: new Set(),
     toolNames: new Map(),
+    toolKinds: new Map(),
     toolInputs: new Map(),
+    toolStartedAt: new Map(),
     cumulativeUsageTokens: 0,
     bridgeCumulativeUsageBase: 0,
     lastBridgeCumulativeUsageTokens: null,

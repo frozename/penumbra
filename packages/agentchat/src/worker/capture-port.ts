@@ -36,6 +36,7 @@ interface RegularNotificationEvent {
     | "agent_heartbeat";
   toolCallId?: string;
   toolName?: string | null;
+  toolKind?: string | null;
   status?: "pending" | "in_progress" | "completed" | "failed" | "canceled";
   content?: string;
   input?: unknown;

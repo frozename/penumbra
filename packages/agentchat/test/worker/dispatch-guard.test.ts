@@ -1,8 +1,11 @@
 import { describe, expect, test, vi } from "bun:test";
 
 import type { NotificationEvent } from "@src/worker/capture-port.js";
-import { CompletedToolSignatureTracker } from "@src/worker/dispatch-guard-progress.js";
-import { createDispatchGuard } from "@src/worker/dispatch-guard.js";
+import {
+  CompletedToolSignatureTracker,
+  toolMayChangeFiles,
+} from "@src/worker/dispatch-guard-progress.js";
+import { createDispatchGuard, dispatchGuardTestHooks } from "@src/worker/dispatch-guard.js";
 
 function failedTool(toolCallId: string, toolName: string, output: unknown): NotificationEvent {
   return {
@@ -265,13 +268,19 @@ function makeTimedGuard(
   };
 }
 
-function pendingTool(toolCallId: string, toolName: string, input: unknown): NotificationEvent {
+function pendingTool(
+  toolCallId: string,
+  toolName: string,
+  input: unknown,
+  toolKind?: string,
+): NotificationEvent {
   return {
     kind: "tool_call",
     toolCallId,
     toolName,
     status: "pending",
     input,
+    ...(toolKind === undefined ? {} : { toolKind }),
   };
 }
 
@@ -280,6 +289,7 @@ function completedToolWith(
   toolName: string,
   input: unknown,
   output: unknown,
+  toolKind?: string,
 ): NotificationEvent {
   return {
     kind: "tool_call_update",
@@ -288,6 +298,7 @@ function completedToolWith(
     status: "completed",
     input,
     output,
+    ...(toolKind === undefined ? {} : { toolKind }),
   };
 }
 
@@ -297,9 +308,10 @@ function observeToolCycle(
   input: unknown,
   output: unknown,
   toolName = "bash",
+  toolKind?: string,
 ): void {
-  guard.observe(pendingTool(toolCallId, toolName, input));
-  guard.observe(completedToolWith(toolCallId, toolName, input, output));
+  guard.observe(pendingTool(toolCallId, toolName, input, toolKind));
+  guard.observe(completedToolWith(toolCallId, toolName, input, output, toolKind));
 }
 
 describe("createDispatchGuard no-progress breaker", () => {
@@ -453,6 +465,93 @@ describe("createDispatchGuard no-progress breaker", () => {
     observeToolCycle(guard, "tc-configured-repeat-3", input, output);
 
     expect(guard.error?.code).toBe("no_progress_loop");
+    guard.dispose();
+  });
+
+  test("sleep polling with identical output does not arm the repeat breaker", () => {
+    const { guard, advanceMs } = makeTimedGuard({});
+    const input = { command: "sleep 30; gh pr checks 123" };
+    const output = { content: [{ type: "text", text: "all checks pass" }] };
+
+    for (let i = 0; i < 60; i += 1) {
+      observeToolCycle(guard, `tc-sleep-poll-${String(i)}`, input, output);
+      advanceMs(30_000);
+      guard.observe({ kind: "agent_heartbeat" });
+      expect(guard.error).toBeNull();
+    }
+
+    expect(guard.signal.aborted).toBe(false);
+    guard.dispose();
+  });
+
+  test("one-minute sleep polling does not trip in 60 minutes", () => {
+    const { guard, advanceMs } = makeTimedGuard({});
+    const input = { command: "sleep 60; gh pr checks 123" };
+    const output = { content: [{ type: "text", text: "all checks pass" }] };
+
+    for (let i = 0; i < 60; i += 1) {
+      observeToolCycle(guard, `tc-minute-poll-${String(i)}`, input, output);
+      advanceMs(60_000);
+      guard.observe({ kind: "agent_heartbeat" });
+      expect(guard.error).toBeNull();
+    }
+
+    expect(guard.signal.aborted).toBe(false);
+    guard.dispose();
+  });
+
+  test("watch-shaped polling commands with identical output do not arm the repeat breaker", () => {
+    const commands = [
+      "gh run watch 123",
+      "gh pr checks 123 --watch",
+      "timeout 120 tail -f /tmp/ci.log",
+      "until gh pr checks 123; do sleep 20; done",
+    ];
+
+    for (const [index, command] of commands.entries()) {
+      const { guard } = makeGuard();
+      const input = { command };
+      const output = { content: [{ type: "text", text: "all checks pass" }] };
+      for (let i = 0; i < 25; i += 1) {
+        observeToolCycle(guard, `tc-watch-${String(index)}-${String(i)}`, input, output);
+      }
+      expect(guard.error).toBeNull();
+      expect(guard.signal.aborted).toBe(false);
+      guard.dispose();
+    }
+  });
+
+  test("a read-only command running at least 20 seconds does not arm the repeat breaker", () => {
+    const { guard, advanceMs } = makeTimedGuard({});
+    const input = { command: "gh pr checks 123" };
+    const output = { content: [{ type: "text", text: "all checks pass" }] };
+
+    for (let i = 0; i < 30; i += 1) {
+      guard.observe(pendingTool(`tc-slow-poll-${String(i)}`, "bash", input));
+      advanceMs(20_000);
+      guard.observe(completedToolWith(`tc-slow-poll-${String(i)}`, "bash", input, output));
+      advanceMs(1_000);
+      guard.observe({ kind: "agent_heartbeat" });
+      expect(guard.error).toBeNull();
+    }
+
+    expect(guard.signal.aborted).toBe(false);
+    guard.dispose();
+  });
+
+  test("a fast identical grep loop still trips at 20 repeats", () => {
+    const { guard } = makeGuard();
+    const input = { command: "grep -n needle packages/src/index.ts" };
+    const output = { content: [{ type: "text", text: "7:const needle = true;" }] };
+
+    for (let i = 0; i < 19; i += 1) {
+      observeToolCycle(guard, `tc-fast-grep-${String(i)}`, input, output);
+      expect(guard.error).toBeNull();
+    }
+    observeToolCycle(guard, "tc-fast-grep-final", input, output);
+
+    expect(guard.error?.code).toBe("no_progress_loop");
+    expect(guard.signal.aborted).toBe(true);
     guard.dispose();
   });
 
@@ -827,6 +926,41 @@ describe("createDispatchGuard no-progress breaker", () => {
     guard.dispose();
   });
 
+  test("ACP titles and kinds identify Devin file edits and commands", () => {
+    expect(toolMayChangeFiles("Edited /repo/packages/src/index.ts", null, "edit")).toBe(true);
+    expect(toolMayChangeFiles(null, null, "delete")).toBe(true);
+    expect(toolMayChangeFiles(null, null, "move")).toBe(true);
+    expect(toolMayChangeFiles("Wrote /repo/packages/src/index.ts", null)).toBe(true);
+    expect(toolMayChangeFiles("Ran git commit -m update", null, "execute")).toBe(true);
+    expect(toolMayChangeFiles("Read /repo/packages/src/index.ts", null, "read")).toBe(false);
+  });
+
+  test("a Devin ACP edit resets the repeated read-only command arm", () => {
+    const { guard } = makeGuard();
+    const input = { command: "bun test x 2>&1 | tail -5" };
+    const output = { content: [{ type: "text", text: "1 pass" }] };
+
+    for (let i = 0; i < 10; i += 1) {
+      observeToolCycle(guard, `tc-before-devin-edit-${String(i)}`, input, output);
+    }
+    observeToolCycle(
+      guard,
+      "tc-devin-edit",
+      null,
+      { content: [{ type: "text", text: "edited" }] },
+      "Edited packages/src/index.ts",
+      "edit",
+    );
+    for (let i = 0; i < 19; i += 1) {
+      observeToolCycle(guard, `tc-after-devin-edit-${String(i)}`, input, output);
+      expect(guard.error).toBeNull();
+    }
+    observeToolCycle(guard, "tc-after-devin-edit-final", input, output);
+
+    expect(guard.error?.code).toBe("no_progress_loop");
+    guard.dispose();
+  });
+
   test("rising usage does not refresh progress after tool activity in the same attempt", () => {
     const { guard, advanceMs } = makeTimedGuard({
       no_progress_loop: { consecutive_identical_replies: 100, window_ms: 10 * 60_000 },
@@ -929,6 +1063,51 @@ describe("createDispatchGuard no-progress breaker", () => {
 
     expect(tracker.observe("sig-0", false, 3).unseen).toBe(false);
     expect(tracker.observe("sig-1", false, 4).unseen).toBe(true);
+  });
+
+  test("the assistant signature input is capped while streaming one long reply", () => {
+    const chunks = ["a".repeat(50_000), "b".repeat(50_000), "c".repeat(50_000)];
+    const retainedBuffer = dispatchGuardTestHooks.assistantBufferTextFromChunks(chunks);
+
+    expect(retainedBuffer.length).toBeLessThanOrEqual(
+      dispatchGuardTestHooks.maxAssistantBufferChars,
+    );
+
+    const { guard } = makeGuard();
+    for (const chunk of chunks) guard.observe(messageChunk(chunk));
+    guard.endTurn();
+    expect(guard.error).toBeNull();
+    guard.dispose();
+  });
+
+  test("long replies differing only past the cap hash as identical by design", () => {
+    const prefix = "p".repeat(128_000);
+    const suffix = "s".repeat(64_000);
+    const firstChunks = [prefix, "a".repeat(32_000), suffix];
+    const secondChunks = [prefix, "b".repeat(32_000), suffix];
+
+    const firstInput = dispatchGuardTestHooks.assistantBufferTextFromChunks(firstChunks);
+    const secondInput = dispatchGuardTestHooks.assistantBufferTextFromChunks(secondChunks);
+    const changedSuffixInput = dispatchGuardTestHooks.assistantBufferTextFromChunks([
+      prefix,
+      "a".repeat(32_000),
+      "x".repeat(64_000),
+    ]);
+    expect(firstInput).toBe(secondInput);
+    expect(firstInput).not.toBe(changedSuffixInput);
+
+    const { guard } = makeGuard({
+      no_progress_loop: { consecutive_identical_replies: 2, window_ms: 1_200_000 },
+    });
+    for (const chunk of firstChunks) guard.observe(messageChunk(chunk));
+    guard.observe(usageUpdate(1_000));
+    expect(guard.error).toBeNull();
+    for (const chunk of secondChunks) guard.observe(messageChunk(chunk));
+    guard.observe(usageUpdate(2_000));
+
+    expect(guard.error?.code).toBe("no_progress_loop");
+    expect(guard.error?.message).toContain("consecutive identical model replies");
+    guard.dispose();
   });
 
   test("a 177-token reply streamed as token deltas trips when repeated at the default N", () => {

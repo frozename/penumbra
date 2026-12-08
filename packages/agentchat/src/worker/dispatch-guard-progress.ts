@@ -1,4 +1,8 @@
 import { shellArgvMayWriteFiles, shellCommandMayWriteFiles } from "@penumbra/core";
+import {
+  shellArgvHasDeliberateWait,
+  shellCommandHasDeliberateWait,
+} from "@penumbra/core/permissions/shell-wait-detector";
 import { createHash } from "node:crypto";
 import os from "node:os";
 
@@ -148,17 +152,75 @@ function commandCandidatesFromRawInput(rawInput: unknown): CommandCandidates {
   return { shells: shellCandidates(input), argvs: argvCandidates(input) };
 }
 
-export function toolMayChangeFiles(toolName: string | null, input: unknown): boolean {
+const ACP_FILE_CHANGE_KINDS: ReadonlySet<string> = new Set(["delete", "edit", "move"]);
+const ACP_WRITE_TITLE_RE = /^(?:created|deleted|edited|moved|wrote)(?:\s|$)/;
+const ACP_COMMAND_TITLE_RE = /^ran\s(.+)$/i;
+const DELIBERATE_WAIT_RUNTIME_MS = 20_000;
+
+function acpCommandFromTitle(toolName: string | null): string | null {
+  if (toolName === null) return null;
+  const match = ACP_COMMAND_TITLE_RE.exec(toolName.trim());
+  const command = match?.[1]?.trim();
+  if (command === undefined || command.length === 0) return null;
+  return command.startsWith("`") && command.endsWith("`") && command.length > 1
+    ? command.slice(1, -1)
+    : command;
+}
+
+function commandCandidates(toolName: string | null, input: unknown): CommandCandidates {
+  const candidates = commandCandidatesFromRawInput(input);
+  const titleCommand = acpCommandFromTitle(toolName);
+  if (titleCommand === null) return candidates;
+  return { shells: [...candidates.shells, titleCommand], argvs: candidates.argvs };
+}
+
+function isCommandTool(toolName: string | null, toolKind: string | null | undefined): boolean {
+  if (toolKind?.toLowerCase() === "execute") return true;
   if (toolName === null) return false;
   const normalized = toolName.toLowerCase();
-  if (WRITE_TOOL_NAMES.has(normalized)) return true;
-  if (!COMMAND_TOOL_NAMES.has(normalized)) return false;
-  const candidates = commandCandidatesFromRawInput(input);
+  return COMMAND_TOOL_NAMES.has(normalized) || acpCommandFromTitle(toolName) !== null;
+}
+
+function acpKindMayChangeFiles(toolKind: string | null | undefined): boolean {
+  return (
+    toolKind !== null && toolKind !== undefined && ACP_FILE_CHANGE_KINDS.has(toolKind.toLowerCase())
+  );
+}
+
+function toolNameMayChangeFiles(toolName: string | null): boolean {
+  if (toolName === null) return false;
+  const normalized = toolName.toLowerCase();
+  return WRITE_TOOL_NAMES.has(normalized) || ACP_WRITE_TITLE_RE.test(normalized.trim());
+}
+
+export function toolMayChangeFiles(
+  toolName: string | null,
+  input: unknown,
+  toolKind?: string | null,
+): boolean {
+  if (acpKindMayChangeFiles(toolKind) || toolNameMayChangeFiles(toolName)) return true;
+  if (!isCommandTool(toolName, toolKind)) return false;
+  const candidates = commandCandidates(toolName, input);
+  return (
+    candidates.shells.some((shell) => shellCommandMayWriteFiles(shell)) ||
+    candidates.argvs.some((argv) => shellArgvMayWriteFiles(argv))
+  );
+}
+
+export function toolIsDeliberateWait(
+  toolName: string | null,
+  input: unknown,
+  runtimeMs: number | null,
+  toolKind?: string | null,
+): boolean {
+  if (runtimeMs !== null && runtimeMs >= DELIBERATE_WAIT_RUNTIME_MS) return true;
+  if (!isCommandTool(toolName, toolKind)) return false;
+  const candidates = commandCandidates(toolName, input);
   for (const shell of candidates.shells) {
-    if (shellCommandMayWriteFiles(shell)) return true;
+    if (shellCommandHasDeliberateWait(shell)) return true;
   }
   for (const argv of candidates.argvs) {
-    if (shellArgvMayWriteFiles(argv)) return true;
+    if (shellArgvHasDeliberateWait(argv)) return true;
   }
   return false;
 }
@@ -180,7 +242,15 @@ export class CompletedToolSignatureTracker {
     private readonly repeatLimit: number,
   ) {}
 
-  observe(signature: string, fileChanging: boolean, now: number): ToolSignatureObservation {
+  observe(
+    signature: string,
+    fileChanging: boolean,
+    now: number,
+    countRepeat = true,
+  ): ToolSignatureObservation {
+    if (!countRepeat) {
+      return { unseen: false, consecutiveCount: 0, windowCount: 0, fileChanging };
+    }
     if (fileChanging) {
       const unseen = !this.entries.has(signature);
       for (const [key] of this.entries) this.entries.set(key, []);
