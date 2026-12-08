@@ -483,6 +483,18 @@ function processGroupExists(pid: number): boolean {
   }
 }
 
+// An abort settles the reconcile at once while the kernel may still be reaping the killed
+// group, so callers wait a short, bounded time. The bound must stay well below any test
+// child's own lifetime, otherwise a reconciler that never kills the group would still pass.
+async function processGroupGoneWithin(pid: number, ms: number): Promise<boolean> {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (!processGroupExists(pid)) return true;
+    await Bun.sleep(10);
+  }
+  return !processGroupExists(pid);
+}
+
 test.skipIf(process.platform === "win32")(
   "aborting a reconcile terminates the remote client process group within five seconds",
   async () => {
@@ -1284,7 +1296,7 @@ test.skipIf(process.platform === "win32")(
       controller.abort();
       const result = await pending;
       expect(existsSync(finished)).toBe(false);
-      expect(processGroupExists(pid)).toBe(false);
+      expect(await processGroupGoneWithin(pid, 1_000)).toBe(true);
       expectCancelled(handoffId, result, progress);
     } finally {
       controller.abort();
