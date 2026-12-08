@@ -10,7 +10,11 @@ import {
   runWorkerControlListener,
   type WorkerControlEvent,
 } from "@src/worker/control-listener.js";
-import { resolveDispatchCwd, UnknownProjectError } from "@src/worker/project-cwd.js";
+import {
+  resolveDispatchCwd,
+  resolveDispatchCwdWithReload,
+  UnknownProjectError,
+} from "@src/worker/project-cwd.js";
 import { type RegistryReloadResult, WorkerProjectRegistry } from "@src/worker/project-registry.js";
 import { loadThoughtsConfig, type RuntimeThoughtsConfig } from "@src/worker/thought-config.js";
 import { createWorkerWorktreeManager } from "@src/worker/worktree-manager.js";
@@ -152,6 +156,48 @@ function makeThoughtsAgentchatConfig(poolAgents: string[]): ParsedAgentChatConfi
     },
   });
 }
+
+test("dispatch reload race kills removing the unknown project retry", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "penumbra-registry-race-"));
+  try {
+    const { yamlPath, projXRoot } = makeProjectsYaml(dir);
+    const projectRegistry = new WorkerProjectRegistry(yamlPath);
+    fs.appendFileSync(yamlPath, `  - project_id: proj-x\n    root_path: ${projXRoot}\n`);
+    expect(
+      await resolveDispatchCwdWithReload({
+        project_id: "proj-x",
+        defaultCwd: dir,
+        projectRegistry,
+      }),
+    ).toBe(projXRoot);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("dispatch reload retries only an unknown project and only once", async () => {
+  let reloads = 0;
+  const projectRegistry = {
+    get: (id: string): { root_path: string } | undefined =>
+      id === "known" ? { root_path: "/known" } : undefined,
+    reload: (): Promise<void> => {
+      reloads++;
+      return Promise.resolve();
+    },
+  };
+  expect(
+    await resolveDispatchCwdWithReload({ project_id: "known", defaultCwd: "/", projectRegistry }),
+  ).toBe("/known");
+  expect(reloads).toBe(0);
+  let failure: unknown;
+  try {
+    await resolveDispatchCwdWithReload({ project_id: "missing", defaultCwd: "/", projectRegistry });
+  } catch (err) {
+    failure = err;
+  }
+  expect(failure).toBeInstanceOf(UnknownProjectError);
+  expect(reloads).toBe(1);
+});
 
 test("agentchat_reload swaps the worker project registry for dispatch cwd and worktree roots", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "penumbra-registry-reload-"));
