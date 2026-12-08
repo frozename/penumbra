@@ -238,6 +238,13 @@ describe("interpretTesthostExit", () => {
     ).toEqual({ ran: false, reason: "spawn_failed" });
     expect(
       interpretTesthostExit(
+        2,
+        "python3: warning: confstr() failed with code 5: couldn't get path of DARWIN_USER_TEMP_DIR; using /tmp instead\n/usr/bin/python3: can't open file '/missing/testhost-run': [Errno 2] No such file or directory\n",
+        "typecheck",
+      ),
+    ).toEqual({ ran: false, reason: "spawn_failed" });
+    expect(
+      interpretTesthostExit(
         1,
         'Traceback (most recent call last):\n  File "/x/testhost-run", line 1, in <module>\n',
         "test",

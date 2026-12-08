@@ -173,7 +173,14 @@ function startupLines(text: string): string[] {
   return text
     .slice(0, PYTHON_STARTUP_WINDOW_CHARS)
     .split(/\r?\n/)
-    .filter((line) => line.trim().length > 0 && !line.startsWith("testhost-run:"));
+    .filter(
+      (line) =>
+        line.trim().length > 0 &&
+        !line.startsWith("testhost-run:") &&
+        !/^python\d*: warning: confstr\(\) failed with code \d+: couldn't get path of DARWIN_USER_TEMP_DIR; using \/tmp instead$/.test(
+          line,
+        ),
+    );
 }
 
 function pythonOpenFailureAtStartup(text: string): boolean {

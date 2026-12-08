@@ -66,6 +66,7 @@ export const MergeResultEventSchema = z.object({
   type: z.literal(CONVERSATION_MERGE_RESULT_EVENT_TYPE),
   handoff_id: z.string(),
   status: z.enum([
+    "cancelled",
     "merged",
     "rebased",
     "rebase_conflict",
