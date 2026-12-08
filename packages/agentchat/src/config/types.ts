@@ -8,12 +8,13 @@ import {
   CANONICAL_PROVIDER_VALUE_RE,
   EnforcesPermissionProfilesSchema,
   HeavyJobsConfigSchema,
+  NoProgressLoopConfigSchema,
   refineAgentConfigAdapterOptions,
   ToolFailureLoopConfigSchema,
 } from "@penumbra/config";
 import { z } from "zod";
 
-export { AgentOptionsSchema, ToolFailureLoopConfigSchema };
+export { AgentOptionsSchema, NoProgressLoopConfigSchema, ToolFailureLoopConfigSchema };
 export { AgentPinSchema, AgentPoolSchema };
 export type { AgentOptions };
 
@@ -68,6 +69,7 @@ export const LongLivedBoundsSchema = z.object({
 export type LongLivedBounds = z.infer<typeof LongLivedBoundsSchema>;
 
 export type ToolFailureLoopConfig = z.infer<typeof ToolFailureLoopConfigSchema>;
+export type NoProgressLoopConfig = z.infer<typeof NoProgressLoopConfigSchema>;
 
 export const LongLivedActionTiersSchema = z
   .object({
@@ -184,6 +186,8 @@ export const AgentConfigSchema = z
     max_tokens: z.number().int().positive().optional(),
     /** Per-seat overrides for the runaway identical-tool-failure breaker. */
     tool_failure_loop: ToolFailureLoopConfigSchema.optional(),
+    /** Per-seat overrides for the no-progress dispatch breaker. */
+    no_progress_loop: NoProgressLoopConfigSchema.optional(),
     capacity_group: z
       .strictObject({
         id: z.string().min(1),

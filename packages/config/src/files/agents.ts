@@ -353,6 +353,16 @@ export const ToolFailureLoopConfigSchema = z
   .strict();
 export type ToolFailureLoopConfig = z.infer<typeof ToolFailureLoopConfigSchema>;
 
+export const NoProgressLoopConfigSchema = z
+  .object({
+    consecutive_identical_replies: z.number().int().positive().optional(),
+    repeated_tool_signatures: z.number().int().positive().optional(),
+    window_ms: z.number().int().positive().optional(),
+    wait_idle_ms: z.number().int().positive().optional(),
+  })
+  .strict();
+export type NoProgressLoopConfig = z.infer<typeof NoProgressLoopConfigSchema>;
+
 export const LongLivedActionTiersSchema = z
   .object({
     approval_required_globs: z.array(z.string()).default([]),
@@ -486,6 +496,8 @@ export const AgentConfigSchema = z
     max_tokens: z.number().int().positive().optional(),
     /** Per-seat overrides for the runaway identical-tool-failure breaker. */
     tool_failure_loop: ToolFailureLoopConfigSchema.optional(),
+    /** Per-seat overrides for the no-progress dispatch breaker. */
+    no_progress_loop: NoProgressLoopConfigSchema.optional(),
     capacity_group: z
       .strictObject({
         id: z.string().min(1),

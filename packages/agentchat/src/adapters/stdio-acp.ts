@@ -972,6 +972,7 @@ interface DispatchTurnContext {
   markSegmentBreak: () => void;
   permissionContext: StdioAcpPermissionContext;
   toolNames: Map<string, string>;
+  toolKinds: Map<string, string>;
 }
 
 // Profile gate for the executor-backed write surface. ACP agents address
@@ -1336,6 +1337,26 @@ function resolveToolName(update: AcpSessionUpdate, toolNames: Map<string, string
   return null;
 }
 
+function resolveToolKind(update: AcpSessionUpdate, toolKinds: Map<string, string>): string | null {
+  if (typeof update.kind === "string" && update.kind.length > 0) return update.kind;
+  if (typeof update.toolCallId === "string") {
+    return toolKinds.get(update.toolCallId) ?? null;
+  }
+  return null;
+}
+
+function rememberToolMetadata(ctx: DispatchTurnContext, update: AcpSessionUpdate): void {
+  if (typeof update.toolCallId !== "string" || update.toolCallId.length === 0) return;
+  const toolName =
+    (typeof update.title === "string" && update.title) ||
+    (typeof update.kind === "string" && update.kind) ||
+    null;
+  if (toolName !== null) ctx.toolNames.set(update.toolCallId, toolName);
+  if (typeof update.kind === "string" && update.kind.length > 0) {
+    ctx.toolKinds.set(update.toolCallId, update.kind);
+  }
+}
+
 const CODEX_FINAL_ANSWER_PHASE = "final_answer";
 
 function codexChunkPhase(update: AcpSessionUpdate): string | undefined {
@@ -1443,17 +1464,13 @@ export function acpToolCallOutput(update: AcpToolCallFields): unknown {
 }
 
 function handleToolCall(ctx: DispatchTurnContext, update: AcpSessionUpdate): void {
-  if (typeof update.toolCallId === "string" && update.toolCallId.length > 0) {
-    const toolName =
-      (typeof update.title === "string" && update.title) ||
-      (typeof update.kind === "string" && update.kind) ||
-      null;
-    if (toolName !== null) ctx.toolNames.set(update.toolCallId, toolName);
-  }
+  rememberToolMetadata(ctx, update);
+  const toolKind = resolveToolKind(update, ctx.toolKinds);
   ctx.capturePort?.emit({
     kind: "tool_call",
     toolCallId: update.toolCallId,
     toolName: resolveToolName(update, ctx.toolNames),
+    ...(toolKind === null ? {} : { toolKind }),
     status: narrowToolCallStatus(update.status),
     input: acpToolCallInput(update),
   });
@@ -1472,12 +1489,15 @@ function toolOutputChars(output: unknown): number | null {
 }
 
 function handleToolCallUpdate(ctx: DispatchTurnContext, update: AcpSessionUpdate): void {
+  rememberToolMetadata(ctx, update);
   const output = acpToolCallOutput(update);
   const toolName = resolveToolName(update, ctx.toolNames);
+  const toolKind = resolveToolKind(update, ctx.toolKinds);
   ctx.capturePort?.emit({
     kind: "tool_call_update",
     toolCallId: update.toolCallId,
     toolName,
+    ...(toolKind === null ? {} : { toolKind }),
     status: narrowToolCallStatus(update.status),
     input: acpToolCallInput(update),
     output,
@@ -2177,6 +2197,7 @@ export class StdioAcpAdapter implements Adapter {
       args.lifecycleHandles.serverAliveRef,
       args.sessionId,
       args.adapterKind,
+      this.opts.capturePort,
     );
     try {
       const response = (await Promise.race([
@@ -2525,6 +2546,7 @@ function buildInlineTurnContext(args: InlineTurnContextArgs): DispatchTurnContex
     },
     permissionContext,
     toolNames: new Map<string, string>(),
+    toolKinds: new Map<string, string>(),
   };
   registerFsHandlers(context, args.opts);
   registerTerminalHandlers(context, args.opts);
@@ -2858,10 +2880,12 @@ function createHeartbeatTimer(
   serverAliveRef: { current: boolean },
   sessionId: string,
   adapterKind: string,
+  capturePort: CapturePort | undefined,
 ): ReturnType<typeof setInterval> {
   return setInterval(() => {
     if (!serverAliveRef.current) return;
     if (Date.now() - state.lastSessionUpdateTs < 45_000) return;
+    capturePort?.emit({ kind: "agent_heartbeat" });
     emitLifecycle(input, "agent.heartbeat", {
       adapter: adapterKind,
       idle_ms: Date.now() - state.lastSessionUpdateTs,

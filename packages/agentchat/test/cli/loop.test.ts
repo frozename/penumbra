@@ -511,6 +511,45 @@ test("runChatTurn ends a dispatch on repeated identical tool failures", async ()
   expect(result.error?.message).toContain("tool_failure_loop");
 });
 
+test("runChatTurn ends a dispatch on repeated identical replies with no tool use", async () => {
+  registerAdapter("mock-no-progress-loop", (opts) => ({
+    kind: "mock-no-progress-loop",
+    async dispatch(): Promise<{ text: string }> {
+      const capturePort = opts.capturePort as import("@src/worker/capture-port.js").CapturePort;
+      const repeated = "same model reply ".repeat(12);
+      for (let i = 0; i < 3; i++) {
+        capturePort.emit({ kind: "agent_message_chunk", content: repeated });
+        capturePort.emit({ kind: "usage_update", used: 100, size: 200 });
+        await Promise.resolve();
+      }
+      return { text: "completed anyway" };
+    },
+  }));
+
+  const noProgressCfg: AgentChatConfig = {
+    agents: [
+      {
+        name: "echo",
+        adapter: "mock-no-progress-loop",
+        options: {},
+        roles: ["planner"],
+        no_progress_loop: { consecutive_identical_replies: 3, window_ms: 1_200_000 },
+      },
+    ],
+    default_roles: { planner: "echo" },
+  };
+
+  const result = await runChatTurn({
+    config: noProgressCfg,
+    initialAgent: "echo",
+    userMessage: "go",
+    conversation: { id: "c-no-progress-loop", project_id: null },
+    observe: fakeObserve,
+  });
+
+  expect(result.error?.message).toContain("no_progress_loop");
+});
+
 test("runChatTurn ends a guard_refusal_loop failure even when the adapter later completes", async () => {
   registerAdapter("mock-guard-refusal-loop", (opts) => ({
     kind: "mock-guard-refusal-loop",
@@ -1381,4 +1420,149 @@ test("runChatTurn leaves permission_profile unset for unprofiled turns", async (
   });
 
   expect(seenInput!.permission_profile).toBeUndefined();
+});
+
+test("runChatTurn ends the recorded repeated successful-tool stream as no_progress_loop", async () => {
+  registerAdapter("mock-recorded-tool-loop", (opts) => ({
+    kind: "mock-recorded-tool-loop",
+    async dispatch(): Promise<{ text: string }> {
+      const capturePort = opts.capturePort as import("@src/worker/capture-port.js").CapturePort;
+      const input = {
+        command:
+          'cd /repo && grep -n "^import" packages/remote/src/workload/noderun-reconciler.ts; grep -rn "reconcileLoopMod" packages/remote/src/router.ts | head -3',
+      };
+      const output = {
+        content: [
+          {
+            type: "text",
+            text: '1:import type { NodeRun } from "./noderun-schema.js";\n733:  reconcileLoopMod,',
+          },
+        ],
+      };
+      let used = 18_000;
+      for (let i = 0; i < 21; i += 1) {
+        capturePort.emit({
+          kind: "tool_call",
+          toolCallId: `tc-${String(i)}`,
+          toolName: "bash",
+          status: "pending",
+          input,
+        });
+        capturePort.emit({
+          kind: "tool_call_update",
+          toolCallId: `tc-${String(i)}`,
+          toolName: "bash",
+          status: "completed",
+          input,
+          output,
+        });
+        capturePort.emit({ kind: "agent_message_chunk", content: "" });
+        await Promise.resolve();
+        used += 441;
+        capturePort.emit({ kind: "usage_update", used, size: 131_072 });
+      }
+      return { text: "completed anyway" };
+    },
+  }));
+
+  const incidentCfg: AgentChatConfig = {
+    agents: [{ name: "echo", adapter: "mock-recorded-tool-loop", options: {}, roles: ["planner"] }],
+    default_roles: { planner: "echo" },
+  };
+
+  const result = await runChatTurn({
+    config: incidentCfg,
+    initialAgent: "echo",
+    userMessage: "go",
+    conversation: { id: "c-recorded-tool-loop", project_id: null },
+    observe: fakeObserve,
+  });
+
+  expect(result.error?.message).toContain("no_progress_loop");
+});
+
+test("runChatTurn does not discard a usage-only completion that outlasts the progress window", async () => {
+  registerAdapter("mock-usage-only-slow", (opts) => ({
+    kind: "mock-usage-only-slow",
+    async dispatch(): Promise<{ text: string }> {
+      const capturePort = opts.capturePort as import("@src/worker/capture-port.js").CapturePort;
+      const pause = async (ms: number): Promise<void> => {
+        await new Promise<void>((resolve) => setTimeout(resolve, ms));
+      };
+      let used = 500;
+      await pause(250);
+      capturePort.emit({ kind: "usage_update", used, size: 1_000 });
+      for (let i = 0; i < 8; i += 1) {
+        await pause(25);
+        used += 100;
+        capturePort.emit({ kind: "usage_update", used, size: 1_000 });
+      }
+      return { text: "slow but correct" };
+    },
+  }));
+
+  const usageOnlyCfg: AgentChatConfig = {
+    agents: [
+      {
+        name: "echo",
+        adapter: "mock-usage-only-slow",
+        options: {},
+        roles: ["planner"],
+        no_progress_loop: { consecutive_identical_replies: 20, window_ms: 120 },
+      },
+    ],
+    default_roles: { planner: "echo" },
+  };
+
+  const result = await runChatTurn({
+    config: usageOnlyCfg,
+    initialAgent: "echo",
+    userMessage: "go",
+    conversation: { id: "c-usage-only-slow", project_id: null },
+    observe: fakeObserve,
+  });
+
+  expect(result.error).toBeUndefined();
+  expect(result.text).toBe("slow but correct");
+});
+
+test("runChatTurn finalizes a repeated trailing reply at endTurn", async () => {
+  registerAdapter("mock-repeated-final-replies", (opts) => ({
+    kind: "mock-repeated-final-replies",
+    async dispatch(): Promise<{ text: string }> {
+      const capturePort = opts.capturePort as import("@src/worker/capture-port.js").CapturePort;
+      const repeated = "the same final answer repeats without any trailing usage update ".repeat(2);
+      for (let i = 0; i < 2; i += 1) {
+        capturePort.emit({ kind: "agent_message_chunk", content: repeated });
+        capturePort.emit({ kind: "agent_thought_chunk", content: "" });
+        await Promise.resolve();
+      }
+      capturePort.emit({ kind: "agent_message_chunk", content: repeated });
+      return { text: "completed anyway" };
+    },
+  }));
+
+  const repeatedCfg: AgentChatConfig = {
+    agents: [
+      {
+        name: "echo",
+        adapter: "mock-repeated-final-replies",
+        options: {},
+        roles: ["planner"],
+        no_progress_loop: { consecutive_identical_replies: 3, window_ms: 1_200_000 },
+      },
+    ],
+    default_roles: { planner: "echo" },
+  };
+
+  const result = await runChatTurn({
+    config: repeatedCfg,
+    initialAgent: "echo",
+    userMessage: "go",
+    conversation: { id: "c-repeated-final-replies", project_id: null },
+    observe: fakeObserve,
+  });
+
+  expect(result.error?.message).toContain("no_progress_loop");
+  expect(result.error?.message).toContain("identical model replies");
 });

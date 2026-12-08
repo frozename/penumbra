@@ -1,4 +1,4 @@
-import { expect, mock, test } from "bun:test";
+import { expect, mock, test, vi } from "bun:test";
 
 import { registerAdapter } from "@src/adapters/registry.js";
 import { dispatchHandoff, TURN_RETRY_WORKTREE_NOTE } from "@src/cli/dispatch-handoff.js";
@@ -660,6 +660,45 @@ test("quota-exhausted turn error stops after one attempt (#298)", async () => {
   expect(delay).not.toHaveBeenCalled();
   expect(markFailed).toHaveBeenCalledTimes(1);
   expect(markFailed).toHaveBeenCalledWith("h0", AGY_QUOTA_MESSAGE);
+});
+
+test("no_progress_loop turn error is non-retryable and marks the handoff failed", async () => {
+  const message = "no_progress_loop: 20 consecutive identical model replies";
+  const runChatTurn = mock<ChatTurnMockFn>().mockResolvedValue({
+    text: "",
+    prompt_event_id: "p",
+    response_event_id: "r",
+    next_mention: null,
+    mentions: [],
+    error: { message },
+  });
+  const createHandoff = mock();
+  const markFailed = mock().mockResolvedValue({ handoff_id: "h0", status: "failed" });
+  const delay = mock<DelayMockFn>().mockResolvedValue(undefined);
+
+  const res = await dispatchHandoff({
+    handoff: baseHandoff,
+    config: cfg,
+    conversation: mockConv,
+    transcript: [],
+    transcriptBudget: 1000,
+    hopsSoFar: 0,
+    maxHops: 5,
+    trustMode: "all",
+    observe: observeStub,
+    createHandoff,
+    approve: mock(),
+    runChatTurn,
+    markFailed,
+    delay,
+  });
+
+  expect(res.terminatedReason).toBe("error");
+  expect(res.adapterError?.message).toBe(message);
+  expect(runChatTurn).toHaveBeenCalledTimes(1);
+  expect(delay).not.toHaveBeenCalled();
+  expect(markFailed).toHaveBeenCalledTimes(1);
+  expect(markFailed).toHaveBeenCalledWith("h0", message);
 });
 
 test("quota-exhausted thrown error stops after one attempt (#298)", async () => {
@@ -2293,4 +2332,249 @@ test("a turn that fails with 'adapter blew up' every time still makes 4 calls", 
   expect(res.terminatedReason).toBe("error");
   expect(runChatTurn).toHaveBeenCalledTimes(4);
   expect(markFailed).toHaveBeenCalledWith("h0", "adapter blew up");
+});
+
+test("a plain 20-minute wire stall at the default window is retried as a stall", async () => {
+  let now = 1_000_000;
+  const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+  let attempts = 0;
+  const runChatTurn = mock<ChatTurnMockFn>().mockImplementation((input) => {
+    attempts += 1;
+    if (attempts === 1) {
+      now += 1_200_000;
+      input.dispatchGuard?.observe({ kind: "agent_heartbeat" });
+      const guardError = input.dispatchGuard?.error;
+      if (guardError !== null && guardError !== undefined) {
+        return Promise.reject(new Error(guardError.message));
+      }
+      return Promise.reject(new Error(STALL_MESSAGE));
+    }
+    return Promise.resolve(okTurn());
+  });
+  const markFailed = mock();
+  const delay = mock<DelayMockFn>().mockResolvedValue(undefined);
+
+  try {
+    const res = await dispatchHandoff({
+      handoff: baseHandoff,
+      config: cfg,
+      conversation: mockConv,
+      transcript: [],
+      transcriptBudget: 1000,
+      hopsSoFar: 0,
+      maxHops: 5,
+      trustMode: "all",
+      observe: observeStub,
+      createHandoff: mock(),
+      approve: mock(),
+      runChatTurn,
+      markFailed,
+      delay,
+    });
+
+    expect(res.terminatedReason).toBe("no_mention");
+    expect(res.adapterError).toBeUndefined();
+    expect(runChatTurn).toHaveBeenCalledTimes(2);
+    expect(markFailed).not.toHaveBeenCalled();
+  } finally {
+    nowSpy.mockRestore();
+  }
+});
+
+test("a hang after repeated non-progress wire events is retried as a stall", async () => {
+  let now = 1_000_000;
+  const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+  let attempts = 0;
+  const toolInput = { command: "grep -n needle packages/src/index.ts" };
+  const toolOutput = { content: [{ type: "text", text: "7:const needle = true;" }] };
+  const observeTool = (
+    guard: NonNullable<Parameters<ChatTurnMockFn>[0]["dispatchGuard"]>,
+    id: string,
+  ): void => {
+    guard.observe({
+      kind: "tool_call",
+      toolCallId: id,
+      toolName: "bash",
+      status: "pending",
+      input: toolInput,
+    });
+    guard.observe({
+      kind: "tool_call_update",
+      toolCallId: id,
+      toolName: "bash",
+      status: "completed",
+      input: toolInput,
+      output: toolOutput,
+    });
+  };
+  const runChatTurn = mock<ChatTurnMockFn>().mockImplementation((input) => {
+    attempts += 1;
+    if (attempts === 1) {
+      const guard = input.dispatchGuard;
+      if (guard === undefined) throw new Error("missing shared dispatch guard");
+      observeTool(guard, "tc-novel");
+      now += 2 * 60_000;
+      observeTool(guard, "tc-repeat");
+      now += 19 * 60_000;
+      guard.observe({ kind: "agent_heartbeat" });
+      if (guard.error !== null) return Promise.resolve(failedTurn(guard.error.message));
+      return Promise.resolve(failedTurn(STALL_MESSAGE));
+    }
+    return Promise.resolve(okTurn());
+  });
+  const markFailed = mock();
+  const delay = mock<DelayMockFn>().mockResolvedValue(undefined);
+
+  try {
+    const res = await dispatchHandoff({
+      handoff: baseHandoff,
+      config: cfg,
+      conversation: mockConv,
+      transcript: [],
+      transcriptBudget: 1000,
+      hopsSoFar: 0,
+      maxHops: 5,
+      trustMode: "all",
+      observe: observeStub,
+      createHandoff: mock(),
+      approve: mock(),
+      runChatTurn,
+      markFailed,
+      delay,
+    });
+
+    expect(res.terminatedReason).toBe("no_mention");
+    expect(res.adapterError).toBeUndefined();
+    expect(runChatTurn).toHaveBeenCalledTimes(2);
+    expect(delay.mock.calls).toEqual([[200]]);
+    expect(markFailed).not.toHaveBeenCalled();
+  } finally {
+    nowSpy.mockRestore();
+  }
+});
+
+test("a hang starting fifteen minutes into a repeated non-progress streak is retried as a stall", async () => {
+  let now = 1_000_000;
+  const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+  let attempts = 0;
+  const toolInput = { command: "grep -n needle packages/src/index.ts" };
+  const toolOutput = { content: [{ type: "text", text: "7:const needle = true;" }] };
+  const observeTool = (
+    guard: NonNullable<Parameters<ChatTurnMockFn>[0]["dispatchGuard"]>,
+    id: string,
+  ): void => {
+    guard.observe({
+      kind: "tool_call",
+      toolCallId: id,
+      toolName: "bash",
+      status: "pending",
+      input: toolInput,
+    });
+    guard.observe({
+      kind: "tool_call_update",
+      toolCallId: id,
+      toolName: "bash",
+      status: "completed",
+      input: toolInput,
+      output: toolOutput,
+    });
+  };
+  const runChatTurn = mock<ChatTurnMockFn>().mockImplementation((input) => {
+    attempts += 1;
+    if (attempts === 1) {
+      const guard = input.dispatchGuard;
+      if (guard === undefined) throw new Error("missing shared dispatch guard");
+      observeTool(guard, "tc-novel");
+      now += 5 * 60_000;
+      observeTool(guard, "tc-repeat-5m");
+      now += 10 * 60_000;
+      observeTool(guard, "tc-repeat-15m");
+      now += 6 * 60_000;
+      guard.observe({ kind: "agent_heartbeat" });
+      if (guard.error !== null) return Promise.resolve(failedTurn(guard.error.message));
+      return Promise.resolve(failedTurn(STALL_MESSAGE));
+    }
+    return Promise.resolve(okTurn());
+  });
+  const markFailed = mock();
+  const delay = mock<DelayMockFn>().mockResolvedValue(undefined);
+
+  try {
+    const res = await dispatchHandoff({
+      handoff: baseHandoff,
+      config: cfg,
+      conversation: mockConv,
+      transcript: [],
+      transcriptBudget: 1000,
+      hopsSoFar: 0,
+      maxHops: 5,
+      trustMode: "all",
+      observe: observeStub,
+      createHandoff: mock(),
+      approve: mock(),
+      runChatTurn,
+      markFailed,
+      delay,
+    });
+
+    expect(res.terminatedReason).toBe("no_mention");
+    expect(res.adapterError).toBeUndefined();
+    expect(runChatTurn).toHaveBeenCalledTimes(2);
+    expect(delay.mock.calls).toEqual([[200]]);
+    expect(markFailed).not.toHaveBeenCalled();
+  } finally {
+    nowSpy.mockRestore();
+  }
+});
+
+test("each retry attempt resets elapsed no-progress state", async () => {
+  let now = 1_000_000;
+  const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+  let attempts = 0;
+  const runChatTurn = mock<ChatTurnMockFn>().mockImplementation((input) => {
+    attempts += 1;
+    if (attempts === 1) {
+      input.dispatchGuard?.observe({
+        kind: "agent_message_chunk",
+        content: "first attempt made one distinct reply with enough content to count as progress",
+      });
+      now += 21 * 60_000;
+      return Promise.reject(new Error(STALL_MESSAGE));
+    }
+    now += 19 * 60_000;
+    input.dispatchGuard?.observe({ kind: "agent_heartbeat" });
+    const guardError = input.dispatchGuard?.error;
+    if (guardError !== null && guardError !== undefined) {
+      return Promise.resolve(failedTurn(guardError.message));
+    }
+    return Promise.resolve(okTurn());
+  });
+  const markFailed = mock().mockResolvedValue({ handoff_id: "h0", status: "failed" });
+  const delay = mock<DelayMockFn>().mockResolvedValue(undefined);
+
+  try {
+    const res = await dispatchHandoff({
+      handoff: baseHandoff,
+      config: cfg,
+      conversation: mockConv,
+      transcript: [],
+      transcriptBudget: 1000,
+      hopsSoFar: 0,
+      maxHops: 5,
+      trustMode: "all",
+      observe: observeStub,
+      createHandoff: mock(),
+      approve: mock(),
+      runChatTurn,
+      markFailed,
+      delay,
+    });
+
+    expect(res.terminatedReason).toBe("no_mention");
+    expect(res.adapterError).toBeUndefined();
+    expect(runChatTurn).toHaveBeenCalledTimes(2);
+    expect(markFailed).not.toHaveBeenCalled();
+  } finally {
+    nowSpy.mockRestore();
+  }
 });

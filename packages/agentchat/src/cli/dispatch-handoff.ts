@@ -480,6 +480,7 @@ async function runRetryAttempt(
   turnPrompt: string | undefined,
   attempt: number,
 ): Promise<RetryLoopStep> {
+  ctx.dispatchGuard.resetProgress();
   const result = await runTurnOnce(ctx.opts, ctx.targetAgent, turnPrompt, ctx.dispatchGuard);
   const done = foldAttempt(ctx.state, ctx.pending, result);
   if (done) return { kind: "done", outcome: done };

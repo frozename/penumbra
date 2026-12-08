@@ -560,17 +560,51 @@ describe("stdio-acp ACP tool payload capture (#341)", () => {
     },
   );
 
-  it("emits the ACP title or kind as toolName, and null when neither is sent", async () => {
+  it("emits the ACP title as toolName and carries the cached ACP kind separately", async () => {
     const { adapter, captured } = createRawToolPayloadHarness([
       { sessionUpdate: "tool_call", toolCallId: "tu_kind", kind: "execute", status: "pending" },
       { sessionUpdate: "tool_call_update", toolCallId: "tu_kind", status: "completed" },
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "tu_edit",
+        title: "Edited /repo/file.ts",
+        kind: "edit",
+        status: "pending",
+      },
+      { sessionUpdate: "tool_call_update", toolCallId: "tu_edit", status: "completed" },
       { sessionUpdate: "tool_call", toolCallId: "tu_anon", status: "pending" },
       { sessionUpdate: "tool_call_update", toolCallId: "tu_anon", status: "completed" },
     ]);
     await dispatch(adapter, { prompt: "hello", signal: new AbortController().signal });
     expect(captured).toEqual([
-      { kind: "tool_call", toolCallId: "tu_kind", toolName: "execute", status: "pending" },
-      { kind: "tool_call_update", toolCallId: "tu_kind", toolName: "execute", status: "completed" },
+      {
+        kind: "tool_call",
+        toolCallId: "tu_kind",
+        toolName: "execute",
+        toolKind: "execute",
+        status: "pending",
+      },
+      {
+        kind: "tool_call_update",
+        toolCallId: "tu_kind",
+        toolName: "execute",
+        toolKind: "execute",
+        status: "completed",
+      },
+      {
+        kind: "tool_call",
+        toolCallId: "tu_edit",
+        toolName: "Edited /repo/file.ts",
+        toolKind: "edit",
+        status: "pending",
+      },
+      {
+        kind: "tool_call_update",
+        toolCallId: "tu_edit",
+        toolName: "Edited /repo/file.ts",
+        toolKind: "edit",
+        status: "completed",
+      },
       { kind: "tool_call", toolCallId: "tu_anon", toolName: null, status: "pending" },
       { kind: "tool_call_update", toolCallId: "tu_anon", toolName: null, status: "completed" },
     ]);
@@ -2976,6 +3010,12 @@ describe("StdioAcpAdapter", () => {
     vi.useFakeTimers();
     try {
       const events: DispatchEventInput[] = [];
+      const notifications: NotificationEvent[] = [];
+      const capturePort = makeMockCapturePort({
+        emit: (event: NotificationEvent): void => {
+          notifications.push(event);
+        },
+      });
       let resolvePrompt!: (value: { stopReason: string }) => void;
       const promptHang = new Promise<{ stopReason: string }>((resolve) => {
         resolvePrompt = resolve;
@@ -2990,7 +3030,7 @@ describe("StdioAcpAdapter", () => {
       startServer.mockResolvedValue(handle);
 
       const adapter = new StdioAcpAdapter(
-        { binary: "mock-acp" },
+        { binary: "mock-acp", capturePort },
         {
           startServer,
           createClient: (): StdioAcpClient =>
@@ -3026,6 +3066,7 @@ describe("StdioAcpAdapter", () => {
         meta: { adapter: "stdio-acp", session_id: "hb-session" },
       });
       expect(heartbeats[0]?.meta?.idle_ms).toBeGreaterThanOrEqual(45_000);
+      expect(notifications.filter((event) => event.kind === "agent_heartbeat")).toHaveLength(1);
 
       resolvePrompt({ stopReason: "end_turn" });
       await dispatchPromise;

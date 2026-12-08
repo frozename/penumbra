@@ -14,6 +14,7 @@ import {
   ReviewPersonaSchema,
   ReviewSynthesizerSchema,
 } from "@src/config/types.js";
+import { createDispatchGuard } from "@src/worker/dispatch-guard.js";
 
 describe("AgentOptionsSchema — config single source of truth", () => {
   test("agentchat re-exports the canonical config schema object", () => {
@@ -62,6 +63,12 @@ describe("AgentOptionsSchema — config single source of truth", () => {
         window_failures: 20,
         window_ms: 60_000,
       },
+      no_progress_loop: {
+        consecutive_identical_replies: 8,
+        repeated_tool_signatures: 6,
+        window_ms: 120_000,
+        wait_idle_ms: 300_000,
+      },
     });
     expect(parsed.max_wall_clock_ms).toBe(300_000);
     expect(parsed.max_tokens).toBe(12_000);
@@ -70,11 +77,18 @@ describe("AgentOptionsSchema — config single source of truth", () => {
       window_failures: 20,
       window_ms: 60_000,
     });
+    expect(parsed.no_progress_loop).toEqual({
+      consecutive_identical_replies: 8,
+      repeated_tool_signatures: 6,
+      window_ms: 120_000,
+      wait_idle_ms: 300_000,
+    });
 
     const unset = AgentConfigSchema.parse({ name: "a", adapter: "stdio-acp" });
     expect(unset.max_wall_clock_ms).toBeUndefined();
     expect(unset.max_tokens).toBeUndefined();
     expect(unset.tool_failure_loop).toBeUndefined();
+    expect(unset.no_progress_loop).toBeUndefined();
 
     for (const bad of [0, -1, 1.5, "1000"]) {
       expect(() =>
@@ -91,6 +105,48 @@ describe("AgentOptionsSchema — config single source of truth", () => {
         tool_failure_loop: { consecutive_identical: 0 },
       }),
     ).toThrow();
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        no_progress_loop: { consecutive_identical_replies: 0 },
+      }),
+    ).toThrow();
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        no_progress_loop: { window_ms: 1.5 },
+      }),
+    ).toThrow();
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        no_progress_loop: { repeated_tool_signatures: 0 },
+      }),
+    ).toThrow();
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        no_progress_loop: { wait_idle_ms: 0 },
+      }),
+    ).toThrow();
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        no_progress_loop: { wait_idle_ms: 1.5 },
+      }),
+    ).toThrow();
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        no_progress_loop: { consecutive_identical_replies: 5, typo_threshold: 2 },
+      }),
+    ).toThrow(/typo_threshold/);
 
     expect(
       AgentConfigSchema.parse({
@@ -106,6 +162,33 @@ describe("AgentOptionsSchema — config single source of truth", () => {
         max_wall_clock_ms: 2_147_483_648,
       }),
     ).toThrow();
+  });
+
+  test("parsed no_progress_loop values reach the dispatch guard", () => {
+    const parsed = AgentConfigSchema.parse({
+      name: "a",
+      adapter: "stdio-acp",
+      no_progress_loop: { consecutive_identical_replies: 2, window_ms: 120_000 },
+    });
+    const parent = new AbortController();
+    const guard = createDispatchGuard(parent.signal, parsed);
+    const reply = "assembled configured reply ".repeat(6);
+    const deltaCount = 10;
+    const deltaSize = Math.ceil(reply.length / deltaCount);
+
+    for (let i = 0; i < 2; i += 1) {
+      for (let offset = 0; offset < reply.length; offset += deltaSize) {
+        guard.observe({
+          kind: "agent_message_chunk",
+          content: reply.slice(offset, offset + deltaSize),
+        });
+      }
+      guard.observe({ kind: "usage_update", used: 100, size: 200 });
+    }
+
+    expect(guard.error?.code).toBe("no_progress_loop");
+    expect(guard.error?.message).toContain("2 consecutive identical");
+    guard.dispose();
   });
 
   test("agentchat keeps the optional capacity_group on parsed agents", () => {
