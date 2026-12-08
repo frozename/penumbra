@@ -2396,14 +2396,64 @@ function isRedPhaseReconcile(ctx: ReconcileCtx): boolean {
   );
 }
 
-async function emitRedConfirmed(ctx: ReconcileCtx): Promise<MergeResult> {
+async function emitRedConfirmed(ctx: ReconcileCtx, baselineIssue?: string): Promise<MergeResult> {
   ctx.state.testStatus = "pass";
   const result: MergeResult = {
     status: "red_confirmed",
-    regression_summary: "RED-phase tests failed as expected",
+    regression_summary: baselineIssue
+      ? `RED-phase tests failed as expected (baseline unavailable: ${baselineIssue}; no comparison made)`
+      : "RED-phase tests failed as expected",
   };
   await emitResult(ctx, result);
   return result;
+}
+
+function bunTestBaselineIssue(baseline: BunTestCommandOutcome): string | null {
+  if (baseline.timedOut) return "baseline tests timed out";
+  if (baseline.resourceKilled) return `baseline ${RESOURCE_KILL_DETAIL}`;
+  if (baseline.envFailure) {
+    return testOutcomeOutput(baseline) || "empty stdout/stderr from baseline test command";
+  }
+  if (!baseline.report.reachedSummary) {
+    return testOutcomeOutput(baseline) || "baseline tests did not reach a summary";
+  }
+  if (!isCredibleBunTestBaseline(baseline)) {
+    return "baseline ran no successful tests and reported only load errors";
+  }
+  return null;
+}
+
+async function confirmRedOutcome(
+  ctx: ReconcileCtx,
+  testArgs: string[],
+  timeoutSeconds: number,
+  outcome: BunTestCommandOutcome,
+  deferRejection: boolean,
+): Promise<MergeResult | null> {
+  let baseline: BunTestCommandOutcome;
+  try {
+    baseline = await getCachedBunTestBaseline(ctx, testArgs, timeoutSeconds);
+  } catch (err: unknown) {
+    return await emitRedConfirmed(ctx, String(err));
+  }
+  const issue = bunTestBaselineIssue(baseline);
+  if (issue !== null) return await emitRedConfirmed(ctx, issue);
+
+  const newFailureKeys = new Set(findNewFailureKeys(outcome, baseline));
+  if (outcome.report.assertionFailureKeys.some((key) => newFailureKeys.has(key))) {
+    return await emitRedConfirmed(ctx);
+  }
+  ctx.state.testStatus = "fail";
+  return deferRejection ? null : await emitRedRejection(ctx);
+}
+
+async function emitRedRejection(ctx: ReconcileCtx): Promise<MergeResult> {
+  return await emitTestFailure(
+    ctx,
+    ctx.state.testStatus === "fail"
+      ? "RED branch added no new failing test"
+      : "RED-phase tests unexpectedly passed",
+  );
 }
 
 async function compareOutcomeAgainstBaseline(
@@ -2413,9 +2463,7 @@ async function compareOutcomeAgainstBaseline(
   outcome: BunTestCommandOutcome,
 ): Promise<MergeResult | null> {
   const baseline = await getCachedBunTestBaseline(ctx, testArgs, timeoutSeconds);
-  if (baseline.timedOut) {
-    return await emitTestEnvironmentError(ctx, "baseline tests timed out");
-  }
+  const issue = bunTestBaselineIssue(baseline);
   if (baseline.resourceKilled) {
     return await emitResourceEnvironmentError(
       ctx,
@@ -2424,24 +2472,7 @@ async function compareOutcomeAgainstBaseline(
       "resource_killed",
     );
   }
-  if (baseline.envFailure) {
-    return await emitTestEnvironmentError(
-      ctx,
-      testOutcomeOutput(baseline) || "empty stdout/stderr from baseline test command",
-    );
-  }
-  if (!baseline.report.reachedSummary) {
-    return await emitTestEnvironmentError(
-      ctx,
-      testOutcomeOutput(baseline) || "baseline tests did not reach a summary",
-    );
-  }
-  if (!isCredibleBunTestBaseline(baseline)) {
-    return await emitTestEnvironmentError(
-      ctx,
-      "baseline ran no successful tests and reported only load errors",
-    );
-  }
+  if (issue !== null) return await emitTestEnvironmentError(ctx, issue);
   const newFailureKeys = findNewFailureKeys(outcome, baseline);
   if (newFailureKeys.length === 0) {
     ctx.deps.log.warn(
@@ -2459,7 +2490,7 @@ async function evaluateBunTestOutcome(
   testArgs: string[],
   timeoutSeconds: number,
   outcome: BunTestCommandOutcome,
-  opts: { deferRedPass?: boolean } = {},
+  opts: { deferRedRejection?: boolean } = {},
 ): Promise<MergeResult | null> {
   if (outcome.timedOut) {
     return await emitTestEnvironmentError(ctx, "tests timed out", { timedOut: true });
@@ -2479,14 +2510,15 @@ async function evaluateBunTestOutcome(
     );
   }
   const redPhase = isRedPhaseReconcile(ctx);
+  const deferRedRejection = opts.deferRedRejection === true;
   if (outcome.passed) {
-    if (redPhase && opts.deferRedPass !== true) {
-      return await emitTestFailure(ctx, "RED-phase tests unexpectedly passed");
-    }
+    if (redPhase && !deferRedRejection) return await emitRedRejection(ctx);
     if (!redPhase) ctx.state.testStatus = "pass";
     return null;
   }
-  if (redPhase) return await emitRedConfirmed(ctx);
+  if (redPhase) {
+    return await confirmRedOutcome(ctx, testArgs, timeoutSeconds, outcome, deferRedRejection);
+  }
   if (!canCompareAgainstBaseline(outcome)) {
     return await emitTestFailure(ctx, testOutcomeOutput(outcome) || "tests failed");
   }
@@ -2604,7 +2636,7 @@ async function runDiffScopedShards(
       scopedTestPaths,
       timeoutSeconds,
       await runBunTestCommand(ctx, scopedTestPaths, ctx.wt.path, deadline),
-      { deferRedPass: true },
+      { deferRedRejection: ctx.state.runRootTestShard },
     );
     if (scopedResult) return scopedResult;
   }
@@ -2616,12 +2648,8 @@ async function runDiffScopedShards(
       [...ROOT_TEST_SHARD_TEST_ARGS],
       timeoutSeconds,
       await runParsedBunCommand(ctx, ROOT_TEST_SHARD_COMMAND, ctx.wt.path, deadline),
-      { deferRedPass: true },
     );
     if (rootResult) return rootResult;
-  }
-  if (isRedPhaseReconcile(ctx)) {
-    return await emitTestFailure(ctx, "RED-phase tests unexpectedly passed");
   }
   return null;
 }

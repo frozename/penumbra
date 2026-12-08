@@ -69,6 +69,7 @@ let baseHasPreExistingFailure = false;
 let holdBranchTestOpen = false;
 let holdBaselineTestOpen = false;
 let branchTestOutputOverride: string | null = null;
+let rootTestOutputOverride: string | null = null;
 let baseTestOutputOverride: string | null = null;
 let handoffBranchName: string | null = null;
 let fakeNowMs: number | null = null;
@@ -180,8 +181,8 @@ Ran ${String(count)} tests across 1 files. [12.00ms]
 }
 
 function failOutput(name: string, count = 9): string {
-  return `(fail) ${name} [2.00ms]
-error: expect(received).toBe(expected)
+  return `error: expect(received).toBe(expected)
+(fail) ${name} [2.00ms]
 
  ${String(count - 1)} pass
  1 fail
@@ -429,6 +430,12 @@ function execMock(argv: string[], opts: ExecOptions): Promise<ExecResult> {
     return Promise.resolve({ stdout: "", stderr: "" });
   }
   if (cmd.startsWith("bun scripts/bun-test-gate.ts ")) {
+    if (rootTestOutputOverride !== null) {
+      return Promise.reject(new ExecCommandError({ stdout: rootTestOutputOverride, code: 1 }));
+    }
+    return Promise.resolve({ stdout: passOutput(), stderr: "" });
+  }
+  if (cmd.startsWith("bun test --path-ignore-patterns=packages/**") && isBaselineCwd(opts.cwd)) {
     return Promise.resolve({ stdout: passOutput(), stderr: "" });
   }
   if (cmd === `bun test ${DELETED_PACKAGE_TEST_DIR}`) {
@@ -580,6 +587,7 @@ beforeEach(() => {
   holdBranchTestOpen = false;
   holdBaselineTestOpen = false;
   branchTestOutputOverride = null;
+  rootTestOutputOverride = null;
   baseTestOutputOverride = null;
   handoffBranchName = null;
   fakeNowMs = null;
@@ -1194,29 +1202,131 @@ test("scoped test failure introduced only by the branch fails the branch", async
   });
 });
 
-test("RED branch test failure is confirmed without running a baseline", async () => {
+test("RED branch confirms a new assertion and reuses the baseline (kills reject-new-assertion and bypass-cache)", async () => {
   handoffBranchName = "test/red-issue-42_abcdef12";
   branchTestOutcome = "new-fail";
+  baseHasPreExistingFailure = true;
 
   const result = await makeReconciler()("h-red-confirmed");
 
   expect(result.status).toBe("red_confirmed");
-  expect(execHistory.some(({ cmd }) => cmd.startsWith("git worktree add --detach"))).toBe(false);
+  expect(baselineTestRunCount).toBe(1);
+  expect(
+    execHistory.some(
+      ({ cmd }) => cmd.endsWith(` ${mergeBaseSha}`) && cmd.startsWith("git worktree add --detach"),
+    ),
+  ).toBe(true);
   expect(verdicts[0]).toMatchObject({
     handoff_id: "h-red-confirmed",
     tests: "pass",
   });
+  expect((await makeReconciler()("h-red-confirmed-cached")).status).toBe("red_confirmed");
+  expect(baselineTestRunCount).toBe(1);
 });
 
-test("RED branch failure without enumerable keys is still confirmed without a baseline", async () => {
+test("RED branch rejects only pre-existing assertions (kills ignore-baseline-keys)", async () => {
   handoffBranchName = "test/red-issue-42_abcdef12";
-  branchTestOutputOverride = " 0 pass\n 1 fail\nRan 1 tests across 1 files.\n";
+  branchTestOutcome = "pre-existing-fail";
+  baseHasPreExistingFailure = true;
+
+  const result = await makeReconciler()("h-red-pre-existing");
+
+  expect(result.status).toBe("test_failed");
+  expect(result.regression_summary).toBe("RED branch added no new failing test");
+  expect(verdicts[0]).toMatchObject({ handoff_id: "h-red-pre-existing", tests: "fail" });
+});
+
+test("RED branch rejects a new module-load error (kills count-any-new-failure)", async () => {
+  handoffBranchName = "test/red-issue-42_abcdef12";
+  branchTestOutputOverride = unhandledErrorOutput("packages/daemon/test/red.test.ts", "1.00ms");
+
+  const result = await makeReconciler()("h-red-module-load");
+
+  expect(result.status).toBe("test_failed");
+  expect(result.regression_summary).toBe("RED branch added no new failing test");
+});
+
+test("RED branch rejects a named test's import error (kills count-any-named-failure)", async () => {
+  handoffBranchName = "test/red-issue-42_abcdef12";
+  branchTestOutputOverride = `error: Cannot find module './missing' from 'red.test.ts'
+(fail) imports dependency [1.00ms]
+
+ 0 pass
+ 1 fail
+Ran 1 test across 1 file. [1.00ms]
+`;
+
+  const result = await makeReconciler()("h-red-named-import");
+
+  expect(result.status).toBe("test_failed");
+  expect(result.regression_summary).toBe("RED branch added no new failing test");
+});
+
+test("RED branch rejects an old assertion alongside a new import error (kills compare-assertion-and-novelty-separately)", async () => {
+  handoffBranchName = "test/red-issue-42_abcdef12";
+  baseHasPreExistingFailure = true;
+  branchTestOutputOverride = `error: expect(received).toBe(expected)
+(fail) daemon existing suite > already fails [2.00ms]
+error: Cannot find module './missing' from 'red.test.ts'
+(fail) imports dependency [1.00ms]
+
+ 8 pass
+ 2 fail
+Ran 10 tests across 2 files. [12.00ms]
+`;
+
+  const result = await makeReconciler()("h-red-mixed-failures");
+
+  expect(result.status).toBe("test_failed");
+  expect(result.regression_summary).toBe("RED branch added no new failing test");
+});
+
+test("RED branch checks the root shard after an old package assertion (kills stop-at-first-nonqualifying-shard)", async () => {
+  handoffBranchName = "test/red-issue-42_abcdef12";
+  diffOutput += "scripts/new.test.ts\n";
+  branchTestOutcome = "pre-existing-fail";
+  baseHasPreExistingFailure = true;
+  rootTestOutputOverride = failOutput("root suite > newly fails");
+
+  const result = await makeReconciler()("h-red-root-assertion");
+
+  expect(result.status).toBe("red_confirmed");
+  expect(verdicts).toHaveLength(1);
+});
+
+test("RED branch rejects a summary-only failure (kills count-any-new-failure)", async () => {
+  handoffBranchName = "test/red-issue-42_abcdef12";
+  branchTestOutputOverride = " 0 pass\n 1 fail\nRan 1 test across 1 file.\n";
 
   const result = await makeReconciler()("h-red-unenumerable");
 
-  expect(result.status).toBe("red_confirmed");
-  expect(execHistory.some(({ cmd }) => cmd.startsWith("git worktree add --detach"))).toBe(false);
+  expect(result.status).toBe("test_failed");
+  expect(result.regression_summary).toBe("RED branch added no new failing test");
 });
+
+test.each(["install error", "test timeout"])(
+  "RED branch falls back when the baseline is unavailable due to %s (kills fail-closed-baseline)",
+  async (reason) => {
+    handoffBranchName = "test/red-issue-42_abcdef12";
+    branchTestOutcome = "new-fail";
+    if (reason === "install error") {
+      failBaselineInstall = true;
+    } else {
+      useFakeNow(1_000_000);
+      holdBaselineTestOpen = true;
+      advanceNowOnBaselineTestStartMs = 1_100;
+    }
+
+    const result = await makeReconciler()("h-red-baseline-unavailable");
+
+    expect(result.status).toBe("red_confirmed");
+    expect(result.regression_summary).toContain("baseline unavailable");
+    expect(result.regression_summary).toContain(
+      reason === "install error" ? "lockfile had changes" : "baseline tests timed out",
+    );
+    expect(verdicts[0]).toMatchObject({ handoff_id: "h-red-baseline-unavailable", tests: "pass" });
+  },
+);
 
 test("RED branch tests that unexpectedly pass fail without running a baseline", async () => {
   handoffBranchName = "test/red-issue-42_abcdef12";
