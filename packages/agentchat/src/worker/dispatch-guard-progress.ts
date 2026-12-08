@@ -1,8 +1,9 @@
-import { shellArgvMayWriteFiles, shellCommandMayWriteFiles } from "@penumbra/core";
 import {
   shellArgvHasDeliberateWait,
+  shellArgvMayWriteFiles,
   shellCommandHasDeliberateWait,
-} from "@penumbra/core/permissions/shell-wait-detector";
+  shellCommandMayWriteFiles,
+} from "@penumbra/core";
 import { createHash } from "node:crypto";
 import os from "node:os";
 
@@ -198,7 +199,11 @@ export function toolMayChangeFiles(
   input: unknown,
   toolKind?: string | null,
 ): boolean {
-  if (acpKindMayChangeFiles(toolKind) || toolNameMayChangeFiles(toolName)) return true;
+  if (acpKindMayChangeFiles(toolKind)) return true;
+  if ((toolKind === null || toolKind === undefined) && toolNameMayChangeFiles(toolName))
+    return true;
+  if (toolKind !== null && toolKind !== undefined && toolKind.toLowerCase() !== "execute")
+    return false;
   if (!isCommandTool(toolName, toolKind)) return false;
   const candidates = commandCandidates(toolName, input);
   return (
@@ -216,7 +221,7 @@ export function classifyToolWait(
   toolKind?: string | null,
 ): ToolWaitClassification | null {
   if (!isCommandTool(toolName, toolKind)) return null;
-  const candidates = commandCandidates(toolName, input);
+  const candidates = commandCandidatesFromRawInput(input);
   for (const shell of candidates.shells) {
     if (shellCommandHasDeliberateWait(shell)) return "command_wait";
   }

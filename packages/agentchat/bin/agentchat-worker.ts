@@ -104,7 +104,7 @@ import {
 } from "../src/worker/permission-event-source.js";
 import { createPrewarmLoop, type PrewarmLoop } from "../src/worker/prewarm-loop.js";
 import { computePrewarmTargets, type PrewarmTarget } from "../src/worker/prewarm-targets.js";
-import { resolveDispatchCwd } from "../src/worker/project-cwd.js";
+import { resolveDispatchCwdWithReload } from "../src/worker/project-cwd.js";
 import { WorkerProjectRegistry } from "../src/worker/project-registry.js";
 import { RecallEnricher } from "../src/worker/recall-enricher.js";
 import { createAgentchatWorkerRemoteHeavy } from "../src/worker/remote-heavy-wiring.js";
@@ -1400,7 +1400,7 @@ async function runDispatch(
   // termination OR an unhandled throw from anything in the chain — we MUST
   // ensure the row leaves 'dispatched' (completed on success, or failed on
   // exhausted adapter retries) so it doesn't get stuck until manual recovery.
-  const dispatchCwd = resolveDispatchCwd({
+  const dispatchCwd = await resolveDispatchCwdWithReload({
     project_id: handoff.project_id ?? undefined,
     defaultCwd: process.cwd(),
     projectRegistry,

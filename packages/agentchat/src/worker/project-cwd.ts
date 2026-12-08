@@ -22,3 +22,17 @@ export function resolveDispatchCwd(input: {
   if (!entry) throw new UnknownProjectError(input.project_id);
   return entry.root_path;
 }
+
+export async function resolveDispatchCwdWithReload(input: {
+  project_id?: string | null;
+  defaultCwd: string;
+  projectRegistry: ProjectRegistryLike & { reload(): Promise<unknown> };
+}): Promise<string> {
+  try {
+    return resolveDispatchCwd(input);
+  } catch (err) {
+    if (!(err instanceof UnknownProjectError)) throw err;
+    await input.projectRegistry.reload();
+    return resolveDispatchCwd(input);
+  }
+}
