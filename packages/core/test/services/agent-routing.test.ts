@@ -1607,6 +1607,53 @@ describe("routeAgent", () => {
     expect(summaryAgent.gate_verdict_coverage).toBeCloseTo(rankAgent.gate_verdict_coverage, 6);
   });
 
+  test("cancelled reconciliation scores like a neutral outcome in rank and summary", () => {
+    const writer = new AgentPerformanceWriter(db);
+    for (const outcome of ["cancelled", "no_changes"] as const) {
+      writer.upsert({
+        performance_id: `neutral-${outcome}`,
+        handoff_id: `h-${outcome}`,
+        conversation_id: `c-${outcome}`,
+        agent_name: outcome,
+        outcome,
+        ts: "2026-04-30T12:00:00Z",
+        project_id: "proj",
+        task_type: "implement_substantial",
+        rounds: 1,
+        smoke_pass: "n/a",
+        reviewer_findings: 0,
+        maestro_score: null,
+        cost_usd: null,
+        tokens_used: null,
+        latency_ms: 1000,
+        source: "manual_seed",
+        notes: null,
+        metadata_json: "{}",
+      });
+    }
+    const rank = routeAgent({
+      db,
+      detail: "rank",
+      taskType: "implement_substantial",
+      includeNeutral: true,
+      now: NOW,
+    });
+    const cancelled = findCandidate(rank, "cancelled");
+    const unchanged = findCandidate(rank, "no_changes");
+    expect(cancelled.score).toBeCloseTo(unchanged.score, 8);
+    expect(cancelled.failures).toBe(0);
+    expect(cancelled.neutral).toBe(1);
+    const summary = routeAgent({
+      db,
+      detail: "summary",
+      taskType: "implement_substantial",
+      includeNeutral: false,
+      now: NOW,
+    });
+    if (summary.detail !== "summary") throw new Error("expected summary");
+    expect(summary.recommendations.find((row) => row.agent_name === "cancelled")).toBeUndefined();
+  });
+
   test("red_confirmed is a successful outcome", () => {
     // Kills removing red_confirmed from SUCCESS_OUTCOME_VALUES.
     expect(SUCCESS_OUTCOME_VALUES).toContain("red_confirmed");

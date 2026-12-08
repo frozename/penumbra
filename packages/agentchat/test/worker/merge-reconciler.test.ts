@@ -2,6 +2,7 @@ import {
   type HandoffRow,
   type Logger,
   MergeResultEventSchema,
+  MergeResultStatusSchema,
   WorktreeManager,
 } from "@penumbra/core";
 import { afterAll, afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
@@ -333,6 +334,7 @@ const reconcile = createMergeReconciler(mockDeps);
 test("worker merge result statuses round-trip through the daemon SSE schema", () => {
   expect(Object.isFrozen(MERGE_RESULT_STATUSES)).toBe(true);
   for (const status of MERGE_RESULT_STATUSES) {
+    expect(MergeResultStatusSchema.safeParse(status).success).toBe(true);
     expect(
       MergeResultEventSchema.safeParse({
         type: "merge-result",

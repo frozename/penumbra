@@ -26,6 +26,44 @@ describe("heavy_jobs config schema parity", () => {
       true,
     ],
     ["enabled without command", { heavy_jobs: { remote: { enabled: true } } }, false],
+    [
+      "testhost backend with command",
+      {
+        heavy_jobs: {
+          remote: { enabled: true, backend: "testhost", command: ["runner"] },
+        },
+      },
+      true,
+    ],
+    [
+      "llamactl backend with sandbox_command",
+      {
+        heavy_jobs: {
+          remote: { enabled: true, backend: "llamactl", sandbox_command: ["sandbox-run"] },
+        },
+      },
+      true,
+    ],
+    [
+      "llamactl backend without sandbox_command",
+      { heavy_jobs: { remote: { enabled: true, backend: "llamactl" } } },
+      false,
+    ],
+    [
+      "shadow backend with both commands",
+      {
+        heavy_jobs: {
+          remote: {
+            enabled: true,
+            backend: "shadow",
+            command: ["runner"],
+            sandbox_command: ["sandbox-run"],
+          },
+        },
+      },
+      true,
+    ],
+    ["unknown backend", { heavy_jobs: { remote: { enabled: false, backend: "cell" } } }, false],
     ["unknown heavy_jobs key", { heavy_jobs: { surprise: true } }, false],
     ["unknown remote key", { heavy_jobs: { remote: { enabled: false, surprise: true } } }, false],
     [
@@ -66,4 +104,15 @@ describe("heavy_jobs split config loading", () => {
       deadline_slack_s: 30,
     });
   });
+});
+
+test("kills mutation allowing shadow without either authoritative or comparison command", () => {
+  for (const remote of [
+    { enabled: true, backend: "shadow", command: ["runner"] },
+    { enabled: true, backend: "shadow", sandbox_command: ["sandbox"] },
+  ]) {
+    expect(
+      AgentsConfigSchema.safeParse({ agents: baseAgents, heavy_jobs: { remote } }).success,
+    ).toBe(false);
+  }
 });

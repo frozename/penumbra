@@ -12,6 +12,7 @@ export const NON_MUTATING_TASK_TYPES = [
 ] as const satisfies readonly AgentTaskType[];
 
 export const AgentOutcomeSchema = z.enum([
+  "cancelled",
   "pr_opened",
   "merged",
   "merged_with_concerns",
@@ -137,6 +138,7 @@ export const AgentPerformanceRowSchema = z.object({
 export type AgentPerformanceRow = z.infer<typeof AgentPerformanceRowSchema>;
 
 export const MergeResultStatusSchema = z.enum([
+  "cancelled",
   "pr_opened",
   "pr_creation_failed",
   "typecheck_failed",
@@ -272,6 +274,8 @@ export type AgentRankOutput = z.infer<typeof AgentRankOutputSchema>;
 
 export function mapMergeStatusToAgentOutcome(status: string): AgentOutcome {
   switch (status) {
+    case "cancelled":
+      return "cancelled";
     case "pr_opened":
       return "pr_opened";
     case "no_changes":

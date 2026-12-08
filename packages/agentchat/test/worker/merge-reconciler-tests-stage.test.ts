@@ -1365,7 +1365,7 @@ test("RED branch reports a resource error when lazy baseline admission is denied
 
   const result = await reconcile("h-red-baseline-admission-denied");
 
-  expect(enter).toHaveBeenCalledWith("reconcile-tests");
+  expect(enter).toHaveBeenCalledWith("reconcile-tests", undefined);
   expect(result).toMatchObject({
     status: "test_failed",
     verification_environment_error: true,

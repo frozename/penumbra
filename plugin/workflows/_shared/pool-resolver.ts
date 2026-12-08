@@ -34,6 +34,7 @@ export const DEAD_PIN_NON_FAILURE_OUTCOMES: ReadonlySet<AgentOutcome> = new Set(
   "bypassed",
   "completed_with_output",
   "red_confirmed",
+  "cancelled",
 ]);
 const DEFAULT_DEAD_PIN_FAILURE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_DEAD_PIN_FAILURE_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;

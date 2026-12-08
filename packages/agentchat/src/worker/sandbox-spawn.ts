@@ -108,6 +108,7 @@ export interface SpawnSandboxedResult {
   exitCode: number;
   signal: NodeJS.Signals | null;
   output: string;
+  stderr?: string;
   truncated: boolean;
   durationMs: number;
   argv: string[];
@@ -384,7 +385,7 @@ function terminalRemoteVerdict(
   if (result.exitCode < 0 || result.signal !== null) {
     return { ran: false, reason: "client_signaled" };
   }
-  return interpretTesthostExit(result.exitCode, result.output, jobClass);
+  return interpretTesthostExit(result.exitCode, result.output, jobClass, result.stderr ?? "");
 }
 
 async function runRemoteHeavySpawn(
@@ -627,8 +628,12 @@ async function runSpawned(
     terminationHooks,
   );
   const capture = createOutputCapture(opts.outputMaxBytes, termination.outputOverflow);
+  const stderrCapture = createOutputCapture(opts.outputMaxBytes, () => undefined);
   const stdoutRead = readStream(proc.stdout as ReadableStream<Uint8Array> | null, capture.ingest);
-  const stderrRead = readStream(proc.stderr as ReadableStream<Uint8Array> | null, capture.ingest);
+  const stderrRead = readStream(proc.stderr as ReadableStream<Uint8Array> | null, (chunk) => {
+    capture.ingest(chunk);
+    stderrCapture.ingest(chunk);
+  });
   const pipesDone = Promise.all([stdoutRead.done, stderrRead.done]);
   let pipesOpen = true;
   void pipesDone.then(
@@ -664,6 +669,7 @@ async function runSpawned(
     exitCode,
     signal: sig,
     output: output.output,
+    stderr: stderrCapture.snapshot().output,
     truncated: output.truncated,
     durationMs,
     argv,

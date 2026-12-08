@@ -168,6 +168,7 @@ describe("WriteToolsExecutor heavy-job admission", () => {
         mode: 0o755,
       });
       const remoteHeavy = (): ResolvedRemoteHeavyConfig => ({
+        backend: "testhost",
         command: [client],
         terminals: true,
         reconciler: true,

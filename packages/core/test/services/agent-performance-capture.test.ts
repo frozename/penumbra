@@ -1627,6 +1627,25 @@ describe("captureAgentPerformanceFromReconciler", () => {
     expect(count?.n).toBe(1);
   });
 
+  it("persists a cancelled reconciliation as a neutral outcome", () => {
+    const row = captureAgentPerformanceFromReconciler({
+      db,
+      uuid: () => "perf-cancelled",
+      clock: () => new Date("2026-04-30T12:04:00Z"),
+      input: { handoff_id: "h1", result: { status: "cancelled" } },
+    });
+    expect(row.outcome).toBe("cancelled");
+    expect(isNeutralPerformanceOutcome(row)).toBe(true);
+    expect(
+      db
+        .query<
+          { outcome: string },
+          []
+        >("SELECT outcome FROM agent_performance WHERE handoff_id = 'h1'")
+        .get()?.outcome,
+    ).toBe("cancelled");
+  });
+
   it("round-trips reconciler verification environment errors to environment_failure", () => {
     const row = captureAgentPerformanceFromReconciler({
       db,

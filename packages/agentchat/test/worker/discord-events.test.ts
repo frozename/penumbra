@@ -1,8 +1,19 @@
 import { describe, expect, it } from "bun:test";
 
-import { renderDiscordEvent } from "@src/worker/discord-events.js";
+import { mergeResultDiscordStatus, renderDiscordEvent } from "@src/worker/discord-events.js";
 
 describe("renderDiscordEvent", () => {
+  it("kills mutations mapping cancelled to test_failed or rendering cancellation in failure red", () => {
+    const payload = renderDiscordEvent(
+      { kind: "merge_result", status: mergeResultDiscordStatus("cancelled") },
+      { promptPolicy: "never" },
+    );
+    expect(payload.embeds[0]).toMatchObject({
+      title: "merge result cancelled",
+      color: 0x3366cc,
+    });
+  });
+
   it("renders dispatch end without prompt by default", () => {
     const payload = renderDiscordEvent(
       {

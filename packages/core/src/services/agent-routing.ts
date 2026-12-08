@@ -389,7 +389,7 @@ export const SUCCESS_OUTCOME_VALUES = [
 // rank path (rowOutcomeBucket + the visibleRows filter in buildRank) must
 // derive from this array — change it here, never inline, or the two paths
 // diverge on which seats appear in the ranked pool.
-export const NEUTRAL_OUTCOME_VALUES = ["no_changes", "bypassed"] as const;
+export const NEUTRAL_OUTCOME_VALUES = ["no_changes", "bypassed", "cancelled"] as const;
 export const ENVIRONMENT_FAILURE_VALUE = "y" as const;
 export const GATE_OUTCOME_PASS_VALUES = ["passed", "skipped"] as const;
 
@@ -504,6 +504,7 @@ function rowOutcomeScore(row: PerformanceRow): number {
       return 0;
     case "no_changes":
     case "bypassed":
+    case "cancelled":
       return 0.5;
     default:
       return 0;

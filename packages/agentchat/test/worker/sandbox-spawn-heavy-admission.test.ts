@@ -59,7 +59,13 @@ function makeBinDir(name: string, bunBody = "echo local-bun\nexit 7"): string {
 }
 
 function makeRemoteConfig(client: string): ResolvedRemoteHeavyConfig {
-  return { command: [client], terminals: true, reconciler: true, deadlineSlackMs: 100 };
+  return {
+    backend: "testhost",
+    command: [client],
+    terminals: true,
+    reconciler: true,
+    deadlineSlackMs: 100,
+  };
 }
 
 async function expectProcessDead(pid: number, timeoutMs = 1_000): Promise<void> {
@@ -786,4 +792,21 @@ describe("spawnSandboxed background heavy gating", () => {
       "penumbra: test command refused: setsid detaches it from the heavy-job gate; run it in the foreground\n",
     );
   });
+});
+
+test("kills mutation interpreting a stdout-only sandbox marker as stderr evidence", async () => {
+  const client = writeExecutable(
+    join(cwd, "fake-stdout-marker"),
+    "echo 'sandbox-exec: bun timed out after 3s'\nexit 124",
+  );
+  const result = await sb.spawnSandboxed(
+    spawnOpts({
+      argv: ["bun", "test", "x"],
+      worktreeRoot: cwd,
+      remoteHeavy: () => makeRemoteConfig(client),
+      path: makeBinDir("bin-stdout-marker"),
+    }),
+  );
+  expect(result.executor).toBe("local");
+  expect(result.executorFallbackReason).toBe("unexpected_exit:124");
 });
