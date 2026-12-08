@@ -1,3 +1,7 @@
+import {
+  shellArgvHasDeliberateWait as shellArgvHasDeliberateWaitFromIndex,
+  shellCommandHasDeliberateWait as shellCommandHasDeliberateWaitFromIndex,
+} from "@penumbra/core";
 import { describe, expect, test } from "bun:test";
 
 import {
@@ -29,6 +33,32 @@ describe("shellCommandHasDeliberateWait", () => {
     ["sleep 1m; gh run view 1", true],
   ])("%s", (command, expected) => {
     expect(shellCommandHasDeliberateWait(command)).toBe(expected);
+  });
+
+  test.each([
+    ["env", "remove env unwrapping", "env sleep 30; gh pr checks 1"],
+    ["nohup", "remove nohup unwrapping", "nohup sleep 30; gh pr checks 1"],
+    ["nice", "remove nice unwrapping", "nice sleep 30; gh pr checks 1"],
+    ["stdbuf", "remove stdbuf unwrapping", "stdbuf -oL sleep 30; gh pr checks 1"],
+  ])("counts a long wait through %s and kills the %s mutation", (_wrapper, _mutation, command) => {
+    expect(shellCommandHasDeliberateWait(command)).toBe(true);
+  });
+
+  test.each([
+    ["env", "count short env-wrapped sleeps", "env sleep 0; grep foo"],
+    ["nohup", "count short nohup-wrapped sleeps", "nohup sleep 0; grep foo"],
+    ["nice", "count short nice-wrapped sleeps", "nice sleep 0; grep foo"],
+    ["stdbuf", "count short stdbuf-wrapped sleeps", "stdbuf -oL sleep 0; grep foo"],
+  ])(
+    "does not treat a short sleep through %s as a wait and kills the %s mutation",
+    (_wrapper, _mutation, command) => {
+      expect(shellCommandHasDeliberateWait(command)).toBe(false);
+    },
+  );
+
+  test("exports the deliberate wait detector from the package index", () => {
+    expect(shellCommandHasDeliberateWaitFromIndex("sleep 30")).toBe(true);
+    expect(shellArgvHasDeliberateWaitFromIndex(["sleep", "30"])).toBe(true);
   });
 
   test("argv probes apply the same sleep, wait, and watch boundaries", () => {
