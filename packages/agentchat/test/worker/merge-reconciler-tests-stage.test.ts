@@ -23,6 +23,7 @@ import {
   type ReconcilerDeps,
   type ReconcilerVerdict,
 } from "@src/worker/merge-reconciler.js";
+import type { RemoteHeavyRunResult } from "@src/worker/testhost-executor.js";
 
 interface ExecResult {
   stdout: string;
@@ -1246,6 +1247,18 @@ test("RED branch rejects a new module-load error (kills count-any-new-failure)",
   expect(result.regression_summary).toBe("RED branch added no new failing test");
 });
 
+test("RED branch rejects a module-load error without trying to install the baseline", async () => {
+  handoffBranchName = "test/red-issue-42_abcdef12";
+  branchTestOutputOverride = unhandledErrorOutput("packages/daemon/test/red.test.ts", "1.00ms");
+  failBaselineInstall = true;
+
+  const result = await makeReconciler()("h-red-module-load-baseline-unavailable");
+
+  expect(result.status).toBe("test_failed");
+  expect(result.regression_summary).toBe("RED branch added no new failing test");
+  expect(execHistory.some(({ cmd }) => cmd.startsWith("git worktree add --detach"))).toBe(false);
+});
+
 test("RED branch rejects a named test's import error (kills count-any-named-failure)", async () => {
   handoffBranchName = "test/red-issue-42_abcdef12";
   branchTestOutputOverride = `error: Cannot find module './missing' from 'red.test.ts'
@@ -1327,6 +1340,40 @@ test.each(["install error", "test timeout"])(
     expect(verdicts[0]).toMatchObject({ handoff_id: "h-red-baseline-unavailable", tests: "pass" });
   },
 );
+
+test("RED branch reports a resource error when lazy baseline admission is denied", async () => {
+  handoffBranchName = "test/red-issue-42_abcdef12";
+  const reason = "host memory admission timeout";
+  const enter = mock(() => Promise.resolve({ ok: false as const, reason }));
+  const reconcile = createMergeReconciler({
+    ...deps,
+    heavyStageGate: { enter },
+    remoteHeavyRunner: () => ({
+      run: ({ jobClass }): Promise<RemoteHeavyRunResult> => {
+        const isTest = jobClass === "test";
+        return Promise.resolve({
+          ran: true,
+          exitCode: isTest ? 1 : 0,
+          stdout: isTest ? failOutput("daemon changed suite > newly fails") : "",
+          stderr: "",
+          timedOut: false,
+          durationMs: 1,
+        });
+      },
+    }),
+  });
+
+  const result = await reconcile("h-red-baseline-admission-denied");
+
+  expect(enter).toHaveBeenCalledWith("reconcile-tests");
+  expect(result).toMatchObject({
+    status: "test_failed",
+    verification_environment_error: true,
+    resource_admission_timeout: true,
+    regression_summary: `verification environment error (tests): ${reason}`,
+  });
+  expect(verdicts[0]?.tests).toBe("error");
+});
 
 test("RED branch tests that unexpectedly pass fail without running a baseline", async () => {
   handoffBranchName = "test/red-issue-42_abcdef12";

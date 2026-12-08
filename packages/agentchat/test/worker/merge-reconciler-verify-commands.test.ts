@@ -244,7 +244,8 @@ describe("merge reconciler with a project's declared verify commands", () => {
     expect(verdicts[0]?.tests).toBe("skipped");
   });
 
-  test("kills mutation that confirms failures on non-RED declared tests", async () => {
+  // Kills the mutation that confirms failures on non-RED declared tests.
+  test("a failing declared tests command is a tests fail naming the command", async () => {
     const reconciler = await setup({
       verify: HURAYRA_VERIFY,
       runCommand: (command) =>
@@ -268,6 +269,25 @@ describe("merge reconciler with a project's declared verify commands", () => {
       verify: HURAYRA_VERIFY,
       branchName: "test/red-issue-42",
       runCommand: (command) =>
+        command === "npm run test:tz"
+          ? Promise.reject(commandFailure("test failure\n", 1))
+          : Promise.resolve({ stdout: "", stderr: "" }),
+    });
+
+    const result = await reconciler(handoffId);
+
+    expect(result.status).toBe("red_confirmed");
+    expect(result.regression_summary).toBe(
+      "RED-phase declared tests failed as expected (npm run test:tz; no baseline comparison)",
+    );
+    expect(verdicts[0]?.tests).toBe("pass");
+  });
+
+  test("RED declared tests reject a lint failure before the final test command", async () => {
+    const reconciler = await setup({
+      verify: HURAYRA_VERIFY,
+      branchName: "test/red-issue-42",
+      runCommand: (command) =>
         command === "npm run lint"
           ? Promise.reject(commandFailure("lint failure\n", 1))
           : Promise.resolve({ stdout: "", stderr: "" }),
@@ -275,8 +295,10 @@ describe("merge reconciler with a project's declared verify commands", () => {
 
     const result = await reconciler(handoffId);
 
-    expect(result.status).toBe("red_confirmed");
-    expect(verdicts[0]?.tests).toBe("pass");
+    expect(result.status).toBe("test_failed");
+    expect(result.regression_summary).toBe("npm run lint failed with exit code 1:\nlint failure\n");
+    expect(commands.map((c) => c.command)).toEqual(["npm run typecheck", "npm run lint"]);
+    expect(verdicts[0]?.tests).toBe("fail");
   });
 
   test("kills mutation that accepts passing RED declared tests", async () => {

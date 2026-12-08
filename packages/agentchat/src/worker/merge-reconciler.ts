@@ -1685,7 +1685,7 @@ async function handleTypecheckErrorUnparsed(
 
 type DeclaredOutcome =
   | { kind: "environment"; detail: string }
-  | { kind: "fail"; command: string; how: string; output: string }
+  | { kind: "fail"; command: string; commandIndex: number; how: string; output: string }
   | { kind: "pass" }
   | { kind: "resource_killed" }
   | { kind: "timeout"; command: string };
@@ -1703,7 +1703,11 @@ function isDeclaredCommandEnvironmentFailure(info: CommandErrorInfo): boolean {
   );
 }
 
-function declaredCommandErrorOutcome(command: string, err: unknown): DeclaredOutcome {
+function declaredCommandErrorOutcome(
+  command: string,
+  commandIndex: number,
+  err: unknown,
+): DeclaredOutcome {
   const info = commandErrorInfo(err);
   if (isResourceKilledCommand(info)) return { kind: "resource_killed" };
   if (isDeclaredCommandEnvironmentFailure(info)) {
@@ -1711,7 +1715,7 @@ function declaredCommandErrorOutcome(command: string, err: unknown): DeclaredOut
   }
   const how = info.signal === null ? `exit code ${String(info.exitCode)}` : `signal ${info.signal}`;
   const output = `${info.stdout}${info.stderr}`.slice(-DECLARED_OUTPUT_TAIL_CHARS);
-  return { kind: "fail", command, how, output };
+  return { kind: "fail", command, commandIndex, how, output };
 }
 
 // Runs a project's declared gate commands in order, in the worktree, sharing
@@ -1723,14 +1727,14 @@ async function runDeclaredCommands(
   timeoutSeconds: number,
 ): Promise<DeclaredOutcome> {
   const deadline = { expiresAtMs: Date.now() + timeoutSeconds * 1000 };
-  for (const argv of commands) {
+  for (const [index, argv] of commands.entries()) {
     const command = argv.join(" ");
     try {
       const res = await execCmd(ctx, argv, ctx.wt.path, remainingStageSeconds(deadline));
       if (res.timedOut) return { kind: "timeout", command };
     } catch (err: unknown) {
       if (err instanceof HeavyGateAdmissionError) throw err;
-      return declaredCommandErrorOutcome(command, err);
+      return declaredCommandErrorOutcome(command, index, err);
     }
   }
   return { kind: "pass" };
@@ -1776,8 +1780,16 @@ async function runDeclaredStage(
     await emitResult(ctx, result);
     return result;
   }
-  if (outcome.kind === "fail" && stage === "tests" && isRedPhaseReconcile(ctx)) {
-    return await emitRedConfirmed(ctx);
+  if (
+    outcome.kind === "fail" &&
+    stage === "tests" &&
+    isRedPhaseReconcile(ctx) &&
+    outcome.commandIndex === commands.length - 1
+  ) {
+    return await emitRedConfirmed(
+      ctx,
+      `RED-phase declared tests failed as expected (${outcome.command}; no baseline comparison)`,
+    );
   }
   setStatus("fail");
   const result: MergeResult =
@@ -2396,16 +2408,27 @@ function isRedPhaseReconcile(ctx: ReconcileCtx): boolean {
   );
 }
 
-async function emitRedConfirmed(ctx: ReconcileCtx, baselineIssue?: string): Promise<MergeResult> {
+async function emitRedConfirmed(
+  ctx: ReconcileCtx,
+  summary = "RED-phase tests failed as expected",
+): Promise<MergeResult> {
   ctx.state.testStatus = "pass";
   const result: MergeResult = {
     status: "red_confirmed",
-    regression_summary: baselineIssue
-      ? `RED-phase tests failed as expected (baseline unavailable: ${baselineIssue}; no comparison made)`
-      : "RED-phase tests failed as expected",
+    regression_summary: summary,
   };
   await emitResult(ctx, result);
   return result;
+}
+
+async function emitRedConfirmedWithoutBaseline(
+  ctx: ReconcileCtx,
+  issue: string,
+): Promise<MergeResult> {
+  return await emitRedConfirmed(
+    ctx,
+    `RED-phase tests failed as expected (baseline unavailable: ${issue}; no comparison made)`,
+  );
 }
 
 function bunTestBaselineIssue(baseline: BunTestCommandOutcome): string | null {
@@ -2430,14 +2453,19 @@ async function confirmRedOutcome(
   outcome: BunTestCommandOutcome,
   deferRejection: boolean,
 ): Promise<MergeResult | null> {
+  if (outcome.report.assertionFailureKeys.length === 0) {
+    ctx.state.testStatus = "fail";
+    return deferRejection ? null : await emitRedRejection(ctx);
+  }
   let baseline: BunTestCommandOutcome;
   try {
     baseline = await getCachedBunTestBaseline(ctx, testArgs, timeoutSeconds);
   } catch (err: unknown) {
-    return await emitRedConfirmed(ctx, String(err));
+    if (err instanceof HeavyGateAdmissionError) throw err;
+    return await emitRedConfirmedWithoutBaseline(ctx, String(err));
   }
   const issue = bunTestBaselineIssue(baseline);
-  if (issue !== null) return await emitRedConfirmed(ctx, issue);
+  if (issue !== null) return await emitRedConfirmedWithoutBaseline(ctx, issue);
 
   const newFailureKeys = new Set(findNewFailureKeys(outcome, baseline));
   if (outcome.report.assertionFailureKeys.some((key) => newFailureKeys.has(key))) {
