@@ -636,6 +636,79 @@ test("a remote test timeout has the same verdict shape as a local timeout", asyn
   expect(gateState.labels).not.toContain("reconcile-tests");
 });
 
+test("an exhausted remote fallback deadline skips local execution as an environment error", async () => {
+  useFakeNow(1_000_000);
+  prepareOwnedWorktree("h-remote-crash-fallback-expired");
+  const { runner } = recordingRemoteRunner((req) => {
+    if (req.argv.slice(0, 3).join(" ") === "bun tsc -b") return remoteSuccess(req);
+    advanceFakeNow(1_100);
+    return { ran: false, reason: "unexpected_exit:133", durationMs: 1_100 };
+  });
+  const gateState = countingGate();
+  const deps = makeDeps(gateState.gate, () => runner);
+  deps.settings = { reconcileTypecheckTimeoutSec: 120, reconcileTestTimeoutSec: 1 };
+
+  const result = await createMergeReconciler(deps)("h-remote-crash-fallback-expired");
+
+  expect(execHistory.some((cmd) => cmd === "bun test packages/daemon/test/")).toBe(false);
+  expect(result).toMatchObject({
+    status: "test_failed",
+    verification_environment_error: true,
+  });
+  expect(result.regression_summary).toContain("deadline exhausted before local fallback");
+});
+
+test("local fallback admission wait does not consume the remaining test deadline", async () => {
+  useFakeNow(1_000_000);
+  prepareOwnedWorktree("h-remote-crash-fallback-admission");
+  const { runner } = recordingRemoteRunner((req) => {
+    if (req.argv.slice(0, 3).join(" ") === "bun tsc -b") return remoteSuccess(req);
+    advanceFakeNow(800);
+    return { ran: false, reason: "unexpected_exit:133", durationMs: 800 };
+  });
+  const gateState = countingGate();
+  const gate: HeavyJobGate = {
+    enter: (label: string): ReturnType<HeavyJobGate["enter"]> => {
+      if (label === "reconcile-tests") advanceFakeNow(300);
+      return gateState.gate.enter(label);
+    },
+  };
+  const originalSetTimeout = globalThis.setTimeout;
+  const timeoutDelaysMs: number[] = [];
+  const setTimeoutImplementation = (
+    ...args: Parameters<typeof setTimeout>
+  ): ReturnType<typeof setTimeout> => {
+    timeoutDelaysMs.push(args[1] ?? 0);
+    return originalSetTimeout(...args);
+  };
+  const setTimeoutSpy = spyOn(globalThis, "setTimeout").mockImplementation(
+    setTimeoutImplementation as typeof setTimeout,
+  );
+
+  try {
+    bunTestBehaviour = async (): Promise<ExecResult> => {
+      await new Promise<void>((resolve) => {
+        originalSetTimeout(() => {
+          resolve();
+        }, 25);
+      });
+      return { stdout: PASSING_BUN_OUTPUT, stderr: "" };
+    };
+    const deps = makeDeps(gate, () => runner);
+    deps.settings = { reconcileTypecheckTimeoutSec: 120, reconcileTestTimeoutSec: 1 };
+
+    const result = await createMergeReconciler(deps)("h-remote-crash-fallback-admission");
+
+    expect(execHistory).toContain("bun test packages/daemon/test/");
+    expect(timeoutDelaysMs.some((ms) => ms > 180 && ms < 220)).toBe(true);
+    expect(result.status).toBe("verified");
+    expect(result.timed_out).toBeUndefined();
+    expect(result.regression_summary ?? "").not.toContain("deadline exhausted");
+  } finally {
+    setTimeoutSpy.mockRestore();
+  }
+});
+
 test("a remote rc 133 local fallback is bounded by the remaining deadline after gate admission", async () => {
   useFakeNow(1_000_000);
   prepareOwnedWorktree("h-remote-crash-fallback-budget");

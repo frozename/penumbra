@@ -74,6 +74,7 @@ let handoffBranchName: string | null = null;
 let fakeNowMs: number | null = null;
 let restoreDateNow: (() => void) | null = null;
 let advanceNowOnBranchTestMs = 0;
+let advanceNowOnBaselineTestStartMs = 0;
 let advanceNowOnBaselineWorktreeAddMs = 0;
 let baselineTestRunCount = 0;
 let tempRoot = "";
@@ -447,6 +448,7 @@ function execMock(argv: string[], opts: ExecOptions): Promise<ExecResult> {
     if (isBaselineCwd(opts.cwd)) {
       baselineTestRunCount++;
       if (holdBaselineTestOpen) {
+        advanceFakeNow(advanceNowOnBaselineTestStartMs);
         return new Promise<ExecResult>(() => undefined);
       }
       const baselineNodeModules = join(opts.cwd, "node_modules");
@@ -582,6 +584,7 @@ beforeEach(() => {
   handoffBranchName = null;
   fakeNowMs = null;
   advanceNowOnBranchTestMs = 0;
+  advanceNowOnBaselineTestStartMs = 0;
   advanceNowOnBaselineWorktreeAddMs = 0;
   baselineTestRunCount = 0;
   failBaselineInstall = false;
@@ -870,12 +873,14 @@ test("failed baseline installs are retried on the next reconcile", async () => {
 });
 
 test("timed-out baselines are not cached for later handoffs", async () => {
+  useFakeNow(1_000_000);
   mergeBaseSha = "p".repeat(40);
   branchTestOutcome = "new-fail";
   holdBaselineTestOpen = true;
+  advanceNowOnBaselineTestStartMs = 1_100;
   deps.settings = {
     reconcileTypecheckTimeoutSec: 1,
-    reconcileTestTimeoutSec: 0.05,
+    reconcileTestTimeoutSec: 1,
   };
 
   const first = await makeReconciler()("h-baseline-test-timeout-cache-a");
