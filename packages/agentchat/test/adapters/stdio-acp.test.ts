@@ -610,6 +610,67 @@ describe("stdio-acp ACP tool payload capture (#341)", () => {
     ]);
   });
 
+  it("keeps the first non-empty tool title and kind for a tool call", async () => {
+    const { adapter, captured } = createRawToolPayloadHarness([
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "tu_stable",
+        title: "Read file A",
+        kind: "read",
+        status: "pending",
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tu_stable",
+        title: "Edited B",
+        kind: "edit",
+        status: "in_progress",
+      },
+      { sessionUpdate: "tool_call_update", toolCallId: "tu_stable", status: "completed" },
+    ]);
+
+    await dispatch(adapter, { prompt: "hello", signal: new AbortController().signal });
+
+    expect(
+      captured
+        .filter((event) => event.kind === "tool_call" || event.kind === "tool_call_update")
+        .map((event) => ({
+          toolName: "toolName" in event ? event.toolName : undefined,
+          toolKind: "toolKind" in event ? event.toolKind : undefined,
+        })),
+    ).toEqual([
+      { toolName: "Read file A", toolKind: "read" },
+      { toolName: "Read file A", toolKind: "read" },
+      { toolName: "Read file A", toolKind: "read" },
+    ]);
+  });
+
+  it("fills a missing tool title from the first titled update only", async () => {
+    const { adapter, captured } = createRawToolPayloadHarness([
+      { sessionUpdate: "tool_call", toolCallId: "tu_late_title", status: "pending" },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tu_late_title",
+        title: "Read file A",
+        status: "in_progress",
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tu_late_title",
+        title: "Edited B",
+        status: "completed",
+      },
+    ]);
+
+    await dispatch(adapter, { prompt: "hello", signal: new AbortController().signal });
+
+    expect(
+      captured
+        .filter((event) => event.kind === "tool_call" || event.kind === "tool_call_update")
+        .map((event) => ("toolName" in event ? event.toolName : undefined)),
+    ).toEqual([null, "Read file A", "Read file A"]);
+  });
+
   it("keeps the raw tool output out of the failed lifecycle meta (#359)", async () => {
     const marker = "leak-marker-7359";
     const rawOutput = { error: `denied: ${marker}` };

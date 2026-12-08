@@ -436,11 +436,28 @@ const PACKAGE_RUNNER_WRAPPER_SPEC: WrapperOptionSpec = {
   skipUnknownOptions: true,
 };
 
-function wrappedCommand(program: string, args: readonly string[]): string[] | null {
+const NOHUP_WRAPPER_SPEC: WrapperOptionSpec = {
+  flags: new Set<string>(),
+  valueOptions: new Set<string>(),
+  inlineValuePrefixes: [],
+  skipUnknownOptions: false,
+};
+
+const STDBUF_WRAPPER_SPEC: WrapperOptionSpec = {
+  flags: new Set<string>(),
+  valueOptions: new Set(["-i", "-o", "-e"]),
+  inlineValuePrefixes: ["--input=", "--output=", "--error="],
+  attachedValueRe: /^-[ioe].+$/,
+  skipUnknownOptions: false,
+};
+
+export function unwrapShellCommand(program: string, args: readonly string[]): string[] | null {
   if (program === "env") return commandFromWrapperSpec(args, ENV_WRAPPER_SPEC);
   if (program === "nice") return commandFromWrapperSpec(args, NICE_WRAPPER_SPEC);
   if (program === "timeout") return commandFromWrapperSpec(args, TIMEOUT_WRAPPER_SPEC);
   if (program === "xargs") return commandFromWrapperSpec(args, XARGS_WRAPPER_SPEC);
+  if (program === "nohup") return commandFromWrapperSpec(args, NOHUP_WRAPPER_SPEC);
+  if (program === "stdbuf") return commandFromWrapperSpec(args, STDBUF_WRAPPER_SPEC);
   if (program === "npx" || program === "bunx") {
     return commandFromWrapperSpec(args, PACKAGE_RUNNER_WRAPPER_SPEC);
   }
@@ -532,7 +549,7 @@ function argvMayWriteFiles(argv: readonly string[], depth: number): boolean {
   if (inline !== null && depth < MAX_SUBSTITUTION_DEPTH) {
     return shellCommandMayWriteFilesImpl(inline, depth + 1);
   }
-  const unwrapped = wrappedCommand(program, args);
+  const unwrapped = unwrapShellCommand(program, args);
   if (unwrapped !== null && depth < MAX_SUBSTITUTION_DEPTH) {
     return argvMayWriteFiles(unwrapped, depth + 1);
   }

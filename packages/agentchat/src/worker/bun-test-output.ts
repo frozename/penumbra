@@ -10,6 +10,7 @@ export interface BunTestReport {
   knownPanic: boolean;
   failureKeys: string[];
   failureNames: string[];
+  assertionFailureKeys: string[];
 }
 
 const ANSI_PATTERN = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;]*m`, "g");
@@ -56,6 +57,25 @@ function suitePathFromHeader(line: string): string | null {
 function suitePathFromStack(line: string): string | null {
   const match = /\bat\s+(?:file:\/\/)?(\S+\.(?:test|spec)\.[cm]?[tj]sx?):\d+:\d+/.exec(line);
   return match?.[1] ? normalizeSuitePath(match[1]) : null;
+}
+
+function collectAssertionFailureKeys(output: string): string[] {
+  const keys: string[] = [];
+  let sawAssertion = false;
+  for (const line of output.split(/\r?\n/)) {
+    const result = /^\((fail|pass|error|skip|todo)\)\s+(\S.*)$/.exec(line);
+    if (result) {
+      const [, kind, name] = result;
+      if (kind === "fail" && name && sawAssertion) keys.push(`fail:${normalizeFailureName(name)}`);
+      sawAssertion = false;
+    } else if (suitePathFromHeader(line) || line === "-------------------------------") {
+      // Bun wraps errors outside a test in dashed separators.
+      sawAssertion = false;
+    } else if (/^(?:error: expect\(|AssertionError:)/.test(line)) {
+      sawAssertion = true;
+    }
+  }
+  return keys;
 }
 
 function collectFailureSuitePaths(out: string): string[] {
@@ -165,6 +185,7 @@ export function parseBunTestReport(rawOutput: string): BunTestReport {
     knownPanic,
     failureKeys,
     failureNames,
+    assertionFailureKeys: collectAssertionFailureKeys(output),
   };
 }
 

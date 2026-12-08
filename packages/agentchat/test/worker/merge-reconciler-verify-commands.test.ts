@@ -102,6 +102,7 @@ describe("merge reconciler with a project's declared verify commands", () => {
     runCommand?: CommandStub;
     change?: "docs" | "source";
     nodeModules?: "missing" | "owned" | "symlink";
+    branchName?: string;
   }): Promise<ReturnType<typeof createMergeReconciler>> {
     const manager = new WorktreeManager({
       rootDir: join(tmp, "default-worktrees"),
@@ -132,7 +133,9 @@ describe("merge reconciler with a project's declared verify commands", () => {
       emitVerdict: (verdict: ReconcilerVerdict) => {
         verdicts.push(verdict);
       },
-      getHandoff: mock(() => Promise.resolve(makeHandoffRow("app"))),
+      getHandoff: mock(() =>
+        Promise.resolve({ ...makeHandoffRow("app"), branch_name: opts.branchName ?? null }),
+      ),
       verifyCommandsFor: (projectId) => (projectId === "app" ? opts.verify : undefined),
       exec: async (argv: string[], execOpts: { cwd: string }) => {
         if (argv[0] === "git") {
@@ -241,6 +244,7 @@ describe("merge reconciler with a project's declared verify commands", () => {
     expect(verdicts[0]?.tests).toBe("skipped");
   });
 
+  // Kills the mutation that confirms failures on non-RED declared tests.
   test("a failing declared tests command is a tests fail naming the command", async () => {
     const reconciler = await setup({
       verify: HURAYRA_VERIFY,
@@ -257,6 +261,53 @@ describe("merge reconciler with a project's declared verify commands", () => {
     expect(result.regression_summary).toContain("eslint: 2 problems");
     expect(commands.map((c) => c.command)).toEqual(["npm run typecheck", "npm run lint"]);
     expect(verdicts[0]?.typecheck).toBe("pass");
+    expect(verdicts[0]?.tests).toBe("fail");
+  });
+
+  test("kills mutation that treats failing RED declared tests as test_failed", async () => {
+    const reconciler = await setup({
+      verify: HURAYRA_VERIFY,
+      branchName: "test/red-issue-42",
+      runCommand: (command) =>
+        command === "npm run test:tz"
+          ? Promise.reject(commandFailure("test failure\n", 1))
+          : Promise.resolve({ stdout: "", stderr: "" }),
+    });
+
+    const result = await reconciler(handoffId);
+
+    expect(result.status).toBe("red_confirmed");
+    expect(result.regression_summary).toBe(
+      "RED-phase declared tests failed as expected (npm run test:tz; no baseline comparison)",
+    );
+    expect(verdicts[0]?.tests).toBe("pass");
+  });
+
+  test("RED declared tests reject a lint failure before the final test command", async () => {
+    const reconciler = await setup({
+      verify: HURAYRA_VERIFY,
+      branchName: "test/red-issue-42",
+      runCommand: (command) =>
+        command === "npm run lint"
+          ? Promise.reject(commandFailure("lint failure\n", 1))
+          : Promise.resolve({ stdout: "", stderr: "" }),
+    });
+
+    const result = await reconciler(handoffId);
+
+    expect(result.status).toBe("test_failed");
+    expect(result.regression_summary).toBe("npm run lint failed with exit code 1:\nlint failure\n");
+    expect(commands.map((c) => c.command)).toEqual(["npm run typecheck", "npm run lint"]);
+    expect(verdicts[0]?.tests).toBe("fail");
+  });
+
+  test("kills mutation that accepts passing RED declared tests", async () => {
+    const reconciler = await setup({ verify: HURAYRA_VERIFY, branchName: "test/red-issue-42" });
+
+    const result = await reconciler(handoffId);
+
+    expect(result.status).toBe("test_failed");
+    expect(result.regression_summary).toContain("RED-phase tests unexpectedly passed");
     expect(verdicts[0]?.tests).toBe("fail");
   });
 

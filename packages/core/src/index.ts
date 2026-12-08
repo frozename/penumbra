@@ -111,8 +111,7 @@ export {
   type WindowCaps,
 } from "./maestro/check-pressure-cap.js";
 export { type MaestroPromptBounds, synthesizeMaestroPrompt } from "./maestro/prompt.js";
-export { BoundsAxis, MaestroSessionRecord, MaestroTerminationReason } from "./maestro/schema.js";
-export type { BoundsConsumed } from "./maestro/schema.js";
+export * from "./maestro/schema.js";
 export {
   createSubscriptionPressureCache,
   type SubscriptionPressureCache,
@@ -137,6 +136,7 @@ export { parseOtlpLogs } from "./otlp/parse.js";
 export { parseOtlpLogsProtobuf } from "./otlp/protobuf.js";
 export type { ParsedLogRecord } from "./otlp/types.js";
 export * from "./permissions/review-readonly.js";
+export * from "./permissions/shell-wait-detector.js";
 export {
   shellArgvMayWriteFiles,
   shellCommandMayWriteFiles,

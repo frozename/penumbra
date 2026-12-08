@@ -1,4 +1,5 @@
 import { SEGMENT_OPS, type ShellTok, tokenizeShellCommand } from "./shell-tokenizer.js";
+import { unwrapShellCommand } from "./shell-write-detector.js";
 
 const MAX_SUBSTITUTION_DEPTH = 16;
 const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
@@ -171,25 +172,6 @@ function inlineShellCommand(program: string, args: readonly string[]): string | 
   return null;
 }
 
-function consumeTimeoutOptions(args: readonly string[]): number {
-  let i = 0;
-  for (;;) {
-    const arg = args[i];
-    if (!arg?.startsWith("-")) return i;
-    if (arg === "-k" || arg === "-s" || arg === "--kill-after" || arg === "--signal") {
-      i += 2;
-      continue;
-    }
-    i += 1;
-  }
-}
-
-function timeoutCommand(args: readonly string[]): string[] | null {
-  const durationIndex = consumeTimeoutOptions(args);
-  const commandIndex = durationIndex + 1;
-  return commandIndex < args.length ? args.slice(commandIndex) : null;
-}
-
 function tailFollows(args: readonly string[]): boolean {
   return args.some((arg) => {
     if (arg === "--follow" || arg.startsWith("--follow=")) return true;
@@ -212,8 +194,7 @@ function wrappedArgvHasDeliberateWait(
   if (inline !== null) {
     return shellCommandHasDeliberateWaitImpl(inline, depth + 1, sleepAfterOr);
   }
-  if (program !== "timeout") return false;
-  const unwrapped = timeoutCommand(args);
+  const unwrapped = unwrapShellCommand(program, args);
   return unwrapped !== null && argvHasDeliberateWait(unwrapped, depth + 1, sleepAfterOr);
 }
 
