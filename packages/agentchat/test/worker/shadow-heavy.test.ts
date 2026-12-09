@@ -3,7 +3,7 @@ import type { WriteShadowPairInput } from "@penumbra/core/db/shadow-pairs";
 
 import { ensureShadowPairsTable, readShadowPairs } from "@penumbra/core/db/shadow-pairs";
 import { Database } from "bun:sqlite";
-import { expect, type Mock, mock, test } from "bun:test";
+import { expect, type Mock, mock, test, vi } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -13,7 +13,9 @@ import { spawnSandboxed, type SpawnSandboxedResult } from "@src/worker/sandbox-s
 import { createShadowPairRecorder, ShadowHeavyRunner } from "@src/worker/shadow-heavy.js";
 import { captureShadowSnapshot, type ShadowSnapshot } from "@src/worker/shadow-snapshot.js";
 import {
+  type RemoteHeavyRunRequest,
   type RemoteHeavyRunResult,
+  type ResolvedRemoteHeavyConfig,
   resolveRemoteHeavyConfig,
 } from "@src/worker/testhost-executor.js";
 
@@ -225,37 +227,76 @@ function fixture(): {
 test("a hung shadow neither delays nor changes the primary and shutdown cancels it", async () => {
   const { runner, pairs, recorded } = fixture();
   const entered = Promise.withResolvers<undefined>();
-  const finished = Promise.withResolvers<typeof primary>();
-  const result = runner.observe(
-    cfg,
-    request,
-    finished.promise,
-    (sandboxCfg, sandboxReq) => {
-      expect(sandboxCfg.command).toEqual(["cell"]);
-      expect(sandboxCfg.backend).toBe("llamactl");
-      expect(sandboxReq).toMatchObject({ cwd: "/private/packages/a", worktreeRoot: "/private" });
-      entered.resolve(undefined);
-      return new Promise((resolve) => {
-        sandboxReq.signal?.addEventListener("abort", () => {
-          resolve({
-            ran: true,
-            exitCode: 130,
-            stdout: "",
-            stderr: "",
-            durationMs: 7,
-            timedOut: false,
+  const completions: number[] = [];
+  const cancelled = mock(() => undefined);
+  vi.useFakeTimers();
+  try {
+    let elapsed = 0;
+    const advance = (ms: number): void => {
+      elapsed += ms;
+      vi.advanceTimersByTime(ms);
+    };
+    const runPrimary = (): Promise<RemoteHeavyRunResult> =>
+      new Promise((resolve) => {
+        setTimeout(() => {
+          resolve({ ...primary, durationMs: elapsed });
+        }, primary.durationMs);
+      });
+    const markCompleted = (): void => {
+      completions.push(elapsed);
+    };
+    const runShadow = mock(
+      (sandboxCfg: ResolvedRemoteHeavyConfig, sandboxReq: RemoteHeavyRunRequest) => {
+        expect(sandboxCfg.command).toEqual(["cell"]);
+        expect(sandboxCfg.backend).toBe("llamactl");
+        expect(sandboxReq).toMatchObject({ cwd: "/private/packages/a", worktreeRoot: "/private" });
+        entered.resolve(undefined);
+        return new Promise<RemoteHeavyRunResult>((resolve) => {
+          sandboxReq.signal?.addEventListener("abort", () => {
+            cancelled();
+            resolve({
+              ran: true,
+              exitCode: 130,
+              stdout: "",
+              stderr: "",
+              durationMs: 7,
+              timedOut: false,
+            });
           });
         });
-      });
-    },
-    (result) => result,
-  );
-  await entered.promise;
-  finished.resolve(primary);
-  expect(result).toBe(finished.promise);
-  expect(await result).toBe(primary);
-  expect(pairs).toEqual([]);
-  await runner.stop();
+      },
+    );
+    const baseline = runner.observe(
+      { ...cfg, backend: "testhost" },
+      request,
+      runPrimary(),
+      runShadow,
+      (result) => result,
+    );
+    const finished = runPrimary();
+    const result = runner.observe(cfg, request, finished, runShadow, (result) => result);
+    void baseline.then(markCompleted);
+    void result.then(markCompleted);
+
+    await entered.promise;
+    expect(runShadow).toHaveBeenCalledTimes(1);
+    expect(result).toBe(finished);
+    advance(primary.durationMs - 1);
+    await Promise.resolve();
+    expect(completions).toEqual([]);
+    advance(1);
+    await Promise.resolve();
+    expect(completions).toEqual([primary.durationMs, primary.durationMs]);
+    expect(await result).toBe(await finished);
+    expect(await result).toEqual(await baseline);
+    expect(await result).toEqual(primary);
+    expect(cancelled).not.toHaveBeenCalled();
+    expect(pairs).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+    await runner.stop();
+  }
+  expect(cancelled).toHaveBeenCalledTimes(1);
   await recorded;
   expect(pairs[0]).toMatchObject({
     repo: "my-repo",
