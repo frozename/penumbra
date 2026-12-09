@@ -784,6 +784,98 @@ describe("spawnSandboxed remote heavy execution", () => {
   });
 });
 
+describe("isProjectBuildTypecheck", () => {
+  test.each([
+    [["tsc", "-b"], true],
+    [["tsc", "--build"], true],
+    [["bun", "tsc", "-b", "packages/core"], true],
+    [["bun", "x", "tsc", "--build"], true],
+    [["bash", "-c", "tsc -b"], true],
+    [["bash", "-c", "tsc --build packages/core && bun test"], true],
+    [["bun", "x", "tsc", "--noEmit", "-p", "packages/core"], false],
+    [["tsc", "--noEmit"], false],
+    [["npm", "vue-tsc", "--noEmit"], false],
+    [["bun", "test", "x"], false],
+    [["bun", "eslint", "."], false],
+    [["bun", "run", "lint:strict"], false],
+  ] as const)("argv %j -> %s", (argv, expected) => {
+    expect(sb.isProjectBuildTypecheck(argv)).toBe(expected);
+  });
+});
+
+describe("spawnSandboxed project-build typecheck routing (DEC-6)", () => {
+  test("tsc -b project builds stay local on the cell backend and never reach the client", async () => {
+    // Kills mutation: "route every typecheck-classified command through the cell client".
+    for (const argv of [
+      ["tsc", "-b"],
+      ["tsc", "--build", "packages/core"],
+      ["bun", "tsc", "-b"],
+      ["bun", "x", "tsc", "--build"],
+      ["bash", "-c", "tsc -b"],
+    ] as const) {
+      const label = argv.join(" ");
+      const marker = join(cwd, `dec6-${label.replaceAll(/[^a-z0-9]+/gi, "-")}.ran`);
+      const client = writeExecutable(
+        join(cwd, `fake-cell-dec6-${label.replaceAll(/[^a-z0-9]+/gi, "-")}`),
+        `touch "${marker}"\nexit 0`,
+      );
+      const calls = gateCalls();
+      const result = await sb.spawnSandboxed(
+        spawnOpts({
+          argv: [...argv],
+          heavyJobGate: admittedGate(calls),
+          worktreeRoot: cwd,
+          remoteHeavy: () => ({ ...makeRemoteConfig(client), backend: "llamactl" }),
+          path: makeBinDir(`bin-dec6-${label.replaceAll(/[^a-z0-9]+/gi, "-")}`),
+        }),
+      );
+      expect(calls.enterLabels, label).toEqual(["terminal-typecheck"]);
+      expect(result.executor, label).toBe("local");
+      expect(result.executorFallbackReason, label).toBe("tsc_build_local");
+      expect(existsSync(marker), label).toBe(false);
+    }
+  });
+
+  test("typecheck-without-emit, test and lint route remotely on the cell backend", async () => {
+    // Kills mutation: "keep DEC-6 local routing for every remote-heavy class".
+    const client = writeExecutable(join(cwd, "fake-cell-dec6-remote"), "echo cell-out\nexit 0");
+    for (const argv of [
+      ["bun", "x", "tsc", "--noEmit", "-p", "packages/core"],
+      ["bun", "test", "x"],
+      ["bun", "eslint", "."],
+    ] as const) {
+      const label = argv.join(" ");
+      const result = await sb.spawnSandboxed(
+        spawnOpts({
+          argv: [...argv],
+          worktreeRoot: cwd,
+          remoteHeavy: () => ({ ...makeRemoteConfig(client), backend: "llamactl" }),
+          path: makeBinDir(`bin-dec6-remote-${label.replaceAll(/[^a-z0-9]+/gi, "-")}`),
+        }),
+      );
+      expect(result.executor, label).toBe("cell");
+      expect(result.exitCode, label).toBe(0);
+      expect(result.output, label).toContain("cell-out");
+    }
+  });
+
+  test("the testhost backend still routes tsc -b remotely (DEC-6 is cell-backend scoped)", async () => {
+    // Kills mutation: "apply the DEC-6 local rule to every backend".
+    const client = writeExecutable(join(cwd, "fake-testhost-dec6"), "echo testhost-out\nexit 0");
+    const result = await sb.spawnSandboxed(
+      spawnOpts({
+        argv: ["bun", "tsc", "-b"],
+        worktreeRoot: cwd,
+        remoteHeavy: () => makeRemoteConfig(client),
+        path: makeBinDir("bin-dec6-testhost"),
+      }),
+    );
+    expect(result.executor).toBe("testhost");
+    expect(result.exitCode).toBe(0);
+    expect(result.output).toContain("testhost-out");
+  });
+});
+
 describe("spawnSandboxed background heavy gating", () => {
   test("a lone backgrounded sleep is not heavy", () => {
     expect(classify?.(["bash", "-c", "sleep 2 > /dev/null 2>&1 &"])).toBeNull();
