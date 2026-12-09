@@ -190,3 +190,22 @@ export function analyzeHeavyCommand(argv: readonly string[]): HeavyCommandAnalys
 export function classifyHeavyCommand(argv: readonly string[]): HeavyCommandClass | null {
   return analyzeHeavyCommand(argv)?.jobClass ?? null;
 }
+
+const PROJECT_BUILD_TOOLS = new Set(["tsc", "vue-tsc"]);
+const PROJECT_BUILD_FLAGS = new Set(["-b", "--build"]);
+
+function segmentIsProjectBuild(tokens: readonly string[]): boolean {
+  const toolIndex = tokens.findIndex((token) => PROJECT_BUILD_TOOLS.has(basename(token)));
+  if (toolIndex < 0) return false;
+  return tokens.slice(toolIndex + 1).some((token) => PROJECT_BUILD_FLAGS.has(token));
+}
+
+/**
+ * DEC-6: whether argv is a project-build typecheck (`tsc -b` / `tsc --build`,
+ * including runner- and shell-wrapped forms) rather than a typecheck-without-emit.
+ * Project builds stay on the local heavy path when the cell sandbox backend is
+ * configured; only typecheck-without-emit, test and lint route to it.
+ */
+export function isProjectBuildTypecheck(argv: readonly string[]): boolean {
+  return segmentsOf(argv).some((segment) => segmentIsProjectBuild(segment.tokens));
+}

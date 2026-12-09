@@ -995,13 +995,13 @@
         "bun",
         "test"
       ],
-      "child_behaviour": "every node refuses: PoolExhausted",
+      "child_behaviour": "every node refuses: PoolMemoryExhausted",
       "rc": 75,
-      "stdout_or_stderr_line": "llamactl sandbox: DEFER PoolExhausted",
-      "text": "llamactl sandbox: DEFER PoolExhausted\n",
+      "stdout_or_stderr_line": "llamactl sandbox: DEFER PoolMemoryExhausted",
+      "text": "llamactl sandbox: DEFER PoolMemoryExhausted\n",
       "penumbra_verdict": {
         "ran": false,
-        "reason": "defer:PoolExhausted"
+        "reason": "defer:PoolMemoryExhausted"
       },
       "notes": "Reason is a SandboxRefusal value."
     },
