@@ -13,10 +13,11 @@ import path, { dirname, isAbsolute, relative, resolve } from "node:path";
 import type { ToolCallContext } from "../sdk/adapter.js";
 import type { PermissionCallback } from "./permission-callback.js";
 import type { SandboxConfig } from "./sandbox-config.js";
-import type { ShadowHeavyRunner } from "./shadow-heavy.js";
+import type { ShadowHeavyRunner, ShadowPreparation } from "./shadow-heavy.js";
 import type { ResolvedRemoteHeavyConfig } from "./testhost-executor.js";
 
 import {
+  analyzeHeavyCommand,
   assertSandboxExecAvailable,
   computeSandboxEnvKeys,
   spawnSandboxed,
@@ -69,6 +70,7 @@ export interface WriteToolsExecutorOpts {
   /** Hot-reloading testhost-run config getter for terminal-heavy remote execution. */
   remoteHeavy?: () => ResolvedRemoteHeavyConfig | null;
   remoteShadow?: ShadowHeavyRunner;
+  remoteLog?: Pick<Logger, "info" | "warn">;
   remoteRepo?: string;
 }
 
@@ -394,9 +396,15 @@ export class WriteToolsExecutor {
     }
     this.pendingReservations++;
     let registeredId: string | undefined;
+    let remotePreparation: ShadowPreparation | undefined;
     try {
       await this.gate(ctx);
-
+      const config = this.opts.remoteHeavy?.();
+      const analysis =
+        config?.backend === "shadow" && config.terminals ? analyzeHeavyCommand(args.argv) : null;
+      if (config && analysis !== null && analysis.jobClass !== "build" && !analysis.background) {
+        remotePreparation = this.opts.remoteShadow?.prepare(config, this.opts.worktreeRoot);
+      }
       const cwd = await this.resolveTerminalCwd(args.cwd);
       const terminal_id = randomUUID();
       const controller = new AbortController();
@@ -415,6 +423,8 @@ export class WriteToolsExecutor {
         worktreeRoot: this.opts.worktreeRoot,
         remoteHeavy: this.opts.remoteHeavy,
         remoteShadow: this.opts.remoteShadow,
+        remotePreparation,
+        remoteLog: this.opts.remoteLog,
         remoteRepo: this.opts.remoteRepo,
         remoteTag: `penumbra:terminal:${this.opts.handoffId}`,
       });
@@ -434,6 +444,7 @@ export class WriteToolsExecutor {
       registeredId = terminal_id;
 
       void done
+        .finally(() => remotePreparation?.dispose())
         .then(async (r) => {
           handle.output = r.output;
           handle.truncated = r.truncated;
@@ -488,6 +499,7 @@ export class WriteToolsExecutor {
       }
       throw err;
     } finally {
+      if (registeredId === undefined) remotePreparation?.dispose();
       this.pendingReservations--;
     }
   }

@@ -1,4 +1,4 @@
-import type { HeavyJobGate } from "@penumbra/core";
+import type { HeavyJobGate, Logger } from "@penumbra/core";
 
 import { isResourceKill, wrapResourceScopeArgv } from "@penumbra/core";
 import { accessSync, constants, existsSync } from "node:fs";
@@ -6,7 +6,7 @@ import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join, relative } from "node:path";
 
-import type { ShadowHeavyRunner } from "./shadow-heavy.js";
+import type { ShadowHeavyRunner, ShadowPreparation, ShadowResult } from "./shadow-heavy.js";
 
 import {
   analyzeHeavyCommand,
@@ -16,6 +16,7 @@ import {
   isProjectBuildTypecheck,
 } from "./heavy-command-classifier.js";
 import {
+  createOutputCapture,
   processGroupAlive,
   readStream,
   signalSubprocessGroup,
@@ -24,12 +25,15 @@ import {
 import {
   buildTesthostArgv,
   buildTesthostEnv,
-  createTesthostRunner,
+  createRemoteHeavyLegRunner,
   interpretTesthostExit,
   remoteArgvFor,
   type RemoteHeavyClass,
   type RemoteHeavyExecutor,
   remoteHeavyExecutorFor,
+  type RemoteHeavyLeg,
+  type RemoteHeavyRunRequest,
+  type RemoteHeavyRunResult,
   type ResolvedRemoteHeavyConfig,
   TESTHOST_FORWARDED_ENV,
 } from "./testhost-executor.js";
@@ -65,6 +69,9 @@ export interface SpawnSandboxedOpts {
   /** Hot-reloading remote executor config getter; null keeps the local heavy-job path. */
   remoteHeavy?: () => ResolvedRemoteHeavyConfig | null;
   remoteShadow?: ShadowHeavyRunner;
+  remotePreparation?: ShadowPreparation;
+  remoteLog?: Pick<Logger, "info" | "warn">;
+  spawn?: typeof Bun.spawn;
   remoteRepo?: string;
   /** jobs.jsonl tag for a remote terminal check. */
   remoteTag?: string;
@@ -166,7 +173,7 @@ function buildSandboxEnv(opts: SpawnSandboxedOpts): Record<string, string> {
     TERM: "dumb",
   };
   for (const key of PASS_THROUGH_ENV_KEYS) {
-    const v = process.env[key];
+    const v = Bun.env[key];
     if (v !== undefined) env[key] = v;
   }
   for (const [k, v] of Object.entries(opts.envOverride ?? {})) env[k] = v;
@@ -182,7 +189,7 @@ function buildSandboxEnv(opts: SpawnSandboxedOpts): Record<string, string> {
 export function computeSandboxEnvKeys(envOverride?: Record<string, string>): string[] {
   const keys = new Set<string>(BASE_ENV_KEYS);
   for (const key of PASS_THROUGH_ENV_KEYS) {
-    if (process.env[key] !== undefined) keys.add(key);
+    if (Bun.env[key] !== undefined) keys.add(key);
   }
   for (const key of Object.keys(envOverride ?? {})) keys.add(key);
   return [...keys];
@@ -304,11 +311,6 @@ interface SpawnTerminationControls {
   cleanup: () => void;
 }
 
-interface OutputCapture {
-  ingest: (chunk: string) => void;
-  snapshot: () => { output: string; truncated: boolean };
-}
-
 type SpawnedProcessOutcome = { ok: true; proc: Subprocess } | { ok: false };
 
 async function runLocalHeavySpawn(
@@ -388,8 +390,8 @@ function newSessionRefusal(context: SandboxSpawnContext): SpawnSandboxedResult |
 async function routeRemoteHeavy(
   opts: SpawnSandboxedOpts,
   analysis: HeavyCommandAnalysis | null,
+  cfg: ResolvedRemoteHeavyConfig | null,
 ): Promise<RemoteHeavyRouting> {
-  const cfg = opts.remoteHeavy?.() ?? null;
   if (!cfg?.terminals) return { kind: "local", reason: "remote_disabled" };
   if (analysis === null) return { kind: "local", reason: "not_heavy" };
   if (analysis.jobClass === "build" || analysis.background || opts.worktreeRoot === undefined) {
@@ -417,7 +419,7 @@ async function routeRemoteHeavy(
 
 function remoteTesthostEnv(opts: SpawnSandboxedOpts, sandboxPath: string): Record<string, string> {
   return buildTesthostEnv(
-    { ...process.env, ...(opts.envOverride ?? {}) },
+    { ...Bun.env, ...(opts.envOverride ?? {}) },
     { path: sandboxPath, home: homedir() },
   );
 }
@@ -436,51 +438,95 @@ function terminalRemoteVerdict(
   return interpretTesthostExit(result.exitCode, result.output, jobClass, result.stderr ?? "");
 }
 
+type TerminalVerdict = ReturnType<typeof terminalRemoteVerdict>;
+
+function terminalExitCode(
+  result: SpawnSandboxedResult,
+  verdict: Extract<TerminalVerdict, { ran: true }>,
+): number {
+  return verdict.timedOut ? 124 : result.killReason === "cancelled" ? 130 : result.exitCode;
+}
+
+function terminalEvidence(result: SpawnSandboxedResult, verdict: TerminalVerdict): ShadowResult {
+  const { durationMs, truncated } = result;
+  if (truncated) return { ran: false, skipReason: "output_truncated", durationMs, truncated };
+  if (!verdict.ran) return { ...verdict, durationMs };
+  return {
+    ...verdict,
+    exitCode: terminalExitCode(result, verdict),
+    stdout: "",
+    stderr: result.stderr ?? "",
+    combinedOutput: result.output,
+    durationMs,
+  };
+}
+
+interface TerminalRemoteResult {
+  result: SpawnSandboxedResult;
+  verdict: TerminalVerdict;
+}
+
+function remoteTerminalLeg(
+  opts: SpawnSandboxedOpts,
+  attempt: RemoteAttempt,
+): (req: RemoteHeavyRunRequest, leg?: RemoteHeavyLeg) => Promise<TerminalRemoteResult> {
+  const env = remoteTesthostEnv(opts, attempt.sandboxPath);
+  return createRemoteHeavyLegRunner(
+    () => attempt.cfg,
+    async (cfg, req, leg) => {
+      const argv = buildTesthostArgv(cfg, req, leg);
+      const result = await runSpawned(
+        { ...opts, cwd: req.cwd, signal: req.signal },
+        argv,
+        env,
+        Object.keys(env),
+        {
+          timeoutMs: opts.timeoutMs + cfg.deadlineSlackMs,
+        },
+      );
+      const verdict = terminalRemoteVerdict(result, req.jobClass);
+      const evidence = terminalEvidence(result, verdict);
+      const audit: RemoteHeavyRunResult = evidence.ran
+        ? evidence
+        : {
+            ran: false,
+            reason: evidence.reason ?? evidence.skipReason ?? "client_error",
+            durationMs: result.durationMs,
+            truncated: result.truncated,
+          };
+      return { value: { result, verdict }, audit, stderr: result.stderr };
+    },
+    opts.remoteLog,
+  );
+}
+
 async function runRemoteHeavySpawn(
   opts: SpawnSandboxedOpts,
   context: SandboxSpawnContext,
   attempt: RemoteAttempt,
+  preparation?: ShadowPreparation,
 ): Promise<SpawnSandboxedResult> {
-  const request = {
+  const request: RemoteHeavyRunRequest = {
     worktreeRoot: opts.worktreeRoot ?? opts.cwd,
     cwd: opts.cwd,
     jobClass: attempt.jobClass,
     timeoutMs: opts.timeoutMs,
+    outputMaxBytes: opts.outputMaxBytes,
     tag: opts.remoteTag ?? "penumbra:terminal",
     argv: attempt.remoteArgv,
     signal: opts.signal,
     repo: opts.remoteRepo,
   };
-  const testhostArgv = buildTesthostArgv(attempt.cfg, request);
-  const testhostEnv = remoteTesthostEnv(opts, attempt.sandboxPath);
-  const primary = runSpawned(opts, testhostArgv, testhostEnv, Object.keys(testhostEnv), {
-    timeoutMs: opts.timeoutMs + attempt.cfg.deadlineSlackMs,
-  });
-  void opts.remoteShadow?.observe(
+  const run = remoteTerminalLeg(opts, attempt);
+  const launch = (): Promise<TerminalRemoteResult> => run(request);
+  const { result: remoteResult, verdict } = await (opts.remoteShadow?.runPrimaryWithShadow(
     attempt.cfg,
     request,
-    primary,
-    (cfg, req) => createTesthostRunner(() => cfg, { env: testhostEnv }).run(req),
-    (result) => {
-      const verdict = terminalRemoteVerdict(result, attempt.jobClass);
-      const { durationMs } = result;
-      if (!verdict.ran) return { ...verdict, durationMs };
-      return {
-        ...verdict,
-        exitCode: verdict.timedOut
-          ? 124
-          : result.killReason === "cancelled"
-            ? 130
-            : result.exitCode,
-        stdout: "",
-        stderr: result.stderr ?? "",
-        combinedOutput: result.output,
-        durationMs,
-      };
-    },
-  );
-  const remoteResult = await primary;
-  const verdict = terminalRemoteVerdict(remoteResult, attempt.jobClass);
+    launch,
+    (_cfg, req, leg: RemoteHeavyLeg) => run(req, leg),
+    ({ result, verdict: legVerdict }) => terminalEvidence(result, legVerdict),
+    preparation,
+  ) ?? launch());
   if (!verdict.ran) {
     if (opts.signal?.aborted) {
       // The abort discarded the remote attempt before it produced a verdict: nothing
@@ -504,11 +550,7 @@ async function runRemoteHeavySpawn(
   }
   return {
     ...remoteResult,
-    exitCode: verdict.timedOut
-      ? 124
-      : remoteResult.killReason === "cancelled"
-        ? 130
-        : remoteResult.exitCode,
+    exitCode: terminalExitCode(remoteResult, verdict),
     executor: remoteHeavyExecutorFor(attempt.cfg.backend),
     killReason: verdict.timedOut ? "timeout" : remoteResult.killReason,
   };
@@ -519,8 +561,26 @@ export async function spawnSandboxed(opts: SpawnSandboxedOpts): Promise<SpawnSan
   const refusal = newSessionRefusal(context);
   if (refusal !== null) return refusal;
 
-  const routing = await routeRemoteHeavy(opts, context.analysis);
-  if (routing.kind === "remote") return await runRemoteHeavySpawn(opts, context, routing.attempt);
+  const cfg = opts.remoteHeavy?.() ?? null;
+  const owned =
+    opts.remotePreparation === undefined &&
+    cfg?.terminals === true &&
+    context.analysis !== null &&
+    context.analysis.jobClass !== "build" &&
+    !context.analysis.background &&
+    opts.worktreeRoot !== undefined
+      ? opts.remoteShadow?.prepare(cfg, opts.worktreeRoot, opts.signal)
+      : undefined;
+  const prep = opts.remotePreparation ?? owned;
+  let routing: RemoteHeavyRouting;
+  try {
+    routing = await routeRemoteHeavy(opts, context.analysis, cfg);
+    if (routing.kind === "remote") {
+      return await runRemoteHeavySpawn(opts, context, routing.attempt, prep);
+    }
+  } finally {
+    owned?.dispose();
+  }
 
   const localResult = await runLocalHeavySpawn(
     opts,
@@ -540,7 +600,7 @@ function spawnProcess(
   try {
     return {
       ok: true,
-      proc: Bun.spawn(argv, {
+      proc: (opts.spawn ?? Bun.spawn)(argv, {
         cwd: opts.cwd,
         env,
         detached: true,
@@ -568,29 +628,6 @@ function missingExecutableResult(
     durationMs: Math.round(performance.now() - start),
     argv,
     envKeys,
-  };
-}
-
-function createOutputCapture(maxBytes: number, onOverflow: () => void): OutputCapture {
-  let buf = "";
-  let truncated = false;
-  return {
-    ingest(chunk: string): void {
-      if (truncated) return;
-      const currentBytes = Buffer.byteLength(buf, "utf8");
-      const chunkBytes = Buffer.byteLength(chunk, "utf8");
-      if (currentBytes + chunkBytes <= maxBytes) {
-        buf += chunk;
-        return;
-      }
-      const remaining = maxBytes - currentBytes;
-      buf += chunk.slice(0, Math.max(0, remaining));
-      truncated = true;
-      onOverflow();
-    },
-    snapshot(): { output: string; truncated: boolean } {
-      return { output: buf, truncated };
-    },
   };
 }
 

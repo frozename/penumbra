@@ -67,3 +67,39 @@ export function processGroupAlive(pid: number): boolean {
     return (err as NodeJS.ErrnoException).code !== "ESRCH";
   }
 }
+
+export function utf8Prefix(bytes: Buffer, limit: number): string {
+  let end = Math.min(bytes.length, Math.max(0, limit));
+  if (end < bytes.length) {
+    while (end > 0 && ((bytes[end] ?? 0) & 0xc0) === 0x80) end--;
+  }
+  return bytes.subarray(0, end).toString("utf8");
+}
+
+interface OutputCapture {
+  ingest: (chunk: string) => void;
+  snapshot: () => { output: string; truncated: boolean };
+}
+
+export function createOutputCapture(maxBytes: number, onOverflow: () => void): OutputCapture {
+  let buf = "";
+  let remaining = maxBytes;
+  let truncated = false;
+  return {
+    ingest(chunk: string): void {
+      if (truncated) return;
+      const chunkBytes = Buffer.byteLength(chunk, "utf8");
+      if (chunkBytes <= remaining) {
+        buf += chunk;
+        remaining -= chunkBytes;
+        return;
+      }
+      buf += utf8Prefix(Buffer.from(chunk), remaining);
+      truncated = true;
+      onOverflow();
+    },
+    snapshot(): { output: string; truncated: boolean } {
+      return { output: buf, truncated };
+    },
+  };
+}

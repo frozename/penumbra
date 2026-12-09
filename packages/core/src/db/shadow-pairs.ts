@@ -8,6 +8,32 @@ import {
 
 export type ShadowPairOutcome = "pass" | "fail" | "timeout" | "not_run";
 
+export const SHADOW_SKIP_REASONS = [
+  "capacity",
+  "sampled_out",
+  "shutdown",
+  "cancelled",
+  "input_changed",
+  "budget_bytes",
+  "budget_files",
+  "budget_time",
+  "budget_preflight",
+  "unrepresentable_gitlink",
+  "unrepresentable_file_kind",
+  "unrepresentable_symlink",
+  "unrepresentable_name",
+  "unrepresentable_cwd",
+  "client_error",
+  "output_truncated",
+  "snapshot_failed",
+  "snapshot_not_ready",
+  "tsc_build_local",
+] as const;
+export type ShadowSkipReason = (typeof SHADOW_SKIP_REASONS)[number];
+
+export const SHADOW_FAILURE_SET_MAX = 64;
+export const SHADOW_FAILURE_KEY_MAX = 512;
+const SHADOW_READ_MAX = 1000;
 const SHADOW_PAIR_CLASSES: ReadonlySet<string> = new Set(SHADOW_CHECK_CLASSES);
 const SHADOW_PAIR_OUTCOMES: ReadonlySet<string> = new Set(["pass", "fail", "timeout", "not_run"]);
 
@@ -23,18 +49,24 @@ const SHADOW_PAIRS_DDL = `
         class                       TEXT NOT NULL CHECK (class IN ('test', 'typecheck', 'lint')),
         testhost_rc                 INTEGER,
         testhost_outcome            TEXT CHECK (testhost_outcome IS NULL OR testhost_outcome IN ('pass', 'fail', 'timeout', 'not_run')),
-        testhost_defer_reason       TEXT,
+        testhost_defer_reason TEXT,
+        testhost_skip_reason TEXT,
+        testhost_output_truncated INTEGER NOT NULL DEFAULT 0 CHECK (testhost_output_truncated IN (0, 1)),
         testhost_duration_ms        INTEGER CHECK (testhost_duration_ms IS NULL OR testhost_duration_ms >= 0),
         testhost_cache_hit          INTEGER CHECK (testhost_cache_hit IS NULL OR testhost_cache_hit IN (0, 1)),
         testhost_failure_set_json   TEXT NOT NULL CHECK (json_valid(testhost_failure_set_json) AND json_type(testhost_failure_set_json) = 'array'),
         testhost_result_counts_json TEXT NOT NULL CHECK (json_valid(testhost_result_counts_json) AND json_type(testhost_result_counts_json) = 'object'),
         sandbox_rc                     INTEGER,
         sandbox_outcome                TEXT CHECK (sandbox_outcome IS NULL OR sandbox_outcome IN ('pass', 'fail', 'timeout', 'not_run')),
-        sandbox_defer_reason           TEXT,
+        sandbox_defer_reason TEXT,
+        skip_reason TEXT,
+        sandbox_output_truncated INTEGER NOT NULL DEFAULT 0 CHECK (sandbox_output_truncated IN (0, 1)),
         sandbox_duration_ms            INTEGER CHECK (sandbox_duration_ms IS NULL OR sandbox_duration_ms >= 0),
         sandbox_cache_hit              INTEGER CHECK (sandbox_cache_hit IS NULL OR sandbox_cache_hit IN (0, 1)),
         sandbox_failure_set_json       TEXT NOT NULL CHECK (json_valid(sandbox_failure_set_json) AND json_type(sandbox_failure_set_json) = 'array'),
         sandbox_result_counts_json     TEXT NOT NULL CHECK (json_valid(sandbox_result_counts_json) AND json_type(sandbox_result_counts_json) = 'object'),
+        CHECK (testhost_skip_reason IS NULL OR (testhost_outcome IS 'not_run' AND testhost_defer_reason IS NULL)),
+        CHECK (skip_reason IS NULL OR (sandbox_outcome IS 'not_run' AND sandbox_defer_reason IS NULL)),
         CHECK (testhost_outcome IS NULL OR testhost_outcome <> 'not_run' OR testhost_rc IS NULL),
         CHECK (sandbox_outcome IS NULL OR sandbox_outcome <> 'not_run' OR sandbox_rc IS NULL)
       );
@@ -52,6 +84,8 @@ export interface ShadowPairSideInput {
   failureSet: readonly string[];
   resultCounts: ShadowResultCounts;
   deferReason?: string | null;
+  skipReason?: ShadowSkipReason | null;
+  outputTruncated?: boolean;
   durationMs?: number | null;
   cacheHit?: boolean | null;
 }
@@ -67,7 +101,7 @@ export interface WriteShadowPairInput {
 }
 
 function requireNonEmptyText(value: string, field: string): void {
-  if (value.trim() === "") {
+  if (typeof value !== "string" || value.trim() === "") {
     throw new TypeError(`shadow pair ${field} must be a non-empty string`);
   }
 }
@@ -97,16 +131,14 @@ export class ShadowPairsUnavailableError extends Error {
   }
 }
 
-function assertShadowPairsTable(db: Database): void {
+export function shadowPairsAvailable(db: Database): boolean {
   const exists = db
     .query<
       { name: string },
       []
     >("SELECT name FROM sqlite_master WHERE type='table' AND name='shadow_pairs'")
     .get();
-  if (!exists) {
-    throw new ShadowPairsUnavailableError();
-  }
+  return exists !== null;
 }
 
 function validateSideDuration(durationMs: number | null | undefined, side: string): void {
@@ -171,7 +203,45 @@ function parseResultCounts(json: string): ShadowResultCounts {
   return resultCounts;
 }
 
+function assertShadowPairsTable(db: Database): void {
+  if (!shadowPairsAvailable(db)) throw new ShadowPairsUnavailableError();
+}
+
+export function pruneShadowPairs(db: Database, cutoffIso: string): number {
+  if (!shadowPairsAvailable(db)) return 0;
+  return db.query("DELETE FROM shadow_pairs WHERE created_at < ?").run(cutoffIso).changes;
+}
+
+function isPresent<T>(value: T | null | undefined): value is T {
+  return value !== null && value !== undefined;
+}
+
+function validateSideEvidence(side: ShadowPairSideInput, label: string): void {
+  if (
+    isPresent(side.skipReason) &&
+    (!SHADOW_SKIP_REASONS.includes(side.skipReason) ||
+      side.outcome !== "not_run" ||
+      isPresent(side.deferReason))
+  ) {
+    throw new TypeError(`shadow pair ${label} skip reason requires not_run and no defer reason`);
+  }
+  if (side.outputTruncated !== undefined && typeof side.outputTruncated !== "boolean") {
+    throw new TypeError(`shadow pair ${label} outputTruncated must be boolean`);
+  }
+  if (isPresent(side.deferReason) && typeof side.deferReason !== "string") {
+    throw new TypeError(`shadow pair ${label} deferReason must be a string`);
+  }
+  if (isPresent(side.cacheHit) && typeof side.cacheHit !== "boolean") {
+    throw new TypeError(`shadow pair ${label} cacheHit must be boolean`);
+  }
+}
+
+function isStringArray(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((item: unknown) => typeof item === "string");
+}
+
 function validateSide(side: ShadowPairSideInput, label: string): void {
+  validateSideEvidence(side, label);
   if (side.outcome !== null && !SHADOW_PAIR_OUTCOMES.has(side.outcome)) {
     throw new TypeError(`shadow pair ${label} outcome must be known, got ${side.outcome}`);
   }
@@ -185,8 +255,14 @@ function validateSide(side: ShadowPairSideInput, label: string): void {
     throw new TypeError(`shadow pair ${label} rc must be null when the check did not run`);
   }
   validateSideDuration(side.durationMs, label);
-  if (!Array.isArray(side.failureSet) || side.failureSet.some((item) => typeof item !== "string")) {
+  if (!isStringArray(side.failureSet)) {
     throw new TypeError(`shadow pair ${label} failureSet must be an array of strings`);
+  }
+  if (
+    side.failureSet.length > SHADOW_FAILURE_SET_MAX ||
+    side.failureSet.some((item) => item.length > SHADOW_FAILURE_KEY_MAX)
+  ) {
+    throw new RangeError(`shadow pair ${label} failureSet exceeds its budget`);
   }
   validateSideCounts(side.resultCounts, label);
 }
@@ -196,7 +272,11 @@ function cacheHitFlag(cacheHit: boolean | null | undefined): number | null {
   return cacheHit ? 1 : 0;
 }
 
-export function writeShadowPair(db: Database, input: WriteShadowPairInput): void {
+export function writeShadowPair(
+  db: Database,
+  input: WriteShadowPairInput,
+  opts?: { idempotent?: boolean },
+): void {
   requireNonEmptyText(input.pairId, "pairId");
   requireNonEmptyText(input.createdAt, "createdAt");
   validateCreatedAt(input.createdAt);
@@ -212,11 +292,12 @@ export function writeShadowPair(db: Database, input: WriteShadowPairInput): void
     `
       INSERT INTO shadow_pairs (
         pair_id, normalization_version, created_at, tag, repo, class,
-        testhost_rc, testhost_outcome, testhost_defer_reason, testhost_duration_ms,
+        testhost_rc, testhost_outcome, testhost_defer_reason, testhost_skip_reason, testhost_output_truncated, testhost_duration_ms,
         testhost_cache_hit, testhost_failure_set_json, testhost_result_counts_json,
-        sandbox_rc, sandbox_outcome, sandbox_defer_reason, sandbox_duration_ms,
+        sandbox_rc, sandbox_outcome, sandbox_defer_reason, skip_reason, sandbox_output_truncated, sandbox_duration_ms,
         sandbox_cache_hit, sandbox_failure_set_json, sandbox_result_counts_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ${opts?.idempotent === true ? "ON CONFLICT(pair_id) DO NOTHING" : ""}
     `,
   ).run(
     input.pairId,
@@ -228,6 +309,8 @@ export function writeShadowPair(db: Database, input: WriteShadowPairInput): void
     input.testhost.rc,
     input.testhost.outcome,
     input.testhost.deferReason ?? null,
+    input.testhost.skipReason ?? null,
+    input.testhost.outputTruncated === true ? 1 : 0,
     input.testhost.durationMs ?? null,
     cacheHitFlag(input.testhost.cacheHit),
     JSON.stringify(input.testhost.failureSet),
@@ -235,6 +318,8 @@ export function writeShadowPair(db: Database, input: WriteShadowPairInput): void
     input.sandbox.rc,
     input.sandbox.outcome,
     input.sandbox.deferReason ?? null,
+    input.sandbox.skipReason ?? null,
+    input.sandbox.outputTruncated === true ? 1 : 0,
     input.sandbox.durationMs ?? null,
     cacheHitFlag(input.sandbox.cacheHit),
     JSON.stringify(input.sandbox.failureSet),
@@ -246,6 +331,8 @@ export interface ShadowPairSideRecord {
   rc: number | null;
   outcome: ShadowPairOutcome | null;
   deferReason: string | null;
+  skipReason: ShadowSkipReason | null;
+  outputTruncated: boolean;
   durationMs: number | null;
   cacheHit: boolean | null;
   failureSet: string[];
@@ -280,6 +367,8 @@ interface ShadowPairRow {
   testhost_rc: number | null;
   testhost_outcome: ShadowPairOutcome | null;
   testhost_defer_reason: string | null;
+  testhost_skip_reason: ShadowSkipReason | null;
+  testhost_output_truncated: number;
   testhost_duration_ms: number | null;
   testhost_cache_hit: number | null;
   testhost_failure_set_json: string;
@@ -287,6 +376,8 @@ interface ShadowPairRow {
   sandbox_rc: number | null;
   sandbox_outcome: ShadowPairOutcome | null;
   sandbox_defer_reason: string | null;
+  skip_reason: ShadowSkipReason | null;
+  sandbox_output_truncated: number;
   sandbox_duration_ms: number | null;
   sandbox_cache_hit: number | null;
   sandbox_failure_set_json: string;
@@ -297,6 +388,8 @@ function sideRecord(
   rc: number | null,
   outcome: ShadowPairOutcome | null,
   deferReason: string | null,
+  skipReason: ShadowSkipReason | null,
+  outputTruncated: number,
   durationMs: number | null,
   cacheHit: number | null,
   failureSetJson: string,
@@ -306,6 +399,8 @@ function sideRecord(
     rc,
     outcome,
     deferReason,
+    skipReason,
+    outputTruncated: outputTruncated === 1,
     durationMs,
     cacheHit: cacheHit === null ? null : cacheHit === 1,
     failureSet: parseFailureSet(failureSetJson),
@@ -337,20 +432,19 @@ export function readShadowPairs(db: Database, opts: ReadShadowPairsOpts = {}): S
     params.push(opts.sinceIso);
   }
   const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-  const limit = opts.limit === undefined ? "" : " LIMIT ?";
-  if (opts.limit !== undefined) params.push(opts.limit);
+  params.push(Math.min(opts.limit ?? SHADOW_READ_MAX, SHADOW_READ_MAX));
 
   const rows = db
     .prepare(
       `
         SELECT pair_id, created_at, tag, repo, class,
-               testhost_rc, testhost_outcome, testhost_defer_reason, testhost_duration_ms,
+               testhost_rc, testhost_outcome, testhost_defer_reason, testhost_skip_reason, testhost_output_truncated, testhost_duration_ms,
                testhost_cache_hit, testhost_failure_set_json, testhost_result_counts_json,
-               sandbox_rc, sandbox_outcome, sandbox_defer_reason, sandbox_duration_ms,
+               sandbox_rc, sandbox_outcome, sandbox_defer_reason, skip_reason, sandbox_output_truncated, sandbox_duration_ms,
                sandbox_cache_hit, sandbox_failure_set_json, sandbox_result_counts_json
         FROM shadow_pairs
         ${where}
-        ORDER BY created_at DESC, pair_id ASC${limit}
+        ORDER BY created_at DESC, pair_id ASC LIMIT ?
       `,
     )
     .all(...params) as ShadowPairRow[];
@@ -365,6 +459,8 @@ export function readShadowPairs(db: Database, opts: ReadShadowPairsOpts = {}): S
       row.testhost_rc,
       row.testhost_outcome,
       row.testhost_defer_reason,
+      row.testhost_skip_reason,
+      row.testhost_output_truncated,
       row.testhost_duration_ms,
       row.testhost_cache_hit,
       row.testhost_failure_set_json,
@@ -374,6 +470,8 @@ export function readShadowPairs(db: Database, opts: ReadShadowPairsOpts = {}): S
       row.sandbox_rc,
       row.sandbox_outcome,
       row.sandbox_defer_reason,
+      row.skip_reason,
+      row.sandbox_output_truncated,
       row.sandbox_duration_ms,
       row.sandbox_cache_hit,
       row.sandbox_failure_set_json,

@@ -108,16 +108,20 @@ test("migrated schema exposes the shadow_pairs columns and indexes", () => {
     "sandbox_duration_ms",
     "sandbox_failure_set_json",
     "sandbox_outcome",
+    "sandbox_output_truncated",
     "sandbox_rc",
     "sandbox_result_counts_json",
+    "skip_reason",
     "tag",
     "testhost_cache_hit",
     "testhost_defer_reason",
     "testhost_duration_ms",
     "testhost_failure_set_json",
     "testhost_outcome",
+    "testhost_output_truncated",
     "testhost_rc",
     "testhost_result_counts_json",
+    "testhost_skip_reason",
   ]);
   const indexes = db
     .query(
@@ -144,6 +148,8 @@ test("writes and reads a pair round-trip including overhead", () => {
     rc: 0,
     outcome: "pass",
     deferReason: null,
+    skipReason: null,
+    outputTruncated: false,
     durationMs: 1000,
     cacheHit: true,
     failureSet: [],
@@ -153,6 +159,8 @@ test("writes and reads a pair round-trip including overhead", () => {
     rc: 1,
     outcome: "fail",
     deferReason: null,
+    skipReason: null,
+    outputTruncated: false,
     durationMs: 1500,
     cacheHit: false,
     failureSet: ["computes sandbox overhead"],
@@ -409,4 +417,28 @@ test("schema 49 re-application does not create shadow_pairs", () => {
       .query<{ value: string }, []>("SELECT value FROM db_meta WHERE key = 'schema_version'")
       .get(),
   ).toEqual({ value: "49" });
+});
+
+test("round-trips skipped and truncated evidence independently of a protocol defer", () => {
+  const input = baseInput();
+  input.testhost = { ...input.testhost, rc: null, outcome: "not_run", outputTruncated: true };
+  input.sandbox = {
+    rc: null,
+    outcome: "not_run",
+    skipReason: "input_changed",
+    failureSet: [],
+    resultCounts: {},
+  };
+  writeShadowPair(db, input);
+  expect(readShadowPairs(db)[0]).toMatchObject({
+    testhost: { rc: null, outputTruncated: true },
+    sandbox: { skipReason: "input_changed", deferReason: null },
+  });
+  expect(() => {
+    writeShadowPair(db, {
+      ...input,
+      pairId: "invalid",
+      sandbox: { ...input.sandbox, deferReason: "defer:occupied" },
+    });
+  }).toThrow(/skip reason/);
 });

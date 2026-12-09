@@ -1,17 +1,22 @@
 import type { HeavyJobsConfig } from "@penumbra/config";
 import type { WriteShadowPairInput } from "@penumbra/core/db/shadow-pairs";
 
-import { ensureShadowPairsTable, readShadowPairs } from "@penumbra/core/db/shadow-pairs";
-import { Database } from "bun:sqlite";
 import { expect, type Mock, mock, test, vi } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { createAgentchatWorkerRemoteHeavy } from "@src/worker/remote-heavy-wiring.js";
 import { spawnSandboxed, type SpawnSandboxedResult } from "@src/worker/sandbox-spawn.js";
-import { createShadowPairRecorder, ShadowHeavyRunner } from "@src/worker/shadow-heavy.js";
-import { captureShadowSnapshot, type ShadowSnapshot } from "@src/worker/shadow-snapshot.js";
+import { ShadowHeavyRunner } from "@src/worker/shadow-heavy.js";
+import {
+  captureShadowSnapshot,
+  DEFAULT_SNAPSHOT_BUDGET,
+  fingerprintShadowInputs,
+  type ShadowFingerprint,
+  type ShadowSnapshot,
+  ShadowSnapshotError,
+} from "@src/worker/shadow-snapshot.js";
 import {
   type RemoteHeavyRunRequest,
   type RemoteHeavyRunResult,
@@ -55,7 +60,21 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
   return stdout.trimEnd();
 }
 
-test("the private Git snapshot keeps staged, unstaged and untracked inputs after the live tree changes", async () => {
+async function rejection(promise: Promise<unknown>): Promise<unknown> {
+  return await promise.then(
+    () => {
+      throw new Error("expected a rejection");
+    },
+    (error: unknown) => error,
+  );
+}
+
+const emptyFingerprint = { source: "/live", entries: [], digest: "fake" };
+function fingerprint(): ShadowFingerprint {
+  return emptyFingerprint;
+}
+
+test("the private file snapshot keeps staged, unstaged and untracked inputs after the live tree changes", async () => {
   const fixtureRoot = await mkdtemp(join(tmpdir(), "d37-snapshot-test-"));
   const repo = join(fixtureRoot, "repo");
   const root = join(fixtureRoot, "linked");
@@ -93,6 +112,8 @@ test("the private Git snapshot keeps staged, unstaged and untracked inputs after
     const snapshot = await captureShadowSnapshot(
       { ...request, worktreeRoot: root, cwd: pkg },
       signal,
+      await fingerprintShadowInputs(root, signal, DEFAULT_SNAPSHOT_BUDGET),
+      DEFAULT_SNAPSHOT_BUDGET,
     );
     try {
       await writeFile(tracked, "next stage\n");
@@ -104,8 +125,12 @@ test("the private Git snapshot keeps staged, unstaged and untracked inputs after
       expect(await readFile(join(snapshot.root, "packages/a/untracked.ts"), "utf8")).toBe(
         "untracked\n",
       );
-      expect(await git(snapshot.root, "show", ":packages/a/tracked.ts")).toBe("staged");
-      expect(await git(snapshot.root, "remote", "get-url", "origin")).toBe(
+      expect(await rejection(lstat(join(snapshot.root, ".git")))).toMatchObject({ code: "ENOENT" });
+      expect(await rejection(git(snapshot.root, "remote", "get-url", "origin"))).toBeInstanceOf(
+        Error,
+      );
+      expect(await git(root, "show", ":packages/a/tracked.ts")).toBe("staged");
+      expect(await git(root, "remote", "get-url", "origin")).toBe(
         "https://example.net/test/repo.git",
       );
       expect(await Bun.file(join(snapshot.root, "ignored.txt")).exists()).toBe(false);
@@ -114,17 +139,12 @@ test("the private Git snapshot keeps staged, unstaged and untracked inputs after
       await snapshot.dispose();
     }
     await symlink(tracked, join(pkg, "unsafe.ts"));
-    const rejected = await captureShadowSnapshot(
-      { ...request, worktreeRoot: root, cwd: pkg },
-      signal,
-    ).then(
-      async (unsafeSnapshot) => {
-        await unsafeSnapshot.dispose();
-        return null;
-      },
-      (error: unknown) => String(error),
-    );
-    expect(rejected).toContain("shadow symlink leaves the snapshot");
+    expect(
+      await rejection(fingerprintShadowInputs(root, signal, DEFAULT_SNAPSHOT_BUDGET)),
+    ).toMatchObject({
+      reason: "unrepresentable_symlink",
+      message: "shadow symlink leaves the snapshot",
+    });
   } finally {
     await rm(fixtureRoot, { recursive: true, force: true });
   }
@@ -133,11 +153,15 @@ test("the private Git snapshot keeps staged, unstaged and untracked inputs after
 test("reloading one worker toggles comparisons for the reconciler and terminal without changing primary verdicts", async () => {
   const root = await mkdtemp(join(tmpdir(), "d37-reload-test-"));
   const pairs: WriteShadowPairInput[] = [];
+  const recorded = Promise.withResolvers<undefined>();
   const shadow = new ShadowHeavyRunner({
+    fingerprint,
+    available: (): boolean => true,
     capture: (): Promise<ShadowSnapshot> =>
       Promise.resolve({ root, dispose: () => Promise.resolve() }),
     record: (pair): void => {
       pairs.push(pair);
+      if (pairs.length === 2) recorded.resolve(undefined);
     },
     log: quietLog,
   });
@@ -182,7 +206,8 @@ test("reloading one worker toggles comparisons for the reconciler and terminal w
       executor: "testhost",
       output: "1 pass\n",
     });
-    await shadow.flush();
+    await recorded.promise;
+    await shadow.close();
     expect(pairs).toHaveLength(2);
     for (const pair of pairs) {
       expect(pair).toMatchObject({
@@ -192,7 +217,7 @@ test("reloading one worker toggles comparisons for the reconciler and terminal w
       });
     }
   } finally {
-    await shadow.stop();
+    await shadow.close();
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -212,6 +237,8 @@ function fixture(): {
     }),
   );
   const runner = new ShadowHeavyRunner({
+    fingerprint,
+    available: (): boolean => true,
     capture,
     record: (pair): void => {
       pairs.push(pair);
@@ -246,9 +273,12 @@ test("a hung shadow neither delays nor changes the primary and shutdown cancels 
       completions.push(elapsed);
     };
     const runShadow = mock(
-      (sandboxCfg: ResolvedRemoteHeavyConfig, sandboxReq: RemoteHeavyRunRequest) => {
-        expect(sandboxCfg.command).toEqual(["cell"]);
-        expect(sandboxCfg.backend).toBe("llamactl");
+      (sandboxCfg: ResolvedRemoteHeavyConfig, sandboxReq: RemoteHeavyRunRequest, leg: string) => {
+        expect(sandboxCfg.sandboxCommand).toEqual(["cell"]);
+        expect(sandboxCfg.command).toEqual(["testhost"]);
+        expect(sandboxCfg.backend).toBe("shadow");
+        expect(leg).toBe("shadow");
+        expect(sandboxReq.tag).toBe(`${req.tag}:shadow`);
         expect(sandboxReq).toMatchObject({ cwd: "/private/packages/a", worktreeRoot: "/private" });
         entered.resolve(undefined);
         return new Promise<RemoteHeavyRunResult>((resolve) => {
@@ -266,15 +296,21 @@ test("a hung shadow neither delays nor changes the primary and shutdown cancels 
         });
       },
     );
-    const baseline = runner.observe(
+    const baseline = runner.runPrimaryWithShadow(
       { ...cfg, backend: "testhost" },
       request,
-      runPrimary(),
+      runPrimary,
       runShadow,
       (result) => result,
     );
     const finished = runPrimary();
-    const result = runner.observe(cfg, request, finished, runShadow, (result) => result);
+    const result = runner.runPrimaryWithShadow(
+      cfg,
+      request,
+      () => finished,
+      runShadow,
+      (result) => result,
+    );
     void baseline.then(markCompleted);
     void result.then(markCompleted);
 
@@ -294,7 +330,7 @@ test("a hung shadow neither delays nor changes the primary and shutdown cancels 
     expect(pairs).toEqual([]);
   } finally {
     vi.useRealTimers();
-    await runner.stop();
+    await runner.close();
   }
   expect(cancelled).toHaveBeenCalledTimes(1);
   await recorded;
@@ -311,7 +347,7 @@ test("a hung shadow neither delays nor changes the primary and shutdown cancels 
       failureSet: ["actual assertion"],
       resultCounts: { fail: 1 },
     },
-    sandbox: { rc: null, outcome: "not_run", deferReason: "shutdown" },
+    sandbox: { rc: null, outcome: "not_run", skipReason: "shutdown" },
   });
 });
 
@@ -344,11 +380,11 @@ test.each([
   ],
 ] as const)("records a complete pair for secondary evidence %#", async (sandbox, expected) => {
   const { runner, pairs, recorded } = fixture();
-  const finished = Promise.withResolvers<typeof primary>();
-  await runner.observe(
+  const finished = Promise.withResolvers<RemoteHeavyRunResult>();
+  await runner.runPrimaryWithShadow(
     cfg,
     request,
-    finished.promise,
+    () => finished.promise,
     () => {
       finished.resolve(primary);
       return Promise.resolve(sandbox);
@@ -369,49 +405,48 @@ test("counts saturated skips without queueing and observes sampling on the next 
     return second.promise;
   });
   const config = { ...cfg, shadowMaxConcurrent: 1 };
-  const started = runner.observe(
+  const started = runner.runPrimaryWithShadow(
     config,
     { ...request, tag: "first" },
-    first.promise,
+    () => first.promise,
     sandbox,
     (result) => result,
   );
   await entered.promise;
   const timedOut = { ...primary, exitCode: 124, timedOut: true };
-  await runner.observe(
+  await runner.runPrimaryWithShadow(
     config,
     { ...request, tag: "cap" },
-    Promise.resolve(timedOut),
+    () => Promise.resolve(timedOut),
     sandbox,
     (result) => result,
   );
-  await runner.observe(
+  await runner.runPrimaryWithShadow(
     { ...config, shadowRate: 0 },
     { ...request, tag: "sampled" },
-    Promise.resolve(primary),
+    () => Promise.resolve(primary),
     sandbox,
     (result) => result,
   );
-  await runner.observe(
+  await runner.runPrimaryWithShadow(
     { ...config, backend: "testhost" },
     request,
-    Promise.resolve(primary),
+    () => Promise.resolve(primary),
     sandbox,
     (result) => result,
   );
   first.resolve(primary);
   second.resolve(primary);
   await started;
-  await runner.stop();
-  await new Promise<void>((resolve) => setImmediate(resolve));
+  await runner.close();
   expect(runner.skippedAtCapacity).toBe(1);
   expect(capture).toHaveBeenCalledTimes(1);
   expect(sandbox).toHaveBeenCalledTimes(1);
   expect(pairs.find((pair) => pair.tag === "cap")).toMatchObject({
     testhost: { outcome: "timeout", rc: 124 },
-    sandbox: { outcome: "not_run", deferReason: "capacity" },
+    sandbox: { outcome: "not_run", skipReason: "capacity" },
   });
-  expect(pairs.find((pair) => pair.tag === "sampled")?.sandbox.deferReason).toBe("sampled_out");
+  expect(pairs.find((pair) => pair.tag === "sampled")?.sandbox.skipReason).toBe("sampled_out");
   expect(pairs).toHaveLength(3);
 });
 
@@ -419,60 +454,351 @@ test("never runs against a snapshot that finished after the primary released the
   const ready = Promise.withResolvers<{ root: string; dispose: () => Promise<void> }>();
   const dispose = mock(() => Promise.resolve());
   const pairs: WriteShadowPairInput[] = [];
+  const recorded = Promise.withResolvers<undefined>();
   const runner = new ShadowHeavyRunner({
+    fingerprint,
+    available: (): boolean => true,
     capture: (): Promise<ShadowSnapshot> => ready.promise,
     record: (pair): void => {
       pairs.push(pair);
+      recorded.resolve(undefined);
     },
     log: quietLog,
   });
   const sandbox = mock(() => Promise.resolve(primary));
   expect(
-    await runner.observe(cfg, request, Promise.resolve(primary), sandbox, (result) => result),
+    await runner.runPrimaryWithShadow(
+      cfg,
+      request,
+      () => Promise.resolve(primary),
+      sandbox,
+      (result) => result,
+    ),
   ).toBe(primary);
   ready.resolve({ root: "/private", dispose });
-  await runner.flush();
+  await recorded.promise;
+  await runner.close();
   expect(dispose).toHaveBeenCalledTimes(1);
   expect(sandbox).not.toHaveBeenCalled();
-  expect(pairs[0]?.sandbox.deferReason).toBe("snapshot_not_ready");
+  expect(pairs[0]?.sandbox.skipReason).toBe("snapshot_not_ready");
 });
 
-test("missing storage warns at most once per interval and a later migration enables recording", () => {
-  const db = new Database(":memory:");
+test("missing storage warns once, suppresses secondary work and enables after the next probe", async () => {
+  const run = mock(() => Promise.resolve(primary));
+  const record = mock(() => Promise.resolve());
+  const warn = mock(quietLog.warn);
+  let available = false;
+  const wiring = createAgentchatWorkerRemoteHeavy(
+    () => ({
+      remote: {
+        enabled: true,
+        backend: "shadow",
+        command: ["testhost"],
+        sandbox_command: ["cell"],
+      },
+    }),
+    {
+      channel: { available: (): Promise<boolean> => Promise.resolve(available), record },
+      log: { ...quietLog, warn },
+    },
+  );
+  await wiring.refreshShadowStorage();
+  await wiring.refreshShadowStorage();
+  expect(
+    await wiring.shadow.runPrimaryWithShadow(
+      cfg,
+      request,
+      () => Promise.resolve(primary),
+      run,
+      (r) => r,
+    ),
+  ).toEqual(primary);
+  expect(run).not.toHaveBeenCalled();
+  expect(record).not.toHaveBeenCalled();
+  expect(warn).toHaveBeenCalledTimes(1);
+  available = true;
+  await wiring.refreshShadowStorage();
+  expect(
+    await wiring.shadow.runPrimaryWithShadow(
+      { ...cfg, shadowRate: 0 },
+      request,
+      () => Promise.resolve(primary),
+      run,
+      (r) => r,
+    ),
+  ).toEqual(primary);
+  await wiring.shadow.close();
+  expect(record).toHaveBeenCalledTimes(1);
+  expect(warn).toHaveBeenCalledTimes(1);
+});
+
+test("a changed fingerprint records input_changed instead of running cell", async () => {
+  const pairs: WriteShadowPairInput[] = [];
+  const recorded = Promise.withResolvers<undefined>();
+  const runner = new ShadowHeavyRunner({
+    capture: (): Promise<ShadowSnapshot> =>
+      Promise.reject(new ShadowSnapshotError("input_changed")),
+    fingerprint,
+    available: (): boolean => true,
+    record: (pair): void => {
+      pairs.push(pair);
+      recorded.resolve(undefined);
+    },
+    log: quietLog,
+  });
+  const sandbox = mock(() => Promise.resolve(primary));
+  expect(
+    await runner.runPrimaryWithShadow(
+      cfg,
+      request,
+      () => Promise.resolve(primary),
+      sandbox,
+      (r) => r,
+    ),
+  ).toEqual(primary);
+  await recorded.promise;
+  await runner.close();
+  expect(sandbox).not.toHaveBeenCalled();
+  expect(pairs[0]?.sandbox).toMatchObject({ outcome: "not_run", skipReason: "input_changed" });
+});
+
+test("snapshots detect a new untracked file added after the pre-launch fingerprint", async () => {
+  const root = await mkdtemp(join(tmpdir(), "d37-fingerprint-"));
+  const signal = new AbortController().signal;
   try {
-    const warn = mock(quietLog.warn);
-    let now = 0;
-    const record = createShadowPairRecorder(
-      () => db,
-      { warn },
-      () => now,
+    await git(root, "init", "-q");
+    await writeFile(join(root, "one"), "first");
+    const before = await fingerprintShadowInputs(root, signal, DEFAULT_SNAPSHOT_BUDGET);
+    await writeFile(join(root, "two"), "second");
+    expect(
+      await rejection(
+        captureShadowSnapshot(
+          { worktreeRoot: root, cwd: root },
+          signal,
+          before,
+          DEFAULT_SNAPSHOT_BUDGET,
+        ),
+      ),
+    ).toMatchObject({ reason: "input_changed" });
+    expect(
+      await rejection(
+        fingerprintShadowInputs(root, signal, { ...DEFAULT_SNAPSHOT_BUDGET, files: 1 }),
+      ),
+    ).toMatchObject({ reason: "budget_files" });
+    expect(
+      await rejection(
+        fingerprintShadowInputs(root, signal, { ...DEFAULT_SNAPSHOT_BUDGET, bytes: 1 }),
+      ),
+    ).toMatchObject({ reason: "budget_bytes" });
+
+    await git(
+      root,
+      "update-index",
+      "--add",
+      "--cacheinfo",
+      "160000,0123456789012345678901234567890123456789,vendor",
     );
-    const side = { rc: null, outcome: "not_run", failureSet: [], resultCounts: {} } as const;
-    const pair = {
-      pairId: "d37",
-      class: "lint",
-      repo: "test-repo",
-      tag: "gate",
-      createdAt: new Date(now).toISOString(),
-      testhost: side,
-      sandbox: side,
-    } as const;
-    expect(() => {
-      record(pair);
-    }).not.toThrow();
-    record(pair);
-    expect(warn).toHaveBeenCalledTimes(1);
-    expect(db.query("SELECT * FROM sqlite_master WHERE name = 'shadow_pairs'").get()).toBeNull();
-    now += 300_000;
-    record(pair);
-    expect(warn).toHaveBeenCalledTimes(2);
-    ensureShadowPairsTable(db);
-    record(pair);
-    expect(readShadowPairs(db)).toHaveLength(1);
-    expect(db.query("SELECT normalization_version FROM shadow_pairs").get()).toEqual({
-      normalization_version: 1,
-    });
+    expect(
+      await rejection(fingerprintShadowInputs(root, signal, DEFAULT_SNAPSHOT_BUDGET)),
+    ).toMatchObject({ reason: "unrepresentable_gitlink" });
   } finally {
-    db.close();
+    await rm(root, { recursive: true, force: true });
   }
+});
+
+test("unready preflight does not gate launch and cannot later admit the secondary", async () => {
+  const pending = Promise.withResolvers<typeof emptyFingerprint>();
+  const pairs: WriteShadowPairInput[] = [];
+  const captured = mock(() =>
+    Promise.resolve({ root: "/private", dispose: () => Promise.resolve() }),
+  );
+  const run = mock(() => Promise.resolve(primary));
+  const runner = new ShadowHeavyRunner({
+    fingerprint: (): Promise<ShadowFingerprint> => pending.promise,
+    capture: captured,
+    available: (): boolean => true,
+    log: quietLog,
+    record: (pair): void => {
+      pairs.push(pair);
+    },
+  });
+  const launch = mock(() => Promise.resolve(primary));
+  const comparison = runner.runPrimaryWithShadow(
+    cfg,
+    { ...request, repo: "" },
+    launch,
+    run,
+    (r) => r,
+  );
+  expect(launch).toHaveBeenCalledTimes(1);
+  expect(await comparison).toBe(primary);
+  pending.resolve(emptyFingerprint);
+  await runner.close();
+  expect(run).not.toHaveBeenCalled();
+  expect(captured).not.toHaveBeenCalled();
+  expect(pairs[0]).toMatchObject({
+    repo: "unassigned",
+    sandbox: { skipReason: "budget_preflight" },
+  });
+});
+
+test("close drains a blocked write and does not start new shadow work", async () => {
+  const entered = Promise.withResolvers<undefined>();
+  const write = Promise.withResolvers<undefined>();
+  const record = mock(() => {
+    entered.resolve(undefined);
+    return write.promise;
+  });
+  const runner = new ShadowHeavyRunner({
+    available: (): boolean => true,
+    fingerprint,
+    log: quietLog,
+    record,
+  });
+  const launch = mock(() => Promise.resolve(primary));
+  const cell = mock(() => Promise.resolve(primary));
+  const sampledOut = { ...cfg, shadowRate: 0 };
+  await runner.runPrimaryWithShadow(sampledOut, request, launch, cell, (r) => r);
+  await entered.promise;
+  let closed = false;
+  const closing = runner.close().then((): void => {
+    closed = true;
+  });
+  await runner.runPrimaryWithShadow(cfg, request, launch, cell, (r) => r);
+  expect(closed).toBe(false);
+  expect(launch).toHaveBeenCalledTimes(2);
+  expect(cell).not.toHaveBeenCalled();
+  expect(record).toHaveBeenCalledTimes(1);
+  write.resolve(undefined);
+  await closing;
+  expect(closed).toBe(true);
+});
+
+test("the shadow terminal uses the same output cap and audits the cell without changing mode", async () => {
+  const root = await mkdtemp(join(tmpdir(), "d37-output-"));
+  const pair = Promise.withResolvers<WriteShadowPairInput>();
+  const log = { info: mock(quietLog.info), warn: mock(quietLog.warn) };
+  const shadow = new ShadowHeavyRunner({
+    fingerprint,
+    available: (): boolean => true,
+    capture: (): Promise<ShadowSnapshot> =>
+      Promise.resolve({ root, dispose: () => Promise.resolve() }),
+    log,
+    record: pair.resolve,
+  });
+  try {
+    const host = join(root, "host");
+    const cell = join(root, "cell");
+    await writeFile(host, "#!/bin/sh\nsleep 0.1\nexit 0\n", { mode: 0o700 });
+    await writeFile(
+      cell,
+      "#!/bin/sh\ni=0; while [ \"$i\" -lt 100 ]; do printf '你好'; i=$((i+1)); done\n",
+      { mode: 0o700 },
+    );
+    const remoteHeavy = (): ResolvedRemoteHeavyConfig => ({
+      ...cfg,
+      command: [host],
+      sandboxCommand: [cell],
+    });
+    const launch = await spawnSandboxed({
+      argv: ["bun", "test"],
+      cwd: root,
+      worktreeRoot: root,
+      timeoutMs: 2000,
+      outputMaxBytes: 17,
+      path: dirname(process.execPath) + ":/bin:/usr/bin",
+      remoteHeavy,
+      remoteShadow: shadow,
+      remoteLog: log,
+      remoteTag: "cap-check",
+    });
+    expect(launch).toMatchObject({ exitCode: 0, executor: "testhost", truncated: false });
+    expect(await pair.promise).toMatchObject({
+      tag: "cap-check",
+      sandbox: {
+        outcome: "not_run",
+        rc: null,
+        outputTruncated: true,
+        skipReason: "output_truncated",
+      },
+    });
+    expect(log.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tag: "cap-check:shadow",
+        backend: "shadow",
+        output_truncated: true,
+      }),
+      "remote heavy execution (mode=shadow, executor=cell)",
+    );
+  } finally {
+    await shadow.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a regular input replaced by a FIFO is rejected instead of wedging snapshot copy", async () => {
+  const root = await mkdtemp(join(tmpdir(), "d37-fifo-"));
+  const signal = AbortSignal.timeout(2000);
+  try {
+    await git(root, "init", "-q");
+    const file = join(root, "input");
+    await writeFile(file, "regular");
+    await git(root, "add", "input");
+    const before = await fingerprintShadowInputs(root, signal, DEFAULT_SNAPSHOT_BUDGET);
+    await rm(file);
+    const mkfifo = Bun.spawn(["mkfifo", file], { stdin: "ignore", stderr: "inherit" });
+    expect(await mkfifo.exited).toBe(0);
+    expect(
+      await rejection(
+        captureShadowSnapshot(
+          { worktreeRoot: root, cwd: root },
+          signal,
+          before,
+          DEFAULT_SNAPSHOT_BUDGET,
+        ),
+      ),
+    ).toMatchObject({ reason: "input_changed" });
+    expect(
+      await rejection(fingerprintShadowInputs(root, signal, DEFAULT_SNAPSHOT_BUDGET)),
+    ).toMatchObject({ reason: "unrepresentable_file_kind" });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a snapshot deadline records budget_time while leaving the primary running", async () => {
+  const pair = Promise.withResolvers<WriteShadowPairInput>();
+  const primaryResult = Promise.withResolvers<typeof primary>();
+  const shadow = new ShadowHeavyRunner({
+    fingerprint,
+    available: (): boolean => true,
+    capture: (_req, signal): Promise<ShadowSnapshot> =>
+      new Promise((_, reject) => {
+        signal.addEventListener(
+          "abort",
+          () => {
+            reject(new Error("snapshot deadline expired"));
+            primaryResult.resolve(primary);
+          },
+          { once: true },
+        );
+      }),
+    record: pair.resolve,
+    log: quietLog,
+  });
+  const launch = mock(() => primaryResult.promise);
+  const cell = mock(() => Promise.resolve(primary));
+  const result = shadow.runPrimaryWithShadow(
+    { ...cfg, shadowSnapshotBudget: { timeMs: 10 } },
+    request,
+    launch,
+    cell,
+    (r) => r,
+  );
+  expect(launch).toHaveBeenCalledTimes(1);
+  expect(result).toBe(primaryResult.promise);
+  expect(await result).toBe(primary);
+  expect(await pair.promise).toMatchObject({ sandbox: { skipReason: "budget_time" } });
+  expect(cell).not.toHaveBeenCalled();
+  await shadow.close();
 });

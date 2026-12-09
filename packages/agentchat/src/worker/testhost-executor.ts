@@ -5,12 +5,25 @@ import { accessSync, constants } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, relative, resolve } from "node:path";
 
+import { DEFAULT_SNAPSHOT_BUDGET } from "./shadow-snapshot.js";
 import {
   processGroupAlive,
   readStream,
   signalSubprocessGroup,
   type Subprocess,
+  utf8Prefix,
 } from "./subprocess-io.js";
+import { interpretTesthostExit } from "./testhost-exit.js";
+
+export {
+  interpretTesthostExit,
+  TESTHOST_NOT_RUN_EXIT,
+  TESTHOST_USAGE_EXIT,
+  type TesthostVerdict,
+} from "./testhost-exit.js";
+
+export type RemoteHeavyLeg = "primary" | "shadow";
+export const DEFAULT_REMOTE_OUTPUT_MAX_BYTES = 1024 * 1024;
 
 export const REMOTE_HEAVY_CLASSES = SHADOW_CHECK_CLASSES;
 export type RemoteHeavyClass = (typeof REMOTE_HEAVY_CLASSES)[number];
@@ -18,8 +31,6 @@ export type RemoteHeavyClass = (typeof REMOTE_HEAVY_CLASSES)[number];
 export type RemoteHeavyBackend = "testhost" | "llamactl" | "shadow";
 /** Where a remote heavy check actually ran: the testhost-run client or the cell sandbox client. */
 export type RemoteHeavyExecutor = "testhost" | "cell";
-export const TESTHOST_NOT_RUN_EXIT = 75;
-export const TESTHOST_USAGE_EXIT = 64;
 export const TESTHOST_FORWARDED_ENV = [
   "CLAUDECODE",
   "LANG",
@@ -48,6 +59,7 @@ export interface ResolvedRemoteHeavyConfig {
   sandboxCommand?: string[];
   shadowRate?: number;
   shadowMaxConcurrent?: number;
+  shadowSnapshotBudget?: Partial<import("./shadow-snapshot.js").SnapshotBudget>;
   terminals: boolean;
   reconciler: boolean;
   deadlineSlackMs: number;
@@ -61,9 +73,26 @@ interface RemoteHeavyConfigInput {
     sandbox_command?: string[];
     shadow_rate?: number;
     shadow_max_concurrent?: number;
+    shadow_snapshot_max_bytes?: number;
+    shadow_snapshot_max_files?: number;
+    shadow_snapshot_timeout_ms?: number;
     terminals?: boolean;
     reconciler?: boolean;
     deadline_slack_s?: number;
+  };
+}
+
+function resolveShadowControls(
+  remote: NonNullable<RemoteHeavyConfigInput["remote"]>,
+): Partial<ResolvedRemoteHeavyConfig> {
+  return {
+    shadowRate: remote.shadow_rate ?? 1,
+    shadowMaxConcurrent: remote.shadow_max_concurrent ?? 2,
+    shadowSnapshotBudget: {
+      bytes: remote.shadow_snapshot_max_bytes ?? DEFAULT_SNAPSHOT_BUDGET.bytes,
+      files: remote.shadow_snapshot_max_files ?? DEFAULT_SNAPSHOT_BUDGET.files,
+      timeMs: remote.shadow_snapshot_timeout_ms ?? DEFAULT_SNAPSHOT_BUDGET.timeMs,
+    },
   };
 }
 
@@ -87,12 +116,7 @@ export function resolveRemoteHeavyConfig(
     backend,
     command,
     ...(sandboxCommand === undefined ? {} : { sandboxCommand }),
-    ...(backend === "shadow"
-      ? {
-          shadowRate: remote.shadow_rate ?? 1,
-          shadowMaxConcurrent: remote.shadow_max_concurrent ?? 2,
-        }
-      : {}),
+    ...(backend === "shadow" ? resolveShadowControls(remote) : {}),
     terminals: remote.terminals ?? true,
     reconciler: remote.reconciler ?? true,
     deadlineSlackMs: (remote.deadline_slack_s ?? 420) * 1000,
@@ -121,6 +145,10 @@ export function remoteHeavyExecutorFor(backend: RemoteHeavyBackend): RemoteHeavy
   }
 }
 
+function commandForLeg(cfg: ResolvedRemoteHeavyConfig, leg: RemoteHeavyLeg): string[] {
+  return leg === "shadow" ? (cfg.sandboxCommand ?? []) : cfg.command;
+}
+
 export function buildTesthostArgv(
   cfg: ResolvedRemoteHeavyConfig,
   req: {
@@ -131,10 +159,11 @@ export function buildTesthostArgv(
     tag: string;
     argv: string[];
   },
+  leg: RemoteHeavyLeg = "primary",
 ): string[] {
   const cwd = relative(req.worktreeRoot, req.cwd) || ".";
   return [
-    ...cfg.command,
+    ...commandForLeg(cfg, leg),
     "run",
     "--worktree",
     req.worktreeRoot,
@@ -170,182 +199,13 @@ export function buildTesthostEnv(
   return env;
 }
 
-export type TesthostVerdict = { ran: false; reason: string } | { ran: true; timedOut: boolean };
-
-const ANY_DOCUMENTED_CHECK_EXIT_CODES: ReadonlySet<number> = new Set([0, 1, 2]);
-const DOCUMENTED_CHECK_EXIT_CODES: Record<RemoteHeavyClass, ReadonlySet<number>> = {
-  test: new Set([0, 1]),
-  typecheck: new Set([0, 1, 2]),
-  lint: new Set([0, 1, 2]),
-};
-const PYTHON_OPEN_FAILURE_RE =
-  /python(?:\d(?:\.\d+)?)?(?:\.exe)?: can't open file .*\[Errno (?:1|2|13)\]/i;
-// Interpreter-level startup failures printed before any client code runs, e.g. a
-// macOS TCC denial while Python initializes its import system or reads its cwd.
-const PYTHON_FATAL_STARTUP_RE =
-  /^(?:Fatal Python error: |(?:PermissionError|OSError): \[Errno (?:1|13)\] )/;
-const PYTHON_TRACEBACK_PREFIX = "Traceback (most recent call last):";
-const PYTHON_FRAME_RE = /^ {2}File "([^"\r\n]+)", line \d+, in /;
-const TESTHOST_SCRIPT_PATH_RE = /(?:^|[/\\])testhost-run(?:\.py)?$/;
-const PYTHON_STARTUP_WINDOW_CHARS = 2048;
-
-// Python 3.13+ colors tracebacks when FORCE_COLOR is set (it is forwarded), even under -I.
-const ANSI_SGR_RE = new RegExp(`${String.fromCodePoint(0x1b)}\\[[0-9;]*m`, "g");
-const PYTHON_EXCEPTION_LINE_RE = /^[A-Za-z_][\w.]*(?::(?: .*)?)?$/;
-
-function stripAnsi(text: string): string {
-  return text.replaceAll(ANSI_SGR_RE, "");
-}
-
-function isTracebackTailLine(line: string): boolean {
-  return (
-    line.trim().length === 0 ||
-    /^\s/.test(line) ||
-    line.startsWith("testhost-run:") ||
-    PYTHON_EXCEPTION_LINE_RE.test(line)
-  );
-}
-
-function startupLines(text: string): string[] {
-  return text
-    .slice(0, PYTHON_STARTUP_WINDOW_CHARS)
-    .split(/\r?\n/)
-    .filter(
-      (line) =>
-        line.trim().length > 0 &&
-        !line.startsWith("testhost-run:") &&
-        !/^python\d*: warning: confstr\(\) failed with code \d+: couldn't get path of DARWIN_USER_TEMP_DIR; using \/tmp instead$/.test(
-          line,
-        ),
-    );
-}
-
-function pythonOpenFailureAtStartup(text: string): boolean {
-  const first = startupLines(text)[0];
-  if (first === undefined) return false;
-  return PYTHON_OPEN_FAILURE_RE.test(first) || PYTHON_FATAL_STARTUP_RE.test(first);
-}
-
-function tracebackFrames(block: readonly string[]): string[] {
-  const frames: string[] = [];
-  for (const line of block) {
-    const frame = PYTHON_FRAME_RE.exec(line);
-    if (frame?.[1] !== undefined) frames.push(frame[1]);
-  }
-  return frames;
-}
-
-function pythonInterpreterStartupTraceback(block: readonly string[]): boolean {
-  if (!block.some((line) => /^(?:PermissionError|OSError): /.test(line))) return false;
-  const frames = tracebackFrames(block);
-  return frames.length > 0 && frames.every((frame) => frame.startsWith("<frozen "));
-}
-
-/**
- * Only the client's own failure is classified: an interpreter startup traceback that opens
- * the output (frozen bootstrap frames only, e.g. a macOS TCC PermissionError), or a final
- * traceback whose outermost frame is the testhost-run script itself. A traceback printed
- * by the remote check is check output and leaves the documented exit-code semantics intact.
- */
-function pythonClientTracebackFailure(text: string): "spawn_failed" | "client_crashed" | null {
-  const startup = startupLines(text);
-  if (
-    startup[0]?.startsWith(PYTHON_TRACEBACK_PREFIX) === true &&
-    pythonInterpreterStartupTraceback(startup)
-  ) {
-    return "spawn_failed";
-  }
-  const lines = text.split(/\r?\n/);
-  let last = -1;
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    if (lines[i]?.startsWith(PYTHON_TRACEBACK_PREFIX) === true) {
-      last = i;
-      break;
-    }
-  }
-  if (last < 0) return null;
-  const block = lines.slice(last);
-  // The client's own crash ends the output. A traceback followed by unindented,
-  // non-exception lines (e.g. a remote `bun test` summary after a nested testhost-run
-  // child crashed) is check output.
-  if (!block.slice(1).every(isTracebackTailLine)) return null;
-  const outermost = tracebackFrames(block)[0];
-  return outermost !== undefined && TESTHOST_SCRIPT_PATH_RE.test(outermost)
-    ? "client_crashed"
-    : null;
-}
-
-function unexpectedExit(exitCode: number): TesthostVerdict {
-  return { ran: false, reason: `unexpected_exit:${String(exitCode)}` };
-}
-
-function interpretNotRunExit(stderrOrCombined: string, markerStderr: string): TesthostVerdict {
-  const defer = /^testhost-run: DEFER (.*)$/m.exec(stderrOrCombined);
-  if (defer?.[1] !== undefined) return { ran: false, reason: `defer:${defer[1].trim()}` };
-  if (/^testhost-run: heavy-job lock .* not acquired/m.test(stderrOrCombined)) {
-    return { ran: false, reason: "lock_not_acquired" };
-  }
-  const sandboxDefer = /^llamactl sandbox: DEFER (\S(?:.*\S)?)\r?$/m.exec(markerStderr);
-  if (sandboxDefer?.[1] !== undefined) return { ran: false, reason: `defer:${sandboxDefer[1]}` };
-  return { ran: false, reason: "not_run" };
-}
-
-function interpretClientFailure(
-  exitCode: number,
-  stderrOrCombined: string,
-): TesthostVerdict | null {
-  if (pythonOpenFailureAtStartup(stderrOrCombined)) {
-    return { ran: false, reason: "spawn_failed" };
-  }
-  const tracebackFailure = pythonClientTracebackFailure(stderrOrCombined);
-  if (tracebackFailure !== null) return { ran: false, reason: tracebackFailure };
-  if (exitCode === 127 && stderrOrCombined.length === 0) {
-    return { ran: false, reason: "spawn_failed" };
-  }
-  return null;
-}
-
-function interpretTimeoutExit(
-  exitCode: number,
-  stderrOrCombined: string,
-  markerStderr: string,
-): TesthostVerdict | null {
-  if (exitCode !== 124) return null;
-  return /^testhost-exec: \S+ timed out after/m.test(stderrOrCombined) ||
-    /^sandbox-exec: \S+ timed out after \d+(?:\.\d+)?s\r?$/m.test(markerStderr)
-    ? { ran: true, timedOut: true }
-    : unexpectedExit(exitCode);
-}
-
-export function interpretTesthostExit(
-  exitCode: number,
-  rawStderrOrCombined: string,
-  jobClass?: RemoteHeavyClass,
-  rawMarkerStderr = rawStderrOrCombined,
-): TesthostVerdict {
-  const stderrOrCombined = stripAnsi(rawStderrOrCombined);
-  const markerStderr = stripAnsi(rawMarkerStderr);
-  if (exitCode === TESTHOST_NOT_RUN_EXIT)
-    return interpretNotRunExit(stderrOrCombined, markerStderr);
-  if (exitCode === TESTHOST_USAGE_EXIT) return { ran: false, reason: "usage" };
-  const clientFailure = interpretClientFailure(exitCode, stderrOrCombined);
-  if (clientFailure !== null) return clientFailure;
-  const timeout = interpretTimeoutExit(exitCode, stderrOrCombined, markerStderr);
-  if (timeout !== null) return timeout;
-  const documented =
-    jobClass === undefined
-      ? ANY_DOCUMENTED_CHECK_EXIT_CODES
-      : DOCUMENTED_CHECK_EXIT_CODES[jobClass];
-  if (!documented.has(exitCode)) return unexpectedExit(exitCode);
-  return { ran: true, timedOut: false };
-}
-
 function basename(token: string): string {
   const idx = Math.max(token.lastIndexOf("/"), token.lastIndexOf("\\"));
   return idx >= 0 ? token.slice(idx + 1) : token;
 }
 
 const SHELL_BASENAMES = new Set(["bash", "sh", "zsh", "dash"]);
+
 const REMOTE_WRAPPER_BASENAMES = new Set(["env", "nice", "timeout", "nohup", "setsid"]);
 const ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const SAFE_REMOTE_SCRIPT_RE = /^[A-Za-z0-9_@%+=:,./ -]+$/;
@@ -382,11 +242,12 @@ export interface RemoteHeavyRunRequest {
   timeoutMs?: number;
   tag: string;
   repo?: string;
+  outputMaxBytes?: number;
   signal?: AbortSignal;
 }
 
 export type RemoteHeavyRunResult =
-  | { ran: false; reason: string; durationMs: number }
+  | { ran: false; reason: string; durationMs: number; truncated?: boolean }
   | {
       ran: true;
       exitCode: number;
@@ -394,10 +255,12 @@ export type RemoteHeavyRunResult =
       stderr: string;
       timedOut: boolean;
       durationMs: number;
+      truncated?: boolean;
     };
 
 export interface RemoteHeavyRunner {
-  run(req: RemoteHeavyRunRequest): Promise<RemoteHeavyRunResult>;
+  run(req: RemoteHeavyRunRequest, leg?: RemoteHeavyLeg): Promise<RemoteHeavyRunResult>;
+  prepare?(worktreeRoot: string, signal?: AbortSignal): () => void;
 }
 
 export function remoteHeavyRunnerForConfig(
@@ -441,13 +304,6 @@ function configuredClientAvailable(command: readonly string[], cwd: string): boo
   return canAccess(scriptPath, constants.R_OK);
 }
 
-function noopLog(): Pick<Logger, "info" | "warn"> {
-  return {
-    info: (): void => undefined,
-    warn: (): void => undefined,
-  };
-}
-
 interface TesthostRunnerDeps {
   spawn?: typeof Bun.spawn;
   env?: Record<string, string | undefined>;
@@ -471,6 +327,7 @@ interface TesthostCompletion {
   exitCode: number | null;
   signalCode: NodeJS.Signals | null;
   lifecycle: TesthostLifecycle;
+  truncated: boolean;
 }
 
 type TesthostSpawnOutcome = { ok: true; proc: Subprocess } | { ok: false };
@@ -483,17 +340,22 @@ function prepareTesthostSpawn(
   cfg: ResolvedRemoteHeavyConfig,
   req: RemoteHeavyRunRequest,
   deps: TesthostRunnerDeps,
+  leg: RemoteHeavyLeg,
 ): PreparedTesthostSpawn {
-  const sourceEnv = deps.env ?? process.env;
+  const sourceEnv = deps.env ?? Bun.env;
   return {
-    argv: buildTesthostArgv(cfg, {
-      worktreeRoot: req.worktreeRoot,
-      cwd: req.cwd,
-      jobClass: req.jobClass,
-      timeoutMs: req.timeoutMs,
-      tag: req.tag,
-      argv: req.argv,
-    }),
+    argv: buildTesthostArgv(
+      cfg,
+      {
+        worktreeRoot: req.worktreeRoot,
+        cwd: req.cwd,
+        jobClass: req.jobClass,
+        timeoutMs: req.timeoutMs,
+        tag: req.tag,
+        argv: req.argv,
+      },
+      leg,
+    ),
     env: buildTesthostEnv(sourceEnv, {
       path: sourceEnv.PATH ?? "/usr/bin:/bin",
       home: deps.home ?? homedir(),
@@ -605,11 +467,24 @@ async function captureTesthostRun(
   const configuredTimeoutMs = req.timeoutMs ?? CLASS_CAP_MS[req.jobClass];
   let stdout = "";
   let stderr = "";
+  let remaining = req.outputMaxBytes ?? DEFAULT_REMOTE_OUTPUT_MAX_BYTES;
+  let truncated = false;
+  const trim = (chunk: string): string => {
+    const bytes = Buffer.from(chunk);
+    if (bytes.length <= remaining) {
+      remaining -= bytes.length;
+      return chunk;
+    }
+    truncated = true;
+    const prefix = utf8Prefix(bytes, remaining);
+    remaining = 0;
+    return prefix;
+  };
   const stdoutRead = readStream(proc.stdout as ReadableStream<Uint8Array> | null, (chunk) => {
-    stdout += chunk;
+    stdout += trim(chunk);
   });
   const stderrRead = readStream(proc.stderr as ReadableStream<Uint8Array> | null, (chunk) => {
-    stderr += chunk;
+    stderr += trim(chunk);
   });
   const cancelReaders = (): void => {
     stdoutRead.cancel();
@@ -635,6 +510,7 @@ async function captureTesthostRun(
     exitCode: proc.exitCode,
     signalCode: proc.signalCode ?? null,
     lifecycle: termination.lifecycle,
+    truncated,
   };
 }
 
@@ -644,16 +520,36 @@ function resultFromCompletion(
   durationMs: number,
 ): RemoteHeavyRunResult {
   const { stdout, stderr, lifecycle } = completion;
+  if (completion.truncated && (completion.exitCode === null || completion.signalCode !== null)) {
+    return { ran: false, reason: "client_signaled", durationMs, truncated: true };
+  }
   if (lifecycle.timedOutByDeadline) {
-    return { ran: true, exitCode: 124, stdout, stderr, timedOut: true, durationMs };
+    return {
+      ran: true,
+      exitCode: 124,
+      stdout,
+      stderr,
+      timedOut: true,
+      durationMs,
+      ...(completion.truncated ? { truncated: true } : {}),
+    };
   }
   if (lifecycle.aborted) {
-    return { ran: true, exitCode: 130, stdout, stderr, timedOut: false, durationMs };
+    return {
+      ran: true,
+      exitCode: 130,
+      stdout,
+      stderr,
+      timedOut: false,
+      durationMs,
+      ...(completion.truncated ? { truncated: true } : {}),
+    };
   }
   if (completion.exitCode === null || completion.signalCode !== null) {
     return { ran: false, reason: "client_signaled", durationMs };
   }
   const verdict = interpretTesthostExit(completion.exitCode, stderr, jobClass);
+  const evidence = completion.truncated ? { truncated: true } : {};
   return verdict.ran
     ? {
         ran: true,
@@ -662,8 +558,9 @@ function resultFromCompletion(
         stderr,
         timedOut: verdict.timedOut,
         durationMs,
+        ...evidence,
       }
-    : { ran: false, reason: verdict.reason, durationMs };
+    : { ran: false, reason: verdict.reason, durationMs, ...evidence };
 }
 
 function shouldWarnForResult(result: RemoteHeavyRunResult): boolean {
@@ -681,17 +578,19 @@ function logTesthostResult(
   req: RemoteHeavyRunRequest,
   result: RemoteHeavyRunResult,
   stderr = "",
+  leg: RemoteHeavyLeg = "primary",
 ): void {
   // A null config means remote heavy is disabled: name that explicitly rather than
   // attributing the call to a backend that never ran.
   const message =
     cfg === null
       ? "remote heavy execution (mode=none, executor=none)"
-      : `remote heavy execution (mode=${cfg.backend}, executor=${remoteHeavyExecutorFor(cfg.backend)})`;
+      : `remote heavy execution (mode=${cfg.backend}, executor=${leg === "shadow" ? "cell" : remoteHeavyExecutorFor(cfg.backend)})`;
   const summary = {
     tag: req.tag,
     backend: cfg?.backend ?? null,
-    argv0: cfg?.command[0] ?? null,
+    argv0: cfg === null ? null : (commandForLeg(cfg, leg)[0] ?? null),
+    output_truncated: result.truncated === true,
     ran: result.ran,
     ...(result.ran
       ? { exit_code: result.exitCode, timed_out: result.timedOut }
@@ -705,51 +604,67 @@ function logTesthostResult(
   }
 }
 
+interface RemoteLegExecution<T> {
+  value: T;
+  audit: RemoteHeavyRunResult;
+  stderr?: string;
+}
+
 function immediateResult(
-  log: Pick<Logger, "info" | "warn">,
-  cfg: ResolvedRemoteHeavyConfig | null,
-  req: RemoteHeavyRunRequest,
   reason: string,
   durationMs: number,
-): RemoteHeavyRunResult {
+): RemoteLegExecution<RemoteHeavyRunResult> {
   const result: RemoteHeavyRunResult = { ran: false, reason, durationMs };
-  logTesthostResult(log, cfg, req, result);
-  return result;
+  return { value: result, audit: result };
 }
 
 async function executeTesthostRun(
   req: RemoteHeavyRunRequest,
-  getConfig: () => ResolvedRemoteHeavyConfig | null,
-  deps: TesthostRunnerDeps & { log: Pick<Logger, "info" | "warn"> },
-): Promise<RemoteHeavyRunResult> {
+  cfg: ResolvedRemoteHeavyConfig | null,
+  deps: TesthostRunnerDeps,
+  leg: RemoteHeavyLeg,
+): Promise<RemoteLegExecution<RemoteHeavyRunResult>> {
   const start = performance.now();
-  const cfg = getConfig();
-  if (cfg === null) return immediateResult(deps.log, null, req, "disabled", 0);
-  if (!configuredClientAvailable(cfg.command, req.cwd)) {
-    return immediateResult(deps.log, cfg, req, "spawn_failed", elapsedMs(start));
+  if (cfg === null) return immediateResult("disabled", 0);
+  if (!configuredClientAvailable(commandForLeg(cfg, leg), req.cwd)) {
+    return immediateResult("spawn_failed", elapsedMs(start));
   }
 
-  const prepared = prepareTesthostSpawn(cfg, req, deps);
+  const prepared = prepareTesthostSpawn(cfg, req, deps, leg);
   const spawned = spawnTesthostClient(deps.spawn ?? Bun.spawn, prepared, req.cwd);
-  if (!spawned.ok) {
-    return immediateResult(deps.log, cfg, req, "spawn_failed", elapsedMs(start));
-  }
+  if (!spawned.ok) return immediateResult("spawn_failed", elapsedMs(start));
 
   const completion = await captureTesthostRun(spawned.proc, req, cfg);
-  const durationMs = elapsedMs(start);
-  const result = resultFromCompletion(completion, req.jobClass, durationMs);
-  logTesthostResult(deps.log, cfg, req, result, completion.stderr);
-  return result;
+  const result = resultFromCompletion(completion, req.jobClass, elapsedMs(start));
+  return { value: result, audit: result, stderr: completion.stderr };
+}
+
+export function createRemoteHeavyLegRunner<C extends ResolvedRemoteHeavyConfig | null, T>(
+  getConfig: () => C,
+  execute: (
+    config: C,
+    req: RemoteHeavyRunRequest,
+    leg: RemoteHeavyLeg,
+  ) => Promise<RemoteLegExecution<T>>,
+  log?: Pick<Logger, "info" | "warn">,
+): (req: RemoteHeavyRunRequest, leg?: RemoteHeavyLeg) => Promise<T> {
+  return async (req, leg = "primary") => {
+    const cfg = getConfig();
+    const { value, audit, stderr } = await execute(cfg, req, leg);
+    if (log) logTesthostResult(log, cfg, req, audit, stderr, leg);
+    return value;
+  };
 }
 
 export function createTesthostRunner(
   getConfig: () => ResolvedRemoteHeavyConfig | null,
   deps: TesthostRunnerDeps = {},
 ): RemoteHeavyRunner {
-  const log = deps.log ?? noopLog();
   return {
-    run(req: RemoteHeavyRunRequest): Promise<RemoteHeavyRunResult> {
-      return executeTesthostRun(req, getConfig, { ...deps, log });
-    },
+    run: createRemoteHeavyLegRunner(
+      getConfig,
+      (cfg, req, leg) => executeTesthostRun(req, cfg, deps, leg),
+      deps.log,
+    ),
   };
 }

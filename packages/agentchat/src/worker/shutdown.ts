@@ -8,8 +8,7 @@ export interface WorkerShutdownDeps {
   prewarmAbort: { abort(reason?: unknown): void };
   reconcileAbort?: { abort(reason?: unknown): void };
   reconcileIdle?: () => Promise<void>;
-  stopShadows?: () => Promise<void>;
-  flushShadows?: () => Promise<void>;
+  closeShadows?: () => Promise<void>;
   prewarmLoop?: { stop(): void } | null;
   getPrewarmLoop?: () => { stop(): void } | null;
   usagePoller?: { stop(): void } | null;
@@ -37,7 +36,7 @@ export function createWorkerShutdown(deps: WorkerShutdownDeps): (sig: string) =>
       deps.controlAbort.abort();
       deps.prewarmAbort.abort(new Error("worker shutdown"));
       deps.reconcileAbort?.abort(new Error("worker shutdown"));
-      const shadowsStopped = deps.stopShadows?.();
+      const shadowsClosed = deps.closeShadows?.();
       (deps.getPrewarmLoop?.() ?? deps.prewarmLoop)?.stop();
       deps.usagePoller?.stop();
       deps.notificationScheduler?.stop();
@@ -48,8 +47,7 @@ export function createWorkerShutdown(deps: WorkerShutdownDeps): (sig: string) =>
       deps.dispatcher.stop();
       await deps.dispatcher.idle();
       await deps.reconcileIdle?.();
-      await shadowsStopped;
-      await deps.flushShadows?.();
+      await shadowsClosed;
       deps.heartbeatLoop.stop();
       await deps.eventQueue.stop();
       if (!timedOut) deps.exit(0);

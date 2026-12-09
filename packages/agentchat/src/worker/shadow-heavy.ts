@@ -1,10 +1,10 @@
 import type { Logger } from "@penumbra/core";
-import type { Database } from "bun:sqlite";
 
 import {
+  SHADOW_FAILURE_KEY_MAX,
+  SHADOW_FAILURE_SET_MAX,
   type ShadowPairSideInput,
-  ShadowPairsUnavailableError,
-  writeShadowPair,
+  type ShadowSkipReason,
   type WriteShadowPairInput,
 } from "@penumbra/core/db/shadow-pairs";
 import {
@@ -12,60 +12,65 @@ import {
   normalizeResultCounts,
 } from "@penumbra/core/normalize/shadow-check-output";
 import { randomUUID } from "node:crypto";
-import { basename, relative, resolve } from "node:path";
+import { relative, resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
 import type {
+  RemoteHeavyLeg,
   RemoteHeavyRunRequest,
   RemoteHeavyRunResult,
   ResolvedRemoteHeavyConfig,
 } from "./testhost-executor.js";
 
-import { captureShadowSnapshot, type ShadowSnapshot } from "./shadow-snapshot.js";
+import { isProjectBuildTypecheck } from "./heavy-command-classifier.js";
+import {
+  captureShadowSnapshot,
+  DEFAULT_SNAPSHOT_BUDGET,
+  fingerprintShadowInputs,
+  type ShadowFingerprint,
+  type ShadowSnapshot,
+  ShadowSnapshotError,
+  type SnapshotBudget,
+} from "./shadow-snapshot.js";
 
 type ShadowLog = Pick<Logger, "info" | "warn">;
-type ShadowResult =
+export type ShadowResult =
   | (Extract<RemoteHeavyRunResult, { ran: true }> & { combinedOutput?: string })
-  | { ran: false; reason: string; durationMs?: number };
-type RemoteRun = (
+  | {
+      ran: false;
+      reason?: string;
+      skipReason?: ShadowSkipReason;
+      durationMs?: number;
+      truncated?: boolean;
+    };
+type LegRunner<T> = (
   cfg: ResolvedRemoteHeavyConfig,
   req: RemoteHeavyRunRequest,
-) => Promise<RemoteHeavyRunResult>;
+  leg: RemoteHeavyLeg,
+) => Promise<T>;
 
 interface ShadowHeavyDeps {
-  capture?: (req: RemoteHeavyRunRequest, signal: AbortSignal) => Promise<ShadowSnapshot>;
-  record: (pair: WriteShadowPairInput) => void;
+  fingerprint?: (
+    root: string,
+    signal: AbortSignal,
+    budget: SnapshotBudget,
+  ) => ShadowFingerprint | Promise<ShadowFingerprint>;
+  capture?: typeof captureShadowSnapshot;
+  available: () => boolean;
+  record: (pair: WriteShadowPairInput) => Promise<void> | void;
   log: ShadowLog;
   now?: () => number;
   random?: () => number;
 }
 
-const STORAGE_WARNING_INTERVAL_MS = 300_000;
-
-export function createShadowPairRecorder(
-  getDb: () => Database,
-  log: Pick<Logger, "warn">,
-  now: () => number = Date.now,
-): (pair: WriteShadowPairInput) => void {
-  let lastWarning = -Infinity;
-  return (pair) => {
-    try {
-      writeShadowPair(getDb(), pair);
-    } catch (error) {
-      const ts = now();
-      if (ts - lastWarning < STORAGE_WARNING_INTERVAL_MS) return;
-      lastWarning = ts;
-      const msg =
-        error instanceof ShadowPairsUnavailableError
-          ? "shadow pair not recorded: gated schema migration has not created shadow_pairs"
-          : "shadow pair not recorded";
-      log.warn({ err: String(error) }, msg);
-    }
-  };
+type Preflight = ShadowFingerprint | ShadowSkipReason;
+export interface ShadowPreparation {
+  result: () => Preflight;
+  dispose: () => void;
 }
 
-function notRun(reason: string, durationMs?: number): ShadowResult {
-  return { ran: false, reason, durationMs };
+function notRun(skipReason: ShadowSkipReason, durationMs?: number): ShadowResult {
+  return { ran: false, skipReason, durationMs };
 }
 
 function resultSide(
@@ -73,11 +78,17 @@ function resultSide(
   result: ShadowResult,
 ): ShadowPairSideInput {
   if (!result.ran) {
+    const protocolDefer =
+      result.reason?.startsWith("defer:") === true ||
+      result.reason === "lock_not_acquired" ||
+      result.reason === "not_run";
     return {
       rc: null,
       outcome: "not_run",
-      deferReason: result.reason,
+      deferReason: protocolDefer ? result.reason?.slice(0, 512) : undefined,
+      skipReason: protocolDefer ? undefined : (result.skipReason ?? "client_error"),
       durationMs: result.durationMs,
+      outputTruncated: result.truncated,
       failureSet: [],
       resultCounts: {},
     };
@@ -92,17 +103,54 @@ function resultSide(
     rc: result.exitCode,
     outcome: result.timedOut ? "timeout" : result.exitCode === 0 ? "pass" : "fail",
     durationMs: result.durationMs,
+    outputTruncated: result.truncated,
     cacheHit: cacheFlag === undefined ? null : cacheFlag === "1",
-    failureSet: normalizeFailureSet(jobClass, output),
+    failureSet: normalizeFailureSet(jobClass, output)
+      .slice(0, SHADOW_FAILURE_SET_MAX)
+      .map((key) => key.slice(0, SHADOW_FAILURE_KEY_MAX)),
     resultCounts: normalizeResultCounts(jobClass, output),
   };
 }
 
+function budgetFor(cfg: ResolvedRemoteHeavyConfig): SnapshotBudget {
+  return { ...DEFAULT_SNAPSHOT_BUDGET, ...cfg.shadowSnapshotBudget };
+}
+
+function snapshotError(error: unknown, deadline: AbortSignal): ShadowSkipReason {
+  return deadline.aborted
+    ? "budget_time"
+    : error instanceof ShadowSnapshotError
+      ? error.reason
+      : "snapshot_failed";
+}
+
+function repoLabel(repo: string | undefined): string {
+  const label = repo?.trim() ?? "";
+  return label === "" ? "unassigned" : label;
+}
+
+function captureFailure(
+  error: unknown,
+  deadline: AbortSignal,
+  cutoff: AbortSignal,
+): ShadowSkipReason {
+  if (error instanceof ShadowSnapshotError && error.reason === "input_changed")
+    return "input_changed";
+  if (deadline.aborted) return "budget_time";
+  if (cutoff.aborted) return "snapshot_not_ready";
+  return snapshotError(error, deadline);
+}
+
+const MAX_PENDING_PAIRS = 64;
+
 export class ShadowHeavyRunner {
   private readonly shutdown = new AbortController();
+  private readonly preparations = new Set<Promise<void>>();
   private readonly active = new Set<Promise<ShadowResult>>();
   private readonly writes = new Set<Promise<void>>();
+  private closePromise?: Promise<void>;
   private capacitySkips = 0;
+  private dropped = 0;
 
   constructor(private readonly deps: ShadowHeavyDeps) {}
 
@@ -110,76 +158,167 @@ export class ShadowHeavyRunner {
     return this.capacitySkips;
   }
 
-  stop(): Promise<void> {
+  close(): Promise<void> {
+    if (this.closePromise !== undefined) return this.closePromise;
     this.shutdown.abort();
-    return Promise.allSettled(this.active).then(() => undefined);
+    this.closePromise = Promise.allSettled([
+      ...this.preparations,
+      ...this.active,
+      ...this.writes,
+    ]).then(() => undefined);
+    return this.closePromise;
   }
 
-  async flush(): Promise<void> {
-    await Promise.allSettled(this.writes);
+  prepare(
+    cfg: ResolvedRemoteHeavyConfig,
+    root: string,
+    parent?: AbortSignal,
+  ): ShadowPreparation | undefined {
+    if (
+      cfg.backend !== "shadow" ||
+      !cfg.sandboxCommand ||
+      this.shutdown.signal.aborted ||
+      parent?.aborted === true ||
+      !this.deps.available() ||
+      cfg.shadowRate === 0
+    )
+      return undefined;
+    if (this.preparations.size >= (cfg.shadowMaxConcurrent ?? 2)) return undefined;
+
+    const budget = budgetFor(cfg);
+    const controller = new AbortController();
+    const deadline = AbortSignal.timeout(budget.timeMs);
+    const signals = [controller.signal, this.shutdown.signal, deadline];
+    if (parent !== undefined) signals.push(parent);
+    const signal = AbortSignal.any(signals);
+    let value: Preflight = "budget_preflight";
+    try {
+      const fingerprint = (this.deps.fingerprint ?? fingerprintShadowInputs)(root, signal, budget);
+      if (!(fingerprint instanceof Promise)) value = fingerprint;
+      else {
+        const pending = fingerprint.then(
+          (result) => {
+            value = result;
+          },
+          (error: unknown) => {
+            value = snapshotError(error, deadline);
+          },
+        );
+        this.preparations.add(pending);
+        void pending.then(() => this.preparations.delete(pending));
+      }
+    } catch (error) {
+      value = snapshotError(error, deadline);
+    }
+    return {
+      result: () => value,
+      dispose: (): void => {
+        controller.abort();
+      },
+    };
   }
 
-  observe<T>(
+  runPrimaryWithShadow<T>(
     cfg: ResolvedRemoteHeavyConfig,
     req: RemoteHeavyRunRequest,
-    primary: Promise<T>,
-    run: RemoteRun,
-    evidence: (result: T) => ShadowResult,
+    launch: () => Promise<T>,
+    run: LegRunner<T>,
+    evidence: (result: T, leg: RemoteHeavyLeg) => ShadowResult,
+    prepared?: ShadowPreparation,
   ): Promise<T> {
-    if (cfg.backend !== "shadow" || cfg.sandboxCommand === undefined) return primary;
-    const snapshotCutoff = new AbortController();
-    const settled = primary.then(
-      (result) => {
-        snapshotCutoff.abort();
-        return { result, cancelled: req.signal?.aborted === true };
-      },
-      () => {
-        snapshotCutoff.abort();
-        return { cancelled: req.signal?.aborted === true };
-      },
-    );
+    if (
+      cfg.backend !== "shadow" ||
+      !cfg.sandboxCommand ||
+      this.shutdown.signal.aborted ||
+      !this.deps.available()
+    )
+      return launch();
+    if (this.writes.size >= MAX_PENDING_PAIRS) {
+      this.logDrop(req.tag, "pending_pair_limit");
+      return launch();
+    }
+
+    const skip = this.skipReason(cfg, req);
+    const own =
+      skip === undefined && prepared === undefined
+        ? this.prepare(cfg, req.worktreeRoot, req.signal)
+        : undefined;
+    // Never wait for fingerprinting on the primary's critical path.
+    const before = skip ?? (prepared ?? own)?.result() ?? "budget_preflight";
+    own?.dispose();
     const createdAt = new Date((this.deps.now ?? Date.now)()).toISOString();
-    const sandbox = this.start(
-      { ...cfg, backend: "llamactl", command: cfg.sandboxCommand },
-      req,
-      snapshotCutoff.signal,
-      run,
-    );
+    const primary = launch();
+    const cutoff = new AbortController();
+    const settled = this.primaryEvidence(primary, req, cutoff, evidence);
+    const sandbox =
+      typeof before === "string"
+        ? Promise.resolve(notRun(before))
+        : this.compare(cfg, req, cutoff.signal, before, run, evidence);
+    if (typeof before !== "string") {
+      this.active.add(sandbox);
+      void sandbox.then(() => this.active.delete(sandbox));
+    }
+
     const write = Promise.all([settled, sandbox])
-      .then(async ([testhost, sandboxResult]) => {
-        await new Promise<void>((done) => setImmediate(done));
-        const result = "result" in testhost ? evidence(testhost.result) : undefined;
-        const testhostResult = testhost.cancelled
-          ? notRun("cancelled", result?.durationMs)
-          : (result ?? notRun("client_error"));
-        this.deps.record({
+      .then(async ([testhost, cell]) => {
+        await this.deps.record({
           pairId: randomUUID(),
           createdAt,
           tag: req.tag,
-          repo: req.repo ?? basename(req.worktreeRoot),
+          repo: repoLabel(req.repo),
           class: req.jobClass,
-          testhost: resultSide(req.jobClass, testhostResult),
-          sandbox: resultSide(req.jobClass, sandboxResult),
+          testhost: resultSide(req.jobClass, testhost),
+          sandbox: resultSide(req.jobClass, cell),
         });
       })
-      .catch((err: unknown) => {
-        this.deps.log.warn({ err: String(err), tag: req.tag }, "shadow comparison failed");
+      .catch((error: unknown) => {
+        this.logDrop(req.tag, String(error));
       });
     this.writes.add(write);
-    void write
-      .finally(() => {
-        this.writes.delete(write);
-      })
-      .catch(() => undefined);
+    void write.then(() => this.writes.delete(write));
     return primary;
+  }
+
+  private primaryEvidence<T>(
+    primary: Promise<T>,
+    req: RemoteHeavyRunRequest,
+    cutoff: AbortController,
+    evidence: (result: T, leg: RemoteHeavyLeg) => ShadowResult,
+  ): Promise<ShadowResult> {
+    const shutdown = this.shutdown.signal;
+    const closed = Promise.withResolvers<ShadowResult>();
+    const onShutdown = (): void => {
+      closed.resolve(notRun("shutdown"));
+    };
+    shutdown.addEventListener("abort", onShutdown, { once: true });
+    const settled = primary.then(
+      (result) => {
+        cutoff.abort();
+        return req.signal?.aborted === true ? notRun("cancelled") : evidence(result, "primary");
+      },
+      () => {
+        cutoff.abort();
+        return notRun(req.signal?.aborted === true ? "cancelled" : "client_error");
+      },
+    );
+    return Promise.race([settled, closed.promise]).finally(() => {
+      cutoff.abort();
+      shutdown.removeEventListener("abort", onShutdown);
+    });
+  }
+
+  private logDrop(tag: string, reason: string): void {
+    this.dropped++;
+    this.deps.log.warn({ tag, reason, dropped_pairs: this.dropped }, "shadow pair dropped");
   }
 
   private skipReason(
     cfg: ResolvedRemoteHeavyConfig,
     req: RemoteHeavyRunRequest,
-  ): string | undefined {
-    if (this.shutdown.signal.aborted) return "shutdown";
-    if (req.signal?.aborted) return "cancelled";
+  ): ShadowSkipReason | undefined {
+    if (req.signal?.aborted === true) return "cancelled";
+    if (isProjectBuildTypecheck(req.argv)) return "tsc_build_local";
+    if (req.argv.some((arg) => /(?:^|=)\//.test(arg))) return "unrepresentable_name";
     const rate = cfg.shadowRate ?? 1;
     if (rate <= 0 || (rate < 1 && (this.deps.random ?? Math.random)() >= rate))
       return "sampled_out";
@@ -192,54 +331,64 @@ export class ShadowHeavyRunner {
     return "capacity";
   }
 
-  private start(
-    cfg: ResolvedRemoteHeavyConfig,
-    req: RemoteHeavyRunRequest,
-    cutoff: AbortSignal,
-    run: RemoteRun,
-  ): Promise<ShadowResult> {
-    const skip = this.skipReason(cfg, req);
-    if (skip !== undefined) return Promise.resolve(notRun(skip));
-    const job = this.compare(cfg, req, cutoff, run);
-    this.active.add(job);
-    void job
-      .finally(() => {
-        this.active.delete(job);
-      })
-      .catch(() => undefined);
-    return job;
+  private compareFailure(
+    tag: string,
+    error: unknown,
+    shutdown: AbortSignal,
+    signal: AbortSignal,
+    classify: () => ShadowSkipReason,
+  ): ShadowResult {
+    if (shutdown.aborted) return notRun("shutdown");
+    if (signal.aborted) return notRun("cancelled");
+    const reason = classify();
+    if (reason === "snapshot_failed" || reason === "client_error") {
+      this.deps.log.warn({ tag, err: String(error) }, "shadow comparison did not run");
+    }
+    return notRun(reason);
   }
 
-  private async compare(
+  private async compare<T>(
     cfg: ResolvedRemoteHeavyConfig,
     req: RemoteHeavyRunRequest,
     cutoff: AbortSignal,
-    run: RemoteRun,
+    before: ShadowFingerprint,
+    run: LegRunner<T>,
+    evidence: (result: T, leg: RemoteHeavyLeg) => ShadowResult,
   ): Promise<ShadowResult> {
-    const signal = this.shutdown.signal;
-    const captureSignal = AbortSignal.any(
-      req.signal ? [signal, cutoff, req.signal] : [signal, cutoff],
-    );
+    const shutdown = this.shutdown.signal;
+    const signal = req.signal === undefined ? shutdown : AbortSignal.any([shutdown, req.signal]);
+    const budget = budgetFor(cfg);
+    const deadline = AbortSignal.timeout(budget.timeMs);
+    const captureSignal = AbortSignal.any([signal, cutoff, deadline]);
     let snapshot: ShadowSnapshot | undefined;
-    let captured = false;
     try {
-      snapshot = await (this.deps.capture ?? captureShadowSnapshot)(req, captureSignal);
+      snapshot = await (this.deps.capture ?? captureShadowSnapshot)(
+        req,
+        captureSignal,
+        before,
+        budget,
+      );
       captureSignal.throwIfAborted();
-      captured = true;
-      const result = await run(cfg, {
-        ...req,
-        worktreeRoot: snapshot.root,
-        cwd: resolve(snapshot.root, relative(req.worktreeRoot, req.cwd)),
-        argv: [...req.argv],
-        signal,
-      });
-      return signal.aborted ? notRun("shutdown", result.durationMs) : result;
+      const result = await run(
+        cfg,
+        {
+          ...req,
+          tag: `${req.tag}:shadow`,
+          worktreeRoot: snapshot.root,
+          cwd: resolve(snapshot.root, relative(req.worktreeRoot, req.cwd)),
+          signal,
+        },
+        "shadow",
+      );
+      if (shutdown.aborted) return notRun("shutdown");
+      if (signal.aborted) return notRun("cancelled");
+      return evidence(result, "shadow");
     } catch (error) {
-      if (signal.aborted) return notRun("shutdown");
-      if (req.signal?.aborted) return notRun("cancelled");
-      if (!captured && cutoff.aborted) return notRun("snapshot_not_ready");
-      this.deps.log.warn({ tag: req.tag, err: String(error) }, "shadow comparison did not run");
-      return notRun(snapshot === undefined ? "snapshot_failed" : "client_error");
+      return this.compareFailure(req.tag, error, shutdown, signal, () =>
+        snapshot === undefined || error === captureSignal.reason
+          ? captureFailure(error, deadline, cutoff)
+          : "client_error",
+      );
     } finally {
       await snapshot?.dispose().catch((err: unknown) => {
         this.deps.log.warn({ tag: req.tag, err: String(err) }, "shadow snapshot cleanup failed");

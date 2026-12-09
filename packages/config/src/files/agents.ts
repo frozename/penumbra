@@ -654,6 +654,9 @@ export const HeavyJobsRemoteConfigSchema = z
     sandbox_command: z.array(z.string().min(1)).min(1).optional(),
     shadow_rate: z.number().min(0).max(1).optional(),
     shadow_max_concurrent: z.number().int().positive().optional(),
+    shadow_snapshot_max_bytes: z.number().int().positive().optional(),
+    shadow_snapshot_max_files: z.number().int().positive().optional(),
+    shadow_snapshot_timeout_ms: z.number().int().positive().max(60_000).optional(),
     terminals: z.boolean().optional(),
     reconciler: z.boolean().optional(),
     deadline_slack_s: z.number().int().min(0).max(3600).optional(),
@@ -666,7 +669,7 @@ export const HeavyJobsRemoteConfigSchema = z
         code: "custom",
         path: ["command"],
         message:
-          "heavy_jobs.remote.command is required when heavy_jobs.remote.enabled is true and backend is testhost",
+          "heavy_jobs.remote.command is required when heavy_jobs.remote.enabled is true and backend is testhost or shadow",
       });
     }
     if (backend !== "testhost" && data.sandbox_command === undefined) {

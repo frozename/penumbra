@@ -1116,6 +1116,11 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
     description:
       "Days to retain dispatch_events telemetry rows before the retention worker prunes them.",
   },
+  PENUMBRA_SHADOW_PAIRS_RETENTION_DAYS: {
+    schema: PosInt,
+    default: 30,
+    description: "Days to retain daemon-owned shadow check pairs.",
+  },
   PENUMBRA_T1_ROLLUP_INTERVAL_SEC: {
     schema: PosInt,
     default: 60,

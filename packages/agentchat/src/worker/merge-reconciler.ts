@@ -23,7 +23,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 import type { RuntimeThoughtsConfig } from "./thought-config.js";
 
@@ -681,7 +681,7 @@ async function tryRemoteReconcileCommand(
       jobClass: command.jobClass,
       timeoutMs: timeoutSeconds ? timeoutSeconds * 1000 : undefined,
       tag: `penumbra:reconcile:${ctx.handoffId}:${command.stage}`,
-      repo: ctx.projectId ?? basename(ctx.repoDir),
+      repo: ctx.projectId,
       signal: ctx.signal,
     }),
   );
@@ -2506,6 +2506,7 @@ async function runHeavyStage(
     await entryPromise;
     throwIfCancelled(ctx.signal);
   };
+  const disposePreparation = remote.prepare?.(ctx.wt.path, ctx.signal);
   ctx.heavyStage = { stage, ensureLocal, remote };
   try {
     return await run();
@@ -2521,6 +2522,7 @@ async function runHeavyStage(
     }
     throw err;
   } finally {
+    disposePreparation?.();
     ctx.heavyStage = undefined;
     if (entryPromise) {
       const entry = await entryPromise.catch(() => undefined);
