@@ -1,0 +1,4 @@
+packages/core/src/db/shadow-pairs.ts(214,10): error TS2322: Type 'number' is not assignable to type 'string'.
+packages/core/src/normalize/shadow-check-output.ts(88,3): error TS2551: Property 'slice' does not exist on type 'string | undefined'. Do you need to change your target library?
+packages/core/test/db/shadow-pairs.test.ts(5,1): error TS2304: Cannot find name 'makeSide'.
+error TS5058: Compiler option 'paths' cannot be set without using the 'baseUrl' option.

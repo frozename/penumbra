@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 
 import { ensureControlPlaneIndexes } from "./control-plane-indexes.js";
 
+// 50 (deferred) = shadow_pairs store for testhost-versus-sandbox reconciler shadow comparisons.
 // 49 = policy-versioned public-search rewrite cache.
 // 48 = covering indexes for control-plane promotion scans and queue counts (the activity index is
 //      deferred to an operator maintenance window, see DEFERRED_ACTIVITY_INDEX_SQL).

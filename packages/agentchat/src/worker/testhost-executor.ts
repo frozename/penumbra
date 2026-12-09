@@ -1,5 +1,6 @@
 import type { Logger } from "@penumbra/core";
 
+import { SHADOW_CHECK_CLASSES } from "@penumbra/core/normalize/shadow-check-output";
 import { accessSync, constants } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, relative, resolve } from "node:path";
@@ -11,7 +12,8 @@ import {
   type Subprocess,
 } from "./subprocess-io.js";
 
-export type RemoteHeavyClass = "test" | "typecheck" | "lint";
+export const REMOTE_HEAVY_CLASSES = SHADOW_CHECK_CLASSES;
+export type RemoteHeavyClass = (typeof REMOTE_HEAVY_CLASSES)[number];
 /** The configured remote-heavy mode (`remote.backend` in config): which client command runs the check. */
 export type RemoteHeavyBackend = "testhost" | "llamactl" | "shadow";
 /** Where a remote heavy check actually ran: the testhost-run client or the cell sandbox client. */

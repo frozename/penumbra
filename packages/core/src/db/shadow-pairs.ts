@@ -1,0 +1,385 @@
+import type { Database } from "bun:sqlite";
+
+import {
+  SHADOW_CHECK_CLASSES,
+  type ShadowCheckClass,
+  type ShadowResultCounts,
+} from "../normalize/shadow-check-output.js";
+
+export type ShadowPairOutcome = "pass" | "fail" | "timeout" | "not_run";
+
+const SHADOW_PAIR_CLASSES: ReadonlySet<string> = new Set(SHADOW_CHECK_CLASSES);
+const SHADOW_PAIR_OUTCOMES: ReadonlySet<string> = new Set(["pass", "fail", "timeout", "not_run"]);
+
+// The testhost side is the authoritative local/testhost runner; the sandbox side is the
+// comparison target the sandbox shadow backend records. Overhead is derived by the reader.
+const SHADOW_PAIRS_DDL = `
+      CREATE TABLE IF NOT EXISTS shadow_pairs (
+        pair_id                     TEXT PRIMARY KEY,
+        normalization_version       INTEGER NOT NULL DEFAULT 1 CHECK (normalization_version = 1),
+        created_at                  TEXT NOT NULL,
+        tag                         TEXT NOT NULL,
+        repo                        TEXT NOT NULL,
+        class                       TEXT NOT NULL CHECK (class IN ('test', 'typecheck', 'lint')),
+        testhost_rc                 INTEGER,
+        testhost_outcome            TEXT CHECK (testhost_outcome IS NULL OR testhost_outcome IN ('pass', 'fail', 'timeout', 'not_run')),
+        testhost_defer_reason       TEXT,
+        testhost_duration_ms        INTEGER CHECK (testhost_duration_ms IS NULL OR testhost_duration_ms >= 0),
+        testhost_cache_hit          INTEGER CHECK (testhost_cache_hit IS NULL OR testhost_cache_hit IN (0, 1)),
+        testhost_failure_set_json   TEXT NOT NULL CHECK (json_valid(testhost_failure_set_json) AND json_type(testhost_failure_set_json) = 'array'),
+        testhost_result_counts_json TEXT NOT NULL CHECK (json_valid(testhost_result_counts_json) AND json_type(testhost_result_counts_json) = 'object'),
+        sandbox_rc                     INTEGER,
+        sandbox_outcome                TEXT CHECK (sandbox_outcome IS NULL OR sandbox_outcome IN ('pass', 'fail', 'timeout', 'not_run')),
+        sandbox_defer_reason           TEXT,
+        sandbox_duration_ms            INTEGER CHECK (sandbox_duration_ms IS NULL OR sandbox_duration_ms >= 0),
+        sandbox_cache_hit              INTEGER CHECK (sandbox_cache_hit IS NULL OR sandbox_cache_hit IN (0, 1)),
+        sandbox_failure_set_json       TEXT NOT NULL CHECK (json_valid(sandbox_failure_set_json) AND json_type(sandbox_failure_set_json) = 'array'),
+        sandbox_result_counts_json     TEXT NOT NULL CHECK (json_valid(sandbox_result_counts_json) AND json_type(sandbox_result_counts_json) = 'object'),
+        CHECK (testhost_outcome IS NULL OR testhost_outcome <> 'not_run' OR testhost_rc IS NULL),
+        CHECK (sandbox_outcome IS NULL OR sandbox_outcome <> 'not_run' OR sandbox_rc IS NULL)
+      );
+      CREATE INDEX IF NOT EXISTS idx_shadow_pairs_created_at ON shadow_pairs(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_shadow_pairs_tag ON shadow_pairs(tag);
+`;
+
+export function ensureShadowPairsTable(db: Database): void {
+  db.run(SHADOW_PAIRS_DDL);
+}
+
+export interface ShadowPairSideInput {
+  rc: number | null;
+  outcome: ShadowPairOutcome | null;
+  failureSet: readonly string[];
+  resultCounts: ShadowResultCounts;
+  deferReason?: string | null;
+  durationMs?: number | null;
+  cacheHit?: boolean | null;
+}
+
+export interface WriteShadowPairInput {
+  pairId: string;
+  createdAt: string;
+  tag: string;
+  repo: string;
+  class: ShadowCheckClass;
+  testhost: ShadowPairSideInput;
+  sandbox: ShadowPairSideInput;
+}
+
+function requireNonEmptyText(value: string, field: string): void {
+  if (value.trim() === "") {
+    throw new TypeError(`shadow pair ${field} must be a non-empty string`);
+  }
+}
+
+function validateCreatedAt(value: string): void {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z$/.exec(value);
+  if (match === null || !Number.isFinite(Date.parse(value))) {
+    throw new TypeError("shadow pair createdAt must be an ISO-8601 UTC timestamp");
+  }
+  const [, year, month, day, hour, minute, second] = match;
+  const parsed = new Date(value);
+  if (
+    parsed.getUTCFullYear() !== Number(year) ||
+    parsed.getUTCMonth() + 1 !== Number(month) ||
+    parsed.getUTCDate() !== Number(day) ||
+    parsed.getUTCHours() !== Number(hour) ||
+    parsed.getUTCMinutes() !== Number(minute) ||
+    parsed.getUTCSeconds() !== Number(second)
+  )
+    throw new TypeError("shadow pair createdAt must be a valid ISO-8601 UTC timestamp");
+}
+
+function assertShadowPairsTable(db: Database): void {
+  const exists = db
+    .query<
+      { name: string },
+      []
+    >("SELECT name FROM sqlite_master WHERE type='table' AND name='shadow_pairs'")
+    .get();
+  if (!exists) {
+    throw new Error("shadow_pairs is unavailable; apply the gated schema 49 to 50 migration first");
+  }
+}
+
+function validateSideDuration(durationMs: number | null | undefined, side: string): void {
+  if (durationMs === undefined || durationMs === null) return;
+  if (!Number.isSafeInteger(durationMs) || durationMs < 0) {
+    throw new RangeError(
+      `shadow pair ${side} durationMs must be a non-negative safe integer, got ${String(durationMs)}`,
+    );
+  }
+}
+
+function validateSideCounts(resultCounts: ShadowResultCounts, side: string): void {
+  if (typeof resultCounts !== "object" || Array.isArray(resultCounts)) {
+    throw new TypeError(`shadow pair ${side} resultCounts must be a plain object`);
+  }
+  const prototype: unknown = Object.getPrototypeOf(resultCounts);
+  if (prototype !== Object.prototype && prototype !== null) {
+    throw new TypeError(`shadow pair ${side} resultCounts must be a plain object`);
+  }
+  for (const [key, value] of Object.entries(resultCounts)) {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new RangeError(
+        `shadow pair ${side} resultCounts["${key}"] must be a non-negative safe integer, got ${String(value)}`,
+      );
+    }
+  }
+}
+
+function parseFailureSet(json: string): string[] {
+  const parsed: unknown = JSON.parse(json);
+  if (!Array.isArray(parsed)) {
+    throw new TypeError("shadow pair failure_set_json must contain an array of strings");
+  }
+  const failureSet: string[] = [];
+  for (const item of parsed as unknown[]) {
+    if (typeof item !== "string") {
+      throw new TypeError("shadow pair failure_set_json must contain an array of strings");
+    }
+    failureSet.push(item);
+  }
+  return failureSet;
+}
+
+function parseResultCounts(json: string): ShadowResultCounts {
+  const parsed: unknown = JSON.parse(json);
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new TypeError("shadow pair result_counts_json must contain a plain object");
+  }
+  const prototype: unknown = Object.getPrototypeOf(parsed);
+  if (prototype !== Object.prototype && prototype !== null) {
+    throw new TypeError("shadow pair result_counts_json must contain a plain object");
+  }
+  const resultCounts: ShadowResultCounts = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+      throw new TypeError(
+        `shadow pair result_counts_json[${JSON.stringify(key)}] must be a non-negative safe integer`,
+      );
+    }
+    resultCounts[key] = value;
+  }
+  return resultCounts;
+}
+
+function validateSide(side: ShadowPairSideInput, label: string): void {
+  if (side.outcome !== null && !SHADOW_PAIR_OUTCOMES.has(side.outcome)) {
+    throw new TypeError(`shadow pair ${label} outcome must be known, got ${side.outcome}`);
+  }
+  if (side.rc !== null && !Number.isSafeInteger(side.rc)) {
+    throw new RangeError(
+      `shadow pair ${label} rc must be a safe integer or null, got ${String(side.rc)}`,
+    );
+  }
+  // Mirrored by the table CHECK so a raw insert cannot disagree with the writer.
+  if (side.outcome === "not_run" && side.rc !== null) {
+    throw new TypeError(`shadow pair ${label} rc must be null when the check did not run`);
+  }
+  validateSideDuration(side.durationMs, label);
+  if (!Array.isArray(side.failureSet) || side.failureSet.some((item) => typeof item !== "string")) {
+    throw new TypeError(`shadow pair ${label} failureSet must be an array of strings`);
+  }
+  validateSideCounts(side.resultCounts, label);
+}
+
+function cacheHitFlag(cacheHit: boolean | null | undefined): number | null {
+  if (cacheHit === undefined || cacheHit === null) return null;
+  return cacheHit ? 1 : 0;
+}
+
+export function writeShadowPair(db: Database, input: WriteShadowPairInput): void {
+  requireNonEmptyText(input.pairId, "pairId");
+  requireNonEmptyText(input.createdAt, "createdAt");
+  validateCreatedAt(input.createdAt);
+  requireNonEmptyText(input.tag, "tag");
+  requireNonEmptyText(input.repo, "repo");
+  if (!SHADOW_PAIR_CLASSES.has(input.class)) {
+    throw new TypeError(`shadow pair class must be test, typecheck or lint, got ${input.class}`);
+  }
+  validateSide(input.testhost, "testhost");
+  validateSide(input.sandbox, "sandbox");
+  assertShadowPairsTable(db);
+  db.prepare(
+    `
+      INSERT INTO shadow_pairs (
+        pair_id, normalization_version, created_at, tag, repo, class,
+        testhost_rc, testhost_outcome, testhost_defer_reason, testhost_duration_ms,
+        testhost_cache_hit, testhost_failure_set_json, testhost_result_counts_json,
+        sandbox_rc, sandbox_outcome, sandbox_defer_reason, sandbox_duration_ms,
+        sandbox_cache_hit, sandbox_failure_set_json, sandbox_result_counts_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `,
+  ).run(
+    input.pairId,
+    1,
+    input.createdAt,
+    input.tag,
+    input.repo,
+    input.class,
+    input.testhost.rc,
+    input.testhost.outcome,
+    input.testhost.deferReason ?? null,
+    input.testhost.durationMs ?? null,
+    cacheHitFlag(input.testhost.cacheHit),
+    JSON.stringify(input.testhost.failureSet),
+    JSON.stringify(input.testhost.resultCounts),
+    input.sandbox.rc,
+    input.sandbox.outcome,
+    input.sandbox.deferReason ?? null,
+    input.sandbox.durationMs ?? null,
+    cacheHitFlag(input.sandbox.cacheHit),
+    JSON.stringify(input.sandbox.failureSet),
+    JSON.stringify(input.sandbox.resultCounts),
+  );
+}
+
+export interface ShadowPairSideRecord {
+  rc: number | null;
+  outcome: ShadowPairOutcome | null;
+  deferReason: string | null;
+  durationMs: number | null;
+  cacheHit: boolean | null;
+  failureSet: string[];
+  resultCounts: ShadowResultCounts;
+}
+
+export interface ShadowPairRecord {
+  pairId: string;
+  createdAt: string;
+  tag: string;
+  repo: string;
+  class: ShadowCheckClass;
+  testhost: ShadowPairSideRecord;
+  sandbox: ShadowPairSideRecord;
+  overhead_ms: number | null;
+}
+
+export interface ReadShadowPairsOpts {
+  repo?: string;
+  tag?: string;
+  class?: ShadowCheckClass;
+  sinceIso?: string;
+  limit?: number;
+}
+
+interface ShadowPairRow {
+  pair_id: string;
+  created_at: string;
+  tag: string;
+  repo: string;
+  class: ShadowCheckClass;
+  testhost_rc: number | null;
+  testhost_outcome: ShadowPairOutcome | null;
+  testhost_defer_reason: string | null;
+  testhost_duration_ms: number | null;
+  testhost_cache_hit: number | null;
+  testhost_failure_set_json: string;
+  testhost_result_counts_json: string;
+  sandbox_rc: number | null;
+  sandbox_outcome: ShadowPairOutcome | null;
+  sandbox_defer_reason: string | null;
+  sandbox_duration_ms: number | null;
+  sandbox_cache_hit: number | null;
+  sandbox_failure_set_json: string;
+  sandbox_result_counts_json: string;
+}
+
+function sideRecord(
+  rc: number | null,
+  outcome: ShadowPairOutcome | null,
+  deferReason: string | null,
+  durationMs: number | null,
+  cacheHit: number | null,
+  failureSetJson: string,
+  resultCountsJson: string,
+): ShadowPairSideRecord {
+  return {
+    rc,
+    outcome,
+    deferReason,
+    durationMs,
+    cacheHit: cacheHit === null ? null : cacheHit === 1,
+    failureSet: parseFailureSet(failureSetJson),
+    resultCounts: parseResultCounts(resultCountsJson),
+  };
+}
+
+export function readShadowPairs(db: Database, opts: ReadShadowPairsOpts = {}): ShadowPairRecord[] {
+  assertShadowPairsTable(db);
+  if (opts.limit !== undefined && (!Number.isSafeInteger(opts.limit) || opts.limit <= 0)) {
+    throw new RangeError("shadow pair limit must be a positive safe integer");
+  }
+  const conditions: string[] = [];
+  const params: (string | number)[] = [];
+  if (opts.repo !== undefined) {
+    conditions.push("repo = ?");
+    params.push(opts.repo);
+  }
+  if (opts.tag !== undefined) {
+    conditions.push("tag = ?");
+    params.push(opts.tag);
+  }
+  if (opts.class !== undefined) {
+    conditions.push("class = ?");
+    params.push(opts.class);
+  }
+  if (opts.sinceIso !== undefined) {
+    conditions.push("created_at >= ?");
+    params.push(opts.sinceIso);
+  }
+  const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+  const limit = opts.limit === undefined ? "" : " LIMIT ?";
+  if (opts.limit !== undefined) params.push(opts.limit);
+
+  const rows = db
+    .prepare(
+      `
+        SELECT pair_id, created_at, tag, repo, class,
+               testhost_rc, testhost_outcome, testhost_defer_reason, testhost_duration_ms,
+               testhost_cache_hit, testhost_failure_set_json, testhost_result_counts_json,
+               sandbox_rc, sandbox_outcome, sandbox_defer_reason, sandbox_duration_ms,
+               sandbox_cache_hit, sandbox_failure_set_json, sandbox_result_counts_json
+        FROM shadow_pairs
+        ${where}
+        ORDER BY created_at DESC, pair_id ASC${limit}
+      `,
+    )
+    .all(...params) as ShadowPairRow[];
+
+  return rows.map((row) => ({
+    pairId: row.pair_id,
+    createdAt: row.created_at,
+    tag: row.tag,
+    repo: row.repo,
+    class: row.class,
+    testhost: sideRecord(
+      row.testhost_rc,
+      row.testhost_outcome,
+      row.testhost_defer_reason,
+      row.testhost_duration_ms,
+      row.testhost_cache_hit,
+      row.testhost_failure_set_json,
+      row.testhost_result_counts_json,
+    ),
+    sandbox: sideRecord(
+      row.sandbox_rc,
+      row.sandbox_outcome,
+      row.sandbox_defer_reason,
+      row.sandbox_duration_ms,
+      row.sandbox_cache_hit,
+      row.sandbox_failure_set_json,
+      row.sandbox_result_counts_json,
+    ),
+    overhead_ms:
+      row.testhost_duration_ms !== null &&
+      row.sandbox_duration_ms !== null &&
+      row.testhost_outcome !== null &&
+      row.testhost_outcome !== "not_run" &&
+      row.sandbox_outcome !== null &&
+      row.sandbox_outcome !== "not_run"
+        ? row.sandbox_duration_ms - row.testhost_duration_ms
+        : null,
+  }));
+}

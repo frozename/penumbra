@@ -11,6 +11,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./db/schema": "./src/db/schema.ts",
+    "./db/shadow-pairs": "./src/db/shadow-pairs.ts",
     "./dispatch/capsule": "./src/dispatch/capsule/index.ts",
     "./permissions/shell-wait-detector": "./src/permissions/shell-wait-detector.ts",
     "./tasks/ledger-bridge.js": "./src/tasks/ledger-bridge.ts",
@@ -20,6 +21,7 @@
     "./long-lived/thread-notes-trim": "./src/long-lived/thread-notes-trim.ts",
     "./testing": "./src/testing/index.ts",
     "./writers/t2-settle": "./src/writers/t2-settle.ts",
+    "./normalize/shadow-check-output": "./src/normalize/shadow-check-output.ts",
     "./evals/*": "./src/evals/*.ts"
   },
   "dependencies": {
