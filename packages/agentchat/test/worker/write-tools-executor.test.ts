@@ -9,6 +9,7 @@ import { join, resolve } from "node:path";
 
 import { DEFAULT_SANDBOX_CONFIG, type SandboxConfig } from "@src/worker/sandbox-config.js";
 import { SandboxUnavailableError } from "@src/worker/sandbox-spawn.js";
+import type { ResolvedRemoteHeavyConfig } from "@src/worker/testhost-executor.js";
 import {
   EditAmbiguousError,
   EditMissError,
@@ -59,6 +60,18 @@ interface TerminalSpawnedPayload {
   handoff_id: string;
 }
 
+interface TerminalExitedPayload {
+  terminal_id: string;
+  exit_code: number;
+  signal: string | null;
+  output_bytes: number;
+  output_truncated: boolean;
+  duration_ms: number;
+  handoff_id: string;
+  executor?: string;
+  executor_fallback_reason?: string;
+}
+
 function asSpawnedPayload(p: unknown): TerminalSpawnedPayload {
   return p as TerminalSpawnedPayload;
 }
@@ -73,6 +86,10 @@ function asEditPayload(p: unknown): FsEditAppliedPayload {
 
 function asKilledPayload(p: unknown): TerminalKilledPayload {
   return p as TerminalKilledPayload;
+}
+
+function asExitedPayload(p: unknown): TerminalExitedPayload {
+  return p as TerminalExitedPayload;
 }
 
 const noop = (): void => {
@@ -131,6 +148,39 @@ async function withCustomSandboxedExecutor(
     logger: { warn: noop, info: noop, debug: noop, error: noop },
     handoffId: "h-test",
     dispatchId: "d-test",
+  });
+
+  try {
+    await fn({ executor, events });
+  } finally {
+    await executor.dispose();
+    await rm(worktreeRoot, { recursive: true, force: true });
+  }
+}
+
+async function withRemoteHeavyExecutor(
+  opts: {
+    remoteHeavy: () => ResolvedRemoteHeavyConfig | null;
+    sandboxPath: string;
+  },
+  fn: (ctx: { executor: WriteToolsExecutor; events: CapturedEvent[] }) => Promise<void>,
+): Promise<void> {
+  const worktreeRoot = await mkdtemp(join(tmpdir(), "phase1d-remote-term-"));
+  const events: CapturedEvent[] = [];
+  const executor = new WriteToolsExecutor({
+    worktreeRoot,
+    permissionCallback: (): Promise<"approve"> => Promise.resolve("approve"),
+    auditEmitter: {
+      emit: (type, payload): Promise<void> => {
+        events.push({ type, payload });
+        return Promise.resolve();
+      },
+    },
+    sandboxConfig: { ...DEFAULT_SANDBOX_CONFIG, path: opts.sandboxPath },
+    logger: { warn: noop, info: noop, debug: noop, error: noop },
+    handoffId: "h-test",
+    dispatchId: "d-test",
+    remoteHeavy: opts.remoteHeavy,
   });
 
   try {
@@ -566,6 +616,63 @@ describe("WriteToolsExecutor.terminal* (one-shot)", () => {
       expect(events.some((e) => e.type === "terminal.spawned")).toBe(true);
       expect(events.some((e) => e.type === "terminal.exited")).toBe(true);
     });
+  });
+
+  test("terminal.exited carries the executor and the fallback reason when a check ran", async () => {
+    // Kills mutation: "drop executor fields from the terminal.exited audit payload".
+    const binRoot = await mkdtemp(join(tmpdir(), "phase1d-remote-bin-"));
+    try {
+      const bunDir = join(binRoot, "bin");
+      await mkdir(bunDir, { recursive: true });
+      fs.writeFileSync(join(bunDir, "bun"), "#!/bin/sh\necho local-bun\nexit 0\n", {
+        mode: 0o755,
+      });
+      const successClient = join(binRoot, "fake-success");
+      fs.writeFileSync(successClient, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const deferClient = join(binRoot, "fake-defer");
+      fs.writeFileSync(
+        deferClient,
+        "#!/bin/sh\necho 'testhost-run: DEFER saturated' >&2\nexit 75\n",
+        { mode: 0o755 },
+      );
+
+      const configFor = (client: string): ResolvedRemoteHeavyConfig => ({
+        backend: "testhost",
+        command: [client],
+        terminals: true,
+        reconciler: true,
+        deadlineSlackMs: 100,
+      });
+      let client = successClient;
+
+      await withRemoteHeavyExecutor(
+        {
+          remoteHeavy: (): ResolvedRemoteHeavyConfig => configFor(client),
+          sandboxPath: `${bunDir}:${DEFAULT_SANDBOX_CONFIG.path}`,
+        },
+        async ({ executor, events }) => {
+          const ctx = { toolName: "terminal.create", rawInput: {}, dispatchId: "d-test" };
+          const remote = await executor.terminalCreate({ argv: ["bun", "test", "x"] }, ctx);
+          await executor.terminalWaitForExit({ terminal_id: remote.terminal_id });
+          const exitedRemote = events.find((e) => e.type === "terminal.exited");
+          expect(exitedRemote).toBeDefined();
+          const remotePayload = asExitedPayload(exitedRemote?.payload);
+          expect(remotePayload.executor).toBe("testhost");
+          expect(remotePayload.executor_fallback_reason).toBeUndefined();
+
+          client = deferClient;
+          const fellBack = await executor.terminalCreate({ argv: ["bun", "test", "x"] }, ctx);
+          await executor.terminalWaitForExit({ terminal_id: fellBack.terminal_id });
+          const exitedFallback = events.filter((e) => e.type === "terminal.exited")[1];
+          expect(exitedFallback).toBeDefined();
+          const fallbackPayload = asExitedPayload(exitedFallback?.payload);
+          expect(fallbackPayload.executor).toBe("local");
+          expect(fallbackPayload.executor_fallback_reason).toBe("defer:saturated");
+        },
+      );
+    } finally {
+      await rm(binRoot, { recursive: true, force: true });
+    }
   });
 
   test("terminal.spawned env_keys reflects LANG/LC_ALL when set on host", async () => {

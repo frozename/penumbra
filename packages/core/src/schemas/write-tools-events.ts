@@ -38,6 +38,15 @@ export const TerminalExitedPayload = z.object({
   output_truncated: z.boolean(),
   duration_ms: z.number().int().nonnegative(),
   handoff_id: z.string(),
+  /**
+   * Where the check ran: `testhost` (the testhost-run client on the test host),
+   * `cell` (the cell sandbox client), or `local` (the local heavy path). Distinct
+   * from the configured remote-heavy mode (`backend`); absent only when the
+   * command never started (e.g. a setsid refusal).
+   */
+  executor: z.enum(["testhost", "cell", "local"]).optional(),
+  /** Why an executed check ran on `local` instead of a remote executor, when it did. */
+  executor_fallback_reason: z.string().optional(),
 });
 export type TerminalExitedPayload = z.infer<typeof TerminalExitedPayload>;
 

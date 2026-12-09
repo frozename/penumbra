@@ -442,6 +442,10 @@ export class WriteToolsExecutor {
             output_truncated: r.truncated,
             duration_ms: r.durationMs,
             handoff_id: this.opts.handoffId,
+            ...(r.executor !== undefined ? { executor: r.executor } : {}),
+            ...(r.executorFallbackReason !== undefined
+              ? { executor_fallback_reason: r.executorFallbackReason }
+              : {}),
           });
           if (r.killReason) {
             await this.opts.auditEmitter.emit("terminal.killed", {
