@@ -289,5 +289,5 @@ test("re-applying the schema rebuilds a dropped shadow_pairs table", () => {
   expect(shadowPairsColumns().length).toBe(20);
   expect(
     db.query<{ value: string }, []>("SELECT value FROM db_meta WHERE key = 'schema_version'").get(),
-  ).toEqual({ value: "50" });
+  ).toEqual({ value: "49" });
 });

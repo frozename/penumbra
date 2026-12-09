@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { ensureControlPlaneIndexes } from "./control-plane-indexes.js";
 import { ensureShadowPairsTable } from "./shadow-pairs.js";
 
-// 50 = shadow_pairs store for testhost-versus-cell reconciler shadow comparisons.
+// 50 (deferred) = shadow_pairs store for testhost-versus-cell reconciler shadow comparisons.
 // 49 = policy-versioned public-search rewrite cache.
 // 48 = covering indexes for control-plane promotion scans and queue counts (the activity index is
 //      deferred to an operator maintenance window, see DEFERRED_ACTIVITY_INDEX_SQL).
@@ -13,7 +13,7 @@ import { ensureShadowPairsTable } from "./shadow-pairs.js";
 // 43 = session_note_drafts approval state table.
 // 42 = registrar entry_transition event kind.
 // 41 = registrar entries, phases, and event journal.
-export const SCHEMA_VERSION = 50;
+export const SCHEMA_VERSION = 49;
 const LANE_LEDGER_OPEN_DEDUPE_SCHEMA_META_KEY = "lane_ledger_open_dedupe_schema_version";
 const T0_FTS_EXTERNAL_CONTENT_SCHEMA_META_KEY = "t0_fts_external_content_v1";
 

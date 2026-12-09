@@ -535,3 +535,27 @@ preference:
    snapshot with `repoint "$DAEMON_PLIST" "$NEW_SNAP" "$OLD_SNAP"` and the same
    for `$WORKER_PLIST` (or copy the step 7a plist backups back), then bootstrap
    as in step 7c. Every write made since the window opened is lost.
+
+## Schema 49 to 50 cutover
+
+Schema 50 is deferred until the testhost-versus-cell shadow pipeline has its
+production writer, reader, and executor in the same deployable unit. The
+current build remains at schema 49; it must not stamp a live store as schema
+50. Do not set `PENUMBRA_ALLOW_MIGRATE` to authorize this cutover before that
+pipeline is available and the schema-50 release is approved.
+
+When that release is ready, use this section for the one-way 49 to 50 cutover:
+
+1. Verify that the exact schema-50 build includes and enables the production
+   shadow writer, reader, and executor, and record its full commit as
+   `NEW_SHA`. A schema-only build is not eligible for this migration.
+2. Schedule an approved idle window. Stop all Penumbra writers and confirm no
+   process has the database open, following steps 1 and 2 above. Take and
+   verify a consistent backup before starting the new build.
+3. Set `PENUMBRA_ALLOW_MIGRATE` to the exact `NEW_SHA` in the daemon
+   environment. Start the schema-50 build once and verify that it reports
+   `schema_version = 50` and the production shadow pipeline is healthy.
+4. Remove `PENUMBRA_ALLOW_MIGRATE` after verification. Do not start a schema-49
+   build against the migrated store and do not edit the version stamp back to
+   49. Rollback requires a schema-50-compatible build or restoring the backup
+   made before the cutover.

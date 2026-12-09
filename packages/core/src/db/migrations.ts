@@ -8,7 +8,7 @@ import { DbMeta } from "./meta.js";
 import { applySchema, SCHEMA_VERSION } from "./schema.js";
 
 export const ALLOW_MIGRATE_ENV = "PENUMBRA_ALLOW_MIGRATE";
-export const SCHEMA_CUTOVER_RUNBOOK = "docs/operations/schema-49-cutover.md";
+export const SCHEMA_CUTOVER_RUNBOOK = "docs/operations/schema-49-cutover.md#schema-49-to-50-cutover";
 
 const COMMIT_PATTERN = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
 
