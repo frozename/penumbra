@@ -462,7 +462,7 @@ test("a disabled heavy_jobs config uses the eager gate and emits no remote logs"
   expect(infoMessages).not.toContain(
     "remote heavy check did not run; falling back to local execution",
   );
-  expect(infoMessages).not.toContain("testhost remote heavy execution");
+  expect(infoMessages.some((message) => message.includes("remote heavy execution"))).toBe(false);
 });
 
 async function waitForPath(path: string): Promise<void> {
