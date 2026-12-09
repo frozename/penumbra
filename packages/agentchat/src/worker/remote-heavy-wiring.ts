@@ -1,10 +1,15 @@
 import type { HeavyJobsConfig } from "@penumbra/config";
 import type { Logger } from "@penumbra/core";
 
+import { resolveStorageDbPath } from "@penumbra/core";
+import { Database } from "bun:sqlite";
+
+import { createShadowPairRecorder, ShadowHeavyRunner } from "./shadow-heavy.js";
 import {
   createTesthostRunner,
   type RemoteHeavyRunner,
   remoteHeavyRunnerForConfig,
+  type RemoteHeavyRunResult,
   type ResolvedRemoteHeavyConfig,
   resolveRemoteHeavyConfig,
 } from "./testhost-executor.js";
@@ -15,12 +20,15 @@ export interface AgentchatWorkerRemoteHeavy {
   terminalConfig: () => ResolvedRemoteHeavyConfig | null;
   /** Merge-reconciler runner; null while heavy_jobs.remote or its reconciler flag is off. */
   reconcilerRunner: () => RemoteHeavyRunner | null;
+  shadow: ShadowHeavyRunner;
 }
 
 export interface AgentchatWorkerRemoteHeavyDeps {
   log: Pick<Logger, "info" | "warn">;
   /** Test seam for the testhost-run client spawn. */
   spawn?: typeof Bun.spawn;
+  storageRoot?: string;
+  shadow?: ShadowHeavyRunner;
 }
 
 /**
@@ -31,15 +39,37 @@ export function createAgentchatWorkerRemoteHeavy(
   getHeavyJobs: () => HeavyJobsConfig,
   deps: AgentchatWorkerRemoteHeavyDeps,
 ): AgentchatWorkerRemoteHeavy {
-  const testhostRunner = createTesthostRunner(
-    () => {
+  const dbPath =
+    deps.storageRoot === undefined ? undefined : resolveStorageDbPath(deps.storageRoot);
+  let db: Database | undefined;
+  const shadow =
+    deps.shadow ??
+    new ShadowHeavyRunner({
+      log: deps.log,
+      record: createShadowPairRecorder(() => {
+        if (dbPath === undefined) throw new Error("worker storage root is not configured");
+        db ??= new Database(dbPath, { create: false, readwrite: true });
+        return db;
+      }, deps.log),
+    });
+  const runClient = (
+    config: ResolvedRemoteHeavyConfig | null,
+    req: Parameters<RemoteHeavyRunner["run"]>[0],
+  ): Promise<RemoteHeavyRunResult> =>
+    createTesthostRunner(() => config, { log: deps.log, spawn: deps.spawn }).run(req);
+  const testhostRunner: RemoteHeavyRunner = {
+    run(req) {
       const resolved = resolveRemoteHeavyConfig(getHeavyJobs());
-      return resolved?.reconciler === true ? resolved : null;
+      const config = resolved?.reconciler === true ? resolved : null;
+      const primary = runClient(config, req);
+      return config === null
+        ? primary
+        : shadow.observe(config, req, primary, runClient, (result) => result);
     },
-    deps.spawn === undefined ? { log: deps.log } : { log: deps.log, spawn: deps.spawn },
-  );
+  };
   return {
     terminalConfig: () => resolveRemoteHeavyConfig(getHeavyJobs()),
     reconcilerRunner: () => remoteHeavyRunnerForConfig(getHeavyJobs(), testhostRunner),
+    shadow,
   };
 }

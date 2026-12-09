@@ -90,6 +90,13 @@ function validateCreatedAt(value: string): void {
     throw new TypeError("shadow pair createdAt must be a valid ISO-8601 UTC timestamp");
 }
 
+export class ShadowPairsUnavailableError extends Error {
+  constructor() {
+    super("shadow_pairs is unavailable; apply the gated schema 49 to 50 migration first");
+    this.name = "ShadowPairsUnavailableError";
+  }
+}
+
 function assertShadowPairsTable(db: Database): void {
   const exists = db
     .query<
@@ -98,7 +105,7 @@ function assertShadowPairsTable(db: Database): void {
     >("SELECT name FROM sqlite_master WHERE type='table' AND name='shadow_pairs'")
     .get();
   if (!exists) {
-    throw new Error("shadow_pairs is unavailable; apply the gated schema 49 to 50 migration first");
+    throw new ShadowPairsUnavailableError();
   }
 }
 

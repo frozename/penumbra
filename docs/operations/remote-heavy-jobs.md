@@ -19,7 +19,7 @@ heavy_jobs:
 
 Defaults: `enabled: false`, `backend: testhost`, `terminals: true`, `reconciler: true`, and `deadline_slack_s: 420`. `command` is required when `enabled` is true for the default `testhost` backend. `deadline_slack_s` must be an integer from 0 through 3600 and covers remote slot waiting, sync, and prepare time outside the check's own timeout. The worker reads the config through its normal reload path, so a daemon config reload applies changes without editing the running worker.
 
-`backend: llamactl` prepares the runner for the sandbox-contract client. It does not use `command`; set `sandbox_command` instead, for example `sandbox_command: ["/usr/local/bin/llamactl", "sandbox"]`, so Penumbra invokes `<sandbox_command> run ...` with the same arguments it passes to `testhost-run`. A config that selects `llamactl` without `sandbox_command` is rejected. `backend: shadow` is reserved for the future sampled testhost-versus-sandbox comparison: both `command` and `sandbox_command` are required when enabled. The testhost `command` is the authoritative runner; `sandbox_command` is the reserved comparison target and does not run yet. This build never runs a job twice.
+`backend: llamactl` prepares the runner for the sandbox-contract client. It does not use `command`; set `sandbox_command` instead, for example `sandbox_command: ["/usr/local/bin/llamactl", "sandbox"]`, so Penumbra invokes `<sandbox_command> run ...` with the same arguments it passes to `testhost-run`. A config that selects `llamactl` without `sandbox_command` is rejected. `backend: shadow` requires both `command` and `sandbox_command`. The testhost `command` remains authoritative. The worker samples eligible remote attempts at `shadow_rate` (0 through 1, default 1) and runs at most `shadow_max_concurrent` comparisons at a time (positive integer, default 2), shared across terminals and reconciliation. Excess comparisons are counted and skipped rather than queued. Reloading applies these settings to new checks.
 
 ## What routes remotely
 
@@ -41,6 +41,8 @@ The sandbox-contract v1 markers are accepted alongside the testhost markers. Mar
 
 The `testhost-run` client is intentionally not wrapped in `sandbox-exec` or the Linux resource scope. It is a lightweight client that must write its lock files under `~/.penumbra/locks` and its metrics under the testhost var directory. The remote command is contained by the remote forced-command key and per-job remote directory. Nothing is written back into the worktree by the remote path, so the terminal write-deny guarantee for the worktree is unchanged.
 
+Shadow comparisons never enter the local heavy-job gate or fall back locally. The worker prepares a private Git snapshot of tracked and non-ignored untracked inputs alongside the authoritative check. If the primary finishes before capture is safe, the worker skips the comparison instead of delaying the check or using the live worktree. An already launched comparison can finish after the primary, but worker shutdown cancels it.
+
 ## Backgrounded commands
 
 `nohup` and background `&` heavy commands are never routed remotely. Without `setsid`, Penumbra keeps the local heavy gate held after the shell exits until the background process group is empty, bounded by the terminal timeout. A `setsid` heavy command is refused before spawning because it escapes process-group tracking and therefore the heavy-job gate.
@@ -48,6 +50,8 @@ The `testhost-run` client is intentionally not wrapped in `sandbox-exec` or the 
 ## Observability and rollback
 
 Remote jobs are tagged in `jobs.jsonl` as `penumbra:terminal:<handoff>` or `penumbra:reconcile:<handoff>:<stage>`. The worker also logs one `remote heavy execution (mode=<mode>, executor=<executor>)` line per runner call, with the tag, verdict, exit code/timeout state or fallback reason, and duration. The line keeps two terms apart: the **mode** is the configured remote backend (`remote.backend`: `testhost`, `llamactl`, or `shadow`; also logged as the structured summary's `backend` field), and the **executor** is where the check actually ran — `testhost` for the testhost-run client (including `shadow` mode, whose testhost `command` stays authoritative) or `cell` for the cell sandbox client. A disabled remote (`mode=none, executor=none`) never names a backend. Terminal spawns carry the same executor vocabulary into the audit record: `terminal.exited` includes `executor` (`testhost`, `cell`, or `local`) and `executor_fallback_reason` when the check ran on the local path — a remote verdict reason such as `defer:saturated`, `cancelled` for an aborted remote attempt, or a local routing reason such as `remote_disabled`. When a remote check does not run and the reconciler falls back locally, the fallback log includes `gate_wait_ms`, the time spent waiting for admission to the local heavy-job gate.
+
+Shadow mode writes one pair per attempted check, including sampled-out, saturated, and deferred comparisons. Pair rows store outcomes, timing, and normalized evidence for each side. Cache-hit fields stay unknown unless the client reports a column-zero stderr line of the form `testhost-run: CACHE_HIT 0|1` or `llamactl sandbox: CACHE_HIT 0|1`. Before the gated schema 49-to-50 migration, the worker skips pair writes with a rate-limited warning.
 
 Instant kill switches:
 

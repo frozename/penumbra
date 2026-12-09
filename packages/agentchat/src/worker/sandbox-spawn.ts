@@ -6,6 +6,8 @@ import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join, relative } from "node:path";
 
+import type { ShadowHeavyRunner } from "./shadow-heavy.js";
+
 import {
   analyzeHeavyCommand,
   classifyHeavyCommand,
@@ -21,6 +23,7 @@ import {
 import {
   buildTesthostArgv,
   buildTesthostEnv,
+  createTesthostRunner,
   interpretTesthostExit,
   remoteArgvFor,
   type RemoteHeavyClass,
@@ -60,6 +63,8 @@ export interface SpawnSandboxedOpts {
   worktreeRoot?: string;
   /** Hot-reloading remote executor config getter; null keeps the local heavy-job path. */
   remoteHeavy?: () => ResolvedRemoteHeavyConfig | null;
+  remoteShadow?: ShadowHeavyRunner;
+  remoteRepo?: string;
   /** jobs.jsonl tag for a remote terminal check. */
   remoteTag?: string;
 }
@@ -430,18 +435,45 @@ async function runRemoteHeavySpawn(
   context: SandboxSpawnContext,
   attempt: RemoteAttempt,
 ): Promise<SpawnSandboxedResult> {
-  const testhostArgv = buildTesthostArgv(attempt.cfg, {
+  const request = {
     worktreeRoot: opts.worktreeRoot ?? opts.cwd,
     cwd: opts.cwd,
     jobClass: attempt.jobClass,
     timeoutMs: opts.timeoutMs,
     tag: opts.remoteTag ?? "penumbra:terminal",
     argv: attempt.remoteArgv,
-  });
+    signal: opts.signal,
+    repo: opts.remoteRepo,
+  };
+  const testhostArgv = buildTesthostArgv(attempt.cfg, request);
   const testhostEnv = remoteTesthostEnv(opts, attempt.sandboxPath);
-  const remoteResult = await runSpawned(opts, testhostArgv, testhostEnv, Object.keys(testhostEnv), {
+  const primary = runSpawned(opts, testhostArgv, testhostEnv, Object.keys(testhostEnv), {
     timeoutMs: opts.timeoutMs + attempt.cfg.deadlineSlackMs,
   });
+  void opts.remoteShadow?.observe(
+    attempt.cfg,
+    request,
+    primary,
+    (cfg, req) => createTesthostRunner(() => cfg, { env: testhostEnv }).run(req),
+    (result) => {
+      const verdict = terminalRemoteVerdict(result, attempt.jobClass);
+      const { durationMs } = result;
+      if (!verdict.ran) return { ...verdict, durationMs };
+      return {
+        ...verdict,
+        exitCode: verdict.timedOut
+          ? 124
+          : result.killReason === "cancelled"
+            ? 130
+            : result.exitCode,
+        stdout: "",
+        stderr: result.stderr ?? "",
+        combinedOutput: result.output,
+        durationMs,
+      };
+    },
+  );
+  const remoteResult = await primary;
   const verdict = terminalRemoteVerdict(remoteResult, attempt.jobClass);
   if (!verdict.ran) {
     if (opts.signal?.aborted) {

@@ -1077,7 +1077,10 @@ const thoughtAnalyzerDeps: ThoughtAnalyzerDeps = {
   },
 };
 
-const workerRemoteHeavy = createAgentchatWorkerRemoteHeavy(() => config.heavy_jobs, { log });
+const workerRemoteHeavy = createAgentchatWorkerRemoteHeavy(() => config.heavy_jobs, {
+  log,
+  storageRoot,
+});
 const reconciles = new Set<Promise<unknown>>();
 const reconcileAbort = new AbortController();
 
@@ -1208,6 +1211,8 @@ function buildDispatchExecutor(
     permissionProfile: handoff.permission_profile ?? null,
     heavyJobGate: jobResources.heavyStageGate,
     remoteHeavy: workerRemoteHeavy.terminalConfig,
+    remoteShadow: workerRemoteHeavy.shadow,
+    remoteRepo: handoff.project_id ?? undefined,
   });
 }
 
@@ -1875,6 +1880,8 @@ const shutdown = createWorkerShutdown({
   heartbeatLoop,
   prewarmAbort,
   reconcileAbort,
+  stopShadows: () => workerRemoteHeavy.shadow.stop(),
+  flushShadows: () => workerRemoteHeavy.shadow.flush(),
   reconcileIdle: async () => {
     await Promise.allSettled([...reconciles]);
   },

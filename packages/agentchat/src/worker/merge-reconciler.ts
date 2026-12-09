@@ -23,7 +23,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 import type { RuntimeThoughtsConfig } from "./thought-config.js";
 
@@ -681,6 +681,7 @@ async function tryRemoteReconcileCommand(
       jobClass: command.jobClass,
       timeoutMs: timeoutSeconds ? timeoutSeconds * 1000 : undefined,
       tag: `penumbra:reconcile:${ctx.handoffId}:${command.stage}`,
+      repo: ctx.projectId ?? basename(ctx.repoDir),
       signal: ctx.signal,
     }),
   );
@@ -1495,22 +1496,16 @@ async function runThoughtAnalyzerIfEnabled(
   });
 }
 
-// eslint-disable-next-line sonarjs/cognitive-complexity -- Preserve reconciliation result handling while grandfathering its pre-existing complexity.
-async function emitResult(
-  ctx: ReconcileCtx | ReconcileRequest,
-  result: MergeResult,
-): Promise<void> {
+async function reportMergeProgress(ctx: ReconcileRequest, result: MergeResult): Promise<boolean> {
   const { deps, handoffId } = ctx;
-  if (result.status !== "cancelled") throwIfCancelled(ctx.signal);
-  let progressReported = true;
   try {
     await deps.postProgress(handoffId, {
       type: "merge-result",
       handoff_id: handoffId,
       ...result,
     });
+    return true;
   } catch (err) {
-    progressReported = false;
     deps.log.warn(
       {
         handoffId,
@@ -1521,8 +1516,17 @@ async function emitResult(
       },
       "merge-result progress post failed",
     );
+    return false;
   }
-  result.progressReported = progressReported;
+}
+
+async function emitResult(
+  ctx: ReconcileCtx | ReconcileRequest,
+  result: MergeResult,
+): Promise<void> {
+  const { deps, handoffId } = ctx;
+  if (result.status !== "cancelled") throwIfCancelled(ctx.signal);
+  result.progressReported = await reportMergeProgress(ctx, result);
   if (deps.captureResult) {
     try {
       await deps.captureResult(handoffId, result);

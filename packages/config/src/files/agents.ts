@@ -652,6 +652,8 @@ export const HeavyJobsRemoteConfigSchema = z
     backend: z.enum(["testhost", "llamactl", "shadow"]).optional(),
     command: z.array(z.string().min(1)).min(1).optional(),
     sandbox_command: z.array(z.string().min(1)).min(1).optional(),
+    shadow_rate: z.number().min(0).max(1).optional(),
+    shadow_max_concurrent: z.number().int().positive().optional(),
     terminals: z.boolean().optional(),
     reconciler: z.boolean().optional(),
     deadline_slack_s: z.number().int().min(0).max(3600).optional(),

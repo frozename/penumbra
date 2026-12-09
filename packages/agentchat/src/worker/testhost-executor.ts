@@ -46,6 +46,8 @@ export interface ResolvedRemoteHeavyConfig {
   backend: RemoteHeavyBackend;
   command: string[];
   sandboxCommand?: string[];
+  shadowRate?: number;
+  shadowMaxConcurrent?: number;
   terminals: boolean;
   reconciler: boolean;
   deadlineSlackMs: number;
@@ -57,6 +59,8 @@ interface RemoteHeavyConfigInput {
     backend?: RemoteHeavyBackend;
     command?: string[];
     sandbox_command?: string[];
+    shadow_rate?: number;
+    shadow_max_concurrent?: number;
     terminals?: boolean;
     reconciler?: boolean;
     deadline_slack_s?: number;
@@ -83,6 +87,12 @@ export function resolveRemoteHeavyConfig(
     backend,
     command,
     ...(sandboxCommand === undefined ? {} : { sandboxCommand }),
+    ...(backend === "shadow"
+      ? {
+          shadowRate: remote.shadow_rate ?? 1,
+          shadowMaxConcurrent: remote.shadow_max_concurrent ?? 2,
+        }
+      : {}),
     terminals: remote.terminals ?? true,
     reconciler: remote.reconciler ?? true,
     deadlineSlackMs: (remote.deadline_slack_s ?? 420) * 1000,
@@ -371,6 +381,7 @@ export interface RemoteHeavyRunRequest {
   jobClass: RemoteHeavyClass;
   timeoutMs?: number;
   tag: string;
+  repo?: string;
   signal?: AbortSignal;
 }
 

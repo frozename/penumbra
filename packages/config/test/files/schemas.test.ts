@@ -405,6 +405,32 @@ describe("AgentsConfigSchema", () => {
       ).toThrow(/deadline_slack_s/);
     }
   });
+
+  test("validates shadow sampling and concurrency settings", () => {
+    const agents = [{ name: "a", adapter: "stdio-acp" }];
+    const remote = {
+      enabled: true,
+      backend: "shadow",
+      command: ["testhost"],
+      sandbox_command: ["cell"],
+      shadow_rate: 0,
+      shadow_max_concurrent: 2,
+    };
+    expect(AgentsConfigSchema.parse({ agents, heavy_jobs: { remote } }).heavy_jobs?.remote).toEqual(
+      remote,
+    );
+    for (const invalid of [
+      { shadow_rate: -0.01 },
+      { shadow_rate: 1.01 },
+      { shadow_max_concurrent: 0 },
+      { shadow_max_concurrent: 1.5 },
+    ]) {
+      expect(
+        AgentsConfigSchema.safeParse({ agents, heavy_jobs: { remote: { ...remote, ...invalid } } })
+          .success,
+      ).toBe(false);
+    }
+  });
 });
 
 describe("RoutingConfigSchema", () => {
