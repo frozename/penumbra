@@ -112,10 +112,10 @@ function validateSideDuration(durationMs: number | null | undefined, side: strin
 }
 
 function validateSideCounts(resultCounts: ShadowResultCounts, side: string): void {
-  if (resultCounts === null || typeof resultCounts !== "object" || Array.isArray(resultCounts)) {
+  if (typeof resultCounts !== "object" || Array.isArray(resultCounts)) {
     throw new TypeError(`shadow pair ${side} resultCounts must be a plain object`);
   }
-  const prototype = Object.getPrototypeOf(resultCounts);
+  const prototype: unknown = Object.getPrototypeOf(resultCounts);
   if (prototype !== Object.prototype && prototype !== null) {
     throw new TypeError(`shadow pair ${side} resultCounts must be a plain object`);
   }
@@ -130,10 +130,17 @@ function validateSideCounts(resultCounts: ShadowResultCounts, side: string): voi
 
 function parseFailureSet(json: string): string[] {
   const parsed: unknown = JSON.parse(json);
-  if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== "string")) {
+  if (!Array.isArray(parsed)) {
     throw new TypeError("shadow pair failure_set_json must contain an array of strings");
   }
-  return parsed;
+  const failureSet: string[] = [];
+  for (const item of parsed as unknown[]) {
+    if (typeof item !== "string") {
+      throw new TypeError("shadow pair failure_set_json must contain an array of strings");
+    }
+    failureSet.push(item);
+  }
+  return failureSet;
 }
 
 function parseResultCounts(json: string): ShadowResultCounts {
@@ -141,14 +148,20 @@ function parseResultCounts(json: string): ShadowResultCounts {
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new TypeError("shadow pair result_counts_json must contain a plain object");
   }
+  const prototype: unknown = Object.getPrototypeOf(parsed);
+  if (prototype !== Object.prototype && prototype !== null) {
+    throw new TypeError("shadow pair result_counts_json must contain a plain object");
+  }
+  const resultCounts: ShadowResultCounts = {};
   for (const [key, value] of Object.entries(parsed)) {
-    if (!Number.isSafeInteger(value) || (value as number) < 0) {
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
       throw new TypeError(
         `shadow pair result_counts_json[${JSON.stringify(key)}] must be a non-negative safe integer`,
       );
     }
+    resultCounts[key] = value;
   }
-  return parsed as ShadowResultCounts;
+  return resultCounts;
 }
 
 function validateSide(side: ShadowPairSideInput, label: string): void {

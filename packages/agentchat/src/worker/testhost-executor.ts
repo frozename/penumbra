@@ -1,6 +1,6 @@
 import type { Logger } from "@penumbra/core";
-import { SHADOW_CHECK_CLASSES } from "@penumbra/core/normalize/shadow-check-output";
 
+import { SHADOW_CHECK_CLASSES } from "@penumbra/core/normalize/shadow-check-output";
 import { accessSync, constants } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, relative, resolve } from "node:path";

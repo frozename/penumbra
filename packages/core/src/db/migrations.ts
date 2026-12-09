@@ -14,6 +14,10 @@ const SCHEMA_50_CUTOVER_RUNBOOK = `${SCHEMA_CUTOVER_RUNBOOK}#schema-49-to-50-cut
 
 const COMMIT_PATTERN = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
 
+function schemaVersionAtLeast(version: number, minimum: number): boolean {
+  return version >= minimum;
+}
+
 export const DEFAULT_SOURCE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../../..");
 
 export interface MigrationGate {
@@ -141,7 +145,8 @@ export function assertSchemaNotNewer(db: Database): void {
 export function migrate(db: Database, opts: MigrateOpts): void {
   assertSchemaNotNewer(db);
   const stamped = readStampedSchemaVersion(db);
-  const migratingTo50 = SCHEMA_VERSION >= 50 && stamped !== undefined && stamped < SCHEMA_VERSION;
+  const migratingTo50 =
+    schemaVersionAtLeast(SCHEMA_VERSION, 50) && stamped !== undefined && stamped < SCHEMA_VERSION;
   if (migratingTo50) {
     const runbook = stamped === 49 ? SCHEMA_50_CUTOVER_RUNBOOK : SCHEMA_CUTOVER_RUNBOOK;
     if (opts.migrationGate === undefined) {
@@ -159,7 +164,7 @@ export function migrate(db: Database, opts: MigrateOpts): void {
     assertSchemaBumpAllowed(stamped, opts.migrationGate);
   }
   applySchema(db, { embeddingDim: opts.embeddingDim });
-  if (SCHEMA_VERSION >= 50) applySchema49To50(db);
+  if (schemaVersionAtLeast(SCHEMA_VERSION, 50)) applySchema49To50(db);
   const meta = new DbMeta(db);
   const storedDim = meta.getNumber("embedding_dim");
   if (storedDim !== undefined && storedDim !== opts.embeddingDim) {
