@@ -1,0 +1,9 @@
+{
+  "counts": {
+    "pass": 4,
+    "fail": 2,
+    "skip": 1,
+    "todo": 0
+  },
+  "failureSet": ["computes cell overhead from both durations", "rejects a negative cell duration"]
+}

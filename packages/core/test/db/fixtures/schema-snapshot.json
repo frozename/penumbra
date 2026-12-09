@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 49,
+  "schemaVersion": 50,
   "tables": {
     "agent_performance": [
       "agent_kind",
@@ -459,6 +459,28 @@
       "skeleton_path",
       "status"
     ],
+    "shadow_pairs": [
+      "cell_cache_hit",
+      "cell_defer_reason",
+      "cell_duration_ms",
+      "cell_failure_set_json",
+      "cell_rc",
+      "cell_result_counts_json",
+      "cell_verdict",
+      "class",
+      "created_at",
+      "overhead_ms",
+      "pair_id",
+      "repo",
+      "tag",
+      "testhost_cache_hit",
+      "testhost_defer_reason",
+      "testhost_duration_ms",
+      "testhost_failure_set_json",
+      "testhost_rc",
+      "testhost_result_counts_json",
+      "testhost_verdict"
+    ],
     "subsystem_health": [
       "consecutive_failures",
       "first_non_primary_ts",
@@ -760,6 +782,8 @@
     "idx_session_events_session",
     "idx_session_events_ts",
     "idx_session_note_drafts_status_composed",
+    "idx_shadow_pairs_created_at",
+    "idx_shadow_pairs_tag",
     "idx_t0_file_refs_event",
     "idx_t0_file_refs_path",
     "idx_t2_obs_type",
