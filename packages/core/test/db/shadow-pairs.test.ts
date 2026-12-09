@@ -193,6 +193,25 @@ test("overhead stays null when either side has no duration", () => {
   expect(readShadowPairs(db)[0]?.overhead_ms).toBeNull();
 });
 
+test("overhead stays null when the testhost side did not run", () => {
+  const input = baseInput();
+  input.testhost = {
+    ...input.testhost,
+    rc: null,
+    outcome: "not_run",
+    deferReason: "defer:tcc_denied",
+    failureSet: [],
+    resultCounts: {},
+    durationMs: 1000,
+  };
+  writeShadowPair(db, input);
+  const row = readShadowPairs(db)[0];
+  if (row === undefined) throw new Error("expected a shadow pair row");
+  expect(row.testhost.outcome).toBe("not_run");
+  expect(row.sandbox.durationMs).not.toBeNull();
+  expect(row.overhead_ms).toBeNull();
+});
+
 test("CHECK constraints reject invalid classes, outcomes, durations, cache hits and not-run rc", () => {
   const violations: Record<string, string | number | null>[] = [
     { class: "fmt" },
@@ -350,7 +369,9 @@ test("opens a schema-49 store without creating shadow_pairs and refuses reads an
     old.query("SELECT name FROM sqlite_master WHERE type='table' AND name='shadow_pairs'").get(),
   ).toBeNull();
   expect(() => readShadowPairs(old)).toThrow(/gated schema 49 to 50 migration/);
-  expect(() => writeShadowPair(old, baseInput())).toThrow(/gated schema 49 to 50 migration/);
+  expect(() => {
+    writeShadowPair(old, baseInput());
+  }).toThrow(/gated schema 49 to 50 migration/);
 });
 
 test("the explicit gated 49 to 50 migration creates the shadow_pairs table", () => {
