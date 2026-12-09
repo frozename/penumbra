@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, expect, test } from "bun:test";
 
-import { migrate } from "@src/db/migrations.js";
+import { migrate, migrateSchema49To50 } from "@src/db/migrations.js";
 import {
   readShadowPairs,
   writeShadowPair,
@@ -18,6 +18,7 @@ if (process.platform === "darwin") {
 }
 
 const PAIR_ID = "shadow-pair-00000000-0000-4000-8000-000000000001";
+const BUILD_SHA = "a".repeat(40);
 
 let db: Database;
 
@@ -38,16 +39,16 @@ function baseInput(): WriteShadowPairInput {
     class: "test",
     testhost: {
       rc: 0,
-      verdict: "pass",
+      outcome: "pass",
       failureSet: [],
       resultCounts: { pass: 4, fail: 0 },
       durationMs: 1000,
       cacheHit: true,
     },
-    cell: {
+    sandbox: {
       rc: 1,
-      verdict: "fail",
-      failureSet: ["computes cell overhead"],
+      outcome: "fail",
+      failureSet: ["computes sandbox overhead"],
       resultCounts: { pass: 3, fail: 1 },
       durationMs: 1500,
       cacheHit: false,
@@ -58,25 +59,25 @@ function baseInput(): WriteShadowPairInput {
 function rawInsert(overrides: Record<string, string | number | null>): void {
   const row: Record<string, string | number | null> = {
     pair_id: "raw-shadow-pair",
+    normalization_version: 1,
     created_at: "2026-09-14T00:00:00.000Z",
     tag: "penumbra:reconcile:h1:tests",
     repo: "penumbra",
     class: "test",
     testhost_rc: 0,
-    testhost_verdict: "pass",
+    testhost_outcome: "pass",
     testhost_defer_reason: null,
     testhost_duration_ms: 100,
     testhost_cache_hit: 1,
     testhost_failure_set_json: "[]",
     testhost_result_counts_json: "{}",
-    cell_rc: 0,
-    cell_verdict: "pass",
-    cell_defer_reason: null,
-    cell_duration_ms: 120,
-    cell_cache_hit: 0,
-    cell_failure_set_json: "[]",
-    cell_result_counts_json: "{}",
-    overhead_ms: 20,
+    sandbox_rc: 0,
+    sandbox_outcome: "pass",
+    sandbox_defer_reason: null,
+    sandbox_duration_ms: 120,
+    sandbox_cache_hit: 0,
+    sandbox_failure_set_json: "[]",
+    sandbox_result_counts_json: "{}",
     ...overrides,
   };
   const keys = Object.keys(row);
@@ -89,30 +90,34 @@ beforeEach(() => {
   db = new Database(":memory:");
   loadSqliteVec(db);
   migrate(db, { embeddingDim: 384 });
+  migrateSchema49To50(db, {
+    env: { PENUMBRA_ALLOW_MIGRATE: BUILD_SHA },
+    resolveBuildCommit: () => BUILD_SHA,
+  });
 });
 
 test("migrated schema exposes the shadow_pairs columns and indexes", () => {
   expect(shadowPairsColumns()).toEqual([
-    "cell_cache_hit",
-    "cell_defer_reason",
-    "cell_duration_ms",
-    "cell_failure_set_json",
-    "cell_rc",
-    "cell_result_counts_json",
-    "cell_verdict",
     "class",
     "created_at",
-    "overhead_ms",
+    "normalization_version",
     "pair_id",
     "repo",
+    "sandbox_cache_hit",
+    "sandbox_defer_reason",
+    "sandbox_duration_ms",
+    "sandbox_failure_set_json",
+    "sandbox_outcome",
+    "sandbox_rc",
+    "sandbox_result_counts_json",
     "tag",
     "testhost_cache_hit",
     "testhost_defer_reason",
     "testhost_duration_ms",
     "testhost_failure_set_json",
+    "testhost_outcome",
     "testhost_rc",
     "testhost_result_counts_json",
-    "testhost_verdict",
   ]);
   const indexes = db
     .query(
@@ -137,30 +142,33 @@ test("writes and reads a pair round-trip including overhead", () => {
   expect(row.class).toBe("test");
   expect(row.testhost).toEqual({
     rc: 0,
-    verdict: "pass",
+    outcome: "pass",
     deferReason: null,
     durationMs: 1000,
     cacheHit: true,
     failureSet: [],
     resultCounts: { pass: 4, fail: 0 },
   });
-  expect(row.cell).toEqual({
+  expect(row.sandbox).toEqual({
     rc: 1,
-    verdict: "fail",
+    outcome: "fail",
     deferReason: null,
     durationMs: 1500,
     cacheHit: false,
-    failureSet: ["computes cell overhead"],
+    failureSet: ["computes sandbox overhead"],
     resultCounts: { pass: 3, fail: 1 },
   });
-  expect(row.overheadMs).toBe(500);
+  expect(row.overhead_ms).toBe(500);
+  expect(
+    db.query("SELECT normalization_version FROM shadow_pairs WHERE pair_id=?").get(PAIR_ID),
+  ).toEqual({ normalization_version: 1 });
 });
 
-test("a deferred cell side round-trips with null rc and empty normalized outputs", () => {
+test("a deferred sandbox side round-trips with null rc and empty normalized outputs", () => {
   const input = baseInput();
-  input.cell = {
+  input.sandbox = {
     rc: null,
-    verdict: "not_run",
+    outcome: "not_run",
     deferReason: "defer:tcc_denied",
     failureSet: [],
     resultCounts: {},
@@ -169,29 +177,32 @@ test("a deferred cell side round-trips with null rc and empty normalized outputs
   writeShadowPair(db, input);
   const row = readShadowPairs(db)[0];
   if (row === undefined) throw new Error("expected a shadow pair row");
-  expect(row.cell.verdict).toBe("not_run");
-  expect(row.cell.rc).toBeNull();
-  expect(row.cell.deferReason).toBe("defer:tcc_denied");
-  expect(row.cell.cacheHit).toBeNull();
-  expect(row.cell.failureSet).toEqual([]);
-  expect(row.cell.resultCounts).toEqual({});
-  expect(row.overheadMs).toBe(250 - 1000);
+  expect(row.sandbox.outcome).toBe("not_run");
+  expect(row.sandbox.rc).toBeNull();
+  expect(row.sandbox.deferReason).toBe("defer:tcc_denied");
+  expect(row.sandbox.cacheHit).toBeNull();
+  expect(row.sandbox.failureSet).toEqual([]);
+  expect(row.sandbox.resultCounts).toEqual({});
+  expect(row.overhead_ms).toBeNull();
 });
 
 test("overhead stays null when either side has no duration", () => {
   const input = baseInput();
   input.testhost.durationMs = null;
   writeShadowPair(db, input);
-  expect(readShadowPairs(db)[0]?.overheadMs).toBeNull();
+  expect(readShadowPairs(db)[0]?.overhead_ms).toBeNull();
 });
 
-test("CHECK constraints reject invalid classes, verdicts, durations, cache hits and not-run rc", () => {
+test("CHECK constraints reject invalid classes, outcomes, durations, cache hits and not-run rc", () => {
   const violations: Record<string, string | number | null>[] = [
     { class: "fmt" },
-    { cell_verdict: "flaky" },
-    { cell_duration_ms: -1 },
-    { cell_cache_hit: 2 },
-    { cell_verdict: "not_run", cell_rc: 1 },
+    { sandbox_outcome: "flaky" },
+    { sandbox_duration_ms: -1 },
+    { sandbox_cache_hit: 2 },
+    { sandbox_outcome: "not_run", sandbox_rc: 1 },
+    { testhost_failure_set_json: "{}" },
+    { sandbox_result_counts_json: "[]" },
+    { normalization_version: 0 },
   ];
   for (const [index, override] of violations.entries()) {
     expect(() => {
@@ -204,6 +215,7 @@ test("the writer rejects malformed input before touching the table", () => {
   const cases: { input: WriteShadowPairInput; error: ErrorConstructor }[] = [
     { input: { ...baseInput(), pairId: " " }, error: TypeError },
     { input: { ...baseInput(), tag: "" }, error: TypeError },
+    { input: { ...baseInput(), createdAt: "2026-02-30T00:00:00Z" }, error: TypeError },
     {
       input: { ...baseInput(), class: "fmt" } as unknown as WriteShadowPairInput,
       error: TypeError,
@@ -211,22 +223,53 @@ test("the writer rejects malformed input before touching the table", () => {
     {
       input: {
         ...baseInput(),
-        cell: { ...baseInput().cell, verdict: "flaky" },
+        sandbox: { ...baseInput().sandbox, outcome: "flaky" },
       } as unknown as WriteShadowPairInput,
       error: TypeError,
     },
-    { input: { ...baseInput(), cell: { ...baseInput().cell, rc: 1.5 } }, error: RangeError },
+    { input: { ...baseInput(), sandbox: { ...baseInput().sandbox, rc: 1.5 } }, error: RangeError },
     {
-      input: { ...baseInput(), cell: { ...baseInput().cell, verdict: "not_run" } },
+      input: {
+        ...baseInput(),
+        sandbox: { ...baseInput().sandbox, rc: Number.MAX_SAFE_INTEGER + 1 },
+      },
+      error: RangeError,
+    },
+    {
+      input: { ...baseInput(), sandbox: { ...baseInput().sandbox, outcome: "not_run" } },
       error: TypeError,
     },
-    { input: { ...baseInput(), cell: { ...baseInput().cell, durationMs: -5 } }, error: RangeError },
+    {
+      input: { ...baseInput(), sandbox: { ...baseInput().sandbox, durationMs: -5 } },
+      error: RangeError,
+    },
     {
       input: {
         ...baseInput(),
         testhost: { ...baseInput().testhost, resultCounts: { pass: -1 } },
       },
       error: RangeError,
+    },
+    {
+      input: {
+        ...baseInput(),
+        sandbox: { ...baseInput().sandbox, failureSet: ["ok", 1] },
+      } as unknown as WriteShadowPairInput,
+      error: TypeError,
+    },
+    {
+      input: {
+        ...baseInput(),
+        testhost: { ...baseInput().testhost, resultCounts: [] },
+      } as unknown as WriteShadowPairInput,
+      error: TypeError,
+    },
+    {
+      input: {
+        ...baseInput(),
+        sandbox: { ...baseInput().sandbox, resultCounts: new Date() },
+      } as unknown as WriteShadowPairInput,
+      error: TypeError,
     },
   ];
   for (const testCase of cases) {
@@ -277,17 +320,72 @@ test("the reader filters by repo, tag, class and since and orders newest first",
     readShadowPairs(db, { sinceIso: "2026-09-14T01:30:00.000Z" }).map((row) => row.pairId),
   ).toEqual(["shadow-pair-00000000-0000-4000-8000-000000000003"]);
   expect(readShadowPairs(db, { limit: 2 })).toHaveLength(2);
+  expect(() => readShadowPairs(db, { limit: 0 })).toThrow(/positive safe integer/);
+  expect(() => readShadowPairs(db, { limit: Number.MAX_SAFE_INTEGER + 1 })).toThrow(
+    /positive safe integer/,
+  );
 });
 
-test("re-applying the schema rebuilds a dropped shadow_pairs table", () => {
-  db.run("DROP TABLE shadow_pairs");
-  db.run("UPDATE db_meta SET value = '49' WHERE key = 'schema_version'");
-  expect(shadowPairsColumns()).toEqual([]);
+test("the reader validates parsed JSON shapes from rows", () => {
+  rawInsert({ pair_id: "bad-failure-shape", sandbox_failure_set_json: '["ok", 1]' });
+  expect(() => readShadowPairs(db)).toThrow(/array of strings/);
+  db.run("DELETE FROM shadow_pairs");
+  rawInsert({ pair_id: "bad-count-shape", sandbox_result_counts_json: '{"pass":"1"}' });
+  expect(() => readShadowPairs(db)).toThrow(/non-negative safe integer/);
+});
 
-  migrate(db, { embeddingDim: 384 });
+test("the reader uses pair_id as a stable timestamp tie-breaker", () => {
+  const laterId = { ...baseInput(), pairId: "pair-b" };
+  const earlierId = { ...baseInput(), pairId: "pair-a" };
+  writeShadowPair(db, laterId);
+  writeShadowPair(db, earlierId);
+  expect(readShadowPairs(db).map((row) => row.pairId)).toEqual(["pair-a", "pair-b"]);
+});
 
-  expect(shadowPairsColumns().length).toBe(20);
+test("opens a schema-49 store without creating shadow_pairs and refuses reads and writes clearly", () => {
+  const old = new Database(":memory:");
+  loadSqliteVec(old);
+  migrate(old, { embeddingDim: 384 });
   expect(
-    db.query<{ value: string }, []>("SELECT value FROM db_meta WHERE key = 'schema_version'").get(),
+    old.query("SELECT name FROM sqlite_master WHERE type='table' AND name='shadow_pairs'").get(),
+  ).toBeNull();
+  expect(() => readShadowPairs(old)).toThrow(/gated schema 49 to 50 migration/);
+  expect(() => writeShadowPair(old, baseInput())).toThrow(/gated schema 49 to 50 migration/);
+});
+
+test("the explicit gated 49 to 50 migration creates the shadow_pairs table", () => {
+  const old = new Database(":memory:");
+  loadSqliteVec(old);
+  migrate(old, { embeddingDim: 384 });
+  expect(
+    old.query("SELECT name FROM sqlite_master WHERE type='table' AND name='shadow_pairs'").get(),
+  ).toBeNull();
+  migrateSchema49To50(old, {
+    env: { PENUMBRA_ALLOW_MIGRATE: BUILD_SHA },
+    resolveBuildCommit: () => BUILD_SHA,
+  });
+  expect(old.query("SELECT value FROM db_meta WHERE key='schema_version'").get()).toEqual({
+    value: "50",
+  });
+  expect(
+    old.query("SELECT name FROM sqlite_master WHERE type='table' AND name='shadow_pairs'").get(),
+  ).toEqual({ name: "shadow_pairs" });
+});
+
+test("schema 49 re-application does not create shadow_pairs", () => {
+  const old = new Database(":memory:");
+  loadSqliteVec(old);
+  migrate(old, { embeddingDim: 384 });
+  old.run("DROP TABLE IF EXISTS shadow_pairs");
+
+  migrate(old, { embeddingDim: 384 });
+
+  expect(
+    old.query("SELECT name FROM sqlite_master WHERE type='table' AND name='shadow_pairs'").get(),
+  ).toBeNull();
+  expect(
+    old
+      .query<{ value: string }, []>("SELECT value FROM db_meta WHERE key = 'schema_version'")
+      .get(),
   ).toEqual({ value: "49" });
 });

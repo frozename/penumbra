@@ -11,6 +11,7 @@ const GOLDEN_CASES = [
   { name: "bun-test", jobClass: "test" },
   { name: "tsc", jobClass: "typecheck" },
   { name: "eslint", jobClass: "lint" },
+  { name: "eslint-paths", jobClass: "lint" },
 ] as const;
 
 for (const golden of GOLDEN_CASES) {
@@ -77,6 +78,15 @@ test("typecheck failure set keeps global diagnostics verbatim", () => {
       "src/a.ts(3,4): error TS2322: x\nerror TS5058: z\nsrc/a.ts(9,9): warning TSfoo\n",
     ),
   ).toEqual(["error TS5058: z", "src/a.ts:3:4 TS2322"]);
+});
+
+test("typecheck error counts count matching lines once", () => {
+  expect(
+    normalizeResultCounts(
+      "typecheck",
+      "src/a.ts(1,1): error TS1: first: error TS2: second\n  2:3 error some-rule  rule-name\n",
+    ),
+  ).toEqual({ errors: 2 });
 });
 
 test("lint failure set renders error lines before any file header as None", () => {

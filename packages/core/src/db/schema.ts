@@ -1,9 +1,8 @@
 import { Database } from "bun:sqlite";
 
 import { ensureControlPlaneIndexes } from "./control-plane-indexes.js";
-import { ensureShadowPairsTable } from "./shadow-pairs.js";
 
-// 50 (deferred) = shadow_pairs store for testhost-versus-cell reconciler shadow comparisons.
+// 50 (deferred) = shadow_pairs store for testhost-versus-sandbox reconciler shadow comparisons.
 // 49 = policy-versioned public-search rewrite cache.
 // 48 = covering indexes for control-plane promotion scans and queue counts (the activity index is
 //      deferred to an operator maintenance window, see DEFERRED_ACTIVITY_INDEX_SQL).
@@ -1473,7 +1472,6 @@ export function applySchema(db: Database, opts: { embeddingDim?: number } = {}):
     db.run(SCHEMA_DDL_BLOCK_14);
     db.run(SCHEMA_DDL_BLOCK_15);
     db.run(SCHEMA_DDL_BLOCK_16);
-    ensureShadowPairsTable(db);
     db.run("COMMIT");
   } catch (err) {
     db.run("ROLLBACK");

@@ -72,6 +72,7 @@ test("migrate refuses an older store when PENUMBRA_ALLOW_MIGRATE is not set", ()
   expect(message).toMatch(/PENUMBRA_ALLOW_MIGRATE/);
   expect(message).toMatch(/not set/);
   expect(message).toMatch(CUTOVER_DOC);
+  expect(message).not.toContain("#schema-49-to-50-cutover");
   expect(message).toContain(OLDER_VERSION);
   expect(message).toContain(CURRENT_VERSION);
   expect(readSchemaVersion(db)).toBe(OLDER_VERSION);
@@ -79,14 +80,26 @@ test("migrate refuses an older store when PENUMBRA_ALLOW_MIGRATE is not set", ()
 
 test("schema 50 remains deferred and the cutover runbook documents 49 to 50", () => {
   expect(SCHEMA_VERSION).toBe(49);
-  expect(migrations.SCHEMA_CUTOVER_RUNBOOK).toBe(
-    "docs/operations/schema-49-cutover.md#schema-49-to-50-cutover",
-  );
+  expect(migrations.SCHEMA_CUTOVER_RUNBOOK).toBe("docs/operations/schema-49-cutover.md");
   const runbook = readFileSync(
     resolve(import.meta.dir, "../../../../docs/operations/schema-49-cutover.md"),
     "utf8",
   );
   expect(runbook).toMatch(/Schema 49 to 50 cutover/);
+});
+
+test("the 49 to 50 migration refusal points to the dedicated cutover section", () => {
+  const db = new Database(":memory:");
+  loadSqliteVec(db);
+  migrations.migrate(db, { embeddingDim: 384 });
+  db.run("UPDATE db_meta SET value='49' WHERE key='schema_version'");
+  const err = captureError(() => {
+    migrations.migrateSchema49To50(db, {
+      env: {},
+      resolveBuildCommit: () => SHA_A,
+    });
+  });
+  expect(err?.message).toContain("schema-49-cutover.md#schema-49-to-50-cutover");
 });
 
 test("migrate refuses an older store when PENUMBRA_ALLOW_MIGRATE does not match the build commit", () => {

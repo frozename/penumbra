@@ -538,7 +538,7 @@ preference:
 
 ## Schema 49 to 50 cutover
 
-Schema 50 is deferred until the testhost-versus-cell shadow pipeline has its
+Schema 50 is deferred until the testhost-versus-sandbox shadow pipeline has its
 production writer, reader, and executor in the same deployable unit. The
 current build remains at schema 49; it must not stamp a live store as schema
 50. Do not set `PENUMBRA_ALLOW_MIGRATE` to authorize this cutover before that

@@ -1,12 +1,13 @@
-// Ports testhost-run's shadow-comparison semantics (result_counts / failure_set) so
-// penumbra-normalized cell output compares 1:1 against testhost-run's own divergence records.
+// Input is combined stdout+stderr text with ANSI escapes already stripped. This ports
+// testhost-run's shadow-comparison semantics (result_counts / failure_set).
 
-export type ShadowCheckClass = "test" | "typecheck" | "lint";
+export const SHADOW_CHECK_CLASSES = ["test", "typecheck", "lint"] as const;
+export type ShadowCheckClass = (typeof SHADOW_CHECK_CLASSES)[number];
 
 export type ShadowResultCounts = Record<string, number>;
 
 const COUNT_LINE_RE = /^\s*(\d+) (pass|fail|skip|todo)\s*$/;
-const NON_TEST_ERROR_RE = /(?:: error TS\d+|^error TS\d+:|^\s+\d+:\d+\s+error\s)/gm;
+const NON_TEST_ERROR_LINE_RE = /(?:: error TS\d+|^error TS\d+:|^\s+\d+:\d+\s+error\s)/;
 const TIME_SUFFIX_RE = /\s*\[[\d.]+\s*m?s\]\s*$/;
 const TSC_FILE_DIAGNOSTIC_RE = /^(.+?)\((\d+),(\d+)\): error (TS\d+)/;
 const TSC_GLOBAL_RE = /^error (?:TS\d+):/;
@@ -40,7 +41,7 @@ export function normalizeResultCounts(
     collectTestCounts(splitLines(text), counts);
     return counts;
   }
-  counts["errors"] = text.match(NON_TEST_ERROR_RE)?.length ?? 0;
+  counts["errors"] = splitLines(text).filter((line) => NON_TEST_ERROR_LINE_RE.test(line)).length;
   return counts;
 }
 
@@ -76,7 +77,7 @@ function collectLintFailures(lines: string[], failures: Set<string>): void {
     if (
       line !== "" &&
       !/^\s/.test(line) &&
-      line.includes("/") &&
+      (line.includes("/") || line.includes("\\") || /\.[cm]?[jt]sx?$/.test(line.trim())) &&
       !ESLINT_FILE_HEADER_SKIP_RE.test(line)
     ) {
       currentFile = line.trim();

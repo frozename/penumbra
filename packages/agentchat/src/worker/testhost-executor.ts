@@ -1,4 +1,5 @@
 import type { Logger } from "@penumbra/core";
+import { SHADOW_CHECK_CLASSES } from "@penumbra/core/normalize/shadow-check-output";
 
 import { accessSync, constants } from "node:fs";
 import { homedir } from "node:os";
@@ -11,7 +12,8 @@ import {
   type Subprocess,
 } from "./subprocess-io.js";
 
-export type RemoteHeavyClass = "test" | "typecheck" | "lint";
+export const REMOTE_HEAVY_CLASSES = SHADOW_CHECK_CLASSES;
+export type RemoteHeavyClass = (typeof REMOTE_HEAVY_CLASSES)[number];
 export type RemoteHeavyBackend = "testhost" | "llamactl" | "shadow";
 export const TESTHOST_NOT_RUN_EXIT = 75;
 export const TESTHOST_USAGE_EXIT = 64;

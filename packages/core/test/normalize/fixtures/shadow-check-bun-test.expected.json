@@ -5,5 +5,8 @@
     "skip": 1,
     "todo": 0
   },
-  "failureSet": ["computes cell overhead from both durations", "rejects a negative cell duration"]
+  "failureSet": [
+    "computes sandbox overhead from both durations",
+    "rejects a negative sandbox duration"
+  ]
 }

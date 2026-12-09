@@ -6,9 +6,11 @@ import { fileURLToPath } from "node:url";
 
 import { DbMeta } from "./meta.js";
 import { applySchema, SCHEMA_VERSION } from "./schema.js";
+import { ensureShadowPairsTable } from "./shadow-pairs.js";
 
 export const ALLOW_MIGRATE_ENV = "PENUMBRA_ALLOW_MIGRATE";
-export const SCHEMA_CUTOVER_RUNBOOK = "docs/operations/schema-49-cutover.md#schema-49-to-50-cutover";
+export const SCHEMA_CUTOVER_RUNBOOK = "docs/operations/schema-49-cutover.md";
+const SCHEMA_50_CUTOVER_RUNBOOK = `${SCHEMA_CUTOVER_RUNBOOK}#schema-49-to-50-cutover`;
 
 const COMMIT_PATTERN = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
 
@@ -50,14 +52,18 @@ export function resolveBuildCommit(sourceRoot: string = DEFAULT_SOURCE_ROOT): st
   return null;
 }
 
-function assertSchemaBumpAllowed(from: number, gate: MigrationGate): void {
+function assertSchemaBumpAllowed(
+  from: number,
+  gate: MigrationGate,
+  to = SCHEMA_VERSION,
+  runbook = SCHEMA_CUTOVER_RUNBOOK,
+): void {
   const resolveBuild = gate.resolveBuildCommit ?? ((): string | null => resolveBuildCommit());
   const commit = resolveBuild();
   const given = gate.env[ALLOW_MIGRATE_ENV]?.trim().toLowerCase() ?? "";
-  const to = SCHEMA_VERSION;
   const prefix = `refusing schema_version ${String(from)} -> ${String(to)} migration: `;
   const suffix = (named: string): string =>
-    ` Schema changes go through ${SCHEMA_CUTOVER_RUNBOOK}; set ${ALLOW_MIGRATE_ENV}=${named} only inside that window.`;
+    ` Schema changes go through ${runbook}; set ${ALLOW_MIGRATE_ENV}=${named} only inside that window.`;
   if (given === "") {
     throw new Error(
       `${prefix}${ALLOW_MIGRATE_ENV} is not set.${suffix(commit ?? "<this build's full commit>")}`,
@@ -73,6 +79,29 @@ function assertSchemaBumpAllowed(from: number, gate: MigrationGate): void {
       `${prefix}${ALLOW_MIGRATE_ENV}=${given} does not match this build (${commit}).${suffix("<this build's full commit>")}`,
     );
   }
+}
+
+function applySchema49To50(db: Database): void {
+  db.run("BEGIN");
+  try {
+    ensureShadowPairsTable(db);
+    new DbMeta(db).set("schema_version", "50");
+    db.run("COMMIT");
+  } catch (err) {
+    db.run("ROLLBACK");
+    throw err;
+  }
+}
+
+export function migrateSchema49To50(db: Database, gate: MigrationGate): void {
+  const stamped = readStampedSchemaVersion(db);
+  if (stamped !== 49) {
+    throw new Error(
+      `refusing schema_version ${String(stamped)} -> 50 migration: expected schema 49`,
+    );
+  }
+  assertSchemaBumpAllowed(49, gate, 50, SCHEMA_50_CUTOVER_RUNBOOK);
+  applySchema49To50(db);
 }
 
 export function assertEmbedderDim(db: Database, embedderDim: number, embedderName?: string): void {
@@ -111,13 +140,26 @@ export function assertSchemaNotNewer(db: Database): void {
 
 export function migrate(db: Database, opts: MigrateOpts): void {
   assertSchemaNotNewer(db);
-  if (opts.migrationGate !== undefined) {
-    const stamped = readStampedSchemaVersion(db);
-    if (stamped !== undefined && stamped < SCHEMA_VERSION) {
-      assertSchemaBumpAllowed(stamped, opts.migrationGate);
+  const stamped = readStampedSchemaVersion(db);
+  const migratingTo50 = SCHEMA_VERSION >= 50 && stamped !== undefined && stamped < SCHEMA_VERSION;
+  if (migratingTo50) {
+    const runbook = stamped === 49 ? SCHEMA_50_CUTOVER_RUNBOOK : SCHEMA_CUTOVER_RUNBOOK;
+    if (opts.migrationGate === undefined) {
+      throw new Error(
+        `refusing schema_version ${String(stamped)} -> ${String(SCHEMA_VERSION)} migration: ${ALLOW_MIGRATE_ENV} is not set. ` +
+          `Schema changes go through ${runbook}; set ${ALLOW_MIGRATE_ENV}=<this build's full commit> only inside that window.`,
+      );
     }
+    assertSchemaBumpAllowed(stamped, opts.migrationGate, SCHEMA_VERSION, runbook);
+  } else if (
+    opts.migrationGate !== undefined &&
+    stamped !== undefined &&
+    stamped < SCHEMA_VERSION
+  ) {
+    assertSchemaBumpAllowed(stamped, opts.migrationGate);
   }
   applySchema(db, { embeddingDim: opts.embeddingDim });
+  if (SCHEMA_VERSION >= 50) applySchema49To50(db);
   const meta = new DbMeta(db);
   const storedDim = meta.getNumber("embedding_dim");
   if (storedDim !== undefined && storedDim !== opts.embeddingDim) {
