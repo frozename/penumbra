@@ -578,10 +578,15 @@ describe("createTesthostRunner", () => {
     expect(infos[0]).toMatchObject({ backend: "testhost", tag: "tag-backend-log" });
   });
 
-  test.each(["testhost", "llamactl", "shadow"] as const)(
-    "the log line message names the %s backend instead of hard-coding testhost",
-    async (backend) => {
-      // Kills mutation: "hard-code the testhost remote heavy execution message for every backend".
+  test.each([
+    ["testhost", "testhost"],
+    ["llamactl", "cell"],
+    ["shadow", "testhost"],
+  ] as const)(
+    "the log line names the %s mode and the %s executor that ran the check",
+    async (backend, executorLabel) => {
+      // Kills mutations: "hard-code one mode/executor pair for every backend" and
+      // "name the configured mode where the executor ran".
       const { createTesthostRunner } = await executor();
       const dir = tempDir();
       const client = writeFakeClient(dir, "exit 0");
@@ -606,9 +611,39 @@ describe("createTesthostRunner", () => {
         tag: `tag-backend-message-${backend}`,
       });
       expect(result).toMatchObject({ ran: true, exitCode: 0 });
-      expect(messages).toEqual([`${backend} remote heavy execution`]);
+      expect(messages).toEqual([
+        `remote heavy execution (mode=${backend}, executor=${executorLabel})`,
+      ]);
     },
   );
+
+  test("a disabled config logs mode=none executor=none instead of naming testhost", async () => {
+    // Kills mutation: "fabricate the testhost backend for a null (disabled) config".
+    const { createTesthostRunner } = await executor();
+    const dir = tempDir();
+    const messages: string[] = [];
+    const runner = createTesthostRunner(() => null, {
+      env: { PATH: "/bin:/usr/bin" },
+      home: dir,
+      log: {
+        info: (_meta: unknown, msg?: string): void => {
+          messages.push(msg ?? "");
+        },
+        warn: (_meta: unknown, msg?: string): void => {
+          messages.push(msg ?? "");
+        },
+      },
+    });
+    const result = await runner.run({
+      argv: ["bun", "test"],
+      cwd: dir,
+      worktreeRoot: dir,
+      jobClass: "test",
+      tag: "tag-disabled-message",
+    });
+    expect(result).toMatchObject({ ran: false, reason: "disabled" });
+    expect(messages).toEqual(["remote heavy execution (mode=none, executor=none)"]);
+  });
 
   test("a missing client is a spawn failure", async () => {
     const { createTesthostRunner } = await executor();

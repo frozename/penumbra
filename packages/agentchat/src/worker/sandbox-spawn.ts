@@ -23,8 +23,9 @@ import {
   buildTesthostEnv,
   interpretTesthostExit,
   remoteArgvFor,
-  type RemoteHeavyBackend,
   type RemoteHeavyClass,
+  type RemoteHeavyExecutor,
+  remoteHeavyExecutorFor,
   type ResolvedRemoteHeavyConfig,
   TESTHOST_FORWARDED_ENV,
 } from "./testhost-executor.js";
@@ -105,7 +106,13 @@ export function wrapSandboxExecArgv(
   return [SANDBOX_EXEC_PATH, "-p", profile, ...argv];
 }
 
-export type SpawnSandboxedExecutor = "testhost" | "cell" | "local";
+/**
+ * Where a check ran: `testhost` (the testhost-run client on the test host), `cell`
+ * (the cell sandbox client), or `local` (the local heavy path). Distinct from the
+ * configured remote-heavy mode (`backend`: `testhost` | `llamactl` | `shadow`);
+ * `remoteHeavyExecutorFor` is the only mapping between the two vocabularies.
+ */
+export type SpawnSandboxedExecutor = RemoteHeavyExecutor | "local";
 
 export interface SpawnSandboxedResult {
   exitCode: number;
@@ -118,8 +125,18 @@ export interface SpawnSandboxedResult {
   envKeys: string[];
   /** "resource": SIGKILLed by something other than Penumbra — a scope MemoryMax or host OOM kill. */
   killReason?: "timeout" | "output_overflow" | "cancelled" | "resource";
-  /** Which backend ran the check: the testhost-run client, the cell sandbox client, or the local path. */
+  /**
+   * Where the check ran: the testhost-run client (`testhost`), the cell sandbox
+   * client (`cell`), or the local path (`local`). Names the executor, not the
+   * configured remote-heavy mode (`backend`); present whenever a command ran or
+   * was attempted, absent only when it never started (e.g. a setsid refusal).
+   */
   executor?: SpawnSandboxedExecutor;
+  /**
+   * Why an executed check ran on `local`: a remote verdict reason (`defer:...`,
+   * `spawn_failed`, ...), `cancelled` for an aborted remote attempt, or a local
+   * routing reason (`remote_disabled`, `not_heavy`, ...).
+   */
   executorFallbackReason?: string;
 }
 
@@ -259,6 +276,10 @@ interface RemoteAttempt {
   sandboxPath: string;
 }
 
+type RemoteHeavyRouting =
+  | { kind: "remote"; attempt: RemoteAttempt }
+  | { kind: "local"; reason: string };
+
 type SpawnKillReason = NonNullable<SpawnSandboxedResult["killReason"]>;
 
 interface SpawnTerminationState {
@@ -353,27 +374,34 @@ function newSessionRefusal(context: SandboxSpawnContext): SpawnSandboxedResult |
   };
 }
 
-async function remoteAttemptFor(
+/**
+ * Decides whether a spawned command runs through a remote heavy executor. When it does
+ * not, `reason` says why the local path runs instead, so the spawn result carries an
+ * executor fallback reason even without a remote attempt.
+ */
+async function routeRemoteHeavy(
   opts: SpawnSandboxedOpts,
   analysis: HeavyCommandAnalysis | null,
-): Promise<RemoteAttempt | null> {
+): Promise<RemoteHeavyRouting> {
   const cfg = opts.remoteHeavy?.() ?? null;
-  if (cfg === null || !cfg.terminals || analysis === null) return null;
+  if (!cfg?.terminals) return { kind: "local", reason: "remote_disabled" };
+  if (analysis === null) return { kind: "local", reason: "not_heavy" };
   if (analysis.jobClass === "build" || analysis.background || opts.worktreeRoot === undefined) {
-    return null;
+    return { kind: "local", reason: "remote_ineligible" };
   }
-  if (!envOverrideIsForwarded(opts.envOverride)) return null;
+  if (!envOverrideIsForwarded(opts.envOverride)) {
+    return { kind: "local", reason: "env_not_forwarded" };
+  }
   const remoteArgv = remoteArgvFor(opts.argv);
-  if (remoteArgv === null) return null;
+  if (remoteArgv === null) return { kind: "local", reason: "argv_not_remote_safe" };
   const sandboxPath = opts.path ?? "/usr/bin:/bin";
-  if (!(await cwdInsideWorktreeRoot(opts.worktreeRoot, opts.cwd))) return null;
-  if (!bunAvailableForRemote(opts.argv, sandboxPath)) return null;
-  return { cfg, jobClass: analysis.jobClass, remoteArgv, sandboxPath };
-}
-
-/** The shadow backend keeps the testhost command authoritative; only the cell sandbox client is labelled "cell". */
-function remoteHeavyExecutorLabel(backend: RemoteHeavyBackend): SpawnSandboxedExecutor {
-  return backend === "llamactl" ? "cell" : "testhost";
+  if (!(await cwdInsideWorktreeRoot(opts.worktreeRoot, opts.cwd))) {
+    return { kind: "local", reason: "cwd_outside_worktree" };
+  }
+  if (!bunAvailableForRemote(opts.argv, sandboxPath)) {
+    return { kind: "local", reason: "bun_unavailable" };
+  }
+  return { kind: "remote", attempt: { cfg, jobClass: analysis.jobClass, remoteArgv, sandboxPath } };
 }
 
 function remoteTesthostEnv(opts: SpawnSandboxedOpts, sandboxPath: string): Record<string, string> {
@@ -416,7 +444,17 @@ async function runRemoteHeavySpawn(
   });
   const verdict = terminalRemoteVerdict(remoteResult, attempt.jobClass);
   if (!verdict.ran) {
-    if (opts.signal?.aborted) return { ...remoteResult, output: "", truncated: false };
+    if (opts.signal?.aborted) {
+      // The abort discarded the remote attempt before it produced a verdict: nothing
+      // ran remotely, so the result is labelled local with the abort as its reason.
+      return {
+        ...remoteResult,
+        output: "",
+        truncated: false,
+        executor: "local",
+        executorFallbackReason: "cancelled",
+      };
+    }
     const localResult = await runLocalHeavySpawn(
       opts,
       context.argv,
@@ -433,7 +471,7 @@ async function runRemoteHeavySpawn(
       : remoteResult.killReason === "cancelled"
         ? 130
         : remoteResult.exitCode,
-    executor: remoteHeavyExecutorLabel(attempt.cfg.backend),
+    executor: remoteHeavyExecutorFor(attempt.cfg.backend),
     killReason: verdict.timedOut ? "timeout" : remoteResult.killReason,
   };
 }
@@ -443,16 +481,17 @@ export async function spawnSandboxed(opts: SpawnSandboxedOpts): Promise<SpawnSan
   const refusal = newSessionRefusal(context);
   if (refusal !== null) return refusal;
 
-  const remoteAttempt = await remoteAttemptFor(opts, context.analysis);
-  if (remoteAttempt !== null) return await runRemoteHeavySpawn(opts, context, remoteAttempt);
+  const routing = await routeRemoteHeavy(opts, context.analysis);
+  if (routing.kind === "remote") return await runRemoteHeavySpawn(opts, context, routing.attempt);
 
-  return await runLocalHeavySpawn(
+  const localResult = await runLocalHeavySpawn(
     opts,
     context.argv,
     context.env,
     context.envKeys,
     context.analysis,
   );
+  return { ...localResult, executor: "local", executorFallbackReason: routing.reason };
 }
 
 function spawnProcess(

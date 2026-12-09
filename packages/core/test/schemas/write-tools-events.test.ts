@@ -100,6 +100,26 @@ describe("TerminalExitedPayload", () => {
   test("rejects negative duration_ms", () => {
     expect(() => TerminalExitedPayload.parse({ ...valid, duration_ms: -1 })).toThrow();
   });
+
+  test("carries the executor and fallback reason when present", () => {
+    const p = TerminalExitedPayload.parse({
+      ...valid,
+      executor: "local",
+      executor_fallback_reason: "defer:saturated",
+    });
+    expect(p.executor).toBe("local");
+    expect(p.executor_fallback_reason).toBe("defer:saturated");
+  });
+
+  test("accepts payloads without executor fields (command never started)", () => {
+    const p = TerminalExitedPayload.parse(valid);
+    expect(p.executor).toBeUndefined();
+    expect(p.executor_fallback_reason).toBeUndefined();
+  });
+
+  test("rejects an executor outside the where-the-check-ran vocabulary", () => {
+    expect(() => TerminalExitedPayload.parse({ ...valid, executor: "llamactl" })).toThrow();
+  });
 });
 
 describe("TerminalKilledPayload", () => {

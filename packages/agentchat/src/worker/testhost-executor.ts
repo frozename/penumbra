@@ -12,7 +12,10 @@ import {
 } from "./subprocess-io.js";
 
 export type RemoteHeavyClass = "test" | "typecheck" | "lint";
+/** The configured remote-heavy mode (`remote.backend` in config): which client command runs the check. */
 export type RemoteHeavyBackend = "testhost" | "llamactl" | "shadow";
+/** Where a remote heavy check actually ran: the testhost-run client or the cell sandbox client. */
+export type RemoteHeavyExecutor = "testhost" | "cell";
 export const TESTHOST_NOT_RUN_EXIT = 75;
 export const TESTHOST_USAGE_EXIT = 64;
 export const TESTHOST_FORWARDED_ENV = [
@@ -82,6 +85,28 @@ export function resolveRemoteHeavyConfig(
     reconciler: remote.reconciler ?? true,
     deadlineSlackMs: (remote.deadline_slack_s ?? 420) * 1000,
   };
+}
+
+/**
+ * Maps the configured remote-heavy mode (`backend`) to the executor that runs the check.
+ * Single source of truth for both the spawn result's `executor` label and the remote heavy
+ * log line, so the two sites cannot drift. Exhaustive over `RemoteHeavyBackend`: a new
+ * backend is a compile error (`never`), never a silent default.
+ */
+export function remoteHeavyExecutorFor(backend: RemoteHeavyBackend): RemoteHeavyExecutor {
+  switch (backend) {
+    case "testhost":
+      return "testhost";
+    case "shadow":
+      // The shadow backend keeps the testhost command authoritative.
+      return "testhost";
+    case "llamactl":
+      return "cell";
+    default: {
+      const exhaustive: never = backend;
+      throw new Error(`unmapped remote heavy backend: ${String(exhaustive)}`);
+    }
+  }
 }
 
 export function buildTesthostArgv(
@@ -637,11 +662,6 @@ function shouldWarnForResult(result: RemoteHeavyRunResult): boolean {
   );
 }
 
-/** Unresolved configs default to the testhost backend, keeping the historical message for it. */
-function remoteHeavyLogMessage(cfg: ResolvedRemoteHeavyConfig | null): string {
-  return `${cfg?.backend ?? "testhost"} remote heavy execution`;
-}
-
 function logTesthostResult(
   log: Pick<Logger, "info" | "warn">,
   cfg: ResolvedRemoteHeavyConfig | null,
@@ -649,7 +669,12 @@ function logTesthostResult(
   result: RemoteHeavyRunResult,
   stderr = "",
 ): void {
-  const message = remoteHeavyLogMessage(cfg);
+  // A null config means remote heavy is disabled: name that explicitly rather than
+  // attributing the call to a backend that never ran.
+  const message =
+    cfg === null
+      ? "remote heavy execution (mode=none, executor=none)"
+      : `remote heavy execution (mode=${cfg.backend}, executor=${remoteHeavyExecutorFor(cfg.backend)})`;
   const summary = {
     tag: req.tag,
     backend: cfg?.backend ?? null,

@@ -737,6 +737,51 @@ describe("spawnSandboxed remote heavy execution", () => {
       rmSync(outside, { recursive: true, force: true });
     }
   });
+
+  test("a pure-local run with remote disabled is labelled local remote_disabled", async () => {
+    // Kills mutation: "leave executor unset on the pure-local path".
+    const result = await sb.spawnSandboxed(
+      spawnOpts({ argv: ["bun", "test", "x"], path: makeBinDir("bin-local-disabled") }),
+    );
+
+    expect(result.executor).toBe("local");
+    expect(result.executorFallbackReason).toBe("remote_disabled");
+  });
+
+  test("a non-heavy command with remote enabled is labelled local not_heavy", async () => {
+    const result = await sb.spawnSandboxed(
+      spawnOpts({
+        argv: ["echo", "hi"],
+        remoteHeavy: () => makeRemoteConfig(join(cwd, "never-invoked-client")),
+        path: makeBinDir("bin-local-not-heavy"),
+      }),
+    );
+
+    expect(result.executor).toBe("local");
+    expect(result.executorFallbackReason).toBe("not_heavy");
+  });
+
+  test("an aborted remote attempt with no verdict is labelled local cancelled", async () => {
+    // Kills mutation: "leave executor unset when an abort discards the remote attempt".
+    // The missing remote client ends the attempt without a verdict (exit 127) and no
+    // process is spawned, so the pre-aborted signal deterministically reaches the
+    // abort branch instead of engaging termination.
+    const controller = new AbortController();
+    controller.abort();
+    const result = await sb.spawnSandboxed(
+      spawnOpts({
+        argv: ["bun", "test", "x"],
+        signal: controller.signal,
+        worktreeRoot: cwd,
+        remoteHeavy: () => makeRemoteConfig(join(cwd, "missing-client-xyz")),
+        path: makeBinDir("bin-remote-aborted"),
+      }),
+    );
+
+    expect(result.exitCode).toBe(127);
+    expect(result.executor).toBe("local");
+    expect(result.executorFallbackReason).toBe("cancelled");
+  });
 });
 
 describe("spawnSandboxed background heavy gating", () => {
