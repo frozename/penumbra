@@ -47,7 +47,7 @@ The `testhost-run` client is intentionally not wrapped in `sandbox-exec` or the 
 
 ## Observability and rollback
 
-Remote jobs are tagged in `jobs.jsonl` as `penumbra:terminal:<handoff>` or `penumbra:reconcile:<handoff>:<stage>`. The worker also logs one `testhost remote heavy execution` line per runner call with the tag, resolved backend, verdict, exit code/timeout state or fallback reason, and duration. When a remote check does not run and the reconciler falls back locally, the fallback log includes `gate_wait_ms`, the time spent waiting for admission to the local heavy-job gate.
+Remote jobs are tagged in `jobs.jsonl` as `penumbra:terminal:<handoff>` or `penumbra:reconcile:<handoff>:<stage>`. The worker also logs one `<backend> remote heavy execution` line per runner call — the message names the resolved backend (`testhost remote heavy execution`, `llamactl remote heavy execution`, or `shadow remote heavy execution`) — with the tag, resolved backend, verdict, exit code/timeout state or fallback reason, and duration. When a remote check does not run and the reconciler falls back locally, the fallback log includes `gate_wait_ms`, the time spent waiting for admission to the local heavy-job gate.
 
 Instant kill switches:
 

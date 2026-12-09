@@ -578,6 +578,38 @@ describe("createTesthostRunner", () => {
     expect(infos[0]).toMatchObject({ backend: "testhost", tag: "tag-backend-log" });
   });
 
+  test.each(["testhost", "llamactl", "shadow"] as const)(
+    "the log line message names the %s backend instead of hard-coding testhost",
+    async (backend) => {
+      // Kills mutation: "hard-code the testhost remote heavy execution message for every backend".
+      const { createTesthostRunner } = await executor();
+      const dir = tempDir();
+      const client = writeFakeClient(dir, "exit 0");
+      const messages: string[] = [];
+      const runner = createTesthostRunner(() => ({ ...resolvedConfig([client]), backend }), {
+        env: { PATH: "/bin:/usr/bin" },
+        home: dir,
+        log: {
+          info: (_meta: unknown, msg?: string): void => {
+            messages.push(msg ?? "");
+          },
+          warn: (_meta: unknown, msg?: string): void => {
+            messages.push(msg ?? "");
+          },
+        },
+      });
+      const result = await runner.run({
+        argv: ["bun", "test"],
+        cwd: dir,
+        worktreeRoot: dir,
+        jobClass: "test",
+        tag: `tag-backend-message-${backend}`,
+      });
+      expect(result).toMatchObject({ ran: true, exitCode: 0 });
+      expect(messages).toEqual([`${backend} remote heavy execution`]);
+    },
+  );
+
   test("a missing client is a spawn failure", async () => {
     const { createTesthostRunner } = await executor();
     const dir = tempDir();

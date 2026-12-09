@@ -336,6 +336,64 @@ describe("spawnSandboxed remote heavy execution", () => {
     expect(recorded).toContain("penumbra:terminal:h-remote");
   });
 
+  test("a llamactl backend remote run is labelled executor cell", async () => {
+    // Kills mutation: "label every remote backend testhost".
+    const client = writeExecutable(join(cwd, "fake-cell-success"), "echo cell-out\nexit 0");
+    const result = await sb.spawnSandboxed(
+      spawnOpts({
+        argv: ["bun", "test", "x"],
+        worktreeRoot: cwd,
+        remoteHeavy: () => ({ ...makeRemoteConfig(client), backend: "llamactl" }),
+        path: makeBinDir("bin-remote-cell"),
+      }),
+    );
+
+    expect(result.executor).toBe("cell");
+    expect(result.exitCode).toBe(0);
+    expect(result.output).toContain("cell-out");
+  });
+
+  test("a shadow backend remote run keeps the testhost executor label", async () => {
+    // Kills mutation: "label the shadow backend cell".
+    const client = writeExecutable(join(cwd, "fake-shadow-success"), "echo shadow-out\nexit 0");
+    const result = await sb.spawnSandboxed(
+      spawnOpts({
+        argv: ["bun", "test", "x"],
+        worktreeRoot: cwd,
+        remoteHeavy: () => ({ ...makeRemoteConfig(client), backend: "shadow" }),
+        path: makeBinDir("bin-remote-shadow"),
+      }),
+    );
+
+    expect(result.executor).toBe("testhost");
+    expect(result.exitCode).toBe(0);
+    expect(result.output).toContain("shadow-out");
+  });
+
+  test("a cell backend DEFER falls back labelled local", async () => {
+    // Kills mutation: "keep the remote executor label after a local fallback".
+    const client = writeExecutable(
+      join(cwd, "fake-cell-defer"),
+      "echo 'llamactl sandbox: DEFER saturated' >&2\nexit 75",
+    );
+    const calls = gateCalls();
+    const result = await sb.spawnSandboxed(
+      spawnOpts({
+        argv: ["bun", "test", "x"],
+        heavyJobGate: admittedGate(calls),
+        worktreeRoot: cwd,
+        remoteHeavy: () => ({ ...makeRemoteConfig(client), backend: "llamactl" }),
+        remoteTag: "penumbra:terminal:h-cell-defer",
+        path: makeBinDir("bin-remote-cell-defer"),
+      }),
+    );
+
+    expect(calls.enterLabels).toEqual(["terminal-test"]);
+    expect(result.executor).toBe("local");
+    expect(result.executorFallbackReason).toBe("defer:saturated");
+    expect(result.output).toContain("local-bun");
+  });
+
   test("a DEFER falls back to the unchanged gated local path without remote output", async () => {
     const client = writeExecutable(
       join(cwd, "fake-testhost-defer"),

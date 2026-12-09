@@ -637,6 +637,11 @@ function shouldWarnForResult(result: RemoteHeavyRunResult): boolean {
   );
 }
 
+/** Unresolved configs default to the testhost backend, keeping the historical message for it. */
+function remoteHeavyLogMessage(cfg: ResolvedRemoteHeavyConfig | null): string {
+  return `${cfg?.backend ?? "testhost"} remote heavy execution`;
+}
+
 function logTesthostResult(
   log: Pick<Logger, "info" | "warn">,
   cfg: ResolvedRemoteHeavyConfig | null,
@@ -644,6 +649,7 @@ function logTesthostResult(
   result: RemoteHeavyRunResult,
   stderr = "",
 ): void {
+  const message = remoteHeavyLogMessage(cfg);
   const summary = {
     tag: req.tag,
     backend: cfg?.backend ?? null,
@@ -655,9 +661,9 @@ function logTesthostResult(
     duration_ms: result.durationMs,
   };
   if (shouldWarnForResult(result)) {
-    log.warn({ ...summary, stderr_tail: stderr.slice(-500) }, "testhost remote heavy execution");
+    log.warn({ ...summary, stderr_tail: stderr.slice(-500) }, message);
   } else {
-    log.info(summary, "testhost remote heavy execution");
+    log.info(summary, message);
   }
 }
 

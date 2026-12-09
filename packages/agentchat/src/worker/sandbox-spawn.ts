@@ -23,6 +23,7 @@ import {
   buildTesthostEnv,
   interpretTesthostExit,
   remoteArgvFor,
+  type RemoteHeavyBackend,
   type RemoteHeavyClass,
   type ResolvedRemoteHeavyConfig,
   TESTHOST_FORWARDED_ENV,
@@ -104,6 +105,8 @@ export function wrapSandboxExecArgv(
   return [SANDBOX_EXEC_PATH, "-p", profile, ...argv];
 }
 
+export type SpawnSandboxedExecutor = "testhost" | "cell" | "local";
+
 export interface SpawnSandboxedResult {
   exitCode: number;
   signal: NodeJS.Signals | null;
@@ -115,7 +118,8 @@ export interface SpawnSandboxedResult {
   envKeys: string[];
   /** "resource": SIGKILLed by something other than Penumbra — a scope MemoryMax or host OOM kill. */
   killReason?: "timeout" | "output_overflow" | "cancelled" | "resource";
-  executor?: "testhost" | "local";
+  /** Which backend ran the check: the testhost-run client, the cell sandbox client, or the local path. */
+  executor?: SpawnSandboxedExecutor;
   executorFallbackReason?: string;
 }
 
@@ -367,6 +371,11 @@ async function remoteAttemptFor(
   return { cfg, jobClass: analysis.jobClass, remoteArgv, sandboxPath };
 }
 
+/** The shadow backend keeps the testhost command authoritative; only the cell sandbox client is labelled "cell". */
+function remoteHeavyExecutorLabel(backend: RemoteHeavyBackend): SpawnSandboxedExecutor {
+  return backend === "llamactl" ? "cell" : "testhost";
+}
+
 function remoteTesthostEnv(opts: SpawnSandboxedOpts, sandboxPath: string): Record<string, string> {
   return buildTesthostEnv(
     { ...process.env, ...(opts.envOverride ?? {}) },
@@ -424,7 +433,7 @@ async function runRemoteHeavySpawn(
       : remoteResult.killReason === "cancelled"
         ? 130
         : remoteResult.exitCode,
-    executor: "testhost",
+    executor: remoteHeavyExecutorLabel(attempt.cfg.backend),
     killReason: verdict.timedOut ? "timeout" : remoteResult.killReason,
   };
 }
