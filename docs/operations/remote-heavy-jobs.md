@@ -25,6 +25,8 @@ Defaults: `enabled: false`, `backend: testhost`, `terminals: true`, `reconciler:
 
 Terminal commands route only when they are a single safe `test`, `typecheck`, or `lint` command, are not backgrounded, run inside the worktree, require no unforwarded environment override, and `bun` resolves in the sandbox environment. Shell strings are eligible only when they contain no shell expansion, quoting, redirection, globbing, or control operators.
 
+Decision DEC-6 scopes the routing by backend: with `backend: llamactl` the project-build typecheck (`tsc -b` / `tsc --build`, including `bun tsc -b` and shell-wrapped forms) stays on the local heavy path with fallback reason `tsc_build_local` — only typecheck-without-emit, test and lint route to the cell client. The `testhost` backend still sends `bun tsc -b` to the runner first, where it correctly defers (`tsc_build_emits`).
+
 For heavy-command classification, `bun` or `npm` followed directly by `tsc`, `eslint`, `vitest`, `jest`, or `vue-tsc` is treated the same as invoking that tool directly. This intentional broadening is part of the remote-heavy integration: it lets the reconciler's `bun tsc -b` reach the testhost runner first (where it correctly defers because build mode emits) and otherwise keeps those forms inside the local heavy-job gate.
 
 The merge reconciler routes branch-scoped `bun test` commands in the tests stage. The typecheck stage still runs locally in practice because its `bun tsc -b` invocation is a build-mode command and `testhost-run` correctly defers `tsc_build_emits`; do not add `--noEmit` to that invocation. The merge-base baseline, isolated install, root test-shard gate script, git operations, rebase, and PR stages stay local.

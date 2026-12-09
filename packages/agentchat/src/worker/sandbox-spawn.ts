@@ -13,6 +13,7 @@ import {
   classifyHeavyCommand,
   type HeavyCommandAnalysis,
   type HeavyCommandClass,
+  isProjectBuildTypecheck,
 } from "./heavy-command-classifier.js";
 import {
   processGroupAlive,
@@ -33,7 +34,7 @@ import {
   TESTHOST_FORWARDED_ENV,
 } from "./testhost-executor.js";
 
-export { analyzeHeavyCommand, classifyHeavyCommand };
+export { analyzeHeavyCommand, classifyHeavyCommand, isProjectBuildTypecheck };
 export type { HeavyCommandAnalysis, HeavyCommandClass };
 
 export interface SpawnSandboxedOpts {
@@ -393,6 +394,11 @@ async function routeRemoteHeavy(
   if (analysis === null) return { kind: "local", reason: "not_heavy" };
   if (analysis.jobClass === "build" || analysis.background || opts.worktreeRoot === undefined) {
     return { kind: "local", reason: "remote_ineligible" };
+  }
+  // DEC-6: at the first cutover the cell sandbox backend keeps project builds local;
+  // only typecheck-without-emit, test and lint route to the cell client.
+  if (cfg.backend === "llamactl" && isProjectBuildTypecheck(opts.argv)) {
+    return { kind: "local", reason: "tsc_build_local" };
   }
   if (!envOverrideIsForwarded(opts.envOverride)) {
     return { kind: "local", reason: "env_not_forwarded" };
