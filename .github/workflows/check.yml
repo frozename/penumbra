@@ -125,5 +125,5 @@ jobs:
         continue-on-error: true
       - name: lint:strict (BLOCKING - ratcheted packages must stay at eslint --max-warnings=0)
         env:
-          NODE_OPTIONS: --max-old-space-size=8192
+          NODE_OPTIONS: --max-old-space-size=12288
         run: bun run lint:strict
