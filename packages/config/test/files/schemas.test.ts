@@ -410,7 +410,7 @@ describe("AgentsConfigSchema", () => {
     const agents = [{ name: "a", adapter: "stdio-acp" }];
     const remote = {
       enabled: true,
-      backend: "shadow",
+      backend: "shadow" as const,
       command: ["testhost"],
       sandbox_command: ["cell"],
       shadow_rate: 0,
