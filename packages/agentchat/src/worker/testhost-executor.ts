@@ -59,6 +59,7 @@ export interface ResolvedRemoteHeavyConfig {
   sandboxCommand?: string[];
   shadowRate?: number;
   shadowMaxConcurrent?: number;
+  shadowFingerprintWaitMs?: number;
   shadowSnapshotBudget?: Partial<import("./shadow-snapshot.js").SnapshotBudget>;
   terminals: boolean;
   reconciler: boolean;
@@ -73,6 +74,7 @@ interface RemoteHeavyConfigInput {
     sandbox_command?: string[];
     shadow_rate?: number;
     shadow_max_concurrent?: number;
+    shadow_fingerprint_wait_ms?: number;
     shadow_snapshot_max_bytes?: number;
     shadow_snapshot_max_files?: number;
     shadow_snapshot_timeout_ms?: number;
@@ -88,6 +90,7 @@ function resolveShadowControls(
   return {
     shadowRate: remote.shadow_rate ?? 1,
     shadowMaxConcurrent: remote.shadow_max_concurrent ?? 2,
+    shadowFingerprintWaitMs: remote.shadow_fingerprint_wait_ms ?? 250,
     shadowSnapshotBudget: {
       bytes: remote.shadow_snapshot_max_bytes ?? DEFAULT_SNAPSHOT_BUDGET.bytes,
       files: remote.shadow_snapshot_max_files ?? DEFAULT_SNAPSHOT_BUDGET.files,
@@ -463,11 +466,14 @@ async function captureTesthostRun(
   proc: Subprocess,
   req: RemoteHeavyRunRequest,
   cfg: ResolvedRemoteHeavyConfig,
+  leg: RemoteHeavyLeg,
 ): Promise<TesthostCompletion> {
   const configuredTimeoutMs = req.timeoutMs ?? CLASS_CAP_MS[req.jobClass];
   let stdout = "";
   let stderr = "";
-  let remaining = req.outputMaxBytes ?? DEFAULT_REMOTE_OUTPUT_MAX_BYTES;
+  let remaining =
+    req.outputMaxBytes ??
+    (leg === "shadow" ? DEFAULT_REMOTE_OUTPUT_MAX_BYTES : Number.POSITIVE_INFINITY);
   let truncated = false;
   const trim = (chunk: string): string => {
     const bytes = Buffer.from(chunk);
@@ -634,7 +640,7 @@ async function executeTesthostRun(
   const spawned = spawnTesthostClient(deps.spawn ?? Bun.spawn, prepared, req.cwd);
   if (!spawned.ok) return immediateResult("spawn_failed", elapsedMs(start));
 
-  const completion = await captureTesthostRun(spawned.proc, req, cfg);
+  const completion = await captureTesthostRun(spawned.proc, req, cfg, leg);
   const result = resultFromCompletion(completion, req.jobClass, elapsedMs(start));
   return { value: result, audit: result, stderr: completion.stderr };
 }

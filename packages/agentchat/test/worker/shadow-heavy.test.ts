@@ -378,6 +378,26 @@ test.each([
     { ran: true, exitCode: 124, timedOut: true, durationMs: 50, stdout: "", stderr: "" },
     { rc: 124, outcome: "timeout", durationMs: 50 },
   ],
+  [
+    {
+      ran: true,
+      exitCode: 0,
+      timedOut: false,
+      durationMs: 50,
+      stdout: "1 pass",
+      stderr: "",
+      truncated: true,
+    },
+    { rc: null, outcome: "not_run", skipReason: "output_truncated", outputTruncated: true },
+  ],
+  [
+    { ran: false, reason: "spawn_failed", durationMs: 12 },
+    { rc: null, outcome: "not_run", skipReason: "spawn_failed" },
+  ],
+  [
+    { ran: false, reason: "unexpected_exit:124", durationMs: 12 },
+    { rc: null, outcome: "not_run", skipReason: "unexpected_exit" },
+  ],
 ] as const)("records a complete pair for secondary evidence %#", async (sandbox, expected) => {
   const { runner, pairs, recorded } = fixture();
   const finished = Promise.withResolvers<RemoteHeavyRunResult>();
@@ -393,6 +413,24 @@ test.each([
   );
   await recorded;
   expect(pairs[0]).toMatchObject({ sandbox: expected, testhost: { outcome: "fail" } });
+});
+
+test("absolute argv paths receive the dedicated unrepresentable reason before fingerprinting", async () => {
+  const { runner, capture, pairs, recorded } = fixture();
+  await runner.runPrimaryWithShadow(
+    cfg,
+    { ...request, argv: ["bun", "test", "/tmp/spec.test.ts"] },
+    () => Promise.resolve(primary),
+    () => Promise.resolve(primary),
+    (result) => result,
+  );
+  await recorded;
+  await runner.close();
+  expect(capture).not.toHaveBeenCalled();
+  expect(pairs[0]?.sandbox).toMatchObject({
+    outcome: "not_run",
+    skipReason: "unrepresentable_argv",
+  });
 });
 
 test("counts saturated skips without queueing and observes sampling on the next call", async () => {
@@ -730,6 +768,44 @@ test("the shadow terminal uses the same output cap and audits the cell without c
       }),
       "remote heavy execution (mode=shadow, executor=cell)",
     );
+  } finally {
+    await shadow.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("terminal preparation waits briefly for a real input fingerprint", async () => {
+  const root = await mkdtemp(join(tmpdir(), "d37-real-fingerprint-"));
+  const pair = Promise.withResolvers<WriteShadowPairInput>();
+  const shadow = new ShadowHeavyRunner({
+    available: (): boolean => true,
+    record: pair.resolve,
+    log: quietLog,
+  });
+  try {
+    await git(root, "init", "-q");
+    await writeFile(join(root, "input.ts"), "export const value = 1;\n");
+    const host = join(root, "host");
+    const cell = join(root, "cell");
+    await writeFile(host, "#!/bin/sh\nsleep 0.2\nprintf '1 pass\\n'\n", { mode: 0o700 });
+    await writeFile(cell, "#!/bin/sh\nprintf '1 pass\\n'\n", { mode: 0o700 });
+    const launch = await spawnSandboxed({
+      argv: ["bun", "test"],
+      cwd: root,
+      worktreeRoot: root,
+      timeoutMs: 2000,
+      outputMaxBytes: 1024,
+      path: dirname(process.execPath) + ":/bin:/usr/bin",
+      remoteHeavy: () => ({ ...cfg, command: [host], sandboxCommand: [cell] }),
+      remoteShadow: shadow,
+      remoteTag: "real-fingerprint",
+    });
+    expect(launch).toMatchObject({ exitCode: 0, executor: "testhost" });
+    expect(await pair.promise).toMatchObject({
+      tag: "real-fingerprint",
+      testhost: { outcome: "pass" },
+      sandbox: { outcome: "pass" },
+    });
   } finally {
     await shadow.close();
     await rm(root, { recursive: true, force: true });

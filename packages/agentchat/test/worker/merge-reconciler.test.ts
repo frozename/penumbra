@@ -35,6 +35,7 @@ import {
   type ReconcilerDeps,
   type ReconcilerVerdict,
 } from "@src/worker/merge-reconciler.js";
+import type { RemoteHeavyRunResult } from "@src/worker/testhost-executor.js";
 import {
   runThoughtAnalyzer,
   type ThoughtAnalyzerDeps,
@@ -1121,6 +1122,41 @@ test("Typecheck environment failure (empty-output exec error): stamps 'error' no
   expect(logMocks.warn).toHaveBeenCalled();
 });
 
+test("truncated remote typecheck output falls back locally and cannot pass the stage", async () => {
+  const remoteCalls: string[][] = [];
+  execFailures.set("bun tsc -b", new ExecCommandError({}));
+  const reconcileWithRemote = createMergeReconciler({
+    ...mockDeps,
+    remoteHeavyRunner: () => ({
+      run(request): Promise<RemoteHeavyRunResult> {
+        remoteCalls.push(request.argv);
+        return Promise.resolve({
+          ran: true,
+          exitCode: 0,
+          stdout: "Found 0 errors.\n",
+          stderr: "",
+          timedOut: false,
+          durationMs: 1,
+          truncated: true,
+        });
+      },
+    }),
+  });
+
+  const result = await reconcileWithRemote("h-truncated-remote-typecheck");
+
+  expect(remoteCalls.some((argv) => argv.includes("tsc"))).toBe(true);
+  expect(execHistory.some((cmd) => cmd.startsWith("bun tsc -b"))).toBe(true);
+  expect(result).toMatchObject({
+    status: "typecheck_failed",
+    verification_environment_error: true,
+  });
+  expect(verdictCalls[0]).toMatchObject({
+    handoff_id: "h-truncated-remote-typecheck",
+    typecheck: "error",
+  });
+});
+
 test("Test fail: returns test_failed and skips PR creation", async () => {
   execFailures.set("bun test", new ExecCommandError({ stderr: "1 test failed" }));
 
@@ -1311,28 +1347,57 @@ async function runBaselineProvisioningScenario(
       worktreeMode: "isolated_install" as const,
     }));
 
-    // eslint-disable-next-line sonarjs/cognitive-complexity -- Preserve the fixture command dispatcher while grandfathering its pre-existing complexity.
-    const exec = (argv: string[], execOpts: { cwd: string }): Promise<ExecResult> => {
-      const cmd = argv.join(" ");
-      execCalls.push({ cmd, cwd: execOpts.cwd });
-      if (cmd === "git rev-parse HEAD") {
-        return Promise.resolve({ stdout: `${defaultBranchHeadSha}\n`, stderr: "" });
+    const resolvedCommands = new Map<string, () => Promise<ExecResult>>([
+      [
+        "git rev-parse HEAD",
+        (): Promise<ExecResult> =>
+          Promise.resolve({ stdout: `${defaultBranchHeadSha}\n`, stderr: "" }),
+      ],
+      [
+        "git rev-parse main",
+        (): Promise<ExecResult> =>
+          Promise.resolve({ stdout: `${defaultBaseTipSha}\n`, stderr: "" }),
+      ],
+      [
+        `git merge-base ${defaultBaseTipSha} ${defaultBranchHeadSha}`,
+        (): Promise<ExecResult> =>
+          Promise.resolve({ stdout: `${opts.mergeBaseSha}\n`, stderr: "" }),
+      ],
+      [
+        "git diff --name-only",
+        (): Promise<ExecResult> =>
+          Promise.resolve({ stdout: "packages/daemon/src/routes/handoffs.ts\n", stderr: "" }),
+      ],
+      [
+        "bun tsc -b packages/core packages/daemon",
+        (): Promise<ExecResult> => Promise.resolve({ stdout: "", stderr: "" }),
+      ],
+    ]);
+    const observeBranchCache = (cwd: string): void => {
+      const branchLocalCache = join(branchRoot, "local_cache");
+      if (cwd === branchRoot && existsSync(branchLocalCache)) {
+        observedBranchLocalCacheRealpath = realpathSync(branchLocalCache);
+        observedBranchLocalCacheHasSeed = existsSync(join(branchLocalCache, "fastembed.bin"));
       }
-      if (cmd === "git rev-parse main") {
-        return Promise.resolve({ stdout: `${defaultBaseTipSha}\n`, stderr: "" });
+    };
+    const observeBaseline = (cwd: string): void => {
+      const baselineNodeModules = join(cwd, "node_modules");
+      if (existsSync(baselineNodeModules)) {
+        observedBaselineNodeModulesIsSymlink = lstatSync(baselineNodeModules).isSymbolicLink();
       }
-      if (cmd === `git merge-base ${defaultBaseTipSha} ${defaultBranchHeadSha}`) {
-        return Promise.resolve({ stdout: `${opts.mergeBaseSha}\n`, stderr: "" });
+      const baselineCore = join(baselineNodeModules, "@penumbra", "core");
+      if (existsSync(baselineCore)) observedBaselineCoreRealpath = realpathSync(baselineCore);
+      observedBaselineRootRealpath = realpathSync(cwd);
+      const baselineLocalCache = join(cwd, "local_cache");
+      if (existsSync(baselineLocalCache)) {
+        observedBaselineLocalCacheRealpath = realpathSync(baselineLocalCache);
+        observedBaselineLocalCacheHasSeed = existsSync(join(baselineLocalCache, "fastembed.bin"));
       }
-      if (cmd.startsWith("git diff --name-only")) {
-        return Promise.resolve({ stdout: "packages/daemon/src/routes/handoffs.ts\n", stderr: "" });
-      }
-      if (cmd.startsWith("git diff") && cmd.includes("--shortstat")) {
-        return Promise.resolve(defaultShortStat);
-      }
-      if (cmd.startsWith("git merge-base --is-ancestor")) {
-        return Promise.resolve({ stdout: "", stderr: "" });
-      }
+    };
+    const handleWorktreeCommand = (
+      cmd: string,
+      argv: string[],
+    ): Promise<ExecResult> | undefined => {
       if (cmd.startsWith("git worktree remove --force ")) {
         rmSync(argv.at(-1) ?? "", { recursive: true, force: true });
         return Promise.resolve({ stdout: "", stderr: "" });
@@ -1342,49 +1407,50 @@ async function runBaselineProvisioningScenario(
         if (worktreePath) ensureRepoFixture(worktreePath);
         return Promise.resolve({ stdout: "", stderr: "" });
       }
-      if (cmd === "bun tsc -b packages/core packages/daemon") {
-        return Promise.resolve({ stdout: "", stderr: "" });
+      return undefined;
+    };
+    const handleInstallCommand = (cmd: string, cwd: string): Promise<ExecResult> | undefined => {
+      if (cmd !== "bun install --ignore-scripts --frozen-lockfile") return undefined;
+      if (opts.failBaselineInstall && cwd === baselineScratchPath) {
+        return Promise.reject(new ExecCommandError({ stderr: "lockfile had changes", code: 1 }));
       }
-      if (cmd === "bun install --ignore-scripts --frozen-lockfile") {
-        if (opts.failBaselineInstall && execOpts.cwd === baselineScratchPath) {
-          return Promise.reject(new ExecCommandError({ stderr: "lockfile had changes", code: 1 }));
-        }
-        materializeNodeModules(
-          execOpts.cwd,
-          Boolean(opts.contaminateBaselineConfigLink && execOpts.cwd === baselineScratchPath),
-        );
-        return Promise.resolve({ stdout: "", stderr: "" });
-      }
-      if (cmd === "bun test packages/daemon/test/") {
-        const branchLocalCache = join(branchRoot, "local_cache");
-        if (execOpts.cwd === branchRoot && existsSync(branchLocalCache)) {
-          observedBranchLocalCacheRealpath = realpathSync(branchLocalCache);
-          observedBranchLocalCacheHasSeed = existsSync(join(branchLocalCache, "fastembed.bin"));
-        }
-        if (execOpts.cwd === baselineScratchPath) {
-          const baselineNodeModules = join(execOpts.cwd, "node_modules");
-          if (existsSync(baselineNodeModules)) {
-            observedBaselineNodeModulesIsSymlink = lstatSync(baselineNodeModules).isSymbolicLink();
-          }
-          const baselineCore = join(baselineNodeModules, "@penumbra", "core");
-          if (existsSync(baselineCore)) {
-            observedBaselineCoreRealpath = realpathSync(baselineCore);
-          }
-          observedBaselineRootRealpath = realpathSync(execOpts.cwd);
-          const baselineLocalCache = join(execOpts.cwd, "local_cache");
-          if (existsSync(baselineLocalCache)) {
-            observedBaselineLocalCacheRealpath = realpathSync(baselineLocalCache);
-            observedBaselineLocalCacheHasSeed = existsSync(
-              join(baselineLocalCache, "fastembed.bin"),
-            );
-          }
-          const baselineOutput = opts.baselineOutput ?? baselineFailOutput();
-          return Promise.reject(new ExecCommandError({ stdout: baselineOutput, code: 1 }));
-        }
+      materializeNodeModules(
+        cwd,
+        Boolean(opts.contaminateBaselineConfigLink && cwd === baselineScratchPath),
+      );
+      return Promise.resolve({ stdout: "", stderr: "" });
+    };
+    const handleTestCommand = (cmd: string, cwd: string): Promise<ExecResult> | undefined => {
+      if (cmd !== "bun test packages/daemon/test/") return undefined;
+      observeBranchCache(cwd);
+      if (cwd === baselineScratchPath) {
+        observeBaseline(cwd);
         return Promise.reject(
-          new ExecCommandError({ stdout: opts.branchOutput ?? baselineFailOutput(), code: 1 }),
+          new ExecCommandError({ stdout: opts.baselineOutput ?? baselineFailOutput(), code: 1 }),
         );
       }
+      return Promise.reject(
+        new ExecCommandError({ stdout: opts.branchOutput ?? baselineFailOutput(), code: 1 }),
+      );
+    };
+    const exec = (argv: string[], execOpts: { cwd: string }): Promise<ExecResult> => {
+      const cmd = argv.join(" ");
+      execCalls.push({ cmd, cwd: execOpts.cwd });
+      const exact = resolvedCommands.get(cmd);
+      if (exact) return exact();
+      if (cmd.startsWith("git diff --name-only")) {
+        return Promise.resolve({ stdout: "packages/daemon/src/routes/handoffs.ts\n", stderr: "" });
+      }
+      if (cmd.startsWith("git diff") && cmd.includes("--shortstat"))
+        return Promise.resolve(defaultShortStat);
+      if (cmd.startsWith("git merge-base --is-ancestor"))
+        return Promise.resolve({ stdout: "", stderr: "" });
+      const worktreeResult = handleWorktreeCommand(cmd, argv);
+      if (worktreeResult !== undefined) return worktreeResult;
+      const installResult = handleInstallCommand(cmd, execOpts.cwd);
+      if (installResult !== undefined) return installResult;
+      const testResult = handleTestCommand(cmd, execOpts.cwd);
+      if (testResult !== undefined) return testResult;
       return Promise.resolve({ stdout: "", stderr: "" });
     };
 

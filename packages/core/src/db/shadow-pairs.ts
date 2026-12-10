@@ -22,8 +22,13 @@ export const SHADOW_SKIP_REASONS = [
   "unrepresentable_file_kind",
   "unrepresentable_symlink",
   "unrepresentable_name",
+  "unrepresentable_argv",
   "unrepresentable_cwd",
   "client_error",
+  "spawn_failed",
+  "client_signaled",
+  "usage",
+  "unexpected_exit",
   "output_truncated",
   "snapshot_failed",
   "snapshot_not_ready",
@@ -49,24 +54,24 @@ const SHADOW_PAIRS_DDL = `
         class                       TEXT NOT NULL CHECK (class IN ('test', 'typecheck', 'lint')),
         testhost_rc                 INTEGER,
         testhost_outcome            TEXT CHECK (testhost_outcome IS NULL OR testhost_outcome IN ('pass', 'fail', 'timeout', 'not_run')),
-        testhost_defer_reason TEXT,
-        testhost_skip_reason TEXT,
-        testhost_output_truncated INTEGER NOT NULL DEFAULT 0 CHECK (testhost_output_truncated IN (0, 1)),
+        testhost_defer_reason         TEXT,
+        testhost_skip_reason          TEXT,
+        testhost_output_truncated    INTEGER NOT NULL DEFAULT 0 CHECK (testhost_output_truncated IN (0, 1)),
         testhost_duration_ms        INTEGER CHECK (testhost_duration_ms IS NULL OR testhost_duration_ms >= 0),
         testhost_cache_hit          INTEGER CHECK (testhost_cache_hit IS NULL OR testhost_cache_hit IN (0, 1)),
         testhost_failure_set_json   TEXT NOT NULL CHECK (json_valid(testhost_failure_set_json) AND json_type(testhost_failure_set_json) = 'array'),
         testhost_result_counts_json TEXT NOT NULL CHECK (json_valid(testhost_result_counts_json) AND json_type(testhost_result_counts_json) = 'object'),
-        sandbox_rc                     INTEGER,
-        sandbox_outcome                TEXT CHECK (sandbox_outcome IS NULL OR sandbox_outcome IN ('pass', 'fail', 'timeout', 'not_run')),
-        sandbox_defer_reason TEXT,
-        skip_reason TEXT,
-        sandbox_output_truncated INTEGER NOT NULL DEFAULT 0 CHECK (sandbox_output_truncated IN (0, 1)),
+        sandbox_rc                    INTEGER,
+        sandbox_outcome               TEXT CHECK (sandbox_outcome IS NULL OR sandbox_outcome IN ('pass', 'fail', 'timeout', 'not_run')),
+        sandbox_defer_reason           TEXT,
+        sandbox_skip_reason            TEXT,
+        sandbox_output_truncated       INTEGER NOT NULL DEFAULT 0 CHECK (sandbox_output_truncated IN (0, 1)),
         sandbox_duration_ms            INTEGER CHECK (sandbox_duration_ms IS NULL OR sandbox_duration_ms >= 0),
         sandbox_cache_hit              INTEGER CHECK (sandbox_cache_hit IS NULL OR sandbox_cache_hit IN (0, 1)),
         sandbox_failure_set_json       TEXT NOT NULL CHECK (json_valid(sandbox_failure_set_json) AND json_type(sandbox_failure_set_json) = 'array'),
         sandbox_result_counts_json     TEXT NOT NULL CHECK (json_valid(sandbox_result_counts_json) AND json_type(sandbox_result_counts_json) = 'object'),
         CHECK (testhost_skip_reason IS NULL OR (testhost_outcome IS 'not_run' AND testhost_defer_reason IS NULL)),
-        CHECK (skip_reason IS NULL OR (sandbox_outcome IS 'not_run' AND sandbox_defer_reason IS NULL)),
+        CHECK (sandbox_skip_reason IS NULL OR (sandbox_outcome IS 'not_run' AND sandbox_defer_reason IS NULL)),
         CHECK (testhost_outcome IS NULL OR testhost_outcome <> 'not_run' OR testhost_rc IS NULL),
         CHECK (sandbox_outcome IS NULL OR sandbox_outcome <> 'not_run' OR sandbox_rc IS NULL)
       );
@@ -294,7 +299,7 @@ export function writeShadowPair(
         pair_id, normalization_version, created_at, tag, repo, class,
         testhost_rc, testhost_outcome, testhost_defer_reason, testhost_skip_reason, testhost_output_truncated, testhost_duration_ms,
         testhost_cache_hit, testhost_failure_set_json, testhost_result_counts_json,
-        sandbox_rc, sandbox_outcome, sandbox_defer_reason, skip_reason, sandbox_output_truncated, sandbox_duration_ms,
+        sandbox_rc, sandbox_outcome, sandbox_defer_reason, sandbox_skip_reason, sandbox_output_truncated, sandbox_duration_ms,
         sandbox_cache_hit, sandbox_failure_set_json, sandbox_result_counts_json
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ${opts?.idempotent === true ? "ON CONFLICT(pair_id) DO NOTHING" : ""}
@@ -376,7 +381,7 @@ interface ShadowPairRow {
   sandbox_rc: number | null;
   sandbox_outcome: ShadowPairOutcome | null;
   sandbox_defer_reason: string | null;
-  skip_reason: ShadowSkipReason | null;
+  sandbox_skip_reason: ShadowSkipReason | null;
   sandbox_output_truncated: number;
   sandbox_duration_ms: number | null;
   sandbox_cache_hit: number | null;
@@ -440,7 +445,7 @@ export function readShadowPairs(db: Database, opts: ReadShadowPairsOpts = {}): S
         SELECT pair_id, created_at, tag, repo, class,
                testhost_rc, testhost_outcome, testhost_defer_reason, testhost_skip_reason, testhost_output_truncated, testhost_duration_ms,
                testhost_cache_hit, testhost_failure_set_json, testhost_result_counts_json,
-               sandbox_rc, sandbox_outcome, sandbox_defer_reason, skip_reason, sandbox_output_truncated, sandbox_duration_ms,
+               sandbox_rc, sandbox_outcome, sandbox_defer_reason, sandbox_skip_reason, sandbox_output_truncated, sandbox_duration_ms,
                sandbox_cache_hit, sandbox_failure_set_json, sandbox_result_counts_json
         FROM shadow_pairs
         ${where}
@@ -470,7 +475,7 @@ export function readShadowPairs(db: Database, opts: ReadShadowPairsOpts = {}): S
       row.sandbox_rc,
       row.sandbox_outcome,
       row.sandbox_defer_reason,
-      row.skip_reason,
+      row.sandbox_skip_reason,
       row.sandbox_output_truncated,
       row.sandbox_duration_ms,
       row.sandbox_cache_hit,

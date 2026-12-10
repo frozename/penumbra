@@ -569,7 +569,17 @@ export async function spawnSandboxed(opts: SpawnSandboxedOpts): Promise<SpawnSan
     context.analysis.jobClass !== "build" &&
     !context.analysis.background &&
     opts.worktreeRoot !== undefined
-      ? opts.remoteShadow?.prepare(cfg, opts.worktreeRoot, opts.signal)
+      ? opts.remoteShadow?.prepare(cfg, opts.worktreeRoot, opts.signal, {
+          argv: context.argv,
+          cwd: opts.cwd,
+          worktreeRoot: opts.worktreeRoot,
+          jobClass: context.analysis.jobClass,
+          timeoutMs: opts.timeoutMs,
+          tag: opts.remoteTag ?? "penumbra:terminal",
+          repo: opts.remoteRepo,
+          outputMaxBytes: opts.outputMaxBytes,
+          signal: opts.signal,
+        })
       : undefined;
   const prep = opts.remotePreparation ?? owned;
   let routing: RemoteHeavyRouting;

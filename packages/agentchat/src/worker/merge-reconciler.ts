@@ -601,7 +601,7 @@ interface ReconcileCtx extends ReconcileRequest {
   };
 }
 
-type CmdResultWithTimeout = CommandResult & { timedOut?: boolean };
+type CmdResultWithTimeout = CommandResult & { timedOut?: boolean; truncated?: boolean };
 
 class ReconcileCancelled extends Error {
   readonly code = "ABORT_ERR";
@@ -651,6 +651,9 @@ function remoteCommandResult(
   remote: Extract<RemoteHeavyRunResult, { ran: true }>,
   argv: CommandArgs,
 ): CmdResultWithTimeout {
+  if (remote.truncated === true) {
+    return { stdout: remote.stdout, stderr: remote.stderr, truncated: true };
+  }
   if (remote.timedOut) return { stdout: "", stderr: "", timedOut: true };
   if (remote.exitCode === 0) return { stdout: remote.stdout, stderr: remote.stderr };
   throw new CommandFailure({
@@ -685,9 +688,11 @@ async function tryRemoteReconcileCommand(
       signal: ctx.signal,
     }),
   );
-  return remote.ran
-    ? { ran: true, result: remoteCommandResult(remote, argv) }
-    : { ran: false, reason: remote.reason };
+  if (!remote.ran) return { ran: false, reason: remote.reason };
+  const result = remoteCommandResult(remote, argv);
+  return result.truncated === true
+    ? { ran: false, reason: "output_truncated" }
+    : { ran: true, result };
 }
 
 async function execCmd(

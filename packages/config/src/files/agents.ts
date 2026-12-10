@@ -654,6 +654,7 @@ export const HeavyJobsRemoteConfigSchema = z
     sandbox_command: z.array(z.string().min(1)).min(1).optional(),
     shadow_rate: z.number().min(0).max(1).optional(),
     shadow_max_concurrent: z.number().int().positive().optional(),
+    shadow_fingerprint_wait_ms: z.number().int().min(0).max(5_000).optional(),
     shadow_snapshot_max_bytes: z.number().int().positive().optional(),
     shadow_snapshot_max_files: z.number().int().positive().optional(),
     shadow_snapshot_timeout_ms: z.number().int().positive().max(60_000).optional(),

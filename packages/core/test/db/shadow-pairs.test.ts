@@ -111,7 +111,7 @@ test("migrated schema exposes the shadow_pairs columns and indexes", () => {
     "sandbox_output_truncated",
     "sandbox_rc",
     "sandbox_result_counts_json",
-    "skip_reason",
+    "sandbox_skip_reason",
     "tag",
     "testhost_cache_hit",
     "testhost_defer_reason",

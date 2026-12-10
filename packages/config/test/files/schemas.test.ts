@@ -415,6 +415,7 @@ describe("AgentsConfigSchema", () => {
       sandbox_command: ["cell"],
       shadow_rate: 0,
       shadow_max_concurrent: 2,
+      shadow_fingerprint_wait_ms: 250,
     };
     expect(AgentsConfigSchema.parse({ agents, heavy_jobs: { remote } }).heavy_jobs?.remote).toEqual(
       remote,
@@ -424,6 +425,8 @@ describe("AgentsConfigSchema", () => {
       { shadow_rate: 1.01 },
       { shadow_max_concurrent: 0 },
       { shadow_max_concurrent: 1.5 },
+      { shadow_fingerprint_wait_ms: -1 },
+      { shadow_fingerprint_wait_ms: 5_001 },
     ]) {
       expect(
         AgentsConfigSchema.safeParse({ agents, heavy_jobs: { remote: { ...remote, ...invalid } } })

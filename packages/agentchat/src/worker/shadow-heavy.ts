@@ -66,6 +66,7 @@ interface ShadowHeavyDeps {
 type Preflight = ShadowFingerprint | ShadowSkipReason;
 export interface ShadowPreparation {
   result: () => Preflight;
+  wait: (timeoutMs: number) => Promise<Preflight>;
   dispose: () => void;
 }
 
@@ -77,6 +78,17 @@ function resultSide(
   jobClass: RemoteHeavyRunRequest["jobClass"],
   result: ShadowResult,
 ): ShadowPairSideInput {
+  if (result.truncated === true) {
+    return {
+      rc: null,
+      outcome: "not_run",
+      skipReason: "output_truncated",
+      durationMs: result.durationMs,
+      outputTruncated: true,
+      failureSet: [],
+      resultCounts: {},
+    };
+  }
   if (!result.ran) {
     const protocolDefer =
       result.reason?.startsWith("defer:") === true ||
@@ -86,7 +98,9 @@ function resultSide(
       rc: null,
       outcome: "not_run",
       deferReason: protocolDefer ? result.reason?.slice(0, 512) : undefined,
-      skipReason: protocolDefer ? undefined : (result.skipReason ?? "client_error"),
+      skipReason: protocolDefer
+        ? undefined
+        : (result.skipReason ?? clientFailureSkipReason(result.reason) ?? "client_error"),
       durationMs: result.durationMs,
       outputTruncated: result.truncated,
       failureSet: [],
@@ -110,6 +124,12 @@ function resultSide(
       .map((key) => key.slice(0, SHADOW_FAILURE_KEY_MAX)),
     resultCounts: normalizeResultCounts(jobClass, output),
   };
+}
+
+function clientFailureSkipReason(reason: string | undefined): ShadowSkipReason | undefined {
+  if (reason === "spawn_failed" || reason === "client_signaled" || reason === "usage")
+    return reason;
+  return reason?.startsWith("unexpected_exit:") ? "unexpected_exit" : undefined;
 }
 
 function budgetFor(cfg: ResolvedRemoteHeavyConfig): SnapshotBudget {
@@ -146,6 +166,7 @@ const MAX_PENDING_PAIRS = 64;
 export class ShadowHeavyRunner {
   private readonly shutdown = new AbortController();
   private readonly preparations = new Set<Promise<void>>();
+  private readonly background = new Set<Promise<void>>();
   private readonly active = new Set<Promise<ShadowResult>>();
   private readonly writes = new Set<Promise<void>>();
   private closePromise?: Promise<void>;
@@ -163,6 +184,7 @@ export class ShadowHeavyRunner {
     this.shutdown.abort();
     this.closePromise = Promise.allSettled([
       ...this.preparations,
+      ...this.background,
       ...this.active,
       ...this.writes,
     ]).then(() => undefined);
@@ -173,17 +195,26 @@ export class ShadowHeavyRunner {
     cfg: ResolvedRemoteHeavyConfig,
     root: string,
     parent?: AbortSignal,
+    req?: RemoteHeavyRunRequest,
   ): ShadowPreparation | undefined {
     if (
       cfg.backend !== "shadow" ||
       !cfg.sandboxCommand ||
       this.shutdown.signal.aborted ||
       parent?.aborted === true ||
-      !this.deps.available() ||
-      cfg.shadowRate === 0
+      !this.deps.available()
     )
       return undefined;
     if (this.preparations.size >= (cfg.shadowMaxConcurrent ?? 2)) return undefined;
+
+    const skipped = req === undefined ? this.admissionSkip(cfg) : this.skipReason(cfg, req);
+    if (skipped !== undefined) {
+      return {
+        result: () => skipped,
+        wait: () => Promise.resolve(skipped),
+        dispose: () => undefined,
+      };
+    }
 
     const budget = budgetFor(cfg);
     const controller = new AbortController();
@@ -192,16 +223,24 @@ export class ShadowHeavyRunner {
     if (parent !== undefined) signals.push(parent);
     const signal = AbortSignal.any(signals);
     let value: Preflight = "budget_preflight";
+    let readyResolve: (result: Preflight) => void = () => undefined;
+    const ready = new Promise<Preflight>((resolveReady) => {
+      readyResolve = resolveReady;
+    });
     try {
       const fingerprint = (this.deps.fingerprint ?? fingerprintShadowInputs)(root, signal, budget);
-      if (!(fingerprint instanceof Promise)) value = fingerprint;
-      else {
+      if (!(fingerprint instanceof Promise)) {
+        value = fingerprint;
+        readyResolve(value);
+      } else {
         const pending = fingerprint.then(
           (result) => {
             value = result;
+            readyResolve(result);
           },
           (error: unknown) => {
             value = snapshotError(error, deadline);
+            readyResolve(value);
           },
         );
         this.preparations.add(pending);
@@ -209,9 +248,22 @@ export class ShadowHeavyRunner {
       }
     } catch (error) {
       value = snapshotError(error, deadline);
+      readyResolve(value);
     }
     return {
       result: () => value,
+      wait: (timeoutMs): Promise<Preflight> => {
+        if (value !== "budget_preflight" || timeoutMs <= 0) return Promise.resolve(value);
+        return Promise.race([
+          ready,
+          new Promise<Preflight>((resolveReady) => {
+            const timer = setTimeout(() => {
+              resolveReady("budget_preflight");
+            }, timeoutMs);
+            if (typeof timer === "object") timer.unref();
+          }),
+        ]);
+      },
       dispose: (): void => {
         controller.abort();
       },
@@ -238,44 +290,56 @@ export class ShadowHeavyRunner {
       return launch();
     }
 
-    const skip = this.skipReason(cfg, req);
-    const own =
-      skip === undefined && prepared === undefined
-        ? this.prepare(cfg, req.worktreeRoot, req.signal)
-        : undefined;
-    // Never wait for fingerprinting on the primary's critical path.
-    const before = skip ?? (prepared ?? own)?.result() ?? "budget_preflight";
-    own?.dispose();
-    const createdAt = new Date((this.deps.now ?? Date.now)()).toISOString();
+    const prep = prepared ?? this.prepare(cfg, req.worktreeRoot, req.signal, req);
     const primary = launch();
     const cutoff = new AbortController();
     const settled = this.primaryEvidence(primary, req, cutoff, evidence);
-    const sandbox =
-      typeof before === "string"
-        ? Promise.resolve(notRun(before))
-        : this.compare(cfg, req, cutoff.signal, before, run, evidence);
-    if (typeof before !== "string") {
-      this.active.add(sandbox);
-      void sandbox.then(() => this.active.delete(sandbox));
-    }
+    const primaryFinished = primary.then(
+      () => "budget_preflight" as const,
+      () => "budget_preflight" as const,
+    );
+    const orchestration = (async (): Promise<void> => {
+      const requestSkip = this.commandSkipReason(req);
+      const current = prep?.result() ?? "budget_preflight";
+      const before =
+        requestSkip ??
+        (prep === undefined
+          ? (this.admissionSkip(cfg, req.tag) ?? "budget_preflight")
+          : current !== "budget_preflight"
+            ? current
+            : await Promise.race([prep.wait(cfg.shadowFingerprintWaitMs ?? 250), primaryFinished]));
+      if (prepared === undefined) prep?.dispose();
+      const createdAt = new Date((this.deps.now ?? Date.now)()).toISOString();
+      const sandbox =
+        typeof before === "string"
+          ? Promise.resolve(notRun(before))
+          : this.compare(cfg, req, cutoff.signal, before, run, evidence);
+      if (typeof before !== "string") {
+        this.active.add(sandbox);
+        void sandbox.then(() => this.active.delete(sandbox));
+      }
 
-    const write = Promise.all([settled, sandbox])
-      .then(async ([testhost, cell]) => {
-        await this.deps.record({
-          pairId: randomUUID(),
-          createdAt,
-          tag: req.tag,
-          repo: repoLabel(req.repo),
-          class: req.jobClass,
-          testhost: resultSide(req.jobClass, testhost),
-          sandbox: resultSide(req.jobClass, cell),
+      const write = Promise.all([settled, sandbox])
+        .then(async ([testhost, cell]) => {
+          await this.deps.record({
+            pairId: randomUUID(),
+            createdAt,
+            tag: req.tag,
+            repo: repoLabel(req.repo),
+            class: req.jobClass,
+            testhost: resultSide(req.jobClass, testhost),
+            sandbox: resultSide(req.jobClass, cell),
+          });
+        })
+        .catch((error: unknown) => {
+          this.logDrop(req.tag, String(error));
         });
-      })
-      .catch((error: unknown) => {
-        this.logDrop(req.tag, String(error));
-      });
-    this.writes.add(write);
-    void write.then(() => this.writes.delete(write));
+      this.writes.add(write);
+      void write.then(() => this.writes.delete(write));
+      await write;
+    })();
+    this.background.add(orchestration);
+    void orchestration.then(() => this.background.delete(orchestration));
     return primary;
   }
 
@@ -316,18 +380,27 @@ export class ShadowHeavyRunner {
     cfg: ResolvedRemoteHeavyConfig,
     req: RemoteHeavyRunRequest,
   ): ShadowSkipReason | undefined {
+    return this.commandSkipReason(req) ?? this.admissionSkip(cfg, req.tag);
+  }
+
+  private commandSkipReason(req: RemoteHeavyRunRequest): ShadowSkipReason | undefined {
     if (req.signal?.aborted === true) return "cancelled";
     if (isProjectBuildTypecheck(req.argv)) return "tsc_build_local";
-    if (req.argv.some((arg) => /(?:^|=)\//.test(arg))) return "unrepresentable_name";
+    if (req.argv.some((arg) => /(?:^|=)\//.test(arg))) return "unrepresentable_argv";
+    return undefined;
+  }
+
+  private admissionSkip(
+    cfg: ResolvedRemoteHeavyConfig,
+    tag?: string,
+  ): ShadowSkipReason | undefined {
     const rate = cfg.shadowRate ?? 1;
     if (rate <= 0 || (rate < 1 && (this.deps.random ?? Math.random)() >= rate))
       return "sampled_out";
-    if (this.active.size < (cfg.shadowMaxConcurrent ?? 2)) return undefined;
+    if (this.active.size + this.preparations.size < (cfg.shadowMaxConcurrent ?? 2))
+      return undefined;
     this.capacitySkips++;
-    this.deps.log.info(
-      { tag: req.tag, skipped_at_capacity: this.capacitySkips },
-      "shadow capacity reached",
-    );
+    this.deps.log.info({ tag, skipped_at_capacity: this.capacitySkips }, "shadow capacity reached");
     return "capacity";
   }
 

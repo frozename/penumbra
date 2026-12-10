@@ -485,6 +485,41 @@ describe("resolveRemoteHeavyConfig", () => {
 });
 
 describe("createTesthostRunner", () => {
+  test("keeps the primary output uncapped by default and caps the shadow leg", async () => {
+    const { createTesthostRunner } = await executor();
+    const dir = tempDir();
+    const client = writeFakeClient(
+      dir,
+      "head -c 1100000 /dev/zero | tr '\\000' x\nprintf '\\n1 pass\\n'",
+    );
+    const runner = createTesthostRunner(
+      () => ({ ...resolvedConfig([client]), backend: "shadow", sandboxCommand: [client] }),
+      {
+        env: { PATH: "/bin:/usr/bin" },
+        home: dir,
+        log: quietLog,
+      },
+    );
+    const request = {
+      argv: ["bun", "test"],
+      cwd: dir,
+      worktreeRoot: dir,
+      jobClass: "test" as const,
+      tag: "tag-output-cap",
+    };
+    const primary = await runner.run(request, "primary");
+    expect(primary).toMatchObject({ ran: true });
+    if (!primary.ran) throw new Error("expected primary check to run");
+    expect(primary.truncated).not.toBe(true);
+    expect(Buffer.byteLength(primary.stdout)).toBeGreaterThan(1024 * 1024);
+    expect(primary.stdout.endsWith("1 pass\n")).toBe(true);
+
+    const shadow = await runner.run(request, "shadow");
+    expect(shadow).toMatchObject({ ran: true, truncated: true });
+    if (!shadow.ran) throw new Error("expected shadow check to run");
+    expect(Buffer.byteLength(shadow.stdout)).toBeLessThanOrEqual(1024 * 1024);
+  });
+
   test("captures stdout and stderr separately and forwards the exact argv", async () => {
     const { createTesthostRunner } = await executor();
     const dir = tempDir();

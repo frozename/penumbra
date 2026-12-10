@@ -47,6 +47,10 @@ Shadow comparisons never enter the local heavy-job gate or fall back locally. Th
 
 Set `shadow_snapshot_max_bytes` (default 536870912), `shadow_snapshot_max_files` (default 50000), or `shadow_snapshot_timeout_ms` (default 10000) under `heavy_jobs.remote` to adjust the snapshot budgets. A comparison that exceeds a budget or cannot represent the input is recorded as skipped. Project-build typechecks are not sent to the shadow cell.
 
+`shadow_fingerprint_wait_ms` (default 250, range 0–5000) bounds how long shadow preparation waits for the early input fingerprint after starting the primary check.
+
+Known limitations: one unrepresentable entry (a gitlink, special file, escaping symlink, or non-UTF-8 name) fails the entire comparison closed with a named reason, so repositories with submodules are not shadowed. `backend: shadow` remains the configuration value for this comparison mode; individual logs identify the primary and shadow legs.
+
 ## Backgrounded commands
 
 `nohup` and background `&` heavy commands are never routed remotely. Without `setsid`, Penumbra keeps the local heavy gate held after the shell exits until the background process group is empty, bounded by the terminal timeout. A `setsid` heavy command is refused before spawning because it escapes process-group tracking and therefore the heavy-job gate.
