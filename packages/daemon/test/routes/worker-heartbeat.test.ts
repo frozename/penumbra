@@ -1,4 +1,5 @@
 import { buildServices, loadSqliteVec, migrate, type Services } from "@penumbra/core";
+import { ensureShadowPairsTable, readShadowPairs } from "@penumbra/core/db/shadow-pairs";
 import { TestEmbedder } from "@penumbra/core/testing";
 import { registerWorkerForTest } from "@penumbra/daemon/test-utils";
 import { Database } from "bun:sqlite";
@@ -6,6 +7,7 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 
 import { workerHeartbeatRoute } from "@src/routes/worker-heartbeat.js";
+import { runShadowPairsRetention } from "@src/routes/worker-shadow-pairs.js";
 import { createDaemonFetchHandler } from "@src/serve.js";
 import { WatchdogService } from "@src/services/watchdog.js";
 import { createHandoffSweeperWorker } from "@src/workers/handoff-sweeper.js";
@@ -469,4 +471,61 @@ test("POST /worker/heartbeat does not re-send cancel to a token incarnation issu
 
   expect(res.status).toBe(200);
   expect(emitted).toEqual([]);
+});
+
+test("shadow telemetry stays gated and dedupes only authenticated worker writes", async () => {
+  const services = tempServices();
+  const token = "shadow-test-token";
+  const handler = createDaemonFetchHandler({ services, token });
+  const { worker_token } = await registerWorkerForTest({
+    baseUrl: "http://x",
+    sharedBearer: token,
+    worker_id: "shadow-worker",
+    fetcher: makeFetcher(handler),
+  });
+  const send = (data: Record<string, unknown>, bearer = worker_token): Promise<Response> =>
+    handler(
+      new Request("http://x/worker/heartbeat", {
+        method: "POST",
+        headers: { authorization: `Bearer ${bearer}` },
+        body: JSON.stringify({ worker_id: "shadow-worker", ...data }),
+      }),
+    );
+  const side = {
+    rc: null,
+    outcome: "not_run",
+    skipReason: "input_changed",
+    failureSet: [],
+    resultCounts: {},
+  };
+  const pair = {
+    pairId: "stable-pair-id",
+    createdAt: "2026-04-25T00:00:00.000Z",
+    tag: "test-gate",
+    class: "test",
+    repo: "stable-project",
+    testhost: { ...side, skipReason: undefined, rc: 0, outcome: "pass" },
+    sandbox: side,
+  };
+  expect(await (await send({ shadow_probe: true })).json()).toEqual({ available: false });
+  expect((await send({ shadow_pair: pair })).status).toBe(503);
+  ensureShadowPairsTable(services.db);
+  expect(await (await send({ shadow_probe: true })).json()).toEqual({ available: true });
+  expect((await send({ shadow_pair: pair }, token)).status).toBe(403);
+  expect((await send({ worker_id: "other-worker", shadow_pair: pair })).status).toBe(403);
+  expect(readShadowPairs(services.db)).toHaveLength(0);
+  expect(await (await send({ shadow_pair: pair })).json()).toEqual({ stored: true });
+  expect(await (await send({ shadow_pair: pair })).json()).toEqual({ stored: true });
+  const rows = readShadowPairs(services.db);
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({
+    pairId: "stable-pair-id",
+    repo: "stable-project",
+    sandbox: { skipReason: "input_changed", deferReason: null },
+  });
+  runShadowPairsRetention(services, 30);
+  expect(readShadowPairs(services.db)).toHaveLength(1);
+  runShadowPairsRetention({ ...services, clock: () => new Date("2026-06-01T00:00:00Z") }, 30);
+  expect(readShadowPairs(services.db)).toHaveLength(0);
+  services.db.close();
 });

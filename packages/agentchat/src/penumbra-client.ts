@@ -8,6 +8,7 @@ import type {
   TaskClass,
   WorktreeHandle,
 } from "@penumbra/core";
+import type { WriteShadowPairInput } from "@penumbra/core/db/shadow-pairs";
 
 import { resolveDaemonStorageRoot } from "@penumbra/core";
 import { existsSync, readFileSync } from "node:fs";
@@ -542,6 +543,26 @@ export class PenumbraClient {
       }[];
     }>(`/routing/bias${qs ? `?${qs}` : ""}`);
     return res.biases;
+  }
+  async probeShadowPairs(worker_id: string, signal: AbortSignal): Promise<boolean> {
+    const response = await this.postWorker<{ available?: boolean }>(
+      "/worker/heartbeat",
+      { worker_id, shadow_probe: true },
+      { signal },
+    );
+    return response.available === true;
+  }
+  async postShadowPair(
+    worker_id: string,
+    shadow_pair: WriteShadowPairInput,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const response = await this.postWorker<{ ok?: boolean; stored?: boolean }>(
+      "/worker/heartbeat",
+      { worker_id, shadow_pair },
+      { signal },
+    );
+    if (response.stored !== true) throw new Error("daemon did not acknowledge the shadow pair");
   }
   async postHeartbeat(worker_id: string, signal?: AbortSignal): Promise<void> {
     await this.postWorker("/worker/heartbeat", { worker_id }, { signal });

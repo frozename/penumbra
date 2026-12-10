@@ -113,6 +113,7 @@ import {
   resolveScratchDispatch,
   type ScratchDispatchResolution,
 } from "../src/worker/scratch-dispatch.js";
+import { cleanStaleShadowSnapshots } from "../src/worker/shadow-snapshot.js";
 import { createWorkerShutdown } from "../src/worker/shutdown.js";
 import {
   buildRetryPayloadOrNull,
@@ -1077,7 +1078,16 @@ const thoughtAnalyzerDeps: ThoughtAnalyzerDeps = {
   },
 };
 
-const workerRemoteHeavy = createAgentchatWorkerRemoteHeavy(() => config.heavy_jobs, { log });
+const workerRemoteHeavy = createAgentchatWorkerRemoteHeavy(() => config.heavy_jobs, {
+  log,
+  channel: {
+    available: (signal) => client.probeShadowPairs(workerId, signal),
+    record: (pair, signal) => client.postShadowPair(workerId, pair, signal),
+  },
+});
+void cleanStaleShadowSnapshots().catch((err: unknown) => {
+  log.warn({ err: String(err) }, "shadow snapshot janitor failed");
+});
 const reconciles = new Set<Promise<unknown>>();
 const reconcileAbort = new AbortController();
 
@@ -1208,6 +1218,9 @@ function buildDispatchExecutor(
     permissionProfile: handoff.permission_profile ?? null,
     heavyJobGate: jobResources.heavyStageGate,
     remoteHeavy: workerRemoteHeavy.terminalConfig,
+    remoteShadow: workerRemoteHeavy.shadow,
+    remoteLog: log,
+    remoteRepo: handoff.project_id ?? undefined,
   });
 }
 
@@ -1809,6 +1822,7 @@ const heartbeatLoop = startHeartbeatLoop({
   // recovered daemon sees replayed reports quickly. Never awaited — a slow
   // drain must not delay the 15 s cadence.
   onHealthy: () => {
+    void workerRemoteHeavy.refreshShadowStorage();
     void workerBoot.drainOutbox().catch((err: unknown) => {
       log.warn({ err: String(err) }, "onHealthy outbox drain failed");
     });
@@ -1841,6 +1855,7 @@ void runWorkerControlListener({
       loadConfig: () => {
         const previous = config;
         config = loadConfigPathOrDir(configPath);
+        void workerRemoteHeavy.refreshShadowStorage();
         return { previous, next: config };
       },
       // #296: analyzer pools and analyze.* take effect on reload; capture
@@ -1875,6 +1890,7 @@ const shutdown = createWorkerShutdown({
   heartbeatLoop,
   prewarmAbort,
   reconcileAbort,
+  closeShadows: () => workerRemoteHeavy.shadow.close(),
   reconcileIdle: async () => {
     await Promise.allSettled([...reconciles]);
   },

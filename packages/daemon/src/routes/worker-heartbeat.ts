@@ -7,13 +7,17 @@ import type { Principal } from "../auth.js";
 
 import { getPrincipal, requireWorkerPrincipalMatch } from "../auth.js";
 import { json } from "./_helpers.js";
+import { readWorkerTelemetryJson, workerShadowPairsRoute } from "./worker-shadow-pairs.js";
 
 /**
  * POST /worker/heartbeat
  * Invoked by workers every ~15s to maintain liveness.
  */
 export async function workerHeartbeatRoute(req: Request, services: Services): Promise<Response> {
-  const raw = await safeJson(req);
+  const raw = await readWorkerTelemetryJson(req);
+  if (raw !== null && typeof raw === "object" && ("shadow_probe" in raw || "shadow_pair" in raw)) {
+    return workerShadowPairsRoute(req, services, raw);
+  }
   if (raw === null) {
     return json(
       { error: { code: "invalid_json", message: "request body was not valid JSON" } },
@@ -71,12 +75,4 @@ export async function workerHeartbeatRoute(req: Request, services: Services): Pr
   }
 
   return json({ ok: true });
-}
-
-async function safeJson(req: Request): Promise<unknown> {
-  try {
-    return await req.json();
-  } catch {
-    return null;
-  }
 }

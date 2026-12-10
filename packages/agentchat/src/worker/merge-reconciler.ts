@@ -601,7 +601,7 @@ interface ReconcileCtx extends ReconcileRequest {
   };
 }
 
-type CmdResultWithTimeout = CommandResult & { timedOut?: boolean };
+type CmdResultWithTimeout = CommandResult & { timedOut?: boolean; truncated?: boolean };
 
 class ReconcileCancelled extends Error {
   readonly code = "ABORT_ERR";
@@ -651,6 +651,9 @@ function remoteCommandResult(
   remote: Extract<RemoteHeavyRunResult, { ran: true }>,
   argv: CommandArgs,
 ): CmdResultWithTimeout {
+  if (remote.truncated === true) {
+    return { stdout: remote.stdout, stderr: remote.stderr, truncated: true };
+  }
   if (remote.timedOut) return { stdout: "", stderr: "", timedOut: true };
   if (remote.exitCode === 0) return { stdout: remote.stdout, stderr: remote.stderr };
   throw new CommandFailure({
@@ -681,12 +684,15 @@ async function tryRemoteReconcileCommand(
       jobClass: command.jobClass,
       timeoutMs: timeoutSeconds ? timeoutSeconds * 1000 : undefined,
       tag: `penumbra:reconcile:${ctx.handoffId}:${command.stage}`,
+      repo: ctx.projectId,
       signal: ctx.signal,
     }),
   );
-  return remote.ran
-    ? { ran: true, result: remoteCommandResult(remote, argv) }
-    : { ran: false, reason: remote.reason };
+  if (!remote.ran) return { ran: false, reason: remote.reason };
+  const result = remoteCommandResult(remote, argv);
+  return result.truncated === true
+    ? { ran: false, reason: "output_truncated" }
+    : { ran: true, result };
 }
 
 async function execCmd(
@@ -1495,22 +1501,16 @@ async function runThoughtAnalyzerIfEnabled(
   });
 }
 
-// eslint-disable-next-line sonarjs/cognitive-complexity -- Preserve reconciliation result handling while grandfathering its pre-existing complexity.
-async function emitResult(
-  ctx: ReconcileCtx | ReconcileRequest,
-  result: MergeResult,
-): Promise<void> {
+async function reportMergeProgress(ctx: ReconcileRequest, result: MergeResult): Promise<boolean> {
   const { deps, handoffId } = ctx;
-  if (result.status !== "cancelled") throwIfCancelled(ctx.signal);
-  let progressReported = true;
   try {
     await deps.postProgress(handoffId, {
       type: "merge-result",
       handoff_id: handoffId,
       ...result,
     });
+    return true;
   } catch (err) {
-    progressReported = false;
     deps.log.warn(
       {
         handoffId,
@@ -1521,8 +1521,17 @@ async function emitResult(
       },
       "merge-result progress post failed",
     );
+    return false;
   }
-  result.progressReported = progressReported;
+}
+
+async function emitResult(
+  ctx: ReconcileCtx | ReconcileRequest,
+  result: MergeResult,
+): Promise<void> {
+  const { deps, handoffId } = ctx;
+  if (result.status !== "cancelled") throwIfCancelled(ctx.signal);
+  result.progressReported = await reportMergeProgress(ctx, result);
   if (deps.captureResult) {
     try {
       await deps.captureResult(handoffId, result);
@@ -2502,6 +2511,7 @@ async function runHeavyStage(
     await entryPromise;
     throwIfCancelled(ctx.signal);
   };
+  const disposePreparation = remote.prepare?.(ctx.wt.path, ctx.signal);
   ctx.heavyStage = { stage, ensureLocal, remote };
   try {
     return await run();
@@ -2517,6 +2527,7 @@ async function runHeavyStage(
     }
     throw err;
   } finally {
+    disposePreparation?.();
     ctx.heavyStage = undefined;
     if (entryPromise) {
       const entry = await entryPromise.catch(() => undefined);
