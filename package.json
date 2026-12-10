@@ -2,6 +2,7 @@
   "name": "penumbra",
   "version": "0.0.0",
   "private": true,
+  "packageManager": "bun@1.4.3",
   "license": "MIT",
   "type": "module",
   "workspaces": [

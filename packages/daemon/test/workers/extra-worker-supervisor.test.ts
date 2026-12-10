@@ -504,8 +504,10 @@ describe("extra worker supervisor", () => {
       expect(spawnCalls).toHaveLength(0);
       expect(warnSpy).toHaveBeenCalledTimes(1);
     } finally {
-      process.env.PENUMBRA_EXTRA_WORKERS_ENABLED = previous;
+      if (previous === undefined) delete process.env.PENUMBRA_EXTRA_WORKERS_ENABLED;
+      else process.env.PENUMBRA_EXTRA_WORKERS_ENABLED = previous;
     }
+    expect(process.env.PENUMBRA_EXTRA_WORKERS_ENABLED).toBe(previous);
   });
 
   test("stop() is idempotent", async () => {
