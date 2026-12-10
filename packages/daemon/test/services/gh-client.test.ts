@@ -33,7 +33,8 @@ describe("createGhCliClient", () => {
       if (!client.getAuthenticatedLogin) throw new Error("missing getAuthenticatedLogin");
       await expectRejectsWithMessage(client.getAuthenticatedLogin(), "timed out after 20ms");
     } finally {
-      process.env.PATH = originalPath;
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
       rmSync(binDir, { recursive: true, force: true });
     }
   });
@@ -603,7 +604,8 @@ describe("createGhCliClient", () => {
       // /var -> /private/var symlink, so compare resolved paths.
       expect(realpathSync(cwdOutput ?? "")).toBe(realpathSync(binDir));
     } finally {
-      process.env.PATH = originalPath;
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
       rmSync(binDir, { recursive: true, force: true });
     }
   });

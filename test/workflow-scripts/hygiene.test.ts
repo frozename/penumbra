@@ -328,7 +328,8 @@ describe("integration-audit", () => {
       expect(protocolPrompt).toContain("/mock/home/.claude/CLAUDE.md");
       expect(protocolPrompt).not.toContain("${HOME}");
     } finally {
-      process.env.HOME = originalHome;
+      if (originalHome === undefined) delete process.env.HOME;
+      else process.env.HOME = originalHome;
     }
   });
 

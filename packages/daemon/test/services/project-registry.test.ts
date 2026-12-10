@@ -25,7 +25,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  process.env.PENUMBRA_PROJECTS_YAML = prevEnv;
+  if (prevEnv === undefined) delete process.env["PENUMBRA_PROJECTS_YAML"];
+  else process.env["PENUMBRA_PROJECTS_YAML"] = prevEnv;
   if (prevConfigDir === undefined) delete process.env.PENUMBRA_CONFIG_DIR;
   else process.env.PENUMBRA_CONFIG_DIR = prevConfigDir;
   while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true });

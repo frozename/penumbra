@@ -152,7 +152,8 @@ afterEach(() => {
   while (homes.length > 0) {
     rmSync(homes.pop()!, { recursive: true, force: true });
   }
-  process.env.HOME = previousHome;
+  if (previousHome === undefined) delete process.env.HOME;
+  else process.env.HOME = previousHome;
 });
 
 function createFakeProcess(nextPid: () => number): FakeSubprocess {
