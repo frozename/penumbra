@@ -23,7 +23,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  process.env.HOME = prevHome;
+  if (prevHome === undefined) delete process.env.HOME;
+  else process.env.HOME = prevHome;
   if (prevWorkersConfigPath === undefined) delete process.env.PENUMBRA_WORKERS_CONFIG_PATH;
   else process.env.PENUMBRA_WORKERS_CONFIG_PATH = prevWorkersConfigPath;
   while (tempDirs.length > 0) {

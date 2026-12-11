@@ -220,7 +220,8 @@ describe("merge reconciler with a project's declared verify commands", () => {
         { command: "bun test", cwd: scratch },
       ]);
     } finally {
-      process.env.PATH = previousPath;
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
     }
   });
 

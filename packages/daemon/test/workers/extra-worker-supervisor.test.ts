@@ -152,7 +152,8 @@ afterEach(() => {
   while (homes.length > 0) {
     rmSync(homes.pop()!, { recursive: true, force: true });
   }
-  process.env.HOME = previousHome;
+  if (previousHome === undefined) delete process.env.HOME;
+  else process.env.HOME = previousHome;
 });
 
 function createFakeProcess(nextPid: () => number): FakeSubprocess {
@@ -504,8 +505,10 @@ describe("extra worker supervisor", () => {
       expect(spawnCalls).toHaveLength(0);
       expect(warnSpy).toHaveBeenCalledTimes(1);
     } finally {
-      process.env.PENUMBRA_EXTRA_WORKERS_ENABLED = previous;
+      if (previous === undefined) delete process.env.PENUMBRA_EXTRA_WORKERS_ENABLED;
+      else process.env.PENUMBRA_EXTRA_WORKERS_ENABLED = previous;
     }
+    expect(process.env.PENUMBRA_EXTRA_WORKERS_ENABLED).toBe(previous);
   });
 
   test("stop() is idempotent", async () => {
