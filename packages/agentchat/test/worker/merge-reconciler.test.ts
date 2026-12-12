@@ -3,6 +3,8 @@ import {
   type Logger,
   MergeResultEventSchema,
   MergeResultStatusSchema,
+  reconcileModeOf,
+  verifyArgvOf,
   WorktreeManager,
 } from "@penumbra/core";
 import { afterAll, afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
@@ -2152,7 +2154,7 @@ describe("reconciler test step is diff-scoped", () => {
 });
 
 describe("per-project reconcile mode (#233)", () => {
-  test("git-only emits a verdict without typecheck, tests, rebase or PR", async () => {
+  test("an unset project mode emits a git-only verdict without typecheck, tests, rebase or PR", async () => {
     execFailures.set(
       `git merge-base --is-ancestor ${defaultBaseTipSha} ${defaultBranchHeadSha}`,
       new ExecCommandError({ stderr: "not-ancestor", code: 1 }),
@@ -2161,7 +2163,7 @@ describe("per-project reconcile mode (#233)", () => {
       "h1",
       makeHandoffRow({ handoff_id: "h1", project_id: "proj-x", open_pr_on_review: true }),
     );
-    const modeFor = mock((_id: string | undefined) => "git-only" as const);
+    const modeFor = mock((_id: string | undefined) => reconcileModeOf({}));
     const reconciler = createMergeReconciler({ ...mockDeps, reconcileModeFor: modeFor });
 
     const result = await reconciler("h1");
@@ -2188,6 +2190,22 @@ describe("per-project reconcile mode (#233)", () => {
       lines_deleted: 1,
       pr_url: null,
     });
+  });
+
+  test("declared verification still runs with an unset mode", async () => {
+    const entry = {
+      verify: { typecheck: ["bun run check-custom"], tests: ["bun run test-custom"] },
+    };
+    handoffRows.set("h1", makeHandoffRow({ handoff_id: "h1", project_id: "proj-x" }));
+    const reconciler = createMergeReconciler({
+      ...mockDeps,
+      reconcileModeFor: () => reconcileModeOf(entry),
+      verifyCommandsFor: () => verifyArgvOf(entry),
+    });
+    await reconciler("h1");
+    expect(execHistory).toContain("bun run check-custom");
+    expect(execHistory).toContain("bun run test-custom");
+    expect(verdictCalls[0]).toMatchObject({ typecheck: "pass", tests: "pass" });
   });
 
   test("off skips reconcile entirely", async () => {

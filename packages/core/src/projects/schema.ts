@@ -75,9 +75,10 @@ export function getGithubRepo(entry: ProjectEntry | undefined): string | undefin
   return entry.gh_repo;
 }
 
-// Unset means "full": the pre-#233 reconcile behaviour.
-export function reconcileModeOf(entry: Pick<ProjectEntry, "reconcile"> | undefined): ReconcileMode {
-  return entry?.reconcile ?? "full";
+export function reconcileModeOf(
+  entry: Pick<ProjectEntry, "reconcile" | "verify"> | undefined,
+): ReconcileMode {
+  return entry?.reconcile ?? (entry?.verify ? "full" : "git-only");
 }
 
 export interface VerifyArgv {
