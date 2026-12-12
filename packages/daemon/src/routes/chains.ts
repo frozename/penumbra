@@ -49,7 +49,7 @@ import { json } from "./_helpers.js";
 import { chainStartAdmissionDrainGuard } from "./admission-drain.js";
 import { availableBranchNameBestEffort } from "./chains-branch-precheck.js";
 import {
-  pickRoleRefillAgent,
+  firstAgentOutsideCooldown,
   readActiveRoutingBiases,
   resolveSingleRoute,
   type RouterDecisionSink,
@@ -1865,6 +1865,29 @@ export async function chainStartInternal(
   return await startActiveChain(input, services, opts);
 }
 
+function rejectCooledAnalyzer(
+  services: Services,
+  input: ChainStartRequestWithLongLived,
+  agent: string,
+): Response | null {
+  if (
+    input.dispatch_kind === "thought_analyzer" &&
+    firstAgentOutsideCooldown(services, [agent]) === null
+  ) {
+    return json(
+      {
+        error: {
+          code: "provider_quota_exhausted",
+          agent,
+          message: "Analyzer provider is in quota cooldown",
+        },
+      },
+      429,
+    );
+  }
+  return null;
+}
+
 // eslint-disable-next-line sonarjs/cognitive-complexity -- Preserve chain-start orchestration while grandfathering its pre-existing complexity.
 async function startActiveChain(
   input: ChainStartRequestWithLongLived,
@@ -1948,7 +1971,8 @@ async function startActiveChain(
 
   const seatResponse =
     rejectRetiredAgent(routedAgent) ??
-    enforcePermissionProfileSeatGate(services, routedAgent, input.permission_profile);
+    enforcePermissionProfileSeatGate(services, routedAgent, input.permission_profile) ??
+    rejectCooledAnalyzer(services, input, routedAgent);
   if (seatResponse) return seatResponse;
 
   // A profiled dispatch also requires at least one live worker that declared
@@ -3048,7 +3072,7 @@ function resolveRoleRoute(
   if (route) return { route, decision: decisionSink.decision, roleRouteAttempted: true };
   // roleAgents is non-empty here (the empty case returned above); a null pick
   // means every holder is quota-cooled (#298) and the dispatch fails closed.
-  const fallbackAgent = pickRoleRefillAgent(opts.services, roleAgents);
+  const fallbackAgent = firstAgentOutsideCooldown(opts.services, roleAgents);
   return {
     route: fallbackAgent ? { agent: fallbackAgent, role: opts.initialAgent, taskType } : null,
     decision: decisionSink.decision,
