@@ -1,6 +1,7 @@
 import {
   classifyBranchLandStatus,
   type BranchLandStatus as CoreBranchLandStatus,
+  createWorktreeGcDispatchLivenessProbe,
   selectWorktreeGcCandidates,
   type Services,
   type WorktreeManager as WorktreeManagerLocal,
@@ -273,6 +274,7 @@ export async function runWorktreeGcTick(
     handoffReader: services.handoffReader,
     gracePeriodMs,
     nowMs,
+    dispatchLiveness: createWorktreeGcDispatchLivenessProbe(services.db),
   });
   const candidates = gcCandidates.map((candidate) => candidate.handoff_id);
   const removed: string[] = [];

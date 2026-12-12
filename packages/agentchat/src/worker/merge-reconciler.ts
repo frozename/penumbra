@@ -3,6 +3,7 @@ import * as core from "@penumbra/core";
 import {
   type HandoffRow,
   type HeavyJobGate,
+  type HeavyJobGateEntry,
   ISOLATED_INSTALL_CACHE_KEY,
   isResourceKill,
   isResourceScopeLaunchFailure,
@@ -38,6 +39,13 @@ import {
   PRBaseUnavailableError,
   renderDispatchPRBody,
 } from "./github-pr-helper.js";
+import { classifyHeavyCommand } from "./sandbox-spawn.js";
+import {
+  remoteArgvFor,
+  type RemoteHeavyClass,
+  type RemoteHeavyRunner,
+  type RemoteHeavyRunResult,
+} from "./testhost-executor.js";
 import {
   runThoughtAnalyzer,
   type ThoughtAnalyzerDeps,
@@ -45,10 +53,12 @@ import {
 } from "./thought-analyzer.js";
 
 export const MERGE_RESULT_STATUSES = Object.freeze([
+  "cancelled",
   "merged",
   "rebased",
   "rebase_conflict",
   "verified",
+  "red_confirmed",
   "test_failed",
   "typecheck_failed",
   "pr_opened",
@@ -160,6 +170,22 @@ export interface ReconcilerDeps {
   settings?: Pick<Settings, "reconcileTypecheckTimeoutSec" | "reconcileTestTimeoutSec">;
   /** Serializes heavy stages host-wide and waits for the memory floor first. */
   heavyStageGate?: HeavyJobGate;
+  /** Remote heavy executor (testhost-run). Getter so config reloads apply; null/undefined = today's behaviour. */
+  remoteHeavyRunner?: () => RemoteHeavyRunner | null;
+}
+
+export class HeavyGateAdmissionError extends Error {
+  constructor(readonly reason: string) {
+    super(reason);
+    this.name = "HeavyGateAdmissionError";
+  }
+}
+
+class TestStageDeadlineExhaustedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TestStageDeadlineExhaustedError";
+  }
 }
 
 type PackageManager = NonNullable<ProjectEntry["package_manager"]>;
@@ -209,8 +235,16 @@ interface BunTestCommandOutcome {
 }
 
 interface CommandRun {
+  pid?: number;
   promise: Promise<CommandResult>;
   cancel: () => void;
+}
+
+interface LocalCommandOptions {
+  signal?: AbortSignal;
+  env?: NodeJS.ProcessEnv;
+  maxBuffer?: number;
+  skipResourceScope?: true;
 }
 
 type CommandArgs = [string, ...string[]];
@@ -274,7 +308,7 @@ function isValidPackageRoot(path: string): boolean {
 }
 
 class CommandFailure extends Error {
-  readonly exitCode: number | null;
+  readonly code: number | null;
   readonly signal: string | null;
   readonly stdout: string;
   readonly stderr: string;
@@ -288,7 +322,7 @@ class CommandFailure extends Error {
   }) {
     super(opts.message);
     this.name = "CommandFailure";
-    this.exitCode = opts.exitCode;
+    this.code = opts.exitCode;
     this.signal = opts.signal ?? null;
     this.stdout = opts.stdout;
     this.stderr = opts.stderr;
@@ -303,14 +337,6 @@ interface CommandErrorInfo {
 }
 
 function commandErrorInfo(err: unknown): CommandErrorInfo {
-  if (err instanceof CommandFailure) {
-    return {
-      exitCode: err.exitCode ?? -1,
-      signal: err.signal,
-      stdout: err.stdout,
-      stderr: err.stderr,
-    };
-  }
   if (typeof err === "object" && err !== null) {
     const e = err as { code?: unknown; signal?: unknown; stdout?: unknown; stderr?: unknown };
     return {
@@ -350,52 +376,63 @@ function noop(): void {
   // intentionally empty: used as a cancel-shim when the command is mocked
 }
 
-/**
- * Runs a command with a timeout. If it times out, kills the process group.
- */
-function startCommand(
-  argv: CommandArgs,
-  cwd: string,
-  log: Logger,
-  execFn?: ReconcilerDeps["exec"],
-): CommandRun {
+function startCommand(argv: CommandArgs, cwd: string, options: LocalCommandOptions): CommandRun {
   const [file, ...args] = argv;
-  const commandText = argv.join(" ");
-  if (execFn) {
-    return {
-      promise: execFn(argv, { cwd }),
-      cancel: noop,
-    };
-  }
 
   // git calls are light; only bun (tsc, tests) runs in a memory-capped scope.
   const spawnArgv =
-    file === "git" ? argv : wrapResourceScopeArgv(argv, { label: `reconcile-${file}` });
+    file === "git" || options.skipResourceScope
+      ? argv
+      : wrapResourceScopeArgv(argv, { label: `reconcile-${file}` });
   const proc = spawn(spawnArgv[0] ?? file, spawnArgv.slice(1), {
     cwd,
+    env: options.env,
     shell: false,
     detached: process.platform !== "win32",
   });
+  const cancel = (): void => {
+    if (proc.pid) {
+      try {
+        if (process.platform !== "win32") process.kill(-proc.pid, "SIGKILL");
+        else proc.kill("SIGKILL");
+      } catch {
+        // The process group may have already exited.
+      }
+    }
+    // An escaped descendant can keep these pipes open after the kill.
+    proc.stdout.destroy();
+    proc.stderr.destroy();
+  };
 
   let stdout = "";
   let stderr = "";
+  let stdoutBytes = 0;
+  let stderrBytes = 0;
+  const maxBuffer = options.maxBuffer ?? Infinity;
 
   proc.stdout.on("data", (d: Buffer) => {
-    stdout += d.toString();
+    stdoutBytes += d.length;
+    if (stdoutBytes > maxBuffer) cancel();
+    else stdout += d.toString();
   });
   proc.stderr.on("data", (d: Buffer) => {
-    stderr += d.toString();
+    stderrBytes += d.length;
+    if (stderrBytes > maxBuffer) cancel();
+    else stderr += d.toString();
   });
 
   return {
+    pid: proc.pid,
     promise: new Promise<CommandResult>((resolve, reject) => {
-      proc.on("close", (code, signal) => {
-        if (code === 0) {
+      proc.once("close", (code, signal) => {
+        if (stdoutBytes > maxBuffer || stderrBytes > maxBuffer) {
+          reject(new Error(`Command exceeded maxBuffer: ${argv.join(" ")}`));
+        } else if (code === 0) {
           resolve({ stdout, stderr });
         } else {
           reject(
             new CommandFailure({
-              message: `Command failed with ${signal ? `signal ${signal}` : `code ${String(code)}`}: ${commandText}`,
+              message: `Command failed with ${signal ? `signal ${signal}` : `code ${String(code)}`}: ${argv.join(" ")}`,
               exitCode: code,
               signal,
               stdout,
@@ -405,23 +442,11 @@ function startCommand(
         }
       });
 
-      proc.on("error", (err) => {
+      proc.once("error", (err) => {
         reject(err);
       });
     }),
-    cancel: (): void => {
-      log.warn({ cmd: commandText, pid: proc.pid }, "command timed out, killing process group");
-      if (!proc.pid) return;
-      try {
-        if (process.platform !== "win32") {
-          process.kill(-proc.pid, "SIGKILL");
-        } else {
-          proc.kill("SIGKILL");
-        }
-      } catch {
-        // ignore
-      }
-    },
+    cancel,
   };
 }
 
@@ -431,35 +456,38 @@ async function runCommand(
   log: Logger,
   exec: ReconcilerDeps["exec"],
   timeoutSeconds?: number,
+  options: LocalCommandOptions = {},
 ): Promise<CommandResult & { timedOut?: boolean }> {
-  const run = startCommand(argv, cwd, log, exec);
-  if (!timeoutSeconds) {
-    return await run.promise;
-  }
-
-  return await new Promise((resolve, reject) => {
-    let settled = false;
-    const timeout = setTimeout(() => {
-      if (settled) return;
-      settled = true;
+  const { signal } = options;
+  return await whileActive(signal, async () => {
+    const run: CommandRun = exec
+      ? { promise: exec(argv, { cwd, ...(signal ? { signal } : {}) }), cancel: noop }
+      : startCommand(argv, cwd, options);
+    if (!signal && timeoutSeconds === undefined) return await run.promise;
+    const interrupted = Promise.withResolvers<CmdResultWithTimeout>();
+    const onAbort = (): void => {
       run.cancel();
-      resolve({ stdout: "", stderr: "", timedOut: true });
-    }, timeoutSeconds * 1000);
-
-    run.promise.then(
-      (res) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timeout);
-        resolve(res);
-      },
-      (err: unknown) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timeout);
-        reject(err instanceof Error ? err : new Error(String(err)));
-      },
-    );
+      interrupted.reject(new ReconcileCancelled());
+    };
+    const timeout =
+      timeoutSeconds === undefined
+        ? undefined
+        : setTimeout(() => {
+            log.warn(
+              { cmd: argv.join(" "), pid: run.pid },
+              "command timed out, killing process group",
+            );
+            run.cancel();
+            interrupted.resolve({ stdout: "", stderr: "", timedOut: true });
+          }, timeoutSeconds * 1000);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      if (signal?.aborted) onAbort();
+      return await Promise.race([run.promise, interrupted.promise]);
+    } finally {
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", onAbort);
+    }
   });
 }
 
@@ -548,9 +576,13 @@ interface ReconcileSnapshot {
   diffSpec: string;
 }
 
-interface ReconcileCtx {
+interface ReconcileRequest {
   deps: ReconcilerDeps;
   handoffId: string;
+  signal?: AbortSignal;
+}
+
+interface ReconcileCtx extends ReconcileRequest {
   handoff: HandoffRow | null;
   mode: ReconcileMode;
   projectId: string | undefined;
@@ -562,17 +594,162 @@ interface ReconcileCtx {
   startedAtMs: number;
   packageJsonCache: Map<string, WorkspacePackageJson | null>;
   state: ReconcileState;
+  heavyStage?: {
+    stage: "tests" | "typecheck";
+    ensureLocal(): Promise<void>;
+    remote: RemoteHeavyRunner | null;
+  };
 }
 
-type CmdResultWithTimeout = CommandResult & { timedOut?: boolean };
+type CmdResultWithTimeout = CommandResult & { timedOut?: boolean; truncated?: boolean };
+
+class ReconcileCancelled extends Error {
+  readonly code = "ABORT_ERR";
+}
+
+function throwIfCancelled(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new ReconcileCancelled();
+}
+
+async function whileActive<T>(signal: AbortSignal | undefined, run: () => Promise<T>): Promise<T> {
+  throwIfCancelled(signal);
+  try {
+    return await run();
+  } finally {
+    throwIfCancelled(signal);
+  }
+}
+
+interface RemoteReconcileCommand {
+  runner: RemoteHeavyRunner;
+  jobClass: RemoteHeavyClass;
+  remoteArgv: string[];
+  stage: "tests" | "typecheck";
+}
+
+function isRemoteHeavyClass(
+  jobClass: ReturnType<typeof classifyHeavyCommand>,
+): jobClass is RemoteHeavyClass {
+  return jobClass === "test" || jobClass === "typecheck" || jobClass === "lint";
+}
+
+function remoteReconcileCommandFor(
+  ctx: ReconcileCtx,
+  argv: CommandArgs,
+  cwd: string,
+): RemoteReconcileCommand | null {
+  const heavyStage = ctx.heavyStage;
+  if (heavyStage?.remote === null || heavyStage === undefined || argv[0] === "git") return null;
+  const jobClass = classifyHeavyCommand(argv);
+  if (!isRemoteHeavyClass(jobClass) || !isPathInsideOrEqual(ctx.wt.path, cwd)) return null;
+  const remoteArgv = remoteArgvFor(argv);
+  if (remoteArgv === null) return null;
+  return { runner: heavyStage.remote, jobClass, remoteArgv, stage: heavyStage.stage };
+}
+
+function remoteCommandResult(
+  remote: Extract<RemoteHeavyRunResult, { ran: true }>,
+  argv: CommandArgs,
+): CmdResultWithTimeout {
+  if (remote.truncated === true) {
+    return { stdout: remote.stdout, stderr: remote.stderr, truncated: true };
+  }
+  if (remote.timedOut) return { stdout: "", stderr: "", timedOut: true };
+  if (remote.exitCode === 0) return { stdout: remote.stdout, stderr: remote.stderr };
+  throw new CommandFailure({
+    message: `Command failed with code ${String(remote.exitCode)}: ${argv.join(" ")}`,
+    exitCode: remote.exitCode,
+    signal: null,
+    stdout: remote.stdout,
+    stderr: remote.stderr,
+  });
+}
+
+type RemoteReconcileAttempt =
+  | { ran: true; result: CmdResultWithTimeout }
+  | { ran: false; reason: string };
+
+async function tryRemoteReconcileCommand(
+  ctx: ReconcileCtx,
+  command: RemoteReconcileCommand,
+  argv: CommandArgs,
+  cwd: string,
+  timeoutSeconds?: number,
+): Promise<RemoteReconcileAttempt> {
+  const remote = await whileActive(ctx.signal, () =>
+    command.runner.run({
+      argv: command.remoteArgv,
+      cwd,
+      worktreeRoot: ctx.wt.path,
+      jobClass: command.jobClass,
+      timeoutMs: timeoutSeconds ? timeoutSeconds * 1000 : undefined,
+      tag: `penumbra:reconcile:${ctx.handoffId}:${command.stage}`,
+      repo: ctx.projectId,
+      signal: ctx.signal,
+    }),
+  );
+  if (!remote.ran) return { ran: false, reason: remote.reason };
+  const result = remoteCommandResult(remote, argv);
+  return result.truncated === true
+    ? { ran: false, reason: "output_truncated" }
+    : { ran: true, result };
+}
 
 async function execCmd(
   ctx: ReconcileCtx,
   argv: CommandArgs,
   cwd: string,
   timeoutSeconds?: number,
+  deadline?: TestStageDeadline,
 ): Promise<CmdResultWithTimeout> {
-  return await runCommand(argv, cwd, ctx.deps.log, ctx.deps.exec, timeoutSeconds);
+  throwIfCancelled(ctx.signal);
+  const timeoutForCommand = (): number | undefined =>
+    deadline === undefined ? timeoutSeconds : remainingStageSeconds(deadline);
+  const remoteCommand = remoteReconcileCommandFor(ctx, argv, cwd);
+  let remoteFallback: { stage: "tests" | "typecheck"; reason: string } | null = null;
+  if (remoteCommand !== null) {
+    const remoteAttempt = await tryRemoteReconcileCommand(
+      ctx,
+      remoteCommand,
+      argv,
+      cwd,
+      timeoutForCommand(),
+    );
+    if (remoteAttempt.ran) return remoteAttempt.result;
+    remoteFallback = { stage: remoteCommand.stage, reason: remoteAttempt.reason };
+    if (deadline !== undefined && remainingStageMs(deadline) <= 0) {
+      ctx.deps.log.info(
+        { handoffId: ctx.handoffId, stage: remoteCommand.stage, reason: remoteAttempt.reason },
+        "remote heavy check did not run; falling back to local execution",
+      );
+      throw new TestStageDeadlineExhaustedError(
+        `test deadline exhausted before local fallback for ${argv.join(" ")}`,
+      );
+    }
+  }
+  if (ctx.heavyStage !== undefined && argv[0] !== "git") {
+    const admissionStartedAtMs = Date.now();
+    try {
+      await ctx.heavyStage.ensureLocal();
+    } finally {
+      const gateWaitMs = Date.now() - admissionStartedAtMs;
+      if (deadline !== undefined) deadline.expiresAtMs += gateWaitMs;
+      if (remoteFallback !== null) {
+        ctx.deps.log.info(
+          {
+            handoffId: ctx.handoffId,
+            stage: remoteFallback.stage,
+            reason: remoteFallback.reason,
+            gate_wait_ms: gateWaitMs,
+          },
+          "remote heavy check did not run; falling back to local execution",
+        );
+      }
+    }
+  }
+  return await runCommand(argv, cwd, ctx.deps.log, ctx.deps.exec, timeoutForCommand(), {
+    signal: ctx.signal,
+  });
 }
 
 async function execGit(
@@ -592,8 +769,13 @@ async function execGitSafe(
   try {
     return await execGit(ctx, args, cwd);
   } catch {
+    throwIfCancelled(ctx.signal);
     return null;
   }
+}
+
+async function cleanupGit(ctx: ReconcileCtx, args: string[], cwd: string): Promise<void> {
+  await runCommand(toCommandArgs("git", args), cwd, ctx.deps.log, ctx.deps.exec).catch(noop);
 }
 
 interface GitProbeResult {
@@ -615,6 +797,7 @@ async function execGitProbe(
     const res = await execGit(ctx, args, cwd);
     return { exitCode: 0, stdout: res.stdout, stderr: res.stderr };
   } catch (err: unknown) {
+    throwIfCancelled(ctx.signal);
     return commandErrorInfo(err);
   }
 }
@@ -629,7 +812,10 @@ function requireSnapshot(ctx: ReconcileCtx): ReconcileSnapshot {
 // #219: a worktree's common git dir names the repo it was created from, so it
 // still finds the project when the worker's registry does not know it. Returns
 // null unless git prints an absolute path ending in /.git whose parent exists.
-async function worktreeCommonRepoDir(deps: ReconcilerDeps, wtPath: string): Promise<string | null> {
+async function worktreeCommonRepoDir(
+  { deps, signal }: ReconcileRequest,
+  wtPath: string,
+): Promise<string | null> {
   if (!existsSync(wtPath)) return null;
   let stdout: string;
   try {
@@ -638,9 +824,12 @@ async function worktreeCommonRepoDir(deps: ReconcilerDeps, wtPath: string): Prom
       wtPath,
       deps.log,
       deps.exec,
+      undefined,
+      { signal },
     );
     stdout = res.stdout;
   } catch {
+    throwIfCancelled(signal);
     return null;
   }
   const commonDir = stdout.trim();
@@ -650,16 +839,16 @@ async function worktreeCommonRepoDir(deps: ReconcilerDeps, wtPath: string): Prom
 }
 
 async function resolveReconcileRepoDir(
-  deps: ReconcilerDeps,
+  request: ReconcileRequest,
   handoff: HandoffRow | null,
-  handoffId: string,
   wt: WorktreeHandle,
 ): Promise<string> {
+  const { deps, handoffId } = request;
   const projectId = handoff?.project_id ?? wt.projectId ?? undefined;
   const root = deps.worktreeManager.projectRootFor(projectId);
   if (root !== undefined) return root;
   if (projectId) {
-    const fromWorktree = await worktreeCommonRepoDir(deps, wt.path);
+    const fromWorktree = await worktreeCommonRepoDir(request, wt.path);
     if (fromWorktree !== null) {
       deps.log.info(
         { handoffId, projectId, repoDir: fromWorktree },
@@ -683,6 +872,7 @@ async function resolveBaseTip(ctx: ReconcileCtx): Promise<{ sha: string | null; 
     const sha = baseTipRes.stdout.trim();
     if (sha) return { sha, tried };
   } catch {
+    throwIfCancelled(ctx.signal);
     // fall through to the origin lookup below
   }
   if (!baseRef.startsWith("origin/") && !baseRef.startsWith("refs/")) {
@@ -699,6 +889,7 @@ async function resolveBaseTip(ctx: ReconcileCtx): Promise<{ sha: string | null; 
         return { sha, tried };
       }
     } catch {
+      throwIfCancelled(ctx.signal);
       // neither the local ref nor origin/<base> resolves
     }
   }
@@ -1047,18 +1238,22 @@ async function rebaseInScratch(ctx: ReconcileCtx, scratchPath: string): Promise<
   try {
     await execGit(ctx, ["rebase", snapshot.baseTipSha], scratchPath);
   } catch {
-    const conflictRes = await execGitSafe(
-      ctx,
-      ["diff", "--name-only", "--diff-filter=U"],
-      scratchPath,
-    );
-    const files =
-      conflictRes?.stdout
-        .split("\n")
-        .map((line) => line.trim())
-        .filter(Boolean) ?? [];
-    await execGitSafe(ctx, ["rebase", "--abort"], scratchPath);
-    return { attempted: true, result: "conflict", conflictFiles: files };
+    try {
+      throwIfCancelled(ctx.signal);
+      const conflictRes = await execGitSafe(
+        ctx,
+        ["diff", "--name-only", "--diff-filter=U"],
+        scratchPath,
+      );
+      const files =
+        conflictRes?.stdout
+          .split("\n")
+          .map((line) => line.trim())
+          .filter(Boolean) ?? [];
+      return { attempted: true, result: "conflict", conflictFiles: files };
+    } finally {
+      await cleanupGit(ctx, ["rebase", "--abort"], scratchPath);
+    }
   }
 
   const rebasedTip = (await execGit(ctx, ["rev-parse", wt.branchName], scratchPath)).stdout.trim();
@@ -1082,6 +1277,7 @@ async function rebaseInScratch(ctx: ReconcileCtx, scratchPath: string): Promise<
     );
     return { attempted: true, result: "success", rebasedBranch: wt.branchName };
   } catch (err) {
+    throwIfCancelled(ctx.signal);
     deps.log.warn({ handoffId, err: String(err) }, "auto-rebase push failed; keeping local rebase");
     return {
       attempted: true,
@@ -1130,15 +1326,16 @@ async function attemptAutoRebase(ctx: ReconcileCtx): Promise<void> {
   const scratchPath = join(scratchRoot, handoffId);
   await mkdir(scratchRoot, { recursive: true });
 
-  await execGitSafe(ctx, ["worktree", "remove", "--force", scratchPath], ctx.repoDir);
+  await cleanupGit(ctx, ["worktree", "remove", "--force", scratchPath], ctx.repoDir);
   await rm(scratchPath, { recursive: true, force: true }).catch(noop);
 
   try {
     state.rebaseOutcome = await rebaseInScratch(ctx, scratchPath);
   } catch (err) {
+    throwIfCancelled(ctx.signal);
     deps.log.warn({ handoffId, err: String(err) }, "auto-rebase failed unexpectedly");
   } finally {
-    await execGitSafe(ctx, ["worktree", "remove", "--force", scratchPath], ctx.repoDir);
+    await cleanupGit(ctx, ["worktree", "remove", "--force", scratchPath], ctx.repoDir);
     await rm(scratchPath, { recursive: true, force: true }).catch(noop);
   }
 }
@@ -1276,7 +1473,10 @@ async function buildVerdict(ctx: ReconcileCtx, result: MergeResult): Promise<Rec
   };
 }
 
-async function runThoughtAnalyzerIfEnabled(ctx: ReconcileCtx, result: MergeResult): Promise<void> {
+async function runThoughtAnalyzerIfEnabled(
+  ctx: ReconcileRequest,
+  result: MergeResult,
+): Promise<void> {
   const { deps, handoffId } = ctx;
   const config = deps.thoughtsConfig;
   if (
@@ -1301,18 +1501,16 @@ async function runThoughtAnalyzerIfEnabled(ctx: ReconcileCtx, result: MergeResul
   });
 }
 
-// eslint-disable-next-line sonarjs/cognitive-complexity -- Preserve reconciliation result handling while grandfathering its pre-existing complexity.
-async function emitResult(ctx: ReconcileCtx, result: MergeResult): Promise<void> {
+async function reportMergeProgress(ctx: ReconcileRequest, result: MergeResult): Promise<boolean> {
   const { deps, handoffId } = ctx;
-  let progressReported = true;
   try {
     await deps.postProgress(handoffId, {
       type: "merge-result",
       handoff_id: handoffId,
       ...result,
     });
+    return true;
   } catch (err) {
-    progressReported = false;
     deps.log.warn(
       {
         handoffId,
@@ -1323,8 +1521,17 @@ async function emitResult(ctx: ReconcileCtx, result: MergeResult): Promise<void>
       },
       "merge-result progress post failed",
     );
+    return false;
   }
-  result.progressReported = progressReported;
+}
+
+async function emitResult(
+  ctx: ReconcileCtx | ReconcileRequest,
+  result: MergeResult,
+): Promise<void> {
+  const { deps, handoffId } = ctx;
+  if (result.status !== "cancelled") throwIfCancelled(ctx.signal);
+  result.progressReported = await reportMergeProgress(ctx, result);
   if (deps.captureResult) {
     try {
       await deps.captureResult(handoffId, result);
@@ -1332,7 +1539,7 @@ async function emitResult(ctx: ReconcileCtx, result: MergeResult): Promise<void>
       deps.log.warn({ handoffId, err: String(err) }, "agent performance capture failed");
     }
   }
-  if (deps.emitVerdict) {
+  if (deps.emitVerdict && result.status !== "cancelled" && "wt" in ctx) {
     try {
       await deps.emitVerdict(await buildVerdict(ctx, result));
     } catch (err) {
@@ -1359,6 +1566,7 @@ async function emitInvalidInputResult(
   details: Record<string, string>,
   extra: Pick<MergeResult, "verification_environment_error"> = {},
 ): Promise<MergeResult> {
+  throwIfCancelled(ctx.signal);
   const { deps, handoffId } = ctx;
   const result: MergeResult = {
     status: "test_failed",
@@ -1415,6 +1623,7 @@ async function gatherChangedFiles(ctx: ReconcileCtx): Promise<void> {
     state.deletedPackages = scope.deletedPackages;
     state.runRootTestShard = scope.runRootTestShard;
   } catch (err) {
+    throwIfCancelled(ctx.signal);
     deps.log.warn(
       { handoffId, baseRef: ctx.baseRef, branch: wt.branchName, err: String(err) },
       "gatherChangedFiles diff failed; falling back to unscoped full-repo verification",
@@ -1566,7 +1775,7 @@ async function handleTypecheckErrorUnparsed(
 
 type DeclaredOutcome =
   | { kind: "environment"; detail: string }
-  | { kind: "fail"; command: string; how: string; output: string }
+  | { kind: "fail"; command: string; commandIndex: number; how: string; output: string }
   | { kind: "pass" }
   | { kind: "resource_killed" }
   | { kind: "timeout"; command: string };
@@ -1584,7 +1793,11 @@ function isDeclaredCommandEnvironmentFailure(info: CommandErrorInfo): boolean {
   );
 }
 
-function declaredCommandErrorOutcome(command: string, err: unknown): DeclaredOutcome {
+function declaredCommandErrorOutcome(
+  command: string,
+  commandIndex: number,
+  err: unknown,
+): DeclaredOutcome {
   const info = commandErrorInfo(err);
   if (isResourceKilledCommand(info)) return { kind: "resource_killed" };
   if (isDeclaredCommandEnvironmentFailure(info)) {
@@ -1592,7 +1805,7 @@ function declaredCommandErrorOutcome(command: string, err: unknown): DeclaredOut
   }
   const how = info.signal === null ? `exit code ${String(info.exitCode)}` : `signal ${info.signal}`;
   const output = `${info.stdout}${info.stderr}`.slice(-DECLARED_OUTPUT_TAIL_CHARS);
-  return { kind: "fail", command, how, output };
+  return { kind: "fail", command, commandIndex, how, output };
 }
 
 // Runs a project's declared gate commands in order, in the worktree, sharing
@@ -1604,13 +1817,14 @@ async function runDeclaredCommands(
   timeoutSeconds: number,
 ): Promise<DeclaredOutcome> {
   const deadline = { expiresAtMs: Date.now() + timeoutSeconds * 1000 };
-  for (const argv of commands) {
+  for (const [index, argv] of commands.entries()) {
     const command = argv.join(" ");
     try {
       const res = await execCmd(ctx, argv, ctx.wt.path, remainingStageSeconds(deadline));
       if (res.timedOut) return { kind: "timeout", command };
     } catch (err: unknown) {
-      return declaredCommandErrorOutcome(command, err);
+      if (err instanceof HeavyGateAdmissionError || err instanceof ReconcileCancelled) throw err;
+      return declaredCommandErrorOutcome(command, index, err);
     }
   }
   return { kind: "pass" };
@@ -1632,6 +1846,9 @@ async function runDeclaredStage(
   };
   const outcome = await runDeclaredCommands(ctx, commands, timeout);
   if (outcome.kind === "pass") {
+    if (stage === "tests" && isRedPhaseReconcile(ctx)) {
+      return await emitTestFailure(ctx, "RED-phase tests unexpectedly passed");
+    }
     setStatus("pass");
     return null;
   }
@@ -1652,6 +1869,17 @@ async function runDeclaredStage(
     };
     await emitResult(ctx, result);
     return result;
+  }
+  if (
+    outcome.kind === "fail" &&
+    stage === "tests" &&
+    isRedPhaseReconcile(ctx) &&
+    outcome.commandIndex === commands.length - 1
+  ) {
+    return await emitRedConfirmed(
+      ctx,
+      `RED-phase declared tests failed as expected (${outcome.command}; no baseline comparison)`,
+    );
   }
   setStatus("fail");
   const result: MergeResult =
@@ -1710,51 +1938,76 @@ async function runDeclaredTestsStage(
   return await runDeclaredStage(ctx, "tests", commands);
 }
 
+async function runBuiltInTypecheck(
+  ctx: ReconcileCtx,
+  affectedPackages: string[] | null,
+  timeout: number,
+): Promise<MergeResult | null> {
+  if (affectedPackages === null || ctx.state.deletedPackages.length > 0) {
+    return await runTypecheckOnAllPackages(ctx, timeout);
+  }
+  if (affectedPackages.length === 0) {
+    ctx.deps.log.debug({ handoffId: ctx.handoffId }, "skipping typecheck for docs-only diff");
+    ctx.state.typecheckStatus = "skipped";
+    return null;
+  }
+  return await runScopedTypecheck(ctx, affectedPackages, timeout);
+}
+
+async function emitTypecheckEnvironmentError(
+  ctx: ReconcileCtx,
+  err: unknown,
+): Promise<MergeResult> {
+  ctx.state.typecheckStatus = "error";
+  ctx.deps.log.warn(
+    { handoffId: ctx.handoffId, stage: "typecheck", err: String(err) },
+    "verification environment failed; not attributable to dispatched code",
+  );
+  const result: MergeResult = {
+    status: "typecheck_failed",
+    regression_summary: `verification environment error (typecheck): ${String(err)}`,
+    verification_environment_error: true,
+  };
+  await emitResult(ctx, result);
+  return result;
+}
+
+async function handleTypecheckStageError(
+  ctx: ReconcileCtx,
+  err: unknown,
+  affectedPackages: string[] | null,
+): Promise<MergeResult | null> {
+  if (err instanceof HeavyGateAdmissionError || err instanceof ReconcileCancelled) throw err;
+  const info = commandErrorInfo(err);
+  if (isResourceKilledCommand(info)) {
+    return await emitResourceEnvironmentError(
+      ctx,
+      "typecheck",
+      RESOURCE_KILL_DETAIL,
+      "resource_killed",
+    );
+  }
+  if (isVerificationEnvironmentFailure(info)) {
+    return await emitTypecheckEnvironmentError(ctx, err);
+  }
+  ctx.state.typecheckStatus = "fail";
+  const output = `${info.stdout}${info.stderr}`;
+  const diagnostics = parseTypecheckDiagnostics(output);
+  if (diagnostics.length > 0 && (ctx.state.changedFiles.size > 0 || affectedPackages === null)) {
+    return await handleTypecheckErrorWithDiagnostics(ctx, diagnostics);
+  }
+  return await handleTypecheckErrorUnparsed(ctx, info, output);
+}
+
 async function runTypecheckStage(ctx: ReconcileCtx): Promise<MergeResult | null> {
   if (ctx.verify) return await runDeclaredStage(ctx, "typecheck", ctx.verify.typecheck);
   const timeout = ctx.deps.settings?.reconcileTypecheckTimeoutSec ?? 120;
   const affectedPackages = ctx.state.affectedPackages;
   try {
-    if (affectedPackages === null || ctx.state.deletedPackages.length > 0) {
-      return await runTypecheckOnAllPackages(ctx, timeout);
-    }
-    if (affectedPackages.length === 0) {
-      ctx.deps.log.debug({ handoffId: ctx.handoffId }, "skipping typecheck for docs-only diff");
-      ctx.state.typecheckStatus = "skipped";
-      return null;
-    }
-    return await runScopedTypecheck(ctx, affectedPackages, timeout);
+    return await runBuiltInTypecheck(ctx, affectedPackages, timeout);
   } catch (err: unknown) {
-    const info = commandErrorInfo(err);
-    if (isResourceKilledCommand(info)) {
-      return await emitResourceEnvironmentError(
-        ctx,
-        "typecheck",
-        RESOURCE_KILL_DETAIL,
-        "resource_killed",
-      );
-    }
-    if (isVerificationEnvironmentFailure(info)) {
-      ctx.state.typecheckStatus = "error";
-      ctx.deps.log.warn(
-        { handoffId: ctx.handoffId, stage: "typecheck", err: String(err) },
-        "verification environment failed; not attributable to dispatched code",
-      );
-      const result: MergeResult = {
-        status: "typecheck_failed",
-        regression_summary: `verification environment error (typecheck): ${String(err)}`,
-        verification_environment_error: true,
-      };
-      await emitResult(ctx, result);
-      return result;
-    }
-    ctx.state.typecheckStatus = "fail";
-    const output = `${info.stdout}${info.stderr}`;
-    const diagnostics = parseTypecheckDiagnostics(output);
-    if (diagnostics.length > 0 && (ctx.state.changedFiles.size > 0 || affectedPackages === null)) {
-      return await handleTypecheckErrorWithDiagnostics(ctx, diagnostics);
-    }
-    return await handleTypecheckErrorUnparsed(ctx, info, output);
+    if (err instanceof ReconcileCancelled) throw err;
+    return await handleTypecheckStageError(ctx, err, affectedPackages);
   }
 }
 
@@ -1765,14 +2018,26 @@ function didBunTestCommandPass(exitCode: number, report: BunTestReport): boolean
   return isKnownBunTeardownPanicPass(report);
 }
 
+function isRunnerCrashWithoutSummary(info: CommandErrorInfo, report: BunTestReport): boolean {
+  if (report.reachedSummary) return false;
+  const output = `${info.stdout}\n${info.stderr}`;
+  return (
+    info.exitCode === 133 ||
+    info.exitCode === 139 ||
+    info.signal === "SIGSEGV" ||
+    info.signal === "SIGABRT" ||
+    /Bun has crashed|Segmentation fault/i.test(output)
+  );
+}
+
 async function runParsedBunCommand(
   ctx: ReconcileCtx,
   argv: CommandArgs,
   cwd: string,
-  timeout: number,
+  deadline: TestStageDeadline,
 ): Promise<BunTestCommandOutcome> {
   try {
-    const res = await execCmd(ctx, argv, cwd, timeout);
+    const res = await execCmd(ctx, argv, cwd, undefined, deadline);
     const stdout = res.stdout;
     const stderr = res.stderr;
     const report = parseBunTestReport(`${stdout}${stderr}`);
@@ -1787,11 +2052,14 @@ async function runParsedBunCommand(
       report,
     };
   } catch (err: unknown) {
+    if (err instanceof HeavyGateAdmissionError || err instanceof ReconcileCancelled) throw err;
+    if (err instanceof TestStageDeadlineExhaustedError) return environmentFailureOutcome(err);
     const info = commandErrorInfo(err);
     const report = parseBunTestReport(`${info.stdout}${info.stderr}`);
     return {
       timedOut: false,
-      envFailure: isVerificationEnvironmentFailure(info),
+      envFailure:
+        isVerificationEnvironmentFailure(info) || isRunnerCrashWithoutSummary(info, report),
       resourceKilled: isResourceKilledCommand(info),
       passed: didBunTestCommandPass(info.exitCode, report),
       exitCode: info.exitCode,
@@ -1806,9 +2074,9 @@ async function runBunTestCommand(
   ctx: ReconcileCtx,
   testArgs: string[],
   cwd: string,
-  timeout: number,
+  deadline: TestStageDeadline,
 ): Promise<BunTestCommandOutcome> {
-  return await runParsedBunCommand(ctx, toCommandArgs("bun", ["test", ...testArgs]), cwd, timeout);
+  return await runParsedBunCommand(ctx, toCommandArgs("bun", ["test", ...testArgs]), cwd, deadline);
 }
 
 // The repo's real gate shards root-level tests (test/, scripts/) through this
@@ -1882,16 +2150,26 @@ function isolatedProvisioning(): CoreIsolatedProvisioning {
 
 function coreInstallRunner(ctx: ReconcileCtx): WorktreeCommandRunner | undefined {
   const exec = ctx.deps.exec;
-  if (!exec) return undefined;
+  if (!exec && !ctx.signal) return undefined;
   return async (cmd, args, opts) => {
-    const execOpts: ReconcilerExecOptions = { cwd: opts?.cwd ?? process.cwd() };
-    if (opts?.timeout !== undefined) execOpts.timeout = opts.timeout;
-    if (opts?.maxBuffer !== undefined) execOpts.maxBuffer = opts.maxBuffer;
-    if (opts?.encoding !== undefined) execOpts.encoding = opts.encoding;
-    if (opts?.signal !== undefined) execOpts.signal = opts.signal;
-    if (opts?.env !== undefined) execOpts.env = opts.env;
-    if (opts?.stdio !== undefined) execOpts.stdio = opts.stdio;
-    return await exec([cmd, ...args], execOpts);
+    const execOpts: ReconcilerExecOptions = { ...opts, cwd: opts?.cwd ?? process.cwd() };
+    if (exec) return await whileActive(ctx.signal, () => exec([cmd, ...args], execOpts));
+
+    const result = await runCommand(
+      [cmd, ...args],
+      execOpts.cwd,
+      ctx.deps.log,
+      undefined,
+      opts?.timeout !== undefined ? opts.timeout / 1000 : undefined,
+      {
+        signal: ctx.signal,
+        env: opts?.env,
+        maxBuffer: opts?.maxBuffer,
+        skipResourceScope: true,
+      },
+    );
+    if (result.timedOut) throw Object.assign(new Error("install timed out"), { code: "ETIMEDOUT" });
+    return result;
   };
 }
 
@@ -1974,7 +2252,7 @@ interface TestStageDeadline {
 }
 
 function remainingStageMs(deadline: TestStageDeadline): number {
-  return Math.max(1, deadline.expiresAtMs - Date.now());
+  return deadline.expiresAtMs - Date.now();
 }
 
 function remainingStageSeconds(deadline: TestStageDeadline): number {
@@ -1984,14 +2262,17 @@ function remainingStageSeconds(deadline: TestStageDeadline): number {
 async function runBunTestBaseline(
   ctx: ReconcileCtx,
   testArgs: string[],
-  deadline: TestStageDeadline,
+  timeoutSeconds: number,
 ): Promise<BunTestCommandOutcome> {
   const { deps, handoffId } = ctx;
   const snapshot = requireSnapshot(ctx);
   const scratchRoot = deps.rebaseScratchRoot ?? join(homedir(), ".penumbra", "rebase-scratch");
   const scratchPath = join(scratchRoot, "test-baseline", safePathToken(handoffId));
+  await ctx.heavyStage?.ensureLocal();
+  throwIfCancelled(ctx.signal);
+  const deadline = { expiresAtMs: Date.now() + timeoutSeconds * 1000 };
   await mkdir(dirname(scratchPath), { recursive: true });
-  await execGitSafe(ctx, ["worktree", "remove", "--force", scratchPath], ctx.repoDir);
+  await cleanupGit(ctx, ["worktree", "remove", "--force", scratchPath], ctx.repoDir);
   await rm(scratchPath, { recursive: true, force: true }).catch(noop);
   try {
     await execGit(
@@ -2002,42 +2283,75 @@ async function runBunTestBaseline(
     const provisioning = isolatedProvisioning();
     provisioning.prepareEscapingFileDependencyLinks(ctx.repoDir, scratchPath);
     provisioning.provisionLocalCache(ctx.repoDir, scratchPath);
+    const installRemainingMs = remainingStageMs(deadline);
+    if (installRemainingMs <= 0) throw new Error("baseline deadline exhausted before install");
     await provisioning.runIsolatedInstall(scratchPath, {
       runner: coreInstallRunner(ctx),
-      timeoutMs: remainingStageMs(deadline),
+      signal: ctx.signal,
+      timeoutMs: installRemainingMs,
       packageManager: ctx.deps.packageManagerFor?.(ctx.projectId),
     });
+    throwIfCancelled(ctx.signal);
     provisioning.materializeWorkspaceLinks(scratchPath);
     await assertOwnedTestNodeModules(scratchPath, "baseline");
-    return await runBunTestCommand(ctx, testArgs, scratchPath, remainingStageSeconds(deadline));
+    if (remainingStageMs(deadline) <= 0) {
+      throw new Error("baseline deadline exhausted before test run");
+    }
+    return await runBunTestCommand(ctx, testArgs, scratchPath, deadline);
   } catch (err) {
+    throwIfCancelled(ctx.signal);
+    if (err instanceof HeavyGateAdmissionError || err instanceof ReconcileCancelled) throw err;
     return environmentFailureOutcome(err);
   } finally {
-    await execGitSafe(ctx, ["worktree", "remove", "--force", scratchPath], ctx.repoDir);
+    await cleanupGit(ctx, ["worktree", "remove", "--force", scratchPath], ctx.repoDir);
     await rm(scratchPath, { recursive: true, force: true }).catch(noop);
+  }
+}
+
+async function waitForSharedBaseline(
+  pending: Promise<BunTestCommandOutcome>,
+  signal?: AbortSignal,
+): Promise<BunTestCommandOutcome> {
+  if (!signal) return await pending;
+  throwIfCancelled(signal);
+  const interrupted = Promise.withResolvers<never>();
+  const onAbort = (): void => {
+    interrupted.reject(new ReconcileCancelled());
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    return await Promise.race([pending, interrupted.promise]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
   }
 }
 
 async function getCachedBunTestBaseline(
   ctx: ReconcileCtx,
   testArgs: string[],
-  deadline: TestStageDeadline,
+  timeoutSeconds: number,
 ): Promise<BunTestCommandOutcome> {
   const key = await testBaselineCacheKey(ctx, testArgs);
-  let pending = testBaselineCache.get(key);
-  if (!pending) {
-    pending = runBunTestBaseline(ctx, testArgs, deadline);
-    testBaselineCache.set(key, pending);
-  }
-  try {
-    const outcome = await pending;
-    if (outcome.envFailure && testBaselineCache.get(key) === pending) {
-      testBaselineCache.delete(key);
-    }
-    return outcome;
-  } catch (err) {
+  const evict = (pending: Promise<BunTestCommandOutcome>): void => {
     if (testBaselineCache.get(key) === pending) testBaselineCache.delete(key);
-    throw err;
+  };
+  for (;;) {
+    throwIfCancelled(ctx.signal);
+    const shared = testBaselineCache.get(key);
+    const pending = shared ?? runBunTestBaseline(ctx, testArgs, timeoutSeconds);
+    if (!shared) testBaselineCache.set(key, pending);
+    // Only the owner needs to wait for baseline cleanup on cancellation.
+    const waiterSignal = shared && ctx.signal;
+    try {
+      const outcome = await waitForSharedBaseline(pending, waiterSignal);
+      if (outcome.envFailure || outcome.timedOut) evict(pending);
+      return outcome;
+    } catch (err) {
+      throwIfCancelled(waiterSignal);
+      evict(pending);
+      if (!(err instanceof ReconcileCancelled)) throw err;
+      // A shared run uses its owner's signal. Still-active waiters retry.
+    }
   }
 }
 
@@ -2109,6 +2423,7 @@ async function emitTestFailure(
 async function emitTestEnvironmentError(
   ctx: ReconcileCtx,
   regressionSummary: string,
+  opts: { timedOut?: boolean } = {},
 ): Promise<MergeResult> {
   ctx.state.testStatus = "error";
   ctx.deps.log.warn(
@@ -2119,6 +2434,7 @@ async function emitTestEnvironmentError(
     status: "test_failed",
     regression_summary: `verification environment error (tests): ${regressionSummary}`,
     verification_environment_error: true,
+    ...(opts.timedOut === true ? { timed_out: true } : {}),
   };
   await emitResult(ctx, result);
   return result;
@@ -2160,57 +2476,156 @@ async function runHeavyStage(
   run: () => Promise<MergeResult | null>,
 ): Promise<MergeResult | null> {
   const gate = ctx.deps.heavyStageGate;
+  const remote = ctx.deps.remoteHeavyRunner?.() ?? null;
   // Declared verify commands run for every diff, docs-only included.
   const runsCommands = ctx.verify !== undefined || stageRunsCommands(ctx.state, stage);
-  if (!gate || !runsCommands) return await run();
-  const entry = await gate.enter(`reconcile-${stage}`);
-  if (!entry.ok) {
-    return await emitResourceEnvironmentError(
-      ctx,
-      stage,
-      entry.reason,
-      "resource_admission_timeout",
-    );
+  if (!remote) {
+    if (!gate || !runsCommands) return await run();
+    const entry = await gate.enter(`reconcile-${stage}`, ctx.signal);
+    if (!entry.ok) {
+      throwIfCancelled(ctx.signal);
+      return await emitResourceEnvironmentError(
+        ctx,
+        stage,
+        entry.reason,
+        "resource_admission_timeout",
+      );
+    }
+    try {
+      throwIfCancelled(ctx.signal);
+      return await run();
+    } finally {
+      await entry.release();
+    }
   }
+  if (!runsCommands) return await run();
+
+  type GateLease = Extract<HeavyJobGateEntry, { ok: true }>;
+  let entryPromise: Promise<GateLease> | undefined;
+  const ensureLocal = async (): Promise<void> => {
+    if (!gate) return;
+    entryPromise ??= gate.enter(`reconcile-${stage}`, ctx.signal).then((entry) => {
+      if (!entry.ok) throw new HeavyGateAdmissionError(entry.reason);
+      return entry;
+    });
+    await entryPromise;
+    throwIfCancelled(ctx.signal);
+  };
+  const disposePreparation = remote.prepare?.(ctx.wt.path, ctx.signal);
+  ctx.heavyStage = { stage, ensureLocal, remote };
   try {
     return await run();
+  } catch (err) {
+    throwIfCancelled(ctx.signal);
+    if (err instanceof HeavyGateAdmissionError) {
+      return await emitResourceEnvironmentError(
+        ctx,
+        stage,
+        err.reason,
+        "resource_admission_timeout",
+      );
+    }
+    throw err;
   } finally {
-    await entry.release();
+    disposePreparation?.();
+    ctx.heavyStage = undefined;
+    if (entryPromise) {
+      const entry = await entryPromise.catch(() => undefined);
+      if (entry) await entry.release();
+    }
   }
 }
 
-async function evaluateBunTestOutcome(
+function isRedPhaseReconcile(ctx: ReconcileCtx): boolean {
+  return [ctx.handoff?.branch_name, ctx.wt.branchName].some(
+    (branch) => branch?.startsWith("test/red-") === true,
+  );
+}
+
+async function emitRedConfirmed(
+  ctx: ReconcileCtx,
+  summary = "RED-phase tests failed as expected",
+): Promise<MergeResult> {
+  ctx.state.testStatus = "pass";
+  const result: MergeResult = {
+    status: "red_confirmed",
+    regression_summary: summary,
+  };
+  await emitResult(ctx, result);
+  return result;
+}
+
+async function emitRedConfirmedWithoutBaseline(
+  ctx: ReconcileCtx,
+  issue: string,
+): Promise<MergeResult> {
+  return await emitRedConfirmed(
+    ctx,
+    `RED-phase tests failed as expected (baseline unavailable: ${issue}; no comparison made)`,
+  );
+}
+
+function bunTestBaselineIssue(baseline: BunTestCommandOutcome): string | null {
+  if (baseline.timedOut) return "baseline tests timed out";
+  if (baseline.resourceKilled) return `baseline ${RESOURCE_KILL_DETAIL}`;
+  if (baseline.envFailure) {
+    return testOutcomeOutput(baseline) || "empty stdout/stderr from baseline test command";
+  }
+  if (!baseline.report.reachedSummary) {
+    return testOutcomeOutput(baseline) || "baseline tests did not reach a summary";
+  }
+  if (!isCredibleBunTestBaseline(baseline)) {
+    return "baseline ran no successful tests and reported only load errors";
+  }
+  return null;
+}
+
+async function confirmRedOutcome(
   ctx: ReconcileCtx,
   testArgs: string[],
-  deadline: TestStageDeadline,
+  timeoutSeconds: number,
+  outcome: BunTestCommandOutcome,
+  deferRejection: boolean,
+): Promise<MergeResult | null> {
+  if (outcome.report.assertionFailureKeys.length === 0) {
+    ctx.state.testStatus = "fail";
+    return deferRejection ? null : await emitRedRejection(ctx);
+  }
+  let baseline: BunTestCommandOutcome;
+  try {
+    baseline = await getCachedBunTestBaseline(ctx, testArgs, timeoutSeconds);
+  } catch (err: unknown) {
+    if (err instanceof HeavyGateAdmissionError) throw err;
+    return await emitRedConfirmedWithoutBaseline(ctx, String(err));
+  }
+  const issue = bunTestBaselineIssue(baseline);
+  if (issue !== null) return await emitRedConfirmedWithoutBaseline(ctx, issue);
+
+  const newFailureKeys = new Set(findNewFailureKeys(outcome, baseline));
+  if (outcome.report.assertionFailureKeys.some((key) => newFailureKeys.has(key))) {
+    return await emitRedConfirmed(ctx);
+  }
+  ctx.state.testStatus = "fail";
+  return deferRejection ? null : await emitRedRejection(ctx);
+}
+
+async function emitRedRejection(ctx: ReconcileCtx): Promise<MergeResult> {
+  return await emitTestFailure(
+    ctx,
+    ctx.state.testStatus === "fail"
+      ? "RED branch added no new failing test"
+      : "RED-phase tests unexpectedly passed",
+  );
+}
+
+async function compareOutcomeAgainstBaseline(
+  ctx: ReconcileCtx,
+  testArgs: string[],
+  timeoutSeconds: number,
   outcome: BunTestCommandOutcome,
 ): Promise<MergeResult | null> {
-  if (outcome.timedOut) {
-    return await emitTestFailure(ctx, "tests timed out", true);
-  }
-  if (outcome.resourceKilled) {
-    return await emitResourceEnvironmentError(
-      ctx,
-      "tests",
-      RESOURCE_KILL_DETAIL,
-      "resource_killed",
-    );
-  }
-  if (outcome.envFailure) {
-    return await emitTestEnvironmentError(ctx, "empty stdout/stderr from test command");
-  }
-  if (outcome.passed) {
-    ctx.state.testStatus = "pass";
-    return null;
-  }
-  if (!canCompareAgainstBaseline(outcome)) {
-    return await emitTestFailure(ctx, testOutcomeOutput(outcome) || "tests failed");
-  }
-
-  const baseline = await getCachedBunTestBaseline(ctx, testArgs, deadline);
-  if (baseline.timedOut) {
-    return await emitTestEnvironmentError(ctx, "baseline tests timed out");
-  }
+  const baseline = await getCachedBunTestBaseline(ctx, testArgs, timeoutSeconds);
+  const issue = bunTestBaselineIssue(baseline);
   if (baseline.resourceKilled) {
     return await emitResourceEnvironmentError(
       ctx,
@@ -2219,24 +2634,7 @@ async function evaluateBunTestOutcome(
       "resource_killed",
     );
   }
-  if (baseline.envFailure) {
-    return await emitTestEnvironmentError(
-      ctx,
-      testOutcomeOutput(baseline) || "empty stdout/stderr from baseline test command",
-    );
-  }
-  if (!baseline.report.reachedSummary) {
-    return await emitTestEnvironmentError(
-      ctx,
-      testOutcomeOutput(baseline) || "baseline tests did not reach a summary",
-    );
-  }
-  if (!isCredibleBunTestBaseline(baseline)) {
-    return await emitTestEnvironmentError(
-      ctx,
-      "baseline ran no successful tests and reported only load errors",
-    );
-  }
+  if (issue !== null) return await emitTestEnvironmentError(ctx, issue);
   const newFailureKeys = findNewFailureKeys(outcome, baseline);
   if (newFailureKeys.length === 0) {
     ctx.deps.log.warn(
@@ -2247,6 +2645,47 @@ async function evaluateBunTestOutcome(
     return null;
   }
   return await emitTestFailure(ctx, formatNewTestFailures(newFailureKeys, outcome));
+}
+
+async function evaluateBunTestOutcome(
+  ctx: ReconcileCtx,
+  testArgs: string[],
+  timeoutSeconds: number,
+  outcome: BunTestCommandOutcome,
+  opts: { deferRedRejection?: boolean } = {},
+): Promise<MergeResult | null> {
+  if (outcome.timedOut) {
+    return await emitTestEnvironmentError(ctx, "tests timed out", { timedOut: true });
+  }
+  if (outcome.resourceKilled) {
+    return await emitResourceEnvironmentError(
+      ctx,
+      "tests",
+      RESOURCE_KILL_DETAIL,
+      "resource_killed",
+    );
+  }
+  if (outcome.envFailure) {
+    return await emitTestEnvironmentError(
+      ctx,
+      testOutcomeOutput(outcome) || "empty stdout/stderr from test command",
+    );
+  }
+  const redPhase = isRedPhaseReconcile(ctx);
+  const deferRedRejection = opts.deferRedRejection === true;
+  if (outcome.passed) {
+    if (redPhase && !deferRedRejection) return await emitRedRejection(ctx);
+    if (!redPhase) ctx.state.testStatus = "pass";
+    return null;
+  }
+  if (redPhase) {
+    return await confirmRedOutcome(ctx, testArgs, timeoutSeconds, outcome, deferRedRejection);
+  }
+  if (!canCompareAgainstBaseline(outcome)) {
+    return await emitTestFailure(ctx, testOutcomeOutput(outcome) || "tests failed");
+  }
+
+  return await compareOutcomeAgainstBaseline(ctx, testArgs, timeoutSeconds, outcome);
 }
 
 async function runTestsStage(ctx: ReconcileCtx): Promise<MergeResult | null> {
@@ -2272,8 +2711,8 @@ async function runTestsStage(ctx: ReconcileCtx): Promise<MergeResult | null> {
       return await evaluateBunTestOutcome(
         ctx,
         [],
-        deadline,
-        await runBunTestCommand(ctx, [], wt.path, remainingStageSeconds(deadline)),
+        timeout,
+        await runBunTestCommand(ctx, [], wt.path, deadline),
       );
     }
     if (affectedPackages.length === 0 && !state.runRootTestShard) {
@@ -2303,13 +2742,14 @@ async function runTestsStage(ctx: ReconcileCtx): Promise<MergeResult | null> {
     }
     // Deliberate check-then-run TOCTOU: filesystem tampering after this point
     // is outside the reconciler's threat model.
-    return await runDiffScopedShards(ctx, scopedTestPaths, deadline);
+    return await runDiffScopedShards(ctx, scopedTestPaths, deadline, timeout);
   } catch (err: unknown) {
     return await emitTestsStageError(ctx, err);
   }
 }
 
 async function emitTestsStageError(ctx: ReconcileCtx, err: unknown): Promise<MergeResult> {
+  if (err instanceof HeavyGateAdmissionError || err instanceof ReconcileCancelled) throw err;
   const { deps, handoffId, state } = ctx;
   const info = commandErrorInfo(err);
   if (isResourceKilledCommand(info)) {
@@ -2347,6 +2787,7 @@ async function runDiffScopedShards(
   ctx: ReconcileCtx,
   scopedTestPaths: string[],
   deadline: TestStageDeadline,
+  timeoutSeconds: number,
 ): Promise<MergeResult | null> {
   const commandsUsed: string[] = [];
   if (scopedTestPaths.length > 0) {
@@ -2355,25 +2796,22 @@ async function runDiffScopedShards(
     const scopedResult = await evaluateBunTestOutcome(
       ctx,
       scopedTestPaths,
-      deadline,
-      await runBunTestCommand(ctx, scopedTestPaths, ctx.wt.path, remainingStageSeconds(deadline)),
+      timeoutSeconds,
+      await runBunTestCommand(ctx, scopedTestPaths, ctx.wt.path, deadline),
+      { deferRedRejection: ctx.state.runRootTestShard },
     );
     if (scopedResult) return scopedResult;
   }
   if (ctx.state.runRootTestShard) {
     commandsUsed.push(ROOT_TEST_SHARD_COMMAND.join(" "));
     ctx.state.testCommandUsed = commandsUsed.join(" && ");
-    return await evaluateBunTestOutcome(
+    const rootResult = await evaluateBunTestOutcome(
       ctx,
       [...ROOT_TEST_SHARD_TEST_ARGS],
-      deadline,
-      await runParsedBunCommand(
-        ctx,
-        ROOT_TEST_SHARD_COMMAND,
-        ctx.wt.path,
-        remainingStageSeconds(deadline),
-      ),
+      timeoutSeconds,
+      await runParsedBunCommand(ctx, ROOT_TEST_SHARD_COMMAND, ctx.wt.path, deadline),
     );
+    if (rootResult) return rootResult;
   }
   return null;
 }
@@ -2401,6 +2839,7 @@ async function runPrCreationStage(ctx: ReconcileCtx): Promise<MergeResult> {
     if (ctx.mode === "full") {
       await attemptAutoRebase(ctx);
     }
+    throwIfCancelled(ctx.signal);
     const shouldOpenPr = ctx.mode === "full" && handoff?.open_pr_on_review === true;
     if (!shouldOpenPr) {
       const result: MergeResult = { status: "verified" };
@@ -2413,25 +2852,50 @@ async function runPrCreationStage(ctx: ReconcileCtx): Promise<MergeResult> {
     }
     const createPR = deps.createDispatchPR ?? createDispatchPR;
     const titleLine = dispatchPrompt.split("\n")[0] ?? "";
-    const prResult = await createPR(
-      {
-        branch: wt.branchName,
-        baseBranch: baseRef,
-        title: `[${agentName}] ${titleLine.slice(0, 60)}`,
-        body: renderDispatchPRBody({
-          agentName,
-          handoffId,
-          conversationId,
-          prompt: dispatchPrompt,
-          typecheckStatus: "pass",
-          testCommand: state.testCommandUsed,
-          testSummary: "pass",
-          diffStats: diffStatsRes.stdout,
-        }),
-        draft: false,
-        cwd: wt.path,
-      },
-      deps.log,
+    const prResult = await whileActive(ctx.signal, () =>
+      createPR(
+        {
+          branch: wt.branchName,
+          baseBranch: baseRef,
+          title: `[${agentName}] ${titleLine.slice(0, 60)}`,
+          body: renderDispatchPRBody({
+            agentName,
+            handoffId,
+            conversationId,
+            prompt: dispatchPrompt,
+            typecheckStatus: "pass",
+            testCommand: state.testCommandUsed,
+            testSummary: "pass",
+            diffStats: diffStatsRes.stdout,
+          }),
+          draft: false,
+          cwd: wt.path,
+        },
+        deps.log,
+        {
+          run: async (file, args, { cwd, env }) => {
+            try {
+              const result = await runCommand(
+                [file, ...args],
+                cwd,
+                deps.log,
+                undefined,
+                undefined,
+                {
+                  signal: ctx.signal,
+                  env,
+                  skipResourceScope: true,
+                },
+              );
+              return { ...result, code: 0 };
+            } catch (err) {
+              if (!(err instanceof CommandFailure)) throw err;
+              const { exitCode: code, stdout, stderr } = commandErrorInfo(err);
+              return { stdout, stderr, code };
+            }
+          },
+        },
+      ),
     );
 
     const result: MergeResult = {
@@ -2446,6 +2910,7 @@ async function runPrCreationStage(ctx: ReconcileCtx): Promise<MergeResult> {
     await emitResult(ctx, result);
     return result;
   } catch (err: unknown) {
+    throwIfCancelled(ctx.signal);
     deps.log.error({ handoffId, err: String(err) }, "PR creation failed");
     const result: MergeResult = {
       status: "pr_creation_failed",
@@ -2457,10 +2922,23 @@ async function runPrCreationStage(ctx: ReconcileCtx): Promise<MergeResult> {
   }
 }
 
+async function runReconcileChecks(ctx: ReconcileCtx): Promise<MergeResult | null> {
+  throwIfCancelled(ctx.signal);
+  if (ctx.mode === "git-only") return null;
+  const typecheck = await runHeavyStage(ctx, "typecheck", () => runTypecheckStage(ctx));
+  if (typecheck) return typecheck;
+  throwIfCancelled(ctx.signal);
+  const tests = await runHeavyStage(ctx, "tests", () => runTestsStage(ctx));
+  if (!tests) throwIfCancelled(ctx.signal);
+  return tests;
+}
+
 export function createMergeReconciler(
   deps: ReconcilerDeps,
-): (handoffId: string) => Promise<MergeResult> {
-  return async function reconcileWorktree(handoffId: string): Promise<MergeResult> {
+): (handoffId: string, signal?: AbortSignal) => Promise<MergeResult> {
+  async function reconcileWorktree(request: ReconcileRequest): Promise<MergeResult> {
+    const { deps, handoffId, signal } = request;
+    throwIfCancelled(signal);
     const wt = deps.worktreeManager.getWorktree(handoffId);
     if (!wt) {
       deps.log.debug({ handoffId }, "no worktree found for reconciliation, skipping");
@@ -2469,7 +2947,7 @@ export function createMergeReconciler(
 
     deps.log.info({ handoffId, path: wt.path }, "starting worktree reconciliation");
     const startedAtMs = Date.now();
-    const handoff = await deps.getHandoff(handoffId);
+    const handoff = await whileActive(signal, () => deps.getHandoff(handoffId));
     const projectId = handoff?.project_id ?? wt.projectId ?? undefined;
     const mode = deps.reconcileModeFor?.(projectId) ?? "full";
     if (mode === "off") {
@@ -2480,11 +2958,10 @@ export function createMergeReconciler(
     // all share the same value. Validation happens after the ctx is in scope.
     const baseRef =
       handoff?.branch_base && handoff.branch_base !== "main" ? handoff.branch_base : "main";
-    const repoDir = await resolveReconcileRepoDir(deps, handoff, handoffId, wt);
+    const repoDir = await whileActive(signal, () => resolveReconcileRepoDir(request, handoff, wt));
 
     const ctx: ReconcileCtx = {
-      deps,
-      handoffId,
+      ...request,
       handoff,
       mode,
       projectId,
@@ -2542,16 +3019,25 @@ export function createMergeReconciler(
     }
     await gatherChangedFiles(ctx);
 
-    if (ctx.mode !== "git-only") {
-      const typecheckResult = await runHeavyStage(ctx, "typecheck", () => runTypecheckStage(ctx));
-      if (typecheckResult) return typecheckResult;
-
-      const testResult = await runHeavyStage(ctx, "tests", () => runTestsStage(ctx));
-      if (testResult) return testResult;
-    }
+    const checksResult = await runReconcileChecks(ctx);
+    if (checksResult) return checksResult;
 
     return await globalMergeLock.withLock(async () => {
+      throwIfCancelled(signal);
       return await runPrCreationStage(ctx);
     });
+  }
+
+  return async (handoffId, signal) => {
+    const request = { deps, handoffId, signal };
+    try {
+      return await reconcileWorktree(request);
+    } catch (err) {
+      if (!(err instanceof ReconcileCancelled)) throw err;
+      deps.log.info({ handoffId }, "reconciliation cancelled");
+      const result: MergeResult = { status: "cancelled" };
+      await emitResult(request, result);
+      return result;
+    }
   };
 }

@@ -127,6 +127,20 @@ test("claim called once per event; dispatch called once on success", async () =>
   expect(d.postProgress).toHaveBeenCalled();
 });
 
+test("a re-claim passes the daemon's prior-attempt proof through to the dispatch", async () => {
+  const d = deps({
+    claim: mock().mockResolvedValue({ status: "dispatched", prior_attempt_dead: false }),
+  });
+  const dispatcher = createWorkerDispatcher(d);
+  await dispatcher.handle(baseHandoff("h-reclaim"));
+  await dispatcher.idle();
+  const [dispatched] = mockCalls<[{ handoff_id: string; prior_attempt_dead?: boolean }]>(
+    d.dispatch,
+  )[0] ?? [undefined];
+  expect(dispatched?.handoff_id).toBe("h-reclaim");
+  expect(dispatched?.prior_attempt_dead).toBe(false);
+});
+
 interface ProgressPayload {
   type: string;
 }

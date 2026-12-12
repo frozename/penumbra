@@ -49,8 +49,21 @@ describe("dispatch event contract", () => {
     expect(DispatchEventKindSchema.safeParse("claim.seat_cap_refused").success).toBe(true);
   });
 
+  it("DispatchEventKindSchema accepts claim.capacity_group_cap_refused", () => {
+    expect(DispatchEventKindSchema.safeParse("claim.capacity_group_cap_refused").success).toBe(
+      true,
+    );
+  });
+
   it("DispatchEventKindSchema accepts worker.recovery.drain_released", () => {
     expect(DispatchEventKindSchema.safeParse("worker.recovery.drain_released").success).toBe(true);
+  });
+
+  it("DispatchEventKindSchema accepts the watchdog live-session kinds", () => {
+    expect(DispatchEventKindSchema.safeParse("watchdog.requeue_skipped_live").success).toBe(true);
+    expect(DispatchEventKindSchema.safeParse("watchdog.readopted_live_prior_attempt").success).toBe(
+      true,
+    );
   });
 
   it("DispatchEventKindSchema accepts dream_p1_promotion_retry_exhausted", () => {

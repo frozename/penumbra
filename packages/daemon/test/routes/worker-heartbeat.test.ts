@@ -1,4 +1,5 @@
 import { buildServices, loadSqliteVec, migrate, type Services } from "@penumbra/core";
+import { ensureShadowPairsTable, readShadowPairs } from "@penumbra/core/db/shadow-pairs";
 import { TestEmbedder } from "@penumbra/core/testing";
 import { registerWorkerForTest } from "@penumbra/daemon/test-utils";
 import { Database } from "bun:sqlite";
@@ -6,8 +7,10 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 
 import { workerHeartbeatRoute } from "@src/routes/worker-heartbeat.js";
+import { runShadowPairsRetention } from "@src/routes/worker-shadow-pairs.js";
 import { createDaemonFetchHandler } from "@src/serve.js";
 import { WatchdogService } from "@src/services/watchdog.js";
+import { createHandoffSweeperWorker } from "@src/workers/handoff-sweeper.js";
 
 try {
   if (process.platform === "darwin") {
@@ -356,4 +359,173 @@ test("POST /worker/heartbeat re-sends cancel for the worker's dispatched handoff
   expect(emitted).toEqual([
     { type: "cancel", conversation_id: "conv-h-hb-cancel", handoff_id: "h-hb-cancel" },
   ]);
+});
+
+test("POST /worker/heartbeat re-sends cancel for a sweeper-expired open dispatch until worker dispatch.end", async () => {
+  const services = tempServices();
+  services.clock = (): Date => new Date("2026-04-26T01:00:00.000Z");
+  const token = "secret-token";
+  const fetchHandler = createDaemonFetchHandler({ services, token });
+  const { worker_token } = await registerWorkerForTest({
+    baseUrl: "http://x",
+    sharedBearer: token,
+    worker_id: "W-A",
+    fetcher: makeFetcher(fetchHandler),
+  });
+  seedApprovedHandoff(services, "h-hb-expired-cancel");
+  expect(services.handoffWriter.claimDispatch("h-hb-expired-cancel", "W-A")).toBe(true);
+  services.dispatchEventLog.record({
+    handoff_id: "h-hb-expired-cancel",
+    worker_id: "W-A",
+    source: "worker",
+    kind: "dispatch.start",
+    ts: "2026-04-26T00:00:01.000Z",
+  });
+
+  const sweeper = createHandoffSweeperWorker({
+    services,
+    isWorkerHeartbeatFresh: () => false,
+  });
+  await sweeper.tick();
+  const expired = services.handoffReader.get("h-hb-expired-cancel");
+  expect(expired?.status).toBe("expired");
+  expect(expired?.cancel_requested_at).not.toBeNull();
+
+  const heartbeat = (): Promise<Response> =>
+    fetchHandler(
+      new Request("http://x/worker/heartbeat", {
+        method: "POST",
+        headers: { authorization: `Bearer ${worker_token}` },
+        body: JSON.stringify({ worker_id: "W-A" }),
+      }),
+    );
+  const emitted: unknown[] = [];
+  services.workerControl.subscribe((event) => emitted.push(event));
+
+  expect((await heartbeat()).status).toBe(200);
+  expect(emitted).toEqual([
+    {
+      type: "cancel",
+      conversation_id: "conv-h-hb-expired-cancel",
+      handoff_id: "h-hb-expired-cancel",
+    },
+  ]);
+
+  services.dispatchEventLog.record({
+    handoff_id: "h-hb-expired-cancel",
+    worker_id: "W-A",
+    source: "worker",
+    kind: "dispatch.end",
+    ts: "2026-04-26T01:00:01.000Z",
+  });
+  expect((await heartbeat()).status).toBe(200);
+  expect(emitted).toHaveLength(1);
+});
+
+test("POST /worker/heartbeat does not re-send cancel to a token incarnation issued after the claim", async () => {
+  const services = tempServices();
+  services.clock = (): Date => new Date("2026-04-26T01:00:00.000Z");
+  const token = "secret-token";
+  const fetchHandler = createDaemonFetchHandler({ services, token });
+  seedApprovedHandoff(services, "h-hb-postclaim-cancel");
+  expect(services.handoffWriter.claimDispatch("h-hb-postclaim-cancel", "W-A")).toBe(true);
+  services.dispatchEventLog.record({
+    handoff_id: "h-hb-postclaim-cancel",
+    worker_id: "W-A",
+    source: "worker",
+    kind: "dispatch.start",
+    ts: "2026-04-26T00:00:01.000Z",
+  });
+
+  const sweeper = createHandoffSweeperWorker({
+    services,
+    isWorkerHeartbeatFresh: () => false,
+  });
+  await sweeper.tick();
+  expect(services.handoffReader.get("h-hb-postclaim-cancel")?.status).toBe("expired");
+
+  const { worker_token } = await registerWorkerForTest({
+    baseUrl: "http://x",
+    sharedBearer: token,
+    worker_id: "W-A",
+    fetcher: makeFetcher(fetchHandler),
+  });
+  const claim = services.handoffReader.get("h-hb-postclaim-cancel");
+  const claimMs = Date.parse(claim?.last_dispatch_started_at ?? "");
+  expect(Number.isFinite(claimMs)).toBe(true);
+  const tokenHash = createHash("sha256").update(worker_token).digest("hex");
+  services.db.run(`UPDATE worker_tokens SET issued_at=? WHERE token_hash=?`, [
+    claimMs + 1_000,
+    tokenHash,
+  ]);
+
+  const emitted: unknown[] = [];
+  services.workerControl.subscribe((event) => emitted.push(event));
+  const res = await fetchHandler(
+    new Request("http://x/worker/heartbeat", {
+      method: "POST",
+      headers: { authorization: `Bearer ${worker_token}` },
+      body: JSON.stringify({ worker_id: "W-A" }),
+    }),
+  );
+
+  expect(res.status).toBe(200);
+  expect(emitted).toEqual([]);
+});
+
+test("shadow telemetry stays gated and dedupes only authenticated worker writes", async () => {
+  const services = tempServices();
+  const token = "shadow-test-token";
+  const handler = createDaemonFetchHandler({ services, token });
+  const { worker_token } = await registerWorkerForTest({
+    baseUrl: "http://x",
+    sharedBearer: token,
+    worker_id: "shadow-worker",
+    fetcher: makeFetcher(handler),
+  });
+  const send = (data: Record<string, unknown>, bearer = worker_token): Promise<Response> =>
+    handler(
+      new Request("http://x/worker/heartbeat", {
+        method: "POST",
+        headers: { authorization: `Bearer ${bearer}` },
+        body: JSON.stringify({ worker_id: "shadow-worker", ...data }),
+      }),
+    );
+  const side = {
+    rc: null,
+    outcome: "not_run",
+    skipReason: "input_changed",
+    failureSet: [],
+    resultCounts: {},
+  };
+  const pair = {
+    pairId: "stable-pair-id",
+    createdAt: "2026-04-25T00:00:00.000Z",
+    tag: "test-gate",
+    class: "test",
+    repo: "stable-project",
+    testhost: { ...side, skipReason: undefined, rc: 0, outcome: "pass" },
+    sandbox: side,
+  };
+  expect(await (await send({ shadow_probe: true })).json()).toEqual({ available: false });
+  expect((await send({ shadow_pair: pair })).status).toBe(503);
+  ensureShadowPairsTable(services.db);
+  expect(await (await send({ shadow_probe: true })).json()).toEqual({ available: true });
+  expect((await send({ shadow_pair: pair }, token)).status).toBe(403);
+  expect((await send({ worker_id: "other-worker", shadow_pair: pair })).status).toBe(403);
+  expect(readShadowPairs(services.db)).toHaveLength(0);
+  expect(await (await send({ shadow_pair: pair })).json()).toEqual({ stored: true });
+  expect(await (await send({ shadow_pair: pair })).json()).toEqual({ stored: true });
+  const rows = readShadowPairs(services.db);
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({
+    pairId: "stable-pair-id",
+    repo: "stable-project",
+    sandbox: { skipReason: "input_changed", deferReason: null },
+  });
+  runShadowPairsRetention(services, 30);
+  expect(readShadowPairs(services.db)).toHaveLength(1);
+  runShadowPairsRetention({ ...services, clock: () => new Date("2026-06-01T00:00:00Z") }, 30);
+  expect(readShadowPairs(services.db)).toHaveLength(0);
+  services.db.close();
 });

@@ -23,6 +23,7 @@ import {
   type ReconcilerDeps,
   type ReconcilerVerdict,
 } from "@src/worker/merge-reconciler.js";
+import type { RemoteHeavyRunResult } from "@src/worker/testhost-executor.js";
 
 interface ExecResult {
   stdout: string;
@@ -58,11 +59,26 @@ let mergeBaseSha = "c".repeat(40);
 const execHistory: { cmd: string; cwd: string }[] = [];
 const verdicts: ReconcilerVerdict[] = [];
 let diffOutput = "packages/daemon/src/routes/handoffs.ts\n";
-let branchTestOutcome: "pass" | "pre-existing-fail" | "new-fail" | "panic-pass" | "crash" = "pass";
+let branchTestOutcome:
+  | "pass"
+  | "pre-existing-fail"
+  | "new-fail"
+  | "panic-pass"
+  | "crash"
+  | "segfault" = "pass";
 let baseHasPreExistingFailure = false;
 let holdBranchTestOpen = false;
+let holdBaselineTestOpen = false;
 let branchTestOutputOverride: string | null = null;
+let rootTestOutputOverride: string | null = null;
 let baseTestOutputOverride: string | null = null;
+let handoffBranchName: string | null = null;
+let fakeNowMs: number | null = null;
+let restoreDateNow: (() => void) | null = null;
+let advanceNowOnBranchTestMs = 0;
+let advanceNowOnBaselineTestStartMs = 0;
+let advanceNowOnBaselineWorktreeAddMs = 0;
+let baselineTestRunCount = 0;
 let tempRoot = "";
 let mainRepoDir = "";
 let branchWorktreeRoot = "";
@@ -139,6 +155,7 @@ function makeHandoffRow(overrides: Partial<HandoffRow> = {}): HandoffRow {
     cancel_requested_at: null,
     worker_id: null,
     parent_handoff_id: null,
+    branch_name: handoffBranchName,
     dispatch_attempts: 0,
     max_dispatch_attempts: 3,
     ...overrides,
@@ -165,8 +182,8 @@ Ran ${String(count)} tests across 1 files. [12.00ms]
 }
 
 function failOutput(name: string, count = 9): string {
-  return `(fail) ${name} [2.00ms]
-error: expect(received).toBe(expected)
+  return `error: expect(received).toBe(expected)
+(fail) ${name} [2.00ms]
 
  ${String(count - 1)} pass
  1 fail
@@ -266,6 +283,18 @@ Bun has crashed
 
 function isBaselineCwd(cwd: string): boolean {
   return cwd.includes("test-baseline");
+}
+
+function useFakeNow(startMs: number): void {
+  fakeNowMs = startMs;
+  const dateNowSpy = spyOn(Date, "now").mockImplementation(() => fakeNowMs ?? startMs);
+  restoreDateNow = (): void => {
+    dateNowSpy.mockRestore();
+  };
+}
+
+function advanceFakeNow(ms: number): void {
+  if (fakeNowMs !== null) fakeNowMs += ms;
 }
 
 function ensureRepoFixture(root: string): void {
@@ -368,6 +397,9 @@ function execMock(argv: string[], opts: ExecOptions): Promise<ExecResult> {
   if (cmd.startsWith("git worktree add --detach ")) {
     const worktreePath = argv[4];
     if (worktreePath !== undefined) {
+      if (worktreePath.includes("test-baseline")) {
+        advanceFakeNow(advanceNowOnBaselineWorktreeAddMs);
+      }
       ensureRepoFixture(worktreePath);
     }
     return Promise.resolve({ stdout: "", stderr: "" });
@@ -399,6 +431,12 @@ function execMock(argv: string[], opts: ExecOptions): Promise<ExecResult> {
     return Promise.resolve({ stdout: "", stderr: "" });
   }
   if (cmd.startsWith("bun scripts/bun-test-gate.ts ")) {
+    if (rootTestOutputOverride !== null) {
+      return Promise.reject(new ExecCommandError({ stdout: rootTestOutputOverride, code: 1 }));
+    }
+    return Promise.resolve({ stdout: passOutput(), stderr: "" });
+  }
+  if (cmd.startsWith("bun test --path-ignore-patterns=packages/**") && isBaselineCwd(opts.cwd)) {
     return Promise.resolve({ stdout: passOutput(), stderr: "" });
   }
   if (cmd === `bun test ${DELETED_PACKAGE_TEST_DIR}`) {
@@ -416,6 +454,11 @@ function execMock(argv: string[], opts: ExecOptions): Promise<ExecResult> {
       return new Promise<ExecResult>(() => undefined);
     }
     if (isBaselineCwd(opts.cwd)) {
+      baselineTestRunCount++;
+      if (holdBaselineTestOpen) {
+        advanceFakeNow(advanceNowOnBaselineTestStartMs);
+        return new Promise<ExecResult>(() => undefined);
+      }
       const baselineNodeModules = join(opts.cwd, "node_modules");
       if (existsSync(baselineNodeModules)) {
         observedBaselineNodeModulesIsSymlink = lstatSync(baselineNodeModules).isSymbolicLink();
@@ -443,6 +486,7 @@ function execMock(argv: string[], opts: ExecOptions): Promise<ExecResult> {
       }
       return Promise.resolve({ stdout: passOutput(), stderr: "" });
     }
+    advanceFakeNow(advanceNowOnBranchTestMs);
     if (branchTestOutputOverride !== null) {
       return Promise.reject(new ExecCommandError({ stdout: branchTestOutputOverride, code: 1 }));
     }
@@ -470,6 +514,14 @@ function execMock(argv: string[], opts: ExecOptions): Promise<ExecResult> {
         new ExecCommandError({
           stderr: "panic(main thread): A C++ exception occurred\nBun has crashed\n",
           code: 133,
+        }),
+      );
+    }
+    if (branchTestOutcome === "segfault") {
+      return Promise.reject(
+        new ExecCommandError({
+          stderr: "Segmentation fault at 0x0\n",
+          code: 139,
         }),
       );
     }
@@ -534,8 +586,16 @@ beforeEach(() => {
   branchTestOutcome = "pass";
   baseHasPreExistingFailure = false;
   holdBranchTestOpen = false;
+  holdBaselineTestOpen = false;
   branchTestOutputOverride = null;
+  rootTestOutputOverride = null;
   baseTestOutputOverride = null;
+  handoffBranchName = null;
+  fakeNowMs = null;
+  advanceNowOnBranchTestMs = 0;
+  advanceNowOnBaselineTestStartMs = 0;
+  advanceNowOnBaselineWorktreeAddMs = 0;
+  baselineTestRunCount = 0;
   failBaselineInstall = false;
   timeoutBaselineInstall = false;
   contaminateBaselineConfigLink = false;
@@ -559,6 +619,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  restoreDateNow?.();
+  restoreDateNow = null;
   rmSync(tempRoot, { recursive: true, force: true });
 });
 
@@ -741,21 +803,43 @@ test("baseline install failure fails closed", async () => {
   });
 });
 
-test("baseline install is bounded by the remaining tests-stage timeout", async () => {
+test("baseline install gets a full budget after the branch run uses most of its own", async () => {
+  useFakeNow(1_000_000);
   mergeBaseSha = "n".repeat(40);
   baseHasPreExistingFailure = true;
   branchTestOutcome = "pre-existing-fail";
+  advanceNowOnBranchTestMs = 850;
   deps.settings = {
     reconcileTypecheckTimeoutSec: 1,
     reconcileTestTimeoutSec: 1,
   };
 
-  await makeReconciler()("h-baseline-install-timeout-options");
+  const result = await makeReconciler()("h-baseline-install-timeout-options");
 
-  expect(observedBaselineInstallOptions?.timeout).toBeGreaterThan(0);
+  expect(result.status).toBe("verified");
+  expect(observedBaselineInstallOptions?.timeout).toBeGreaterThan(900);
   expect(observedBaselineInstallOptions?.timeout).toBeLessThanOrEqual(1000);
   expect(observedBaselineInstallOptions?.maxBuffer).toBe(1024 * 1024 * 10);
   expect(observedBaselineInstallOptions?.encoding).toBe("utf8");
+});
+
+test("an expired baseline deadline reports exhaustion before install", async () => {
+  useFakeNow(1_000_000);
+  mergeBaseSha = "n".repeat(40);
+  branchTestOutcome = "new-fail";
+  advanceNowOnBaselineWorktreeAddMs = 1500;
+  deps.settings = {
+    reconcileTypecheckTimeoutSec: 1,
+    reconcileTestTimeoutSec: 1,
+  };
+
+  const result = await makeReconciler()("h-baseline-deadline-exhausted");
+
+  expect(result.status).toBe("test_failed");
+  expect(result.verification_environment_error).toBe(true);
+  expect(result.regression_summary).toContain("baseline deadline exhausted before install");
+  expect(result.regression_summary).not.toContain("after 1ms");
+  expect(observedBaselineInstallOptions).toBeNull();
 });
 
 test("timed-out baseline install fails closed as a test environment error", async () => {
@@ -795,6 +879,32 @@ test("failed baseline installs are retried on the next reconcile", async () => {
   const second = await makeReconciler()("h-baseline-install-retry-b");
 
   expect(second.status).toBe("verified");
+});
+
+test("timed-out baselines are not cached for later handoffs", async () => {
+  useFakeNow(1_000_000);
+  mergeBaseSha = "p".repeat(40);
+  branchTestOutcome = "new-fail";
+  holdBaselineTestOpen = true;
+  advanceNowOnBaselineTestStartMs = 1_100;
+  deps.settings = {
+    reconcileTypecheckTimeoutSec: 1,
+    reconcileTestTimeoutSec: 1,
+  };
+
+  const first = await makeReconciler()("h-baseline-test-timeout-cache-a");
+  expect(first.status).toBe("test_failed");
+  expect(first.verification_environment_error).toBe(true);
+  expect(first.regression_summary).toContain("baseline tests timed out");
+  expect(baselineTestRunCount).toBe(1);
+
+  holdBaselineTestOpen = false;
+  const second = await makeReconciler()("h-baseline-test-timeout-cache-b");
+
+  expect(second.status).toBe("test_failed");
+  expect(second.verification_environment_error).toBeUndefined();
+  expect(second.regression_summary).toContain("new test failures");
+  expect(baselineTestRunCount).toBe(2);
 });
 
 test("baseline cache key changes when the merge-base lockfile changes", async () => {
@@ -1093,6 +1203,193 @@ test("scoped test failure introduced only by the branch fails the branch", async
   });
 });
 
+test("RED branch confirms a new assertion and reuses the baseline (kills reject-new-assertion and bypass-cache)", async () => {
+  handoffBranchName = "test/red-issue-42_abcdef12";
+  branchTestOutcome = "new-fail";
+  baseHasPreExistingFailure = true;
+
+  const result = await makeReconciler()("h-red-confirmed");
+
+  expect(result.status).toBe("red_confirmed");
+  expect(baselineTestRunCount).toBe(1);
+  expect(
+    execHistory.some(
+      ({ cmd }) => cmd.endsWith(` ${mergeBaseSha}`) && cmd.startsWith("git worktree add --detach"),
+    ),
+  ).toBe(true);
+  expect(verdicts[0]).toMatchObject({
+    handoff_id: "h-red-confirmed",
+    tests: "pass",
+  });
+  expect((await makeReconciler()("h-red-confirmed-cached")).status).toBe("red_confirmed");
+  expect(baselineTestRunCount).toBe(1);
+});
+
+test("RED branch rejects only pre-existing assertions (kills ignore-baseline-keys)", async () => {
+  handoffBranchName = "test/red-issue-42_abcdef12";
+  branchTestOutcome = "pre-existing-fail";
+  baseHasPreExistingFailure = true;
+
+  const result = await makeReconciler()("h-red-pre-existing");
+
+  expect(result.status).toBe("test_failed");
+  expect(result.regression_summary).toBe("RED branch added no new failing test");
+  expect(verdicts[0]).toMatchObject({ handoff_id: "h-red-pre-existing", tests: "fail" });
+});
+
+test("RED branch rejects a new module-load error (kills count-any-new-failure)", async () => {
+  handoffBranchName = "test/red-issue-42_abcdef12";
+  branchTestOutputOverride = unhandledErrorOutput("packages/daemon/test/red.test.ts", "1.00ms");
+
+  const result = await makeReconciler()("h-red-module-load");
+
+  expect(result.status).toBe("test_failed");
+  expect(result.regression_summary).toBe("RED branch added no new failing test");
+});
+
+test("RED branch rejects a module-load error without trying to install the baseline", async () => {
+  handoffBranchName = "test/red-issue-42_abcdef12";
+  branchTestOutputOverride = unhandledErrorOutput("packages/daemon/test/red.test.ts", "1.00ms");
+  failBaselineInstall = true;
+
+  const result = await makeReconciler()("h-red-module-load-baseline-unavailable");
+
+  expect(result.status).toBe("test_failed");
+  expect(result.regression_summary).toBe("RED branch added no new failing test");
+  expect(execHistory.some(({ cmd }) => cmd.startsWith("git worktree add --detach"))).toBe(false);
+});
+
+test("RED branch rejects a named test's import error (kills count-any-named-failure)", async () => {
+  handoffBranchName = "test/red-issue-42_abcdef12";
+  branchTestOutputOverride = `error: Cannot find module './missing' from 'red.test.ts'
+(fail) imports dependency [1.00ms]
+
+ 0 pass
+ 1 fail
+Ran 1 test across 1 file. [1.00ms]
+`;
+
+  const result = await makeReconciler()("h-red-named-import");
+
+  expect(result.status).toBe("test_failed");
+  expect(result.regression_summary).toBe("RED branch added no new failing test");
+});
+
+test("RED branch rejects an old assertion alongside a new import error (kills compare-assertion-and-novelty-separately)", async () => {
+  handoffBranchName = "test/red-issue-42_abcdef12";
+  baseHasPreExistingFailure = true;
+  branchTestOutputOverride = `error: expect(received).toBe(expected)
+(fail) daemon existing suite > already fails [2.00ms]
+error: Cannot find module './missing' from 'red.test.ts'
+(fail) imports dependency [1.00ms]
+
+ 8 pass
+ 2 fail
+Ran 10 tests across 2 files. [12.00ms]
+`;
+
+  const result = await makeReconciler()("h-red-mixed-failures");
+
+  expect(result.status).toBe("test_failed");
+  expect(result.regression_summary).toBe("RED branch added no new failing test");
+});
+
+test("RED branch checks the root shard after an old package assertion (kills stop-at-first-nonqualifying-shard)", async () => {
+  handoffBranchName = "test/red-issue-42_abcdef12";
+  diffOutput += "scripts/new.test.ts\n";
+  branchTestOutcome = "pre-existing-fail";
+  baseHasPreExistingFailure = true;
+  rootTestOutputOverride = failOutput("root suite > newly fails");
+
+  const result = await makeReconciler()("h-red-root-assertion");
+
+  expect(result.status).toBe("red_confirmed");
+  expect(verdicts).toHaveLength(1);
+});
+
+test("RED branch rejects a summary-only failure (kills count-any-new-failure)", async () => {
+  handoffBranchName = "test/red-issue-42_abcdef12";
+  branchTestOutputOverride = " 0 pass\n 1 fail\nRan 1 test across 1 file.\n";
+
+  const result = await makeReconciler()("h-red-unenumerable");
+
+  expect(result.status).toBe("test_failed");
+  expect(result.regression_summary).toBe("RED branch added no new failing test");
+});
+
+test.each(["install error", "test timeout"])(
+  "RED branch falls back when the baseline is unavailable due to %s (kills fail-closed-baseline)",
+  async (reason) => {
+    handoffBranchName = "test/red-issue-42_abcdef12";
+    branchTestOutcome = "new-fail";
+    if (reason === "install error") {
+      failBaselineInstall = true;
+    } else {
+      useFakeNow(1_000_000);
+      holdBaselineTestOpen = true;
+      advanceNowOnBaselineTestStartMs = 1_100;
+    }
+
+    const result = await makeReconciler()("h-red-baseline-unavailable");
+
+    expect(result.status).toBe("red_confirmed");
+    expect(result.regression_summary).toContain("baseline unavailable");
+    expect(result.regression_summary).toContain(
+      reason === "install error" ? "lockfile had changes" : "baseline tests timed out",
+    );
+    expect(verdicts[0]).toMatchObject({ handoff_id: "h-red-baseline-unavailable", tests: "pass" });
+  },
+);
+
+test("RED branch reports a resource error when lazy baseline admission is denied", async () => {
+  handoffBranchName = "test/red-issue-42_abcdef12";
+  const reason = "host memory admission timeout";
+  const enter = mock(() => Promise.resolve({ ok: false as const, reason }));
+  const reconcile = createMergeReconciler({
+    ...deps,
+    heavyStageGate: { enter },
+    remoteHeavyRunner: () => ({
+      run: ({ jobClass }): Promise<RemoteHeavyRunResult> => {
+        const isTest = jobClass === "test";
+        return Promise.resolve({
+          ran: true,
+          exitCode: isTest ? 1 : 0,
+          stdout: isTest ? failOutput("daemon changed suite > newly fails") : "",
+          stderr: "",
+          timedOut: false,
+          durationMs: 1,
+        });
+      },
+    }),
+  });
+
+  const result = await reconcile("h-red-baseline-admission-denied");
+
+  expect(enter).toHaveBeenCalledWith("reconcile-tests", undefined);
+  expect(result).toMatchObject({
+    status: "test_failed",
+    verification_environment_error: true,
+    resource_admission_timeout: true,
+    regression_summary: `verification environment error (tests): ${reason}`,
+  });
+  expect(verdicts[0]?.tests).toBe("error");
+});
+
+test("RED branch tests that unexpectedly pass fail without running a baseline", async () => {
+  handoffBranchName = "test/red-issue-42_abcdef12";
+
+  const result = await makeReconciler()("h-red-unexpected-pass");
+
+  expect(result.status).toBe("test_failed");
+  expect(result.verification_environment_error).toBeUndefined();
+  expect(result.regression_summary).toContain("RED-phase tests unexpectedly passed");
+  expect(execHistory.some(({ cmd }) => cmd.startsWith("git worktree add --detach"))).toBe(false);
+  expect(verdicts[0]).toMatchObject({
+    handoff_id: "h-red-unexpected-pass",
+    tests: "fail",
+  });
+});
+
 test("post-summary Bun teardown panic with zero reported failures does not fail the branch", async () => {
   branchTestOutcome = "panic-pass";
 
@@ -1105,16 +1402,32 @@ test("post-summary Bun teardown panic with zero reported failures does not fail 
   });
 });
 
-test("Bun crash before the reported summary still fails the branch", async () => {
+test("Bun crash before the reported summary is an environment failure", async () => {
   branchTestOutcome = "crash";
 
   const result = await makeReconciler()("h-crash");
 
   expect(result.status).toBe("test_failed");
+  expect(result.verification_environment_error).toBe(true);
+  expect(result.regression_summary).toContain("verification environment error (tests)");
   expect(result.regression_summary).toContain("Bun has crashed");
   expect(verdicts[0]).toMatchObject({
     handoff_id: "h-crash",
-    tests: "fail",
+    tests: "error",
+  });
+});
+
+test("a segmentation fault before the reported summary is an environment failure", async () => {
+  branchTestOutcome = "segfault";
+
+  const result = await makeReconciler()("h-segfault");
+
+  expect(result.status).toBe("test_failed");
+  expect(result.verification_environment_error).toBe(true);
+  expect(result.regression_summary).toContain("Segmentation fault");
+  expect(verdicts[0]).toMatchObject({
+    handoff_id: "h-segfault",
+    tests: "error",
   });
 });
 
@@ -1131,7 +1444,7 @@ test("docs-only diffs still skip the tests stage", async () => {
   });
 });
 
-test("scoped test timeout still fails the tests stage", async () => {
+test("scoped test timeout is an environment failure", async () => {
   deps.settings = {
     reconcileTypecheckTimeoutSec: 1,
     reconcileTestTimeoutSec: 0.001,
@@ -1143,10 +1456,14 @@ test("scoped test timeout still fails the tests stage", async () => {
   expect(result).toMatchObject({
     status: "test_failed",
     timed_out: true,
+    verification_environment_error: true,
   });
+  expect(result.regression_summary).toContain(
+    "verification environment error (tests): tests timed out",
+  );
   expect(verdicts[0]).toMatchObject({
     handoff_id: "h-timeout",
-    tests: "fail",
+    tests: "error",
   });
 });
 

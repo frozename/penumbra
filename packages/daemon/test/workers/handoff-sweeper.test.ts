@@ -4,6 +4,7 @@ import {
   loadSqliteVec,
   migrate,
   type Services,
+  WorkerControlBus,
 } from "@penumbra/core";
 import { Database } from "bun:sqlite";
 import { expect, mock, test } from "bun:test";
@@ -38,6 +39,7 @@ function makeServices(db: Database, now: Date): Services {
       return (): string => `evt-${String(++n)}`;
     })(),
     clock: (): Date => now,
+    workerControl: new WorkerControlBus(),
     log: {
       info: (): void => undefined,
       warn: (): void => undefined,
@@ -51,13 +53,14 @@ function insertDispatchedHandoff(
   handoff_id: string,
   ts: string,
   chain_task_type: string | null = null,
+  worker_id: string | null = null,
 ): void {
   db.run(
     `INSERT INTO handoffs (
        handoff_id, ts, project_id, conversation_id, from_agent, to_agent,
-       to_role, message, status, use_worktree, chain_task_type
-     ) VALUES (?, ?, NULL, ?, 'maestro', 'worker', NULL, 'do work', 'dispatched', 1, ?)`,
-    [handoff_id, ts, `c-${handoff_id}`, chain_task_type],
+       to_role, message, status, use_worktree, chain_task_type, worker_id
+     ) VALUES (?, ?, NULL, ?, 'maestro', 'worker', NULL, 'do work', 'dispatched', 1, ?, ?)`,
+    [handoff_id, ts, `c-${handoff_id}`, chain_task_type, worker_id],
   );
 }
 
@@ -110,6 +113,44 @@ test("wedged handoff expires: dispatched 35min ago with no events becomes expire
   const handoff = services.handoffReader.get("h-wedged");
   expect(handoff?.status).toBe("expired");
   expect(handoff?.resolution_reason).toContain("expired by sweeper after");
+});
+
+test("fresh worker heartbeat defers an idle dispatched handoff past its TTL", async () => {
+  const db = setupDb();
+  const services = makeServices(db, NOW);
+  insertDispatchedHandoff(db, "h-busy-worker", m(35), "implement_small", "W-live");
+  const isWorkerHeartbeatFresh = mock((workerId: string): boolean => workerId === "W-live");
+
+  const worker = createHandoffSweeperWorker({ services, isWorkerHeartbeatFresh });
+  await worker.tick();
+
+  const handoff = services.handoffReader.get("h-busy-worker");
+  expect(handoff?.status).toBe("dispatched");
+  expect(isWorkerHeartbeatFresh).toHaveBeenCalledWith("W-live");
+});
+
+test("expiring an idle dispatched handoff emits a worker cancel", async () => {
+  const db = setupDb();
+  const services = makeServices(db, NOW);
+  insertDispatchedHandoff(db, "h-expire-cancel", m(35), "implement_small", "W-dead");
+  const controlEvents: unknown[] = [];
+  services.workerControl.subscribe((event) => controlEvents.push(event));
+
+  const worker = createHandoffSweeperWorker({
+    services,
+    isWorkerHeartbeatFresh: () => false,
+  });
+  await worker.tick();
+
+  const handoff = services.handoffReader.get("h-expire-cancel");
+  expect(handoff?.status).toBe("expired");
+  expect(controlEvents).toEqual([
+    {
+      type: "cancel",
+      conversation_id: "c-h-expire-cancel",
+      handoff_id: "h-expire-cancel",
+    },
+  ]);
 });
 
 test("per-task TTL: debug_diagnose (45min) survives at 35min; smoke_test (10min) expires at 35min", async () => {

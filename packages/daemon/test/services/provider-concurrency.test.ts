@@ -1,5 +1,6 @@
 import {
   buildServices,
+  type DispatchEventKind,
   loadSqliteVec,
   migrate,
   type Services,
@@ -10,15 +11,20 @@ import { Database } from "bun:sqlite";
 import { describe, expect, mock, test } from "bun:test";
 
 import {
+  type CapacityGroupConcurrencyDecision,
   countProviderInFlight,
+  listCapacityGroupQuotaStatus,
+  listCappedGroups,
   listCappedProviders,
   listCappedSeats,
   listProviderQuotaStatus,
   listSeatQuotaStatus,
   type ProviderConcurrencyDecision,
+  recordCapacityGroupCapRefusal,
   recordProviderCapRefusal,
   recordSeatCapRefusal,
   releaseSweptDrainHolds,
+  resolveCapacityGroupDecision,
   resolveProviderConcurrencyDecision,
   resolveProviderSeatNames,
   resolveSeatConcurrencyDecision,
@@ -308,6 +314,180 @@ test("recordSeatCapRefusal logs every time and records claim.seat_cap_refused on
   expect(rows?.n).toBe(2);
 });
 
+type AgentchatSeat = NonNullable<NonNullable<Services["agentchatConfig"]>["agents"]>[number];
+
+function capacityGroupSeat(name: string, maxInFlight = 2, group = "local-g"): AgentchatSeat {
+  return {
+    name,
+    roles: [],
+    adapter: "stdio-acp",
+    pricing_mode: "subscription" as const,
+    subscription_provider: "anthropic",
+    capacity_group: { id: group, max_in_flight: maxInFlight },
+  };
+}
+
+function configureCapacityGroup(services: Services, maxInFlight = 2): void {
+  services.agentchatConfig = {
+    agents: [
+      capacityGroupSeat("group-c", maxInFlight),
+      {
+        name: "ungrouped",
+        roles: [],
+        adapter: "stdio-acp",
+        pricing_mode: "subscription",
+        subscription_provider: "anthropic",
+      },
+      capacityGroupSeat("group-a", maxInFlight),
+      capacityGroupSeat("group-b", maxInFlight),
+      capacityGroupSeat("other-seat", 1, "other-g"),
+    ],
+  };
+  services.providerQuotas = [];
+}
+
+test("resolveCapacityGroupDecision counts in-flight work across every member seat", () => {
+  const services = tempServices();
+  configureCapacityGroup(services, 2);
+
+  seedApprovedHandoff(services, "h-group-1", { to: "group-a" });
+  seedApprovedHandoff(services, "h-group-2", { to: "group-b", tsOffsetMs: 1 });
+  expect(services.handoffWriter.claimDispatch("h-group-1", "W-A")).toBe(true);
+  expect(services.handoffWriter.claimDispatch("h-group-2", "W-B")).toBe(true);
+
+  const decision = resolveCapacityGroupDecision(services, { to_agent: "group-c" });
+  if (!decision) throw new Error("expected a capacity-group decision");
+  expect(decision).toMatchObject({
+    group: "local-g",
+    max_in_flight: 2,
+    in_flight_count: 2,
+  });
+  expect(decision.memberSeatNames).toHaveLength(3);
+  expect([...decision.memberSeatNames].sort()).toEqual(["group-a", "group-b", "group-c"]);
+  expect(decision.in_flight_count).toBeGreaterThanOrEqual(decision.max_in_flight);
+});
+
+test("resolveCapacityGroupDecision counts a swept drain hold on a member seat like the seat cap", () => {
+  const services = tempServices();
+  configureCapacityGroup(services, 2);
+  heartbeatAt(services, "W-A", Date.now());
+
+  claimed(services, "h-group-swept", "group-a");
+  sweepLikeStaleSweeper(services, "h-group-swept");
+
+  const held = resolveCapacityGroupDecision(services, { to_agent: "group-c" });
+  if (!held) throw new Error("expected a capacity-group decision");
+  expect(held.in_flight_count).toBe(1);
+  expect(countProviderInFlight(services, ["group-a"])).toBe(1);
+
+  recordWorkerEvent(services, "h-group-swept", "dispatch.end");
+  const released = resolveCapacityGroupDecision(services, { to_agent: "group-c" });
+  if (!released) throw new Error("expected a capacity-group decision");
+  expect(released.in_flight_count).toBe(0);
+});
+
+test("ungrouped seats have no capacity-group decision and listCappedGroups dedupes groups with sorted member names", () => {
+  const services = tempServices();
+  configureCapacityGroup(services, 2);
+
+  expect(resolveCapacityGroupDecision(services, { to_agent: "ungrouped" })).toBeNull();
+  expect(listCappedGroups({ agentchatConfig: undefined })).toEqual([]);
+
+  const groups = listCappedGroups(services);
+  expect(groups).toHaveLength(2);
+  expect(groups.find((row) => row.group === "local-g")).toEqual({
+    group: "local-g",
+    seatNames: ["group-a", "group-b", "group-c"],
+    max_in_flight: 2,
+  });
+  expect(groups.find((row) => row.group === "other-g")).toEqual({
+    group: "other-g",
+    seatNames: ["other-seat"],
+    max_in_flight: 1,
+  });
+
+  seedApprovedHandoff(services, "h-group-quota", { to: "group-a" });
+  expect(services.handoffWriter.claimDispatch("h-group-quota", "W-A")).toBe(true);
+  const statuses = listCapacityGroupQuotaStatus(services);
+  expect(statuses).toHaveLength(2);
+  expect(statuses.find((row) => row.group === "local-g")).toEqual({
+    group: "local-g",
+    seatNames: ["group-a", "group-b", "group-c"],
+    max_in_flight: 2,
+    in_flight: 1,
+  });
+  expect(statuses.find((row) => row.group === "other-g")).toEqual({
+    group: "other-g",
+    seatNames: ["other-seat"],
+    max_in_flight: 1,
+    in_flight: 0,
+  });
+});
+
+test("recordCapacityGroupCapRefusal records claim.capacity_group_cap_refused once per handoff on precheck but every time on cas_loss", () => {
+  const services = tempServices();
+  const log = { info: mock(), warn: mock(), debug: mock(), error: mock() };
+  services.log = log as unknown as Services["log"];
+  const decision: CapacityGroupConcurrencyDecision = {
+    group: "local-g",
+    memberSeatNames: ["group-a", "group-b", "group-c"],
+    max_in_flight: 2,
+    in_flight_count: 2,
+  };
+
+  recordCapacityGroupCapRefusal(services, {
+    handoff_id: "h",
+    worker_id: "W-B",
+    decision,
+    path: "precheck",
+  });
+  recordCapacityGroupCapRefusal(services, {
+    handoff_id: "h",
+    worker_id: "W-B",
+    decision,
+    path: "precheck",
+  });
+  recordCapacityGroupCapRefusal(services, {
+    handoff_id: "h",
+    worker_id: "W-B",
+    decision,
+    path: "cas_loss",
+  });
+
+  expect(log.info).toHaveBeenCalledTimes(3);
+  expect(log.info).toHaveBeenNthCalledWith(
+    1,
+    expect.objectContaining({
+      handoff_id: "h",
+      worker_id: "W-B",
+      group: "local-g",
+      max_in_flight: 2,
+      in_flight_count: 2,
+      path: "precheck",
+    }),
+    "claim refused: capacity group in-flight cap",
+  );
+  expect(log.info).toHaveBeenNthCalledWith(
+    3,
+    expect.objectContaining({
+      handoff_id: "h",
+      worker_id: "W-B",
+      group: "local-g",
+      max_in_flight: 2,
+      in_flight_count: 2,
+      path: "cas_loss",
+    }),
+    "claim refused: capacity group in-flight cap",
+  );
+  const row = services.db
+    .query<
+      { n: number },
+      []
+    >("SELECT COUNT(*) AS n FROM dispatch_events WHERE handoff_id='h' AND kind='claim.capacity_group_cap_refused'")
+    .get();
+  expect(row?.n).toBe(2);
+});
+
 test("claimDispatch with maxSeatInFlight holds a second claim on the same seat while a sibling seat still claims (#257)", () => {
   const services = tempServices();
   configureSeatCap(services, 1);
@@ -403,7 +583,7 @@ function sweepLikeStaleSweeper(services: Services, handoff_id: string, ts = SWEE
 function recordWorkerEvent(
   services: Services,
   handoff_id: string,
-  kind: "dispatch.start" | "dispatch.end",
+  kind: DispatchEventKind,
   ts = "2026-05-21T10:00:05.000Z",
 ): void {
   services.dispatchEventLog.record({ handoff_id, worker_id: "W-A", source: "worker", kind, ts });
@@ -412,6 +592,55 @@ function recordWorkerEvent(
 // The heartbeat route touches worker_tokens.last_seen_at; issue() writes it as atMs.
 function heartbeatAt(services: Services, worker_id: string, atMs: number): void {
   new WorkerTokenStore(services.db).issue({ worker_id }, atMs);
+}
+
+function heartbeatIncarnationAt(
+  services: Services,
+  worker_id: string,
+  issuedAtMs: number,
+  lastSeenAtMs: number,
+): void {
+  const issued = new WorkerTokenStore(services.db).issue({ worker_id }, issuedAtMs);
+  services.db.run(`UPDATE worker_tokens SET last_seen_at=? WHERE token_hash=?`, [
+    lastSeenAtMs,
+    issued.token_hash,
+  ]);
+}
+
+function touchWorkerHeartbeat(services: Services, worker_id: string, lastSeenAtMs: number): void {
+  services.db.run(`UPDATE worker_tokens SET last_seen_at=? WHERE worker_id=?`, [
+    lastSeenAtMs,
+    worker_id,
+  ]);
+}
+
+function expireTerminalRow(
+  services: Services,
+  handoff_id: string,
+  status: "expired" | "failed",
+): void {
+  services.db.run(
+    `UPDATE handoffs
+        SET status=?, resolved_at=?, resolution_reason=?
+      WHERE handoff_id=?`,
+    [status, SWEEP_TS, `terminal test transition to ${status}`, handoff_id],
+  );
+}
+
+function prepareOpenTerminalDispatch(
+  services: Services,
+  handoff_id: string,
+  status: "expired" | "failed",
+  dispatchStart = "2026-05-21T09:30:00.000Z",
+): string {
+  claimed(services, handoff_id);
+  services.db.run(`UPDATE handoffs SET last_dispatch_started_at=? WHERE handoff_id=?`, [
+    dispatchStart,
+    handoff_id,
+  ]);
+  recordWorkerEvent(services, handoff_id, "dispatch.start", dispatchStart);
+  expireTerminalRow(services, handoff_id, status);
+  return dispatchStart;
 }
 
 const count = (services: Services, seats: string[] = SEATS): number =>
@@ -842,5 +1071,134 @@ describe("releaseSweptDrainHolds at worker boot reconcile (#236)", () => {
     expect(plan[0]).toContain("USING INDEX idx_dispatch_events_end_ts");
     expect(plan[1]).toContain("(handoff_id=?)");
     expect(plan.join("\n")).not.toContain("SCAN");
+  });
+});
+
+describe("countProviderInFlight live terminal dispatches", () => {
+  test("counts an expired open dispatch while the claiming worker incarnation is fresh", () => {
+    const services = tempServices();
+    const dispatchStart = prepareOpenTerminalDispatch(services, "h-expired-zombie", "expired");
+    heartbeatIncarnationAt(services, "W-A", Date.parse(dispatchStart) - 1_000, CLOCK_MS - 10_000);
+
+    expect(count(services)).toBe(1);
+
+    recordWorkerEvent(services, "h-expired-zombie", "dispatch.end", SWEEP_TS);
+    expect(count(services)).toBe(0);
+  });
+
+  test("counts a failed open dispatch even when the failure was not a stale sweep", () => {
+    const services = tempServices();
+    const dispatchStart = prepareOpenTerminalDispatch(services, "h-failed-zombie", "failed");
+    heartbeatIncarnationAt(services, "W-A", Date.parse(dispatchStart) - 1_000, CLOCK_MS - 10_000);
+
+    expect(count(services)).toBe(1);
+  });
+
+  test("counts an open dispatch with recent worker activity even without a fresh heartbeat", () => {
+    const services = tempServices();
+    prepareOpenTerminalDispatch(services, "h-active-zombie", "expired");
+    services.dispatchEventLog.record({
+      handoff_id: "h-active-zombie",
+      worker_id: "W-A",
+      source: "worker",
+      kind: "agent.heartbeat",
+      ts: new Date(CLOCK_MS - 30_000).toISOString(),
+    });
+
+    expect(count(services)).toBe(1);
+  });
+
+  test("does not count an open dispatch whose only recent worker events are cancel feedback", () => {
+    const services = tempServices();
+    prepareOpenTerminalDispatch(services, "h-cancel-feedback-zombie", "expired");
+    const recentTs = new Date(CLOCK_MS - 30_000).toISOString();
+    recordWorkerEvent(services, "h-cancel-feedback-zombie", "cancel.received", recentTs);
+    recordWorkerEvent(services, "h-cancel-feedback-zombie", "cancel.dispatched", recentTs);
+
+    expect(count(services)).toBe(0);
+  });
+
+  test("does not count an open dispatch when the worker heartbeat is stale and activity is quiet", () => {
+    const services = tempServices();
+    const dispatchStart = prepareOpenTerminalDispatch(services, "h-dead-zombie", "expired");
+    heartbeatIncarnationAt(
+      services,
+      "W-A",
+      Date.parse(dispatchStart) - 1_000,
+      CLOCK_MS - workerHeartbeatStaleMs() - 1_000,
+    );
+
+    expect(count(services)).toBe(0);
+  });
+
+  test("does not count a fresh heartbeat from a worker incarnation created after the claim", () => {
+    const services = tempServices();
+    const dispatchStart = prepareOpenTerminalDispatch(services, "h-restarted-zombie", "expired");
+    heartbeatIncarnationAt(services, "W-A", Date.parse(dispatchStart) + 60_000, CLOCK_MS - 10_000);
+
+    expect(count(services)).toBe(0);
+  });
+
+  test("a live open dispatch still counts beyond the stale drain's 60 minute fallback", () => {
+    const services = tempServices();
+    const dispatchStart = prepareOpenTerminalDispatch(services, "h-long-zombie", "expired");
+    const dispatchStartMs = Date.parse(dispatchStart);
+    const twoHoursMs = dispatchStartMs + 2 * 60 * 60_000;
+
+    services.clock = (): Date => new Date(twoHoursMs);
+    heartbeatIncarnationAt(services, "W-A", dispatchStartMs - 1_000, twoHoursMs - 10_000);
+
+    expect(count(services)).toBe(1);
+  });
+
+  test("a stale-swept open dispatch with a live worker remains counted past the drain fallback", () => {
+    const services = tempServices();
+    const dispatchStart = "2026-05-21T09:30:00.000Z";
+    heartbeatIncarnationAt(services, "W-A", Date.parse(dispatchStart) - 1_000, CLOCK_MS - 10_000);
+    claimed(services, "h-swept-zombie");
+    services.db.run(`UPDATE handoffs SET last_dispatch_started_at=? WHERE handoff_id=?`, [
+      dispatchStart,
+      "h-swept-zombie",
+    ]);
+    recordWorkerEvent(services, "h-swept-zombie", "dispatch.start", dispatchStart);
+    sweepLikeStaleSweeper(services, "h-swept-zombie");
+
+    const pastDrainMs = CLOCK_MS + STALE_SWEEP_DRAIN_MAX_HOLD_MS + 1;
+    services.clock = (): Date => new Date(pastDrainMs);
+    touchWorkerHeartbeat(services, "W-A", pastDrainMs - 10_000);
+    expect(count(services)).toBe(1);
+
+    services.dispatchEventLog.record({
+      handoff_id: "h-swept-zombie",
+      worker_id: "W-A",
+      source: "daemon",
+      kind: "worker.recovery.drain_released",
+      ts: new Date(pastDrainMs).toISOString(),
+    });
+    expect(count(services)).toBe(0);
+  });
+
+  test("the heartbeat arm counts a 23h-old claim but not a 25h-old claim", () => {
+    const countAtClaimAge = (ageMs: number): number => {
+      const services = tempServices();
+      const dispatchStartMs = Date.parse("2026-05-21T09:30:00.000Z");
+      const nowMs = dispatchStartMs + ageMs;
+      services.clock = (): Date => new Date(nowMs);
+      prepareOpenTerminalDispatch(services, `h-zombie-${String(ageMs)}`, "expired");
+      heartbeatIncarnationAt(services, "W-A", dispatchStartMs - 1_000, nowMs - 10_000);
+      return count(services);
+    };
+
+    expect(countAtClaimAge(23 * 60 * 60_000)).toBe(1);
+    expect(countAtClaimAge(25 * 60 * 60_000)).toBe(0);
+  });
+
+  test("a pre-claim token issued 500ms earlier in the same second counts as the claiming incarnation", () => {
+    const services = tempServices();
+    const dispatchStart = "2026-05-21T09:30:00.999Z";
+    prepareOpenTerminalDispatch(services, "h-same-second-zombie", "expired", dispatchStart);
+    heartbeatIncarnationAt(services, "W-A", Date.parse(dispatchStart) - 500, CLOCK_MS - 10_000);
+
+    expect(count(services)).toBe(1);
   });
 });

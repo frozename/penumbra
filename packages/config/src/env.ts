@@ -1116,6 +1116,11 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
     description:
       "Days to retain dispatch_events telemetry rows before the retention worker prunes them.",
   },
+  PENUMBRA_SHADOW_PAIRS_RETENTION_DAYS: {
+    schema: PosInt,
+    default: 30,
+    description: "Days to retain daemon-owned shadow check pairs.",
+  },
   PENUMBRA_T1_ROLLUP_INTERVAL_SEC: {
     schema: PosInt,
     default: 60,
@@ -1246,13 +1251,15 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
   },
   PENUMBRA_STALE_SWEEP_LIVENESS_CHECK: {
     schema: Bool,
-    default: false,
-    description: "Require worker liveness checks before stale handoff force-resolution.",
+    default: true,
+    description:
+      "Enable worker-liveness deferral before stale handoff force-resolution (set 0, false, or no to disable).",
   },
   PENUMBRA_STALE_SWEEP_MAX_ALIVE_GRACE_MS: {
-    schema: NonNegInt,
-    default: 1_800_000,
-    description: "Maximum stale handoff grace period while the owning worker is alive.",
+    schema: PosInt,
+    default: 14_400_000,
+    description:
+      "Positive maximum stale handoff grace period while the owning worker is alive, measured from the latest daemon-recorded dispatch start.",
   },
   // ── isolated install ────────────────────────────────────────────────
   PENUMBRA_ISOLATED_INSTALL_AUTO: {
@@ -1305,6 +1312,11 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
     schema: OptNonNegNum,
     description:
       "MemAvailable floor (GiB) the worker waits for before claiming a dispatch and before each heavy reconciler stage. Unset: min(20 GiB, 20% of MemTotal), so a small host (e.g. a 16 GiB CI runner) is not starved. An explicit value is used as-is; 0 disables admission.",
+  },
+  PENUMBRA_REMOTE_HEAVY: {
+    schema: OptStr,
+    description:
+      "Forwarded to the testhost-run remote heavy-job executor (heavy_jobs.remote). '0' is a kill switch that makes testhost-run run every heavy check locally under the heavy-job lock. Unset: remote routing follows heavy_jobs.remote.",
   },
   PENUMBRA_JOB_ADMIT_WAIT_S: {
     schema: NonNegInt,

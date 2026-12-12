@@ -8,6 +8,7 @@ import { parse as parseYaml } from "yaml";
 import {
   fetchServedModelEntries,
   type ServedModelEntry,
+  type ServedModelLogical,
   type ServedModelsFetch,
 } from "./served-models-client.js";
 
@@ -29,6 +30,8 @@ export interface LlamactlModelInventory {
   owned_by?: string;
   created?: number;
   experimental?: boolean;
+  logical?: ServedModelLogical;
+  runtime?: string;
   node?: LlamactlNodeInventory;
 }
 
@@ -245,12 +248,22 @@ function aliasForServedModel(id: string): string {
   return last;
 }
 
+function exactIdentityKey(entry: ServedModelEntry): string {
+  return [
+    entry.owned_by ?? "",
+    String(entry.created ?? ""),
+    entry.id,
+    entry.runtime ?? "",
+    JSON.stringify(entry.logical ?? null),
+  ].join("\0");
+}
+
 // Collapses exact-duplicate rows fail-closed: if any collapsed row carried the
 // experimental qualification, the kept entry carries it too.
 function collapseExactIdentity(entries: ServedModelEntry[]): ServedModelEntry[] {
   const byExactIdentity = new Map<string, ServedModelEntry>();
   for (const entry of entries) {
-    const exactKey = `${entry.owned_by ?? ""}\0${String(entry.created ?? "")}\0${entry.id}`;
+    const exactKey = exactIdentityKey(entry);
     const kept = byExactIdentity.get(exactKey);
     if (!kept) {
       byExactIdentity.set(exactKey, { ...entry });
@@ -264,23 +277,26 @@ function collapseExactIdentity(entries: ServedModelEntry[]): ServedModelEntry[] 
 }
 
 function dedupeServedModels(entries: ServedModelEntry[]): ServedModelEntry[] {
-  const byAlias = new Map<string, ServedModelEntry[]>();
-  for (const entry of collapseExactIdentity(entries)) {
-    const aliasKey = `${entry.owned_by ?? ""}\0${String(entry.created ?? "")}\0${aliasForServedModel(entry.id)}`;
-    const existing = byAlias.get(aliasKey);
+  const byGroup = new Map<string, ServedModelEntry[]>();
+  const collapsed = collapseExactIdentity(entries);
+  for (const entry of collapsed) {
+    const groupKey = entry.logical
+      ? `logical\0${exactIdentityKey(entry)}`
+      : `${entry.owned_by ?? ""}\0${String(entry.created ?? "")}\0${aliasForServedModel(entry.id)}`;
+    const existing = byGroup.get(groupKey);
     if (existing) {
       existing.push(entry);
       continue;
     }
-    byAlias.set(aliasKey, [entry]);
+    byGroup.set(groupKey, [entry]);
   }
 
   const deduped: ServedModelEntry[] = [];
-  for (const entriesInAliasGroup of byAlias.values()) {
-    const alias = entriesInAliasGroup.find((entry) => !entry.id.includes("/"));
-    const chosen = alias ?? entriesInAliasGroup[0];
+  for (const entriesInGroup of byGroup.values()) {
+    const alias = entriesInGroup.find((entry) => !entry.id.includes("/"));
+    const chosen = alias ?? entriesInGroup[0];
     if (!chosen) continue;
-    const anyExperimental = entriesInAliasGroup.some((entry) => entry.experimental === true);
+    const anyExperimental = entriesInGroup.some((entry) => entry.experimental === true);
     deduped.push(
       anyExperimental && chosen.experimental !== true ? { ...chosen, experimental: true } : chosen,
     );
@@ -299,6 +315,8 @@ function appendModels(
       ...(entry.owned_by ? { owned_by: entry.owned_by } : {}),
       ...(entry.created !== undefined ? { created: entry.created } : {}),
       ...(entry.experimental === true ? { experimental: true } : {}),
+      ...(entry.logical ? { logical: entry.logical } : {}),
+      ...(entry.runtime !== undefined ? { runtime: entry.runtime } : {}),
       ...(node ? { node } : {}),
     };
   });

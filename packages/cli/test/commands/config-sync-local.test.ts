@@ -1,14 +1,16 @@
-import type { LlamactlInventory } from "@penumbra/core";
+import type { LlamactlInventory, LlamactlModelInventory } from "@penumbra/core";
 
 import { AgentsConfigSchema } from "@penumbra/config";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import YAML from "yaml";
 
 import { runConfigSyncLocal } from "@src/commands/config-sync-local.js";
+
+const repoRoot = resolve(import.meta.dir, "../../../..");
 
 let tempDirs: string[] = [];
 
@@ -32,6 +34,53 @@ function writeAgents(dir: string, agents: unknown[]): void {
 
 function readAgents(dir: string): ReturnType<typeof AgentsConfigSchema.parse> {
   return AgentsConfigSchema.parse(YAML.parse(readFileSync(join(dir, "agents.yaml"), "utf8")));
+}
+
+function requireSeat(
+  agents: ReturnType<typeof AgentsConfigSchema.parse>["agents"],
+  name: string,
+): ReturnType<typeof AgentsConfigSchema.parse>["agents"][number] {
+  const seat = agents.find((agent) => agent.name === name);
+  if (!seat) throw new Error(`missing generated seat ${name}`);
+  return seat;
+}
+
+function logicalInventoryFixture(
+  opts: { caps?: boolean; physicalOnly?: boolean } = {},
+): LlamactlInventory {
+  const includeCaps = opts.caps !== false;
+  const rel = "models/qwen4-35b-a3b";
+  const alias = "qwen4-35b-a3b";
+  const backend = "deploy/z13/qwen4-35b-a3b";
+  const allowedEfforts = ["off", "low", "high", "xhigh"];
+  const node = { name: "z13", endpoint: "https://z13.local:7945", healthy: true };
+  const logicalFor = (
+    reasoningEffort: string,
+    isDefault = false,
+  ): NonNullable<LlamactlModelInventory["logical"]> => ({
+    of: rel,
+    backend,
+    reasoningEffort,
+    ...(isDefault ? { default: true } : {}),
+    allowedEfforts,
+    ...(includeCaps ? { maxConcurrency: 2, maxSessions: 6 } : {}),
+  });
+  const shared = { owned_by: "z13", created: 700, runtime: "gufo", node };
+  return {
+    status: "ok",
+    messages: [],
+    nodes: [node],
+    models: [
+      { id: alias, ...shared },
+      ...allowedEfforts.map((effort) => ({
+        id: `${alias}@${effort}`,
+        ...shared,
+        logical: logicalFor(effort),
+      })),
+      { id: alias, ...shared, logical: logicalFor("high", true) },
+      ...(opts.physicalOnly === true ? [{ id: "granite-4.1-3b-Q8_0.gguf", node }] : []),
+    ],
+  };
 }
 
 describe("penumbra config sync-local", () => {
@@ -477,7 +526,7 @@ describe("penumbra config sync-local", () => {
   });
 
   test("does not pull llamactl into config-load path", () => {
-    const loadSource = readFileSync("packages/config/src/files/load.ts", "utf8");
+    const loadSource = readFileSync(join(repoRoot, "packages/config/src/files/load.ts"), "utf8");
     expect(loadSource).not.toContain("llamactl");
     expect(loadSource).not.toContain("sync-local");
   });
@@ -486,16 +535,20 @@ describe("penumbra config sync-local", () => {
     const dir = await makeTempDir();
     writeAgents(dir, [{ name: "manual", adapter: "stdio-acp" }]);
 
-    const proc = Bun.spawn(["bun", "packages/cli/bin/penumbra.ts", "config", "sync-local"], {
-      env: {
-        ...process.env,
-        PENUMBRA_CONFIG_DIR: dir,
-        PENUMBRA_LLAMACTL_PROXY_BASE_URL: "http://127.0.0.1:9",
-        DEV_STORAGE: join(dir, "missing-dev-storage"),
+    const proc = Bun.spawn(
+      ["bun", join(repoRoot, "packages/cli/bin/penumbra.ts"), "config", "sync-local"],
+      {
+        cwd: repoRoot,
+        env: {
+          ...process.env,
+          PENUMBRA_CONFIG_DIR: dir,
+          PENUMBRA_LLAMACTL_PROXY_BASE_URL: "http://127.0.0.1:9",
+          DEV_STORAGE: join(dir, "missing-dev-storage"),
+        },
+        stdout: "pipe",
+        stderr: "pipe",
       },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
+    );
     const stdout = await new Response(proc.stdout).text();
     const exitCode = await proc.exited;
 
@@ -735,5 +788,140 @@ describe("penumbra config sync-local", () => {
     const output = result.stdout.join("\n").toLowerCase();
     expect(output).toContain("would upsert local-glm-5-3-flash-http");
     expect(output).toContain("experimental");
+  });
+
+  test("logical variants share a backend capacity group and suppress the duplicate bare default alias", async () => {
+    const dir = await makeTempDir();
+    writeAgents(dir, [{ name: "manual", adapter: "stdio-acp" }]);
+
+    const result = await runConfigSyncLocal({
+      configDir: dir,
+      apply: true,
+      inventory: (): Promise<LlamactlInventory> => Promise.resolve(logicalInventoryFixture()),
+      reloadConfig: (): Promise<unknown> => Promise.resolve({ ok: true }),
+    });
+
+    expect(result.exitCode).toBe(0);
+    const agents = readAgents(dir).agents;
+    const capacityGroup = { id: "llamactl:deploy/z13/qwen4-35b-a3b", max_in_flight: 6 };
+    const high = requireSeat(agents, "local-models-qwen4-35b-a3b-high-http");
+    expect(high.options.model).toBe("qwen4-35b-a3b@high");
+    expect(high.roles).toEqual(["executor"]);
+    expect(high.capacity_group).toEqual(capacityGroup);
+    expect(high.tags).toContain("runtime:gufo");
+    expect(high.tags).not.toContain("pinned-only");
+
+    for (const effort of ["off", "low", "xhigh"]) {
+      const seat = requireSeat(agents, `local-models-qwen4-35b-a3b-${effort}-http`);
+      expect(seat.options.model).toBe(`qwen4-35b-a3b@${effort}`);
+      expect(seat.roles).toEqual([]);
+      expect(seat.capacity_group).toEqual(capacityGroup);
+      expect(seat.tags).toContain("local");
+      expect(seat.tags).toContain("pinned-only");
+      expect(seat.tags).toContain(`effort:${effort}`);
+      expect(seat.tags).toContain("runtime:gufo");
+    }
+
+    const physical = requireSeat(agents, "local-models-qwen4-35b-a3b-http");
+    expect(physical.options.model).toBe("models/qwen4-35b-a3b");
+    expect(physical.roles).toEqual([]);
+    expect(physical.capacity_group).toEqual(capacityGroup);
+    expect(physical.tags).toContain("pinned-only");
+    expect(agents.some((agent) => agent.name === "local-qwen4-35b-a3b-http")).toBe(false);
+    expect(agents.filter((agent) => agent.roles.length > 0).map((agent) => agent.name)).toEqual([
+      "local-models-qwen4-35b-a3b-high-http",
+    ]);
+  });
+
+  test("logical duplicate-id fixture resolves the bare alias as the default effort marker", async () => {
+    const dir = await makeTempDir();
+    writeAgents(dir, [{ name: "manual", adapter: "stdio-acp" }]);
+    const inventory = logicalInventoryFixture();
+
+    const result = await runConfigSyncLocal({
+      configDir: dir,
+      apply: true,
+      inventory: (): Promise<LlamactlInventory> => Promise.resolve(inventory),
+      reloadConfig: (): Promise<unknown> => Promise.resolve({ ok: true }),
+    });
+
+    expect(result.exitCode).toBe(0);
+    const agents = readAgents(dir).agents;
+    const highSeats = agents.filter((agent) => agent.options.model === "qwen4-35b-a3b@high");
+    expect(highSeats).toHaveLength(1);
+    expect(highSeats[0]?.name).toBe("local-models-qwen4-35b-a3b-high-http");
+    expect(highSeats[0]?.roles).toEqual(["executor"]);
+    expect(agents.some((agent) => agent.options.model === "qwen4-35b-a3b")).toBe(false);
+  });
+
+  test("logical re-sync is idempotent, preserves hand-edited pinned roles, and leaves physical-only models unchanged", async () => {
+    const dir = await makeTempDir();
+    writeAgents(dir, [{ name: "manual", adapter: "stdio-acp" }]);
+    const opts = {
+      configDir: dir,
+      apply: true,
+      inventory: (): Promise<LlamactlInventory> =>
+        Promise.resolve(logicalInventoryFixture({ physicalOnly: true })),
+      reloadConfig: (): Promise<unknown> => Promise.resolve({ ok: true }),
+    };
+
+    await runConfigSyncLocal(opts);
+    const once = readFileSync(join(dir, "agents.yaml"), "utf8");
+    await runConfigSyncLocal(opts);
+    expect(readFileSync(join(dir, "agents.yaml"), "utf8")).toBe(once);
+
+    const parsed = YAML.parse(once) as {
+      agents: {
+        name: string;
+        roles?: string[];
+        capacity_group?: { id: string; max_in_flight: number };
+      }[];
+    };
+    const xhigh = parsed.agents.find(
+      (agent) => agent.name === "local-models-qwen4-35b-a3b-xhigh-http",
+    );
+    if (!xhigh) throw new Error("missing xhigh seat");
+    xhigh.roles = ["reviewer"];
+    xhigh.capacity_group = { id: "hand-edited", max_in_flight: 1 };
+    writeFileSync(join(dir, "agents.yaml"), YAML.stringify(parsed), "utf8");
+
+    await runConfigSyncLocal(opts);
+    const agents = readAgents(dir).agents;
+    const resyncedXhigh = requireSeat(agents, "local-models-qwen4-35b-a3b-xhigh-http");
+    expect(resyncedXhigh.roles).toEqual(["reviewer"]);
+    expect(resyncedXhigh.capacity_group).toEqual({
+      id: "llamactl:deploy/z13/qwen4-35b-a3b",
+      max_in_flight: 6,
+    });
+    const physicalOnly = requireSeat(agents, "local-granite-4-1-3b-q8-0-http");
+    expect(physicalOnly.options.model).toBe("granite-4.1-3b-Q8_0.gguf");
+    expect(physicalOnly.roles).toEqual(["executor"]);
+    expect(physicalOnly.capacity_group).toBeUndefined();
+  });
+
+  test("logical variants without advertised caps are roleless pinned-only seats without capacity groups", async () => {
+    const dir = await makeTempDir();
+    writeAgents(dir, [{ name: "manual", adapter: "stdio-acp" }]);
+
+    const result = await runConfigSyncLocal({
+      configDir: dir,
+      apply: true,
+      inventory: (): Promise<LlamactlInventory> =>
+        Promise.resolve(logicalInventoryFixture({ caps: false })),
+      reloadConfig: (): Promise<unknown> => Promise.resolve({ ok: true }),
+    });
+
+    expect(result.exitCode).toBe(0);
+    const agents = readAgents(dir).agents;
+    for (const effort of ["off", "low", "high", "xhigh"]) {
+      const seat = requireSeat(agents, `local-models-qwen4-35b-a3b-${effort}-http`);
+      expect(seat.roles).toEqual([]);
+      expect(seat.capacity_group).toBeUndefined();
+      expect(seat.tags).toContain("pinned-only");
+    }
+    const physical = requireSeat(agents, "local-models-qwen4-35b-a3b-http");
+    expect(physical.roles).toEqual([]);
+    expect(physical.capacity_group).toBeUndefined();
+    expect(physical.tags).toContain("pinned-only");
   });
 });

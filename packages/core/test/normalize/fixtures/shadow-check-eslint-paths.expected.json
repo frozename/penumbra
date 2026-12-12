@@ -1,0 +1,4 @@
+{
+  "counts": { "errors": 2 },
+  "failureSet": ["C:\\repo\\src\\file.ts:3:4 rule-two", "src.ts:1:2 rule-one"]
+}

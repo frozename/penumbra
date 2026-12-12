@@ -1,4 +1,8 @@
-import { resolveProvider, type Services } from "@penumbra/core";
+import {
+  resolveProvider,
+  type Services,
+  WORKTREE_GC_LIVE_DISPATCH_HARD_BOUND_MS,
+} from "@penumbra/core";
 
 import { workerHeartbeatStaleMs } from "../worker-heartbeat-stale.js";
 
@@ -12,12 +16,11 @@ export interface ProviderConcurrencyDecision {
 type ConcurrencyServices = Pick<Services, "db" | "agentchatConfig" | "providerQuotas"> &
   Partial<Pick<Services, "clock">>;
 
-// Fallback bound only. A stale-swept session releases its slot when its worker posts
-// dispatch.end, when that worker stops heartbeating, or when the worker reconciles orphans
-// with a claimed_before after the claim. stdio-acp's prompt timeout is an idle timer
-// (20 min default, re-armed by every session/update), so no wall bound matches a busy
-// session; this caps the slot leak when a live worker neither reports dispatch.end nor
-// reconciles (e.g. a supervisor-managed restart with PENUMBRA_BOOT_RECONCILE=0).
+// Fallback bound for the legacy sweeper drain arm only. A stale-swept session releases
+// its slot when its worker posts dispatch.end, when that worker stops heartbeating, or when
+// the worker reconciles orphans with a claimed_before after the claim. A row with an open
+// worker dispatch is instead bounded by the liveness evidence in the zombie arm below;
+// terminal rows without that proof still need this leak cap.
 export const STALE_SWEEP_DRAIN_MAX_HOLD_MS = 60 * 60_000;
 
 // Driven by the sweeper's own dispatch.end rows (written in the same transaction as the
@@ -61,6 +64,93 @@ export function sweeperDrainingCountSql(placeholders: string): string {
 
 export function sweeperDrainCutoffIso(now: Date): string {
   return new Date(now.getTime() - STALE_SWEEP_DRAIN_MAX_HOLD_MS).toISOString();
+}
+
+const OPEN_WORKER_DISPATCH_SQL = `EXISTS (
+             SELECT 1 FROM dispatch_events ds
+              WHERE ds.handoff_id = h.handoff_id
+                AND ds.kind = 'dispatch.start'
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM dispatch_events we
+              WHERE we.handoff_id = h.handoff_id
+                AND we.kind = 'dispatch.end'
+                AND we.source = 'worker'
+                AND we.ts >= (
+                  SELECT MAX(latest_start.ts)
+                    FROM dispatch_events latest_start
+                   WHERE latest_start.handoff_id = h.handoff_id
+                     AND latest_start.kind = 'dispatch.start'
+                )
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM dispatch_events released
+              WHERE released.handoff_id = h.handoff_id
+                AND released.kind = 'worker.recovery.drain_released'
+           )`;
+
+// Terminal rows do not normally hold a capacity slot. The exceptions are open worker
+// dispatches: the sweeper drain hold above, and expired/failed rows whose claiming worker
+// incarnation is still heartbeating (or whose session is still writing events) without a
+// worker dispatch.end. The UNION dedupes rows that satisfy both shapes. The heartbeat arm
+// compares token issue time with last_dispatch_started_at at millisecond precision so a
+// restarted worker using the same worker_id does not keep a session that died with its
+// previous process counted forever. That arm is wall-clock bounded at the same dispatch-age
+// hard bound as worktree GC; only direct recent session activity can count an older row.
+// Params: max-hold cutoff ISO, seats, worker-liveness cutoff ms, worker-liveness cutoff ms,
+// seats, live-dispatch hard-bound cutoff ISO, recent-event cutoff ISO, seats.
+export function liveTerminalInFlightCountSql(placeholders: string): string {
+  return `SELECT COUNT(*) AS n
+            FROM (
+              SELECT h.handoff_id AS handoff_id
+                FROM dispatch_events s
+               CROSS JOIN handoffs h
+               WHERE s.kind = 'dispatch.end'
+                 AND s.ts >= ?
+                 AND s.source = 'sweeper'
+                 AND h.handoff_id = s.handoff_id
+                 AND h.to_agent IN (${placeholders})
+                 AND h.status = 'failed'
+                 AND h.resolved_by = 'stale-handoff-sweeper'
+                 AND NOT EXISTS (
+                   SELECT 1 FROM dispatch_events w
+                    WHERE w.handoff_id = h.handoff_id
+                      AND w.kind = 'dispatch.end'
+                      AND w.source = 'worker'
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM dispatch_events r
+                    WHERE r.handoff_id = h.handoff_id
+                      AND r.kind = 'worker.recovery.drain_released'
+                 )
+                 AND EXISTS (
+                   SELECT 1 FROM worker_tokens t
+                    WHERE t.worker_id = h.worker_id
+                      AND t.revoked_at IS NULL
+                      AND t.last_seen_at >= ?
+                 )
+              UNION
+              SELECT h.handoff_id AS handoff_id
+                FROM worker_tokens t
+                JOIN handoffs h ON h.worker_id = t.worker_id
+               WHERE t.revoked_at IS NULL
+                 AND t.last_seen_at >= ?
+                 AND h.status IN ('expired', 'failed')
+                 AND h.to_agent IN (${placeholders})
+                 AND h.last_dispatch_started_at >= ?
+                 AND t.issued_at <= CAST(ROUND((julianday(h.last_dispatch_started_at) - 2440587.5) * 86400000) AS INTEGER)
+                 AND ${OPEN_WORKER_DISPATCH_SQL}
+              UNION
+              SELECT h.handoff_id AS handoff_id
+                FROM dispatch_events activity
+                JOIN handoffs h ON h.handoff_id = activity.handoff_id
+               WHERE activity.ts >= ?
+                 AND activity.source = 'worker'
+                 AND activity.kind NOT IN ('cancel.received', 'cancel.dispatched')
+                 AND h.status IN ('expired', 'failed')
+                 AND h.to_agent IN (${placeholders})
+                 AND ${OPEN_WORKER_DISPATCH_SQL}
+            )`;
 }
 
 // A worker reconciles with claimed_before = its boot instant, so every session claimed
@@ -140,10 +230,23 @@ export function countProviderInFlight(
   const now = services.clock?.() ?? new Date();
   const cutoffIso = sweeperDrainCutoffIso(now);
   const workerLiveSinceMs = now.getTime() - workerHeartbeatStaleMs();
-  const draining = services.db
-    .query<{ n: number }, (string | number)[]>(sweeperDrainingCountSql(placeholders))
-    .get(cutoffIso, ...providerSeatNames, workerLiveSinceMs);
-  return (dispatched?.n ?? 0) + (draining?.n ?? 0);
+  const workerEventSinceIso = new Date(workerLiveSinceMs).toISOString();
+  const liveDispatchHardBoundCutoffIso = new Date(
+    now.getTime() - WORKTREE_GC_LIVE_DISPATCH_HARD_BOUND_MS,
+  ).toISOString();
+  const liveTerminal = services.db
+    .query<{ n: number }, (string | number)[]>(liveTerminalInFlightCountSql(placeholders))
+    .get(
+      cutoffIso,
+      ...providerSeatNames,
+      workerLiveSinceMs,
+      workerLiveSinceMs,
+      ...providerSeatNames,
+      liveDispatchHardBoundCutoffIso,
+      workerEventSinceIso,
+      ...providerSeatNames,
+    );
+  return (dispatched?.n ?? 0) + (liveTerminal?.n ?? 0);
 }
 
 export function resolveProviderConcurrencyDecision(
@@ -208,6 +311,62 @@ export function resolveSeatConcurrencyDecision(
     max_in_flight: seat.max_in_flight,
     in_flight_count: countProviderInFlight(services, [seat.name]),
   };
+}
+
+export interface CapacityGroupConcurrencyDecision {
+  group: string;
+  memberSeatNames: string[];
+  max_in_flight: number;
+  in_flight_count: number;
+}
+
+export function resolveCapacityGroupDecision(
+  services: ConcurrencyServices,
+  handoff: { to_agent: string },
+): CapacityGroupConcurrencyDecision | null {
+  const agents = services.agentchatConfig?.agents;
+  if (!Array.isArray(agents)) return null;
+  const seat = agents.find((agent) => agent.name === handoff.to_agent);
+  const capacityGroup = seat?.capacity_group;
+  if (!capacityGroup) return null;
+
+  const memberSeatNames = agents
+    .filter((agent) => agent.capacity_group?.id === capacityGroup.id)
+    .map((agent) => agent.name);
+  if (memberSeatNames.length === 0) return null;
+
+  return {
+    group: capacityGroup.id,
+    memberSeatNames,
+    max_in_flight: capacityGroup.max_in_flight,
+    in_flight_count: countProviderInFlight(services, memberSeatNames),
+  };
+}
+
+export function listCappedGroups(
+  services: Pick<Services, "agentchatConfig">,
+): { group: string; seatNames: string[]; max_in_flight: number }[] {
+  const agents = services.agentchatConfig?.agents;
+  if (!Array.isArray(agents)) return [];
+  const groups = new Map<string, { group: string; seatNames: string[]; max_in_flight: number }>();
+  for (const agent of agents) {
+    const capacityGroup = agent.capacity_group;
+    if (!capacityGroup) continue;
+    const existing = groups.get(capacityGroup.id);
+    if (existing) {
+      existing.seatNames.push(agent.name);
+    } else {
+      groups.set(capacityGroup.id, {
+        group: capacityGroup.id,
+        seatNames: [agent.name],
+        max_in_flight: capacityGroup.max_in_flight,
+      });
+    }
+  }
+  return [...groups.values()].map((row) => ({
+    ...row,
+    seatNames: [...row.seatNames].sort(),
+  }));
 }
 
 export function listCappedProviders(
@@ -278,12 +437,33 @@ export function listSeatQuotaStatus(services: ConcurrencyServices): SeatQuotaSta
   }));
 }
 
+export interface CapacityGroupQuotaStatus {
+  group: string;
+  seatNames: string[];
+  max_in_flight: number;
+  in_flight: number;
+}
+
+export function listCapacityGroupQuotaStatus(
+  services: ConcurrencyServices,
+): CapacityGroupQuotaStatus[] {
+  return listCappedGroups(services).map(({ group, seatNames, max_in_flight }) => ({
+    group,
+    seatNames,
+    max_in_flight,
+    in_flight: countProviderInFlight(services, seatNames),
+  }));
+}
+
 function recordCapRefusal(
   services: Pick<Services, "db" | "log" | "clock" | "dispatchEventLog">,
   args: {
     handoff_id: string;
     worker_id: string;
-    kind: "claim.provider_cap_refused" | "claim.seat_cap_refused";
+    kind:
+      | "claim.provider_cap_refused"
+      | "claim.seat_cap_refused"
+      | "claim.capacity_group_cap_refused";
     logMessage: string;
     path: "precheck" | "cas_loss";
     fields: Record<string, unknown>;
@@ -361,6 +541,27 @@ export function recordSeatCapRefusal(
     fields: {
       seat: args.decision.seat,
       provider: args.decision.provider,
+      max_in_flight: args.decision.max_in_flight,
+      in_flight_count: args.decision.in_flight_count,
+    },
+  });
+}
+
+export function recordCapacityGroupCapRefusal(
+  services: Pick<Services, "db" | "log" | "clock" | "dispatchEventLog">,
+  args: {
+    handoff_id: string;
+    worker_id: string;
+    decision: CapacityGroupConcurrencyDecision;
+    path: "precheck" | "cas_loss";
+  },
+): void {
+  recordCapRefusal(services, {
+    ...args,
+    kind: "claim.capacity_group_cap_refused",
+    logMessage: "claim refused: capacity group in-flight cap",
+    fields: {
+      group: args.decision.group,
       max_in_flight: args.decision.max_in_flight,
       in_flight_count: args.decision.in_flight_count,
     },

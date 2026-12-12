@@ -1,0 +1,4 @@
+src.ts
+  1:2  error  Issue  rule-one
+C:\repo\src\file.ts
+  3:4  error  Issue  rule-two

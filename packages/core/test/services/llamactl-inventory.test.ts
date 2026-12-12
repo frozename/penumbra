@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 
-import { collectLlamactlInventory } from "@src/index.js";
+import { collectLlamactlInventory, type ServedModelLogical } from "@src/index.js";
 
 const kubeconfig = [
   "apiVersion: v1",
@@ -288,5 +288,110 @@ describe("llamactl inventory", () => {
     expect(inventory.models.find((model) => model.id === "glm-5.3-flash.gguf")?.experimental).toBe(
       true,
     );
+  });
+
+  test("keeps logical entries distinct, collapses exact duplicates, and carries runtime", async () => {
+    const rel = "models/qwen4-35b-a3b";
+    const alias = "qwen4-35b-a3b";
+    const backend = "deploy/mac-mini/qwen4-35b-a3b";
+    const allowedEfforts = ["off", "low", "high", "xhigh"];
+    const logicalProfiles = allowedEfforts.map((effort) => `${alias}@${effort}`);
+    const logicalFor = (reasoningEffort: string, isDefault = false): ServedModelLogical => ({
+      of: rel,
+      backend,
+      reasoningEffort,
+      ...(isDefault ? { default: true } : {}),
+      allowedEfforts,
+      maxConcurrency: 2,
+      maxSessions: 6,
+    });
+    const inventory = await collectLlamactlInventory({
+      env: { DEV_STORAGE: "/dev-storage" },
+      readFile: (path) => {
+        expect(path).toBe(join("/dev-storage", "config"));
+        return kubeconfig;
+      },
+      exists: (path) => path === join("/dev-storage", "config"),
+      fetch: (url, init) => {
+        expect(init?.signal).toBeDefined();
+        if (url === "http://127.0.0.1:7944/v1/models") {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                data: [
+                  {
+                    id: rel,
+                    owned_by: "mac-mini",
+                    created: 700,
+                    runtime: "gufo",
+                    logical_profiles: logicalProfiles,
+                  },
+                  {
+                    id: alias,
+                    owned_by: "mac-mini",
+                    created: 700,
+                    runtime: "gufo",
+                    logical_profiles: logicalProfiles,
+                  },
+                  ...allowedEfforts.map((effort) => ({
+                    id: `${alias}@${effort}`,
+                    owned_by: "mac-mini",
+                    created: 700,
+                    runtime: "gufo",
+                    logical: logicalFor(effort),
+                  })),
+                  {
+                    id: `${alias}@low`,
+                    owned_by: "mac-mini",
+                    created: 700,
+                    runtime: "gufo",
+                    logical: logicalFor("low"),
+                  },
+                  {
+                    id: alias,
+                    owned_by: "mac-mini",
+                    created: 700,
+                    runtime: "gufo",
+                    logical: logicalFor("high", true),
+                  },
+                ],
+              }),
+            ),
+          );
+        }
+        if (url === "https://mac-mini.local:7945/v1/fleet/snapshot") {
+          return Promise.resolve(new Response(JSON.stringify({ ok: true })));
+        }
+        throw new Error(`unexpected url ${url}`);
+      },
+      execFile: () => Promise.resolve({ ok: false, stdout: "", stderr: "missing" }),
+    });
+
+    expect(inventory.status).toBe("ok");
+    expect(inventory.models.map((model) => model.id)).toEqual([
+      alias,
+      `${alias}@off`,
+      `${alias}@low`,
+      `${alias}@high`,
+      `${alias}@xhigh`,
+      alias,
+    ]);
+    expect(inventory.models).toHaveLength(6);
+    const physical = inventory.models[0];
+    if (!physical) throw new Error("missing physical model");
+    expect(physical.runtime).toBe("gufo");
+    expect("logical" in physical).toBe(false);
+    for (const model of inventory.models.slice(1)) {
+      expect(model.runtime).toBe("gufo");
+      expect(model.logical?.of).toBe(rel);
+      expect(model.logical?.backend).toBe(backend);
+      expect(model.logical?.allowedEfforts).toEqual(allowedEfforts);
+      expect(model.logical?.maxConcurrency).toBe(2);
+      expect(model.logical?.maxSessions).toBe(6);
+    }
+    expect(inventory.models.at(-1)?.logical).toMatchObject({
+      reasoningEffort: "high",
+      default: true,
+    });
   });
 });

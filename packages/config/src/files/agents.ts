@@ -21,6 +21,75 @@ const CANONICAL_PROVIDER_MESSAGE =
 // core resolveRoleLlmCandidates refuses a seat over the cap when it resolves a generation role.
 export const GENERATION_MAX_TOKENS_CAP = 16_384;
 
+export const FLEET_REASONING_EFFORTS = [
+  "none",
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+] as const;
+
+const FleetRequestPayloadSchema = z.looseObject({
+  reasoning_effort: z.enum(FLEET_REASONING_EFFORTS).optional(),
+  chat_template_kwargs: z
+    .looseObject({
+      reasoning_effort: z.enum(FLEET_REASONING_EFFORTS).optional(),
+      enable_thinking: z.boolean().optional(),
+    })
+    .optional(),
+});
+
+const FLEET_REQUEST_PAYLOAD_KEYS = ["extraBody", "requestExtras"] as const;
+
+type ConfigWarning = (...args: unknown[]) => void;
+
+function asObjectRecord(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
+}
+
+function asUnknownArray(value: unknown): unknown[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value as unknown[];
+}
+
+export function sanitizeFleetRequestPayloadExtrasForRuntime(
+  value: unknown,
+  warn: ConfigWarning = console.warn,
+): unknown {
+  const root = asObjectRecord(value);
+  const configuredAgents = asUnknownArray(root?.["agents"]);
+  if (!root || !configuredAgents) return value;
+
+  const agents = configuredAgents.map((agent): unknown => {
+    const agentRecord = asObjectRecord(agent);
+    const options = asObjectRecord(agentRecord?.["options"]);
+    if (!agentRecord || !options) return agent;
+
+    const invalidKeys = FLEET_REQUEST_PAYLOAD_KEYS.filter((key) => {
+      const payload = options[key];
+      return payload !== undefined && !FleetRequestPayloadSchema.safeParse(payload).success;
+    });
+    if (invalidKeys.length === 0) return agent;
+
+    const invalidKeySet = new Set<string>(invalidKeys);
+    const nextOptions = Object.fromEntries(
+      Object.entries(options).filter(([key]) => !invalidKeySet.has(key)),
+    );
+    const name = typeof agentRecord["name"] === "string" ? agentRecord["name"] : "(unnamed agent)";
+    warn(
+      `agent '${name}': dropping malformed request payload extras (${invalidKeys.join(", ")}); runtime continues without them`,
+    );
+    return { ...agentRecord, options: nextOptions };
+  });
+  const changed = agents.some((agent, index) => agent !== configuredAgents[index]);
+
+  return changed ? { ...root, agents } : value;
+}
+
 export const AgentOptionsSchema = z.strictObject({
   agent: z.string().optional(),
   agentName: z.string().optional(),
@@ -53,7 +122,7 @@ export const AgentOptionsSchema = z.strictObject({
    * `env` at spawn. Overlay values must be strings — stricter than `env`.
    */
   env_by_project: z.record(z.string().min(1), z.record(z.string().min(1), z.string())).optional(),
-  extraBody: z.unknown().optional(),
+  extraBody: FleetRequestPayloadSchema.optional(),
   firstEventTimeoutMs: z.number().int().positive().optional(),
   framing: z.string().optional(),
   permission_ttl_s: z.number().int().positive().optional(),
@@ -73,7 +142,7 @@ export const AgentOptionsSchema = z.strictObject({
   pass_via: z.enum(["stdin", "argv"]).optional(),
   provider: z.string().optional(),
   repoRoot: z.string().optional(),
-  requestExtras: z.unknown().optional(),
+  requestExtras: FleetRequestPayloadSchema.optional(),
   requestTimeoutMs: z.number().int().min(1_000).max(900_000).optional(),
   sanitizeClaudeHostEnv: z.boolean().optional(),
   strip_patterns: z.array(z.string().min(1).max(512)).min(1).optional(),
@@ -275,6 +344,25 @@ export const LongLivedBoundsSchema = z
   .strict();
 export type LongLivedBounds = z.infer<typeof LongLivedBoundsSchema>;
 
+export const ToolFailureLoopConfigSchema = z
+  .object({
+    consecutive_identical: z.number().int().positive().optional(),
+    window_failures: z.number().int().positive().optional(),
+    window_ms: z.number().int().positive().optional(),
+  })
+  .strict();
+export type ToolFailureLoopConfig = z.infer<typeof ToolFailureLoopConfigSchema>;
+
+export const NoProgressLoopConfigSchema = z
+  .object({
+    consecutive_identical_replies: z.number().int().positive().optional(),
+    repeated_tool_signatures: z.number().int().positive().optional(),
+    window_ms: z.number().int().positive().optional(),
+    wait_idle_ms: z.number().int().positive().optional(),
+  })
+  .strict();
+export type NoProgressLoopConfig = z.infer<typeof NoProgressLoopConfigSchema>;
+
 export const LongLivedActionTiersSchema = z
   .object({
     approval_required_globs: z.array(z.string()).default([]),
@@ -402,6 +490,20 @@ export const AgentConfigSchema = z
     cost_cents_per_run: z.number().nonnegative().optional(),
     /** #257: per-seat cap on concurrently in-flight dispatches, enforced with the provider-wide cap. */
     max_in_flight: z.number().int().positive().optional(),
+    /** Optional wall-clock bound for one chain dispatch. Unset means no additional bound. */
+    max_wall_clock_ms: z.number().int().positive().max(2_147_483_647).optional(),
+    /** Optional cumulative token-usage bound for one chain dispatch. ACP `usage_update.used` is current context occupancy and can fall after compaction, so the dispatch guard accumulates each occupancy report; a bridge-provided `cumulative_used` total takes precedence. Unset means no additional bound. */
+    max_tokens: z.number().int().positive().optional(),
+    /** Per-seat overrides for the runaway identical-tool-failure breaker. */
+    tool_failure_loop: ToolFailureLoopConfigSchema.optional(),
+    /** Per-seat overrides for the no-progress dispatch breaker. */
+    no_progress_loop: NoProgressLoopConfigSchema.optional(),
+    capacity_group: z
+      .strictObject({
+        id: z.string().min(1),
+        max_in_flight: z.number().int().positive(),
+      })
+      .optional(),
     maestro_capable: z.boolean().optional(),
     task_types: z.array(z.string().min(1)).optional(),
     task_types_supported: z.array(z.string().min(1)).optional(),
@@ -544,15 +646,60 @@ export const ShellConfigSchema = z
   .optional();
 export type ShellConfig = z.infer<typeof ShellConfigSchema>;
 
+export const HeavyJobsRemoteConfigSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    backend: z.enum(["testhost", "llamactl", "shadow"]).optional(),
+    command: z.array(z.string().min(1)).min(1).optional(),
+    sandbox_command: z.array(z.string().min(1)).min(1).optional(),
+    shadow_rate: z.number().min(0).max(1).optional(),
+    shadow_max_concurrent: z.number().int().positive().optional(),
+    shadow_fingerprint_wait_ms: z.number().int().min(0).max(5_000).optional(),
+    shadow_snapshot_max_bytes: z.number().int().positive().optional(),
+    shadow_snapshot_max_files: z.number().int().positive().optional(),
+    shadow_snapshot_timeout_ms: z.number().int().positive().max(60_000).optional(),
+    terminals: z.boolean().optional(),
+    reconciler: z.boolean().optional(),
+    deadline_slack_s: z.number().int().min(0).max(3600).optional(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    const backend = data.backend ?? "testhost";
+    if (data.enabled === true && backend !== "llamactl" && data.command === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["command"],
+        message:
+          "heavy_jobs.remote.command is required when heavy_jobs.remote.enabled is true and backend is testhost or shadow",
+      });
+    }
+    if (backend !== "testhost" && data.sandbox_command === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["sandbox_command"],
+        message: "heavy_jobs.remote.sandbox_command is required when backend is llamactl or shadow",
+      });
+    }
+  });
+export type HeavyJobsRemoteConfig = z.infer<typeof HeavyJobsRemoteConfigSchema>;
+
+export const HeavyJobsConfigSchema = z
+  .object({ remote: HeavyJobsRemoteConfigSchema.optional() })
+  .strict()
+  .optional();
+export type HeavyJobsConfig = z.infer<typeof HeavyJobsConfigSchema>;
+
 export const AgentsConfigSchema = z
   .object({
     agents: z.array(AgentConfigSchema).min(1),
     thoughts: ThoughtsConfigSchema,
     shell: ShellConfigSchema,
+    heavy_jobs: HeavyJobsConfigSchema,
   })
   .strict()
   .superRefine((data, ctx) => {
     const seen = new Map<string, number>();
+    const capacityGroups = new Map<string, { maxInFlight: number; name: string }>();
     for (const [i, agent] of data.agents.entries()) {
       const name = agent.name;
       const first = seen.get(name);
@@ -564,6 +711,23 @@ export const AgentsConfigSchema = z
         });
       } else {
         seen.set(name, i);
+      }
+
+      const capacityGroup = agent.capacity_group;
+      if (capacityGroup !== undefined) {
+        const firstGroup = capacityGroups.get(capacityGroup.id);
+        if (firstGroup === undefined) {
+          capacityGroups.set(capacityGroup.id, {
+            maxInFlight: capacityGroup.max_in_flight,
+            name,
+          });
+        } else if (firstGroup.maxInFlight !== capacityGroup.max_in_flight) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["agents", i, "capacity_group", "max_in_flight"],
+            message: `capacity_group '${capacityGroup.id}' seats must declare the same max_in_flight; '${firstGroup.name}' declares ${String(firstGroup.maxInFlight)} but '${name}' declares ${String(capacityGroup.max_in_flight)}`,
+          });
+        }
       }
     }
   });

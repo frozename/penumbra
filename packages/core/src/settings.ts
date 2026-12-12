@@ -9,6 +9,7 @@ export const SettingsSchema = z.object({
   // dispatch_events is high-volume operational telemetry (~95% heartbeats) with
   // no rollup; prune it on its own (shorter) horizon so it doesn't grow unbounded.
   dispatchEventsRetentionDays: z.number().int().positive().default(14),
+  shadowPairsRetentionDays: z.number().int().positive().default(30),
   sessionEventsRetentionDays: z.number().int().positive().default(180),
   t1RollupIntervalSec: z.number().int().positive().default(60),
   t1SessionIdleMinutes: z.number().int().positive().default(10),
@@ -35,6 +36,7 @@ export type SettingsInput = Partial<Settings>;
 const envKeyFor: Record<keyof Settings, string> = {
   t0RetentionDays: "PENUMBRA_T0_RETENTION_DAYS",
   dispatchEventsRetentionDays: "PENUMBRA_DISPATCH_EVENTS_RETENTION_DAYS",
+  shadowPairsRetentionDays: "PENUMBRA_SHADOW_PAIRS_RETENTION_DAYS",
   sessionEventsRetentionDays: "PENUMBRA_SESSION_EVENTS_RETENTION_DAYS",
   t1RollupIntervalSec: "PENUMBRA_T1_ROLLUP_INTERVAL_SEC",
   t1SessionIdleMinutes: "PENUMBRA_T1_SESSION_IDLE_MINUTES",
@@ -53,6 +55,7 @@ const envKeyFor: Record<keyof Settings, string> = {
 const parsers: Record<keyof Settings, (raw: string) => unknown> = {
   t0RetentionDays: Number,
   dispatchEventsRetentionDays: Number,
+  shadowPairsRetentionDays: Number,
   sessionEventsRetentionDays: Number,
   t1RollupIntervalSec: Number,
   t1SessionIdleMinutes: Number,

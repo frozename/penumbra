@@ -35,6 +35,12 @@ type SeatConcurrencyCapResponse = ErrorResponse & {
   max_in_flight: number;
   in_flight_count: number;
 };
+type CapacityGroupConcurrencyCapResponse = ErrorResponse & {
+  group: string;
+  max_in_flight: number;
+  in_flight_count: number;
+};
+type AgentchatSeat = NonNullable<NonNullable<Services["agentchatConfig"]>["agents"]>[number];
 type WorkerAuthz = Map<string, { isolation: "sticky" | "hard" | "shared"; project_id?: string }>;
 type ClaimServices = Services & {
   workerAuthz?: WorkerAuthz;
@@ -592,6 +598,155 @@ function configureSeatCap(services: Services, seatCap: number, providerCap?: num
   services.providerQuotas =
     providerCap === undefined ? [] : [{ provider: "anthropic", max_in_flight: providerCap }];
 }
+
+function capacityGroupSeat(name: string, maxInFlight = 1, seatCap?: number): AgentchatSeat {
+  return {
+    name,
+    roles: [],
+    adapter: "stdio-acp",
+    pricing_mode: "subscription",
+    subscription_provider: "anthropic",
+    ...(seatCap === undefined ? {} : { max_in_flight: seatCap }),
+    capacity_group: { id: "local-g", max_in_flight: maxInFlight },
+  };
+}
+
+function configureCapacityGroupCap(
+  services: Services,
+  maxInFlight: number,
+  targetSeatCap?: number,
+): void {
+  services.agentchatConfig = {
+    agents: [
+      capacityGroupSeat("group-a", maxInFlight),
+      capacityGroupSeat("group-b", maxInFlight, targetSeatCap),
+      {
+        name: "ungrouped",
+        roles: [],
+        adapter: "stdio-acp",
+        pricing_mode: "subscription",
+        subscription_provider: "anthropic",
+      },
+    ],
+  };
+  services.providerQuotas = [];
+}
+
+test("/handoffs/:id/claim returns 429 capacity-group cap when the group is full although the seat has room", async () => {
+  const services = tempServices();
+  configureCapacityGroupCap(services, 1, 2);
+  const fetchHandler = createDaemonFetchHandler({ services, token: SHARED_TOKEN });
+
+  seedApprovedHandoff(services, "group-running", null, { to: "group-a" });
+  seedApprovedHandoff(services, "group-next", null, { to: "group-b", tsOffsetMs: 1 });
+  seedApprovedHandoff(services, "ungrouped-next", null, { to: "ungrouped", tsOffsetMs: 2 });
+
+  const { worker_token: tokenA } = await registerWorkerForTest({
+    baseUrl: "http://x",
+    sharedBearer: SHARED_TOKEN,
+    worker_id: "W-A",
+    fetcher: makeFetcher(fetchHandler),
+  });
+  const { worker_token: tokenB } = await registerWorkerForTest({
+    baseUrl: "http://x",
+    sharedBearer: SHARED_TOKEN,
+    worker_id: "W-B",
+    fetcher: makeFetcher(fetchHandler),
+  });
+
+  const first = await fetchHandler(
+    new Request("http://x/handoffs/group-running/claim", {
+      method: "POST",
+      headers: { authorization: `Bearer ${tokenA}` },
+      body: JSON.stringify({ worker_id: "W-A" }),
+    }),
+  );
+  expect(first.status).toBe(200);
+
+  const capped = await fetchHandler(
+    new Request("http://x/handoffs/group-next/claim", {
+      method: "POST",
+      headers: { authorization: `Bearer ${tokenB}` },
+      body: JSON.stringify({ worker_id: "W-B" }),
+    }),
+  );
+
+  expect(capped.status).toBe(429);
+  const body = (await capped.json()) as CapacityGroupConcurrencyCapResponse;
+  expect(body.error.code).toBe("capacity_group_concurrency_cap");
+  expect(body.group).toBe("local-g");
+  expect(body.max_in_flight).toBe(1);
+  expect(body.in_flight_count).toBe(1);
+
+  const row = services.db
+    .query<
+      { status: string; worker_id: string | null },
+      [string]
+    >("SELECT status, worker_id FROM handoffs WHERE handoff_id = ?")
+    .get("group-next");
+  expect(row).toEqual({ status: "approved", worker_id: null });
+
+  const refusals = services.db
+    .query<
+      { n: number },
+      []
+    >("SELECT COUNT(*) AS n FROM dispatch_events WHERE handoff_id='group-next' AND kind='claim.capacity_group_cap_refused'")
+    .get();
+  expect(refusals?.n).toBe(1);
+
+  const ungrouped = await fetchHandler(
+    new Request("http://x/handoffs/ungrouped-next/claim", {
+      method: "POST",
+      headers: { authorization: `Bearer ${tokenB}` },
+      body: JSON.stringify({ worker_id: "W-B" }),
+    }),
+  );
+  expect(ungrouped.status).toBe(200);
+});
+
+test("/handoffs/:id/claim returns retryable capacity-group cap response when CAS loses to a group race", async () => {
+  const services = tempServices();
+  configureCapacityGroupCap(services, 1, 2);
+  const fetchHandler = createDaemonFetchHandler({ services, token: SHARED_TOKEN });
+
+  seedApprovedHandoff(services, "group-race-fill", null, { to: "group-a" });
+  seedApprovedHandoff(services, "group-race-next", null, { to: "group-b", tsOffsetMs: 1 });
+  services.handoffWriter = new RacingHandoffWriter(services.db, () => {
+    services.db.run(
+      `UPDATE handoffs SET status='dispatched', worker_id='W-A' WHERE handoff_id='group-race-fill'`,
+    );
+  });
+
+  const { worker_token } = await registerWorkerForTest({
+    baseUrl: "http://x",
+    sharedBearer: SHARED_TOKEN,
+    worker_id: "W-B",
+    fetcher: makeFetcher(fetchHandler),
+  });
+
+  const raced = await fetchHandler(
+    new Request("http://x/handoffs/group-race-next/claim", {
+      method: "POST",
+      headers: { authorization: `Bearer ${worker_token}` },
+      body: JSON.stringify({ worker_id: "W-B" }),
+    }),
+  );
+
+  expect(raced.status).toBe(429);
+  const body = (await raced.json()) as CapacityGroupConcurrencyCapResponse;
+  expect(body.error.code).toBe("capacity_group_concurrency_cap");
+  expect(body.group).toBe("local-g");
+  expect(body.max_in_flight).toBe(1);
+  expect(body.in_flight_count).toBe(1);
+
+  const row = services.db
+    .query<
+      { status: string; worker_id: string | null },
+      [string]
+    >("SELECT status, worker_id FROM handoffs WHERE handoff_id = ?")
+    .get("group-race-next");
+  expect(row).toEqual({ status: "approved", worker_id: null });
+});
 
 test("/handoffs/:id/claim holds back a second dispatch to a seat at its own max_in_flight while a sibling seat still claims (#257)", async () => {
   const services = tempServices();

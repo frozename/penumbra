@@ -326,7 +326,16 @@ export class HandoffWriter {
           const changes = this.db
             .query<unknown, [string, string | null, string, string, string]>(
               `UPDATE handoffs
-                  SET status='failed', resolution_reason=?, resolved_by=?, resolved_at=?
+                  SET status='failed',
+                      resolution_reason=CASE
+                        WHEN status='expired' AND resolution_reason IS NOT NULL THEN resolution_reason
+                        ELSE ?
+                      END,
+                      resolved_by=?,
+                      resolved_at=CASE
+                        WHEN status='expired' AND resolved_at IS NOT NULL THEN resolved_at
+                        ELSE ?
+                      END
                 WHERE handoff_id=? AND status NOT IN ('completed', 'rejected', 'failed', 'dispatched') AND worker_id=?`,
             )
             .run(opts.reason, opts.resolved_by ?? null, ts, handoff_id, opts.expected_worker_id);
@@ -335,7 +344,16 @@ export class HandoffWriter {
         const changes = this.db
           .query<unknown, [string, string | null, string, string]>(
             `UPDATE handoffs
-                SET status='failed', resolution_reason=?, resolved_by=?, resolved_at=?
+                SET status='failed',
+                    resolution_reason=CASE
+                      WHEN status='expired' AND resolution_reason IS NOT NULL THEN resolution_reason
+                      ELSE ?
+                    END,
+                    resolved_by=?,
+                    resolved_at=CASE
+                      WHEN status='expired' AND resolved_at IS NOT NULL THEN resolved_at
+                      ELSE ?
+                    END
               WHERE handoff_id=? AND status NOT IN ('completed', 'rejected', 'failed', 'dispatched')`,
           )
           .run(opts.reason, opts.resolved_by ?? null, ts, handoff_id);
@@ -354,6 +372,8 @@ export class HandoffWriter {
       providerSeatNames?: string[] | null;
       maxProviderInFlight?: number | null;
       maxSeatInFlight?: number | null;
+      groupSeatNames?: string[] | null;
+      maxGroupInFlight?: number | null;
     },
   ): boolean {
     const last_dispatch_started_at = new Date().toISOString();
@@ -401,6 +421,24 @@ export class HandoffWriter {
       params.push(...opts.providerSeatNames, opts.maxProviderInFlight);
     }
 
+    if (
+      Array.isArray(opts?.groupSeatNames) &&
+      opts.groupSeatNames.length > 0 &&
+      opts.maxGroupInFlight !== null &&
+      opts.maxGroupInFlight !== undefined &&
+      Number.isFinite(opts.maxGroupInFlight) &&
+      opts.maxGroupInFlight >= 0
+    ) {
+      const seatPlaceholders = opts.groupSeatNames.map(() => "?").join(",");
+      whereClauses.push(`(
+            SELECT COUNT(*)
+              FROM handoffs group_sibling
+             WHERE group_sibling.status='dispatched'
+               AND group_sibling.to_agent IN (${seatPlaceholders})
+          ) < ?`);
+      params.push(...opts.groupSeatNames, opts.maxGroupInFlight);
+    }
+
     // #257: the per-seat cap correlates on the row's own to_agent — the seat
     // counted is by construction the handoff being claimed, so a caller cannot
     // scope the check to the wrong seat.
@@ -445,6 +483,25 @@ export class HandoffWriter {
       ts,
     });
   }
+  /**
+   * Hand a dispatched handoff back to the worker of its prior attempt (CAS on
+   * the current claimer). Used when a re-claim finds the prior attempt's
+   * session still alive and its worktree in use: the row stays dispatched so
+   * the live attempt can still complete it.
+   */
+  readoptDispatchedByPriorWorker(
+    handoffId: string,
+    currentWorkerId: string,
+    priorWorkerId: string,
+  ): boolean {
+    const changes = this.db
+      .query<
+        unknown,
+        [string, string, string]
+      >(`UPDATE handoffs SET worker_id=? WHERE handoff_id=? AND status='dispatched' AND worker_id=?`)
+      .run(priorWorkerId, handoffId, currentWorkerId);
+    return changes.changes > 0;
+  }
   failOrphanedDispatchExhausted(handoffId: string, deadWorkerId: string): boolean {
     const ts = new Date().toISOString();
     const reason = "failed_worker_restart: attempts exhausted";
@@ -464,8 +521,9 @@ export class HandoffWriter {
   ): boolean {
     return this.exitDispatched({
       handoff_id,
-      extraSet: "resolved_at=?, resolution_reason=?",
-      setParams: [opts.ts, opts.reason],
+      extraSet:
+        "resolved_at=?, resolution_reason=?, cancel_requested_at=COALESCE(cancel_requested_at, ?)",
+      setParams: [opts.ts, opts.reason, opts.ts],
       extraWhere: "AND NOT EXISTS (SELECT 1 FROM dispatch_events WHERE handoff_id=? AND ts >= ?)",
       extraParams: [handoff_id, opts.activitySinceIso],
       to_status: "expired",

@@ -1,4 +1,5 @@
 import {
+  createWorktreeGcDispatchLivenessProbe,
   HandoffReader,
   loadSqliteVec,
   selectWorktreeGcCandidates,
@@ -71,6 +72,7 @@ export async function runWorktreeGc(opts: WorktreeGcOpts): Promise<WorktreeGcRes
       handoffReader,
       gracePeriodMs,
       nowMs,
+      dispatchLiveness: createWorktreeGcDispatchLivenessProbe(db),
     });
   } finally {
     db.close();

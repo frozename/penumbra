@@ -6,14 +6,14 @@ function withEnv<T>(env: Record<string, string | undefined>, fn: () => T): T {
   const prev: Record<string, string | undefined> = {};
   for (const k of Object.keys(env)) {
     prev[k] = process.env[k];
-    if (env[k] === undefined) process.env[k] = undefined;
+    if (env[k] === undefined) Reflect.deleteProperty(process.env, k);
     else process.env[k] = env[k];
   }
   try {
     return fn();
   } finally {
     for (const k of Object.keys(prev)) {
-      if (prev[k] === undefined) process.env[k] = undefined;
+      if (prev[k] === undefined) Reflect.deleteProperty(process.env, k);
       else process.env[k] = prev[k];
     }
   }

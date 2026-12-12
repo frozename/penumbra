@@ -137,6 +137,125 @@ describe("AgentsConfigSchema", () => {
     }
   });
 
+  test("accepts optional per-seat dispatch bounds and loop-breaker overrides", () => {
+    const parsed = AgentConfigSchema.parse({
+      name: "bounded-seat",
+      adapter: "stdio-acp",
+      max_wall_clock_ms: 300_000,
+      max_tokens: 12_000,
+      tool_failure_loop: {
+        consecutive_identical: 5,
+        window_failures: 20,
+        window_ms: 60_000,
+      },
+      no_progress_loop: {
+        consecutive_identical_replies: 8,
+        repeated_tool_signatures: 6,
+        window_ms: 120_000,
+        wait_idle_ms: 300_000,
+      },
+    });
+    expect(parsed.max_wall_clock_ms).toBe(300_000);
+    expect(parsed.max_tokens).toBe(12_000);
+    expect(parsed.tool_failure_loop).toEqual({
+      consecutive_identical: 5,
+      window_failures: 20,
+      window_ms: 60_000,
+    });
+    expect(parsed.no_progress_loop).toEqual({
+      consecutive_identical_replies: 8,
+      repeated_tool_signatures: 6,
+      window_ms: 120_000,
+      wait_idle_ms: 300_000,
+    });
+
+    const unset = AgentConfigSchema.parse({ name: "plain", adapter: "stdio-acp" });
+    expect(unset.max_wall_clock_ms).toBeUndefined();
+    expect(unset.max_tokens).toBeUndefined();
+    expect(unset.tool_failure_loop).toBeUndefined();
+    expect(unset.no_progress_loop).toBeUndefined();
+
+    for (const bad of [0, -1, 1.5, "1000"]) {
+      expect(() =>
+        AgentConfigSchema.parse({ name: "a", adapter: "stdio-acp", max_wall_clock_ms: bad }),
+      ).toThrow();
+      expect(() =>
+        AgentConfigSchema.parse({ name: "a", adapter: "stdio-acp", max_tokens: bad }),
+      ).toThrow();
+    }
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        tool_failure_loop: { consecutive_identical: 0 },
+      }),
+    ).toThrow();
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        no_progress_loop: { consecutive_identical_replies: 0 },
+      }),
+    ).toThrow();
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        no_progress_loop: { window_ms: 1.5 },
+      }),
+    ).toThrow();
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        no_progress_loop: { repeated_tool_signatures: 0 },
+      }),
+    ).toThrow();
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        no_progress_loop: { wait_idle_ms: 0 },
+      }),
+    ).toThrow();
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        no_progress_loop: { wait_idle_ms: 1.5 },
+      }),
+    ).toThrow();
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        no_progress_loop: { consecutive_identical_replies: 5, typo_threshold: 2 },
+      }),
+    ).toThrow(/typo_threshold/);
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        tool_failure_loop: { consecutive_identical: 5, typo_threshold: 2 },
+      }),
+    ).toThrow(/typo_threshold/);
+
+    expect(
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        max_wall_clock_ms: 2_147_483_647,
+      }).max_wall_clock_ms,
+    ).toBe(2_147_483_647);
+    expect(() =>
+      AgentConfigSchema.parse({
+        name: "a",
+        adapter: "stdio-acp",
+        max_wall_clock_ms: 2_147_483_648,
+      }),
+    ).toThrow();
+  });
+
   test("accepts strict agent provenance metadata", () => {
     const parsed = AgentsConfigSchema.parse({
       agents: [
@@ -240,6 +359,80 @@ describe("AgentsConfigSchema", () => {
       fallback_to_cloud: true,
     });
     expect(parsed.thoughts?.analyze?.signals?.agent).toEqual(["local-a", "cloud-b"]);
+  });
+
+  test("accepts absent, empty, and disabled heavy_jobs config", () => {
+    const agents = [{ name: "a", adapter: "stdio-acp" }];
+    expect(() => AgentsConfigSchema.parse({ agents })).not.toThrow();
+    expect(() => AgentsConfigSchema.parse({ agents, heavy_jobs: {} })).not.toThrow();
+    expect(() =>
+      AgentsConfigSchema.parse({ agents, heavy_jobs: { remote: { enabled: false } } }),
+    ).not.toThrow();
+  });
+
+  test("accepts enabled remote heavy jobs with a command and requires command when enabled", () => {
+    const agents = [{ name: "a", adapter: "stdio-acp" }];
+    const parsed = AgentsConfigSchema.parse({
+      agents,
+      heavy_jobs: { remote: { enabled: true, command: ["/usr/bin/python3", "-I", "runner"] } },
+    });
+    expect(parsed.heavy_jobs?.remote?.command).toEqual(["/usr/bin/python3", "-I", "runner"]);
+
+    expect(() =>
+      AgentsConfigSchema.parse({ agents, heavy_jobs: { remote: { enabled: true } } }),
+    ).toThrow(/heavy_jobs\.remote\.command is required when heavy_jobs\.remote\.enabled is true/);
+  });
+
+  test("rejects unknown heavy_jobs keys and out-of-range deadline slack", () => {
+    const agents = [{ name: "a", adapter: "stdio-acp" }];
+    expect(() => AgentsConfigSchema.parse({ agents, heavy_jobs: { surprise: true } })).toThrow(
+      /surprise/,
+    );
+    expect(() =>
+      AgentsConfigSchema.parse({
+        agents,
+        heavy_jobs: { remote: { enabled: false, surprise: true } },
+      }),
+    ).toThrow(/surprise/);
+    for (const slack of [-1, 3601]) {
+      expect(() =>
+        AgentsConfigSchema.parse({
+          agents,
+          heavy_jobs: {
+            remote: { enabled: false, command: ["runner"], deadline_slack_s: slack },
+          },
+        }),
+      ).toThrow(/deadline_slack_s/);
+    }
+  });
+
+  test("validates shadow sampling and concurrency settings", () => {
+    const agents = [{ name: "a", adapter: "stdio-acp" }];
+    const remote = {
+      enabled: true,
+      backend: "shadow" as const,
+      command: ["testhost"],
+      sandbox_command: ["cell"],
+      shadow_rate: 0,
+      shadow_max_concurrent: 2,
+      shadow_fingerprint_wait_ms: 250,
+    };
+    expect(AgentsConfigSchema.parse({ agents, heavy_jobs: { remote } }).heavy_jobs?.remote).toEqual(
+      remote,
+    );
+    for (const invalid of [
+      { shadow_rate: -0.01 },
+      { shadow_rate: 1.01 },
+      { shadow_max_concurrent: 0 },
+      { shadow_max_concurrent: 1.5 },
+      { shadow_fingerprint_wait_ms: -1 },
+      { shadow_fingerprint_wait_ms: 5_001 },
+    ]) {
+      expect(
+        AgentsConfigSchema.safeParse({ agents, heavy_jobs: { remote: { ...remote, ...invalid } } })
+          .success,
+      ).toBe(false);
+    }
   });
 });
 

@@ -167,6 +167,36 @@ test("markFailed() on an expired row returns true and emits nothing", () => {
   expect(seen).toEqual([]);
 });
 
+test("markFailed() on an expired row preserves the original expiry reason and timestamp", () => {
+  createApprovedHandoff("h-expiry-audit", { to: "seat-a" });
+  expect(writer.claimDispatch("h-expiry-audit", "worker-a")).toBe(true);
+  const expiryTs = "2026-05-11T00:30:00.000Z";
+  const expiryReason =
+    "expired by sweeper after 1800000ms in dispatched (task_type=implement_small)";
+  expect(
+    writer.expireDispatchedIdle("h-expiry-audit", {
+      ts: expiryTs,
+      reason: expiryReason,
+      activitySinceIso: "2026-05-11T00:29:59.000Z",
+    }),
+  ).toBe(true);
+
+  expect(
+    writer.markFailed("h-expiry-audit", {
+      reason: "terminal cleanup after adapter exit",
+      ts: "2026-05-11T02:30:00.000Z",
+      resolved_by: "machine-test",
+      expected_worker_id: "worker-a",
+    }),
+  ).toBe(true);
+
+  expect(readHandoffStatus("h-expiry-audit")).toMatchObject({
+    status: "failed",
+    resolution_reason: expiryReason,
+    resolved_at: expiryTs,
+  });
+});
+
 test("markFailed() with a mismatched expected_worker_id on a dispatched row returns false, leaves the row dispatched, emits nothing", () => {
   const seen = captureTransitions();
   createApprovedHandoff("h-fail-worker-mismatch", { to: "seat-a" });
@@ -723,6 +753,34 @@ test("claimDispatch() enforces provider in-flight cap across provider seats", ()
   ).toBe(true);
 });
 
+test("claimDispatch() enforces capacity group in-flight cap across member seats", () => {
+  createApprovedHandoff("outside-running", { to: "outside-seat" });
+  createApprovedHandoff("group-running", { to: "group-a" });
+  createApprovedHandoff("group-next", { to: "group-b" });
+  expect(writer.claimDispatch("outside-running", "worker-0")).toBe(true);
+  expect(
+    writer.claimDispatch("group-running", "worker-1", {
+      groupSeatNames: ["group-a", "group-b"],
+      maxGroupInFlight: 1,
+    }),
+  ).toBe(true);
+
+  expect(
+    writer.claimDispatch("group-next", "worker-2", {
+      groupSeatNames: ["group-a", "group-b"],
+      maxGroupInFlight: 1,
+    }),
+  ).toBe(false);
+
+  expect(writer.markCompleted("group-running", { expected_worker_id: "worker-1" })).toBe(true);
+  expect(
+    writer.claimDispatch("group-next", "worker-2", {
+      groupSeatNames: ["group-a", "group-b"],
+      maxGroupInFlight: 1,
+    }),
+  ).toBe(true);
+});
+
 test("claimDispatch() composes provider in-flight cap with workflow sibling cap", () => {
   for (const id of ["wf-a", "wf-b", "wf-c"]) {
     createApprovedHandoff(id, {
@@ -986,7 +1044,7 @@ test("requestCancellation does not stamp terminal handoffs", () => {
     .all();
   expect(rows).toEqual([
     { handoff_id: "h-cancel-dispatched", cancel_requested_at: "cancel-ts" },
-    { handoff_id: "h-cancel-expired", cancel_requested_at: null },
+    { handoff_id: "h-cancel-expired", cancel_requested_at: "expired-ts" },
   ]);
 });
 

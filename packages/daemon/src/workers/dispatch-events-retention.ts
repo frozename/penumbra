@@ -1,5 +1,7 @@
 import type { Services } from "@penumbra/core";
 
+import { runShadowPairsRetention } from "../routes/worker-shadow-pairs.js";
+
 export interface DispatchEventsRetentionOpts {
   services: Services;
   retentionDays: number;
@@ -26,6 +28,7 @@ export function createDispatchEventsRetentionWorker(
 ): DispatchEventsRetentionWorker {
   return {
     async tick(): Promise<void> {
+      runShadowPairsRetention(opts.services, opts.services.settings.shadowPairsRetentionDays);
       try {
         const now = new Date(opts.services.clock());
         const threshold = new Date(

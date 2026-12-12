@@ -20,7 +20,9 @@ interface ChatBody {
   model?: string;
   messages?: { role: string; content: string }[];
   stream?: boolean;
-  chat_template_kwargs?: { enable_thinking: boolean };
+  reasoning_effort?: string;
+  temperature?: number;
+  chat_template_kwargs?: Record<string, unknown>;
   max_tokens?: number;
 }
 
@@ -304,6 +306,80 @@ test("dispatch merges extraBody into request body without overriding explicit fi
   expect(calls[0]?.messages).toEqual([{ role: "user", content: "p" }]);
 });
 
+test("dispatch filters structural extraBody fields without dropping provider extensions", async () => {
+  const captured: { body: ChatBody | null } = { body: null };
+  global.fetch = asFetchFn(
+    mock((_url: MockFetchInput, init?: RequestInit) => {
+      captured.body = parseBody(init);
+      return Promise.resolve(jsonResponse({ choices: [{ message: { content: "ok" } }] }));
+    }),
+  );
+  const adapter = new OpenAiCompatHttpAdapter({
+    baseUrl: "http://example/v1",
+    apiKey: "tk",
+    model: "m",
+    extraBody: {
+      stream: true,
+      stream_options: { include_usage: true },
+      n: 3,
+      tools: [{ type: "function", function: { name: "x" } }],
+      tool_choice: "auto",
+      response_format: { type: "json_object" },
+      reasoning_effort: "high",
+      temperature: 0,
+      chat_template_kwargs: { reasoning_effort: "xhigh" },
+    },
+  });
+  await adapter.dispatch({
+    prompt: "p",
+    conversation: { id: "c", project_id: null },
+    config: {},
+    signal: new AbortController().signal,
+  });
+
+  const body = captured.body;
+  if (!body) {
+    throw new Error("expected request body");
+  }
+  for (const key of ["stream", "stream_options", "n", "tools", "tool_choice", "response_format"]) {
+    expect(key in body).toBe(false);
+  }
+  expect(body.reasoning_effort).toBe("high");
+  expect(body.temperature).toBe(0);
+  expect(body.chat_template_kwargs).toEqual({ reasoning_effort: "xhigh" });
+});
+
+test("dispatchStream keeps adapter-controlled stream:true when extraBody disables it", async () => {
+  const captured: { body: ChatBody | null } = { body: null };
+  global.fetch = asFetchFn(
+    mock((_url: MockFetchInput, init?: RequestInit) => {
+      captured.body = parseBody(init);
+      return Promise.resolve(
+        sseResponse([
+          'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+          "data: [DONE]\n\n",
+        ]),
+      );
+    }),
+  );
+  const adapter = new OpenAiCompatHttpAdapter({
+    baseUrl: "http://example/v1",
+    apiKey: "tk",
+    model: "m",
+    extraBody: { stream: false },
+  });
+  await drainStream(
+    adapter.dispatchStream({
+      prompt: "p",
+      conversation: { id: "c", project_id: null },
+      config: {},
+      signal: new AbortController().signal,
+    }),
+  );
+
+  expect(captured.body?.stream).toBe(true);
+});
+
 test("dispatch prepends systemPrompt as a system message when set", async () => {
   const captured: { body: ChatBody | null } = { body: null };
   global.fetch = asFetchFn(
@@ -550,6 +626,22 @@ test("dispatchStream names the server error type on a non-2xx JSON error body (#
   expect(err.message).toBe("openai-compat-http: HTTP 400 exceed_context_size_error");
   expect(err.message).not.toContain("PROMPT-ECHO-SENTINEL");
   expect(err.message).not.toContain("exceeds the available context size");
+});
+
+test("dispatch exposes execution_group_fenced instead of the generic error type", async () => {
+  global.fetch = errorFetch(
+    JSON.stringify({
+      error: {
+        type: "model_unavailable",
+        code: "execution_group_fenced",
+        message: "Engine completion could not be confirmed.",
+      },
+    }),
+    503,
+  );
+  const err = await rejectionOf(httpErrorAdapter().dispatch(httpErrorInput()));
+  expect(err.message).toBe("openai-compat-http: HTTP 503 execution_group_fenced");
+  expect(err.message).not.toContain("Engine completion could not be confirmed");
 });
 
 test("dispatch falls back to a string error.code when error.type is missing (#295)", async () => {

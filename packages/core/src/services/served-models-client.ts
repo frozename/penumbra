@@ -1,3 +1,5 @@
+import { z } from "zod";
+
 export type ServedModelsFetch = (
   input: string,
   init?: {
@@ -16,11 +18,25 @@ export interface FetchServedModelsOpts {
   redirect?: "error" | "manual" | "follow";
 }
 
+const ServedModelLogicalSchema = z.object({
+  of: z.string().min(1),
+  backend: z.string().min(1),
+  reasoningEffort: z.string().min(1),
+  default: z.boolean().optional(),
+  allowedEfforts: z.array(z.string()).optional(),
+  maxConcurrency: z.number().int().positive().optional(),
+  maxSessions: z.number().int().positive().optional(),
+});
+
+export type ServedModelLogical = z.infer<typeof ServedModelLogicalSchema>;
+
 export interface ServedModelEntry {
   id: string;
   owned_by?: string;
   created?: number;
   experimental?: boolean;
+  logical?: ServedModelLogical;
+  runtime?: string;
 }
 
 export function servedModelsUrl(baseUrl: string): string {
@@ -84,6 +100,9 @@ type ServedModelBodyItem = {
   created?: unknown;
   experimental?: unknown;
   qualification?: { stage?: unknown } | null;
+  logical?: unknown;
+  logical_profiles?: unknown;
+  runtime?: unknown;
 };
 
 function isExperimentalServedModel(model: ServedModelBodyItem): boolean {
@@ -93,13 +112,22 @@ function isExperimentalServedModel(model: ServedModelBodyItem): boolean {
   return typeof qualification === "object" && qualification.stage === "experimental";
 }
 
+function toServedModelLogical(value: unknown): ServedModelLogical | undefined {
+  const parsed = ServedModelLogicalSchema.safeParse(value);
+  return parsed.success ? parsed.data : undefined;
+}
+
 function toServedModelEntry(model: ServedModelBodyItem): ServedModelEntry | undefined {
   if (typeof model.id !== "string" || model.id.length === 0) return undefined;
+  const logical = model.logical === undefined ? undefined : toServedModelLogical(model.logical);
+  if (model.logical !== undefined && logical === undefined) return undefined;
   return {
     id: model.id,
     ...(typeof model.owned_by === "string" ? { owned_by: model.owned_by } : {}),
     ...(typeof model.created === "number" ? { created: model.created } : {}),
     ...(isExperimentalServedModel(model) ? { experimental: true } : {}),
+    ...(logical ? { logical } : {}),
+    ...(typeof model.runtime === "string" ? { runtime: model.runtime } : {}),
   };
 }
 

@@ -1,0 +1,12 @@
+{
+  "counts": {
+    "pass": 4,
+    "fail": 2,
+    "skip": 1,
+    "todo": 0
+  },
+  "failureSet": [
+    "computes sandbox overhead from both durations",
+    "rejects a negative sandbox duration"
+  ]
+}
