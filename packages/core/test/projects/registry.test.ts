@@ -630,9 +630,10 @@ test("rejects an unknown reconcile mode", () => {
   expect(() => loadProjectRegistry(path)).toThrow(ProjectRegistryParseError);
 });
 
-test("reconcileModeOf defaults to full", () => {
-  expect(reconcileModeOf(undefined)).toBe("full");
-  expect(reconcileModeOf({})).toBe("full");
+test("an absent project or unset reconcile mode defaults to git-only", () => {
+  expect(reconcileModeOf(undefined)).toBe("git-only");
+  expect(reconcileModeOf({})).toBe("git-only");
+  expect(reconcileModeOf({ reconcile: "full" })).toBe("full");
   expect(reconcileModeOf({ reconcile: "off" })).toBe("off");
 });
 
