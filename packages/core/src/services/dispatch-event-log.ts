@@ -1,7 +1,7 @@
 import type { DispatchEventKind as ApiDispatchEventKind } from "@penumbra/api-contract";
 import type { Database } from "bun:sqlite";
 
-import type { DispatchEventBus } from "../dispatch/event-bus.js";
+import type { DispatchEvent, DispatchEventBus } from "../dispatch/event-bus.js";
 
 export type DispatchEventKind = ApiDispatchEventKind;
 
@@ -59,6 +59,11 @@ export class DispatchEventLog {
   ) {}
 
   record(event: DispatchEventInput): void {
+    const stored = this.insert(event);
+    this.bus?.publish(stored);
+  }
+
+  private insert(event: DispatchEventInput): DispatchEvent {
     const meta = normalizeEventMeta(event.kind, event.meta);
     this.db.run(
       `INSERT INTO dispatch_events (handoff_id, worker_id, source, kind, ts, meta_json)
@@ -72,22 +77,24 @@ export class DispatchEventLog {
         meta === undefined ? null : JSON.stringify(meta),
       ],
     );
-    this.bus?.publish({
+    return {
       handoff_id: event.handoff_id,
       worker_id: event.worker_id ?? null,
       source: event.source,
       kind: event.kind,
       ts: event.ts,
       meta: meta ?? null,
-    });
+    };
   }
 
   recordBatch(events: DispatchEventInput[]): void {
     if (events.length === 0) return;
-    const tx = this.db.transaction((batch: DispatchEventInput[]) => {
-      for (const event of batch) this.record(event);
-    });
-    tx(events);
+    // Subscribers cannot retract events when a later insert rolls back the batch.
+    const tx = this.db.transaction((batch: DispatchEventInput[]) =>
+      batch.map((event) => this.insert(event)),
+    );
+    const stored = tx(events);
+    for (const event of stored) this.bus?.publish(event);
   }
 
   listByHandoff(handoff_id: string): DispatchEventRow[] {
