@@ -4,6 +4,7 @@ import {
   MergeResultEventSchema,
   MergeResultStatusSchema,
   reconcileModeOf,
+  verifyArgvOf,
   WorktreeManager,
 } from "@penumbra/core";
 import { afterAll, afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
@@ -2189,6 +2190,22 @@ describe("per-project reconcile mode (#233)", () => {
       lines_deleted: 1,
       pr_url: null,
     });
+  });
+
+  test("declared verification still runs with an unset mode", async () => {
+    const entry = {
+      verify: { typecheck: ["bun run check-custom"], tests: ["bun run test-custom"] },
+    };
+    handoffRows.set("h1", makeHandoffRow({ handoff_id: "h1", project_id: "proj-x" }));
+    const reconciler = createMergeReconciler({
+      ...mockDeps,
+      reconcileModeFor: () => reconcileModeOf(entry),
+      verifyCommandsFor: () => verifyArgvOf(entry),
+    });
+    await reconciler("h1");
+    expect(execHistory).toContain("bun run check-custom");
+    expect(execHistory).toContain("bun run test-custom");
+    expect(verdictCalls[0]).toMatchObject({ typecheck: "pass", tests: "pass" });
   });
 
   test("off skips reconcile entirely", async () => {

@@ -637,6 +637,13 @@ test("an absent project or unset reconcile mode defaults to git-only", () => {
   expect(reconcileModeOf({ reconcile: "off" })).toBe("off");
 });
 
+test("declared verification retains full reconciliation unless the mode overrides it", () => {
+  const verify = { typecheck: ["bun run check"], tests: ["bun test"] };
+  expect(reconcileModeOf({ verify })).toBe("full");
+  expect(reconcileModeOf({ verify, reconcile: "git-only" })).toBe("git-only");
+  expect(reconcileModeOf({ verify, reconcile: "off" })).toBe("off");
+});
+
 test("accepts a boolean auto_rebase on a project entry", () => {
   const dir = mkdtempSync(join(tmpdir(), "penumbra-project-registry-"));
   dirs.push(dir);

@@ -75,8 +75,10 @@ export function getGithubRepo(entry: ProjectEntry | undefined): string | undefin
   return entry.gh_repo;
 }
 
-export function reconcileModeOf(entry: Pick<ProjectEntry, "reconcile"> | undefined): ReconcileMode {
-  return entry?.reconcile ?? "git-only";
+export function reconcileModeOf(
+  entry: Pick<ProjectEntry, "reconcile" | "verify"> | undefined,
+): ReconcileMode {
+  return entry?.reconcile ?? (entry?.verify ? "full" : "git-only");
 }
 
 export interface VerifyArgv {
