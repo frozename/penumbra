@@ -120,6 +120,7 @@ const ENVIRONMENT_PATTERNS = [
 ];
 
 const CAPACITY_PATTERNS = [
+  /\bAGY_ERROR:[^\r\n]*(?:"status"[ \t]*:[ \t]*"RESOURCE_EXHAUSTED"|"error_code"[ \t]*:[ \t]*429(?!\d))/i,
   /\bHTTP\/?\s?429\b/i,
   /\bstatus(?: code)?[:= ]\s*429\b/i,
   /\b429 Too Many Requests\b/i,
