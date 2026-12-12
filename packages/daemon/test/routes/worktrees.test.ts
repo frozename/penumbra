@@ -50,6 +50,7 @@ interface WorktreeInspectBody {
   head_sha: string;
   branch_name: string;
   base_ref: string;
+  base_scope: string;
   base_fallback: boolean;
   base_attempted_ref: string;
   base_fallback_reason: string | null;
@@ -266,11 +267,55 @@ test("worktree.inspect of a later round diffs against the first round's base", a
     expect(body.base_fallback).toBe(false);
     expect(body.base_fallback_reason).toBeNull();
     expect(body.base_attempted_ref).toBe("feature/base");
+    expect(body.base_scope).toBe("stack");
     expect(body.diff_against_main).toContain("round-two.txt");
     expect(body.diff_against_main).toContain("candidate.txt");
     expect(body.diff_against_main).not.toContain("feature-only.txt");
     expect(body.branch_log).toContain("round two");
     expect(body.branch_log).toContain("candidate");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("worktree.inspect labels a two-ancestor staged merge as task scope", async () => {
+  const harness = createWorktreeInspectionHarness();
+  try {
+    const parents = ["left", "right"];
+    for (const name of parents) {
+      const branch = `agent/${name}`;
+      seedInspectionHandoff(harness.services, {
+        handoffId: name,
+        projectId: "project-a",
+        branchName: branch,
+      });
+      gitOutput(harness, harness.repoRoot, ["checkout", "-b", branch, "main"]);
+      writeFileSync(join(harness.repoRoot, `${name}.txt`), name);
+      gitOutput(harness, harness.repoRoot, ["add", `${name}.txt`]);
+      gitOutput(harness, harness.repoRoot, ["commit", "-m", `ancestor ${name}`]);
+    }
+    const stage = await harness.services.worktreeManager.stageMergedBase(
+      "plan__leaf",
+      parents.map((name) => `agent/${name}`),
+      { project_id: "project-a" },
+    );
+    const leaf = await createInspectionWorktree(harness, { branchBase: stage });
+    const res = await worktreesInspectRoute(
+      new Request(`http://h/worktrees/${leaf.handoffId}`),
+      leaf.handoffId,
+      harness.services,
+    );
+    expect(res.status).toBe(200);
+    const body = await readJson<WorktreeInspectBody>(res);
+    expect(body.base_ref).toBe("stage/plan__leaf");
+    expect(body.base_scope).toBe("task");
+    expect(body.diff_against_main).toContain("candidate.txt");
+    expect(body.branch_log).toContain("candidate");
+    for (const name of parents) {
+      expect(existsSync(join(leaf.path, `${name}.txt`))).toBe(true);
+      expect(body.diff_against_main).not.toContain(`${name}.txt`);
+      expect(body.branch_log).not.toContain(`ancestor ${name}`);
+    }
   } finally {
     harness.cleanup();
   }
@@ -299,6 +344,7 @@ test("worktree.inspect falls back to main when the base branch was deleted", asy
     expect(body.base_fallback).toBe(true);
     expect(body.base_fallback_reason).toBe("unresolvable");
     expect(body.base_attempted_ref).toBe("feature/base");
+    expect(body.base_scope).toBe("fallback");
     expect(body.diff_against_main).toContain("candidate.txt");
   } finally {
     harness.cleanup();

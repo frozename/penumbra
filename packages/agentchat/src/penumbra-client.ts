@@ -333,6 +333,7 @@ export class PenumbraClient {
     diff_against_main: string;
     branch_log: string;
     base_ref: string;
+    base_scope?: "task" | "stack" | "fallback";
     base_fallback: boolean;
     base_attempted_ref: string;
     base_fallback_reason: "unresolvable" | "rejected_ref" | "chain_limit" | null;
