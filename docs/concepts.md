@@ -206,6 +206,10 @@ Two commit-integrity statuses are also part of the taxonomy:
 
 Both are reported only for terminal handoffs whose worker `dispatch.end` carries commit-integrity evidence, with `trustworthy: false` and `recommended_action: review_manually`. The evidence lives at `report.evidence.commit_integrity` (`base_sha`, `head_sha`, `base_is_ancestor`, `identity`, `mismatched_commits`, `mismatched_total`). `mismatched_commits` lists at most 10 SHAs; `mismatched_total` is the full count — `null` when the identity check could not run, and absent on evidence written before the count existed. The classifier counts the larger of `mismatched_total` and the list length. The classifier also records these statuses in `agent_performance.reliability_status` at capture time, so workflow reports surface them via `reliability_complete`.
 
+For newly provisioned worktrees the worker keeps the original base, Git identity and local branch tips in process memory. Changes to worktree settings and branches created after provisioning do not change that snapshot. The parent branch, remote-tracking branches other than the dispatch branch, and the fetched upstream in `FETCH_HEAD` still provide rebase exclusions. This assumes those upstream references are trusted. The scan follows the first parent for at most 1,000 commits and caps log output at 1 MiB. A failed scan with commits past the base requires manual review.
+
+The snapshot lasts for the lifetime of the creating worker. On rediscovery or adoption without the snapshot, a report with `baseline_unavailable: true` requires manual review even if Git reports that the branch is at its base. If Git cannot resolve the base or branch, the worker may have no commit evidence to report. Older records can also lack this evidence.
+
 ### The sweepers
 
 Four background sweepers (`AGENTS.md` → "Dispatch reliability") cooperate to keep state clean without killing live work:

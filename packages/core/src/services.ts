@@ -1,3 +1,4 @@
+import type { WorkerAdmission } from "@penumbra/api-contract";
 import type { ModelAliasMap, TaskRouterConfig } from "@penumbra/config";
 
 import { Database } from "bun:sqlite";
@@ -117,7 +118,8 @@ export interface AgentRoutingConfig {
 }
 
 export interface Watchdog {
-  recordHeartbeat(worker_id: string): void;
+  recordHeartbeat(worker_id: string, admission?: WorkerAdmission): void;
+  workerAdmission?: () => (WorkerAdmission & { worker_id: string })[];
   hasActiveWorker(timeoutMs: number): boolean;
   getStaleWorkers(timeoutMs: number): string[];
   getStaleHeartbeatAges(timeoutMs: number): { worker_id: string; last_seen_age_ms: number }[];

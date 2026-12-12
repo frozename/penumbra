@@ -1,5 +1,6 @@
 import type { Services } from "@penumbra/core";
 
+import { WorkerAdmissionSchema } from "@penumbra/api-contract";
 import { WorkerTokenStore } from "@penumbra/core";
 import { z } from "zod";
 
@@ -25,7 +26,9 @@ export async function workerHeartbeatRoute(req: Request, services: Services): Pr
     );
   }
 
-  const body = z.object({ worker_id: z.string().min(1) }).safeParse(raw);
+  const body = z
+    .object({ worker_id: z.string().min(1), admission: WorkerAdmissionSchema.optional() })
+    .safeParse(raw);
   if (!body.success) {
     return json(
       {
@@ -55,7 +58,7 @@ export async function workerHeartbeatRoute(req: Request, services: Services): Pr
   new WorkerTokenStore(services.db).touch(workerPrincipal.token_hash, Date.now());
 
   // Update liveness timestamp for this worker
-  services.watchdog.recordHeartbeat(body.data.worker_id);
+  services.watchdog.recordHeartbeat(body.data.worker_id, body.data.admission);
   services.dispatchEventLog.record({
     handoff_id: "",
     worker_id: body.data.worker_id,

@@ -267,7 +267,11 @@ const eventQueue = new DispatchEventQueue({
 const settings = SettingsDefaults.build({ env: process.env, input: {} });
 // Memory-capped job scopes + admission (penumbra#250): probe systemd-run once
 // before any job spawns, and gate claims / heavy reconciler stages on memory.
-const jobResources = await setupWorkerJobResources(log);
+const jobResources = await setupWorkerJobResources(log, {
+  onTimeout: (event) => {
+    eventQueue.enqueue({ ...event, worker_id: workerId });
+  },
+});
 const projectRegistry = new WorkerProjectRegistry(undefined, (msg) => {
   log.warn({ worker_id: workerId }, msg);
 });
@@ -1812,9 +1816,17 @@ const heartbeatLoop = startHeartbeatLoop({
   emitHeartbeat: (signal) => {
     warnIfWorkerCodeStale();
     // Fire-and-forget: the re-check reads /proc/meminfo, and the 15 s cadence
-    // must not wait on it. It is throttled and swallows read errors itself.
+    // must not wait on it. Send the most recent completed sample.
     void jobResources.recheckAdmissionFloor();
-    return emitHeartbeat({ client, workerId, signal, onEvent });
+    return emitHeartbeat({
+      client: {
+        postHeartbeat: (id, abort) =>
+          client.postHeartbeat(id, abort, jobResources.admissionStatus()),
+      },
+      workerId,
+      signal,
+      onEvent,
+    });
   },
   reregisterWorker: () => client.reregisterWorker(),
   exit: (code) => process.exit(code),

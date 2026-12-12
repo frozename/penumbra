@@ -25,6 +25,7 @@ The local structural interface is derived from the accepted `WorkflowCtx.worktre
   head_sha: string;
   branch_name: string;
   base_ref: string;
+  base_scope: "task" | "stack" | "fallback";
   base_fallback: boolean;
   base_attempted_ref: string;
   base_fallback_reason: "unresolvable" | "rejected_ref" | "chain_limit" | null;
@@ -37,7 +38,7 @@ The local structural interface is derived from the accepted `WorkflowCtx.worktre
 } | null
 ```
 
-Despite its name, `diff_against_main` (like `branch_log`) is taken against `base_ref`: the root dispatch base found by walking the handoff's `branch_base` through refs owned by handoffs in the same project, or `main` on fallback. For a stacked task or a later fix round both are therefore cumulative over the whole chain. `base_fallback` is `true` when inspection fell back to `main`. `base_attempted_ref` is the ref the walk tried: equal to `base_ref` without fallback; on `chain_limit` it is the still-owned ref where the walk stopped, not a root. `base_fallback_reason` is one of:
+Read `base_ref` and `base_scope` together. A task diff starts at the handoff’s own dispatch base. For a multi-ancestor plan task based on a staged merge (`stage/<id>`), it excludes the changes already merged from its ancestors. A stack diff follows same-project handoff branches and includes their changes since `base_ref`. A fallback diff uses `main` because the requested base could not be used. `base_fallback` is `true` when inspection fell back to `main`. `base_attempted_ref` is the ref the walk tried: equal to `base_ref` without fallback; on `chain_limit` it is the still-owned ref where the walk stopped, not a root. `base_fallback_reason` is one of:
 
 - `unresolvable`: the attempted ref does not resolve to a commit, for example because its branch was deleted.
 - `rejected_ref`: the attempted ref is not a plain branch name (`HEAD`, `@`, a `..` range or disallowed characters), so it is never passed to git.

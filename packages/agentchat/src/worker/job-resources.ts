@@ -1,6 +1,9 @@
+import type { WorkerAdmission } from "@penumbra/api-contract";
+
 import { getJobResourceEnv, type JobResourceEnv } from "@penumbra/config";
 import {
   createHeavyJobGate,
+  type DispatchEventInput,
   type HeavyJobGate,
   HeavyJobLock,
   type Logger,
@@ -22,15 +25,15 @@ export const ADMISSION_FLOOR_RECHECK_INTERVAL_MS = 15 * 60_000;
 
 export interface WorkerJobResources {
   scope: ResourceScopeDetection;
+  admissionStatus: () => WorkerAdmission;
   /** Host-wide serialization + memory admission for heavy reconciler stages. */
   heavyStageGate: HeavyJobGate;
   /** Dispatcher admission: false leaves the handoff unclaimed. */
   admitClaim: (handoff: { handoff_id: string }, signal: AbortSignal) => Promise<boolean>;
   /**
    * Re-warns while a *derived* admission floor sits above host MemAvailable, so
-   * an operator sees a permanently unreachable floor long after boot. Throttled
-   * to ADMISSION_FLOOR_RECHECK_INTERVAL_MS and a no-op for an explicit floor;
-   * cheap enough to call from every heartbeat.
+   * an operator sees an unreachable floor long after boot. Only the warning
+   * is throttled. Each heartbeat refreshes the sample for the next report.
    */
   recheckAdmissionFloor: () => Promise<void>;
 }
@@ -41,14 +44,14 @@ export interface WorkerJobResourcesDeps {
   lock?: HeavyJobLock;
   memory?: Omit<WaitForMemoryOptions, "onWait" | "signal" | "timeoutMs">;
   now?: () => number;
+  onTimeout?: (event: DispatchEventInput) => void;
 }
 
-async function warnIfFloorAboveAvailable(
+function warnIfFloorAboveAvailable(
   log: Logger,
   admitMinGiB: number,
-  memory: WorkerJobResourcesDeps["memory"],
-): Promise<void> {
-  const available = await readMemAvailableGiB(memory);
+  available: number | null,
+): void {
   if (available === null || available >= admitMinGiB) return;
   log.warn(
     {
@@ -100,8 +103,19 @@ export async function setupWorkerJobResources(
     },
     "job memory admission floor",
   );
+  const now = deps.now ?? ((): number => Date.now());
+  let available = await readMemAvailableGiB(deps.memory);
+  let sampledAt = now();
+  let lastWait: WorkerAdmission["last_wait"] = null;
+  const admissionStatus = (): WorkerAdmission => ({
+    floor_gib: admitMinGiB,
+    available_gib: available,
+    explicit: jobEnv.admitMinGiB !== undefined,
+    sampled_at_ms: sampledAt,
+    last_wait: lastWait,
+  });
   if (jobEnv.admitMinGiB === undefined && admitMinGiB > 0) {
-    await warnIfFloorAboveAvailable(log, admitMinGiB, deps.memory);
+    warnIfFloorAboveAvailable(log, admitMinGiB, available);
   }
   const waitMs = jobEnv.admitWaitS * 1000;
   const lock = deps.lock ?? new HeavyJobLock({ path: jobEnv.heavyLockPath, log });
@@ -141,7 +155,26 @@ export async function setupWorkerJobResources(
         );
       },
     });
+    lastWait = {
+      outcome: admission.admitted ? "admitted" : admission.reason,
+      waited_ms: admission.waitedMs,
+    };
+    if (admission.availableGiB !== null) {
+      available = admission.availableGiB;
+      sampledAt = now();
+    }
     if (!admission.admitted && admission.reason === "timeout") {
+      deps.onTimeout?.({
+        handoff_id: handoff.handoff_id,
+        kind: "claim.memory_timeout",
+        source: "worker",
+        ts: new Date(now()).toISOString(),
+        meta: {
+          floor_gib: admitMinGiB,
+          available_gib: admission.availableGiB,
+          waited_ms: admission.waitedMs,
+        },
+      });
       warnClaimAdmissionTimeout(log, {
         handoffId: handoff.handoff_id,
         availableGiB: admission.availableGiB,
@@ -152,15 +185,18 @@ export async function setupWorkerJobResources(
     }
     return admission.admitted;
   };
-  const now = deps.now ?? ((): number => Date.now());
-  let lastFloorCheckedAtMs = now();
+  let lastFloorCheckedAtMs = sampledAt;
   const recheckAdmissionFloor = async (): Promise<void> => {
+    const started = now();
+    const sample = await readMemAvailableGiB(deps.memory);
+    if (started < sampledAt) return;
+    available = sample;
+    sampledAt = started;
     if (jobEnv.admitMinGiB !== undefined || admitMinGiB <= 0) return;
     const nowMs = now();
     if (nowMs - lastFloorCheckedAtMs < ADMISSION_FLOOR_RECHECK_INTERVAL_MS) return;
-    // Stamped before the await so overlapping heartbeat calls cannot warn twice.
     lastFloorCheckedAtMs = nowMs;
-    await warnIfFloorAboveAvailable(log, admitMinGiB, deps.memory);
+    warnIfFloorAboveAvailable(log, admitMinGiB, available);
   };
-  return { scope, heavyStageGate, admitClaim, recheckAdmissionFloor };
+  return { scope, heavyStageGate, admitClaim, recheckAdmissionFloor, admissionStatus };
 }

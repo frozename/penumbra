@@ -1,3 +1,4 @@
+import type { WorkerAdmission } from "@penumbra/api-contract";
 import type {
   ApprovePermissionRequest,
   CreatePermissionRequest,
@@ -333,6 +334,7 @@ export class PenumbraClient {
     diff_against_main: string;
     branch_log: string;
     base_ref: string;
+    base_scope?: "task" | "stack" | "fallback";
     base_fallback: boolean;
     base_attempted_ref: string;
     base_fallback_reason: "unresolvable" | "rejected_ref" | "chain_limit" | null;
@@ -564,8 +566,12 @@ export class PenumbraClient {
     );
     if (response.stored !== true) throw new Error("daemon did not acknowledge the shadow pair");
   }
-  async postHeartbeat(worker_id: string, signal?: AbortSignal): Promise<void> {
-    await this.postWorker("/worker/heartbeat", { worker_id }, { signal });
+  async postHeartbeat(
+    worker_id: string,
+    signal?: AbortSignal,
+    admission?: WorkerAdmission,
+  ): Promise<void> {
+    await this.postWorker("/worker/heartbeat", { worker_id, admission }, { signal });
   }
   async reregisterWorker(): Promise<void> {
     if (this.workerId === null) throw new Error("worker_id is not registered");
