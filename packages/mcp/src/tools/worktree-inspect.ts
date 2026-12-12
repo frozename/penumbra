@@ -21,6 +21,7 @@ const InspectionPartialSchema = z.object({
   branch_name: z.string(),
   dirty: z.boolean(),
   base_ref: z.string().optional(),
+  base_scope: z.enum(["task", "stack", "fallback"]).optional(),
   base_fallback: z.boolean().optional(),
   base_attempted_ref: z.string().optional(),
   base_fallback_reason: z
