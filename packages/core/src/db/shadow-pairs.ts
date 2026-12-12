@@ -111,12 +111,12 @@ function requireNonEmptyText(value: string, field: string): void {
   }
 }
 
-function validateCreatedAt(value: string): void {
-  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z$/.exec(value);
+function validateUtcTimestamp(value: string, field: string): string | undefined {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?Z$/u.exec(value);
   if (match === null || !Number.isFinite(Date.parse(value))) {
-    throw new TypeError("shadow pair createdAt must be an ISO-8601 UTC timestamp");
+    throw new TypeError(`shadow pair ${field} must be an ISO-8601 UTC timestamp`);
   }
-  const [, year, month, day, hour, minute, second] = match;
+  const [, year, month, day, hour, minute, second, fraction] = match;
   const parsed = new Date(value);
   if (
     parsed.getUTCFullYear() !== Number(year) ||
@@ -126,7 +126,19 @@ function validateCreatedAt(value: string): void {
     parsed.getUTCMinutes() !== Number(minute) ||
     parsed.getUTCSeconds() !== Number(second)
   )
-    throw new TypeError("shadow pair createdAt must be a valid ISO-8601 UTC timestamp");
+    throw new TypeError(`shadow pair ${field} must be a valid ISO-8601 UTC timestamp`);
+  return fraction;
+}
+
+export function shadowPairUtcKey(value: string, field = "createdAt"): string {
+  // Date.parse validates the calendar but truncates sub-millisecond digits.
+  const digits = validateUtcTimestamp(value, field) ?? "";
+  let end = digits.length;
+  while (digits[end - 1] === "0") end -= 1;
+  const significantFraction = digits.slice(0, end);
+  return significantFraction === ""
+    ? value.slice(0, 19)
+    : `${value.slice(0, 19)}.${significantFraction}`;
 }
 
 export class ShadowPairsUnavailableError extends Error {
@@ -284,7 +296,7 @@ export function writeShadowPair(
 ): void {
   requireNonEmptyText(input.pairId, "pairId");
   requireNonEmptyText(input.createdAt, "createdAt");
-  validateCreatedAt(input.createdAt);
+  validateUtcTimestamp(input.createdAt, "createdAt");
   requireNonEmptyText(input.tag, "tag");
   requireNonEmptyText(input.repo, "repo");
   if (!SHADOW_PAIR_CLASSES.has(input.class)) {
@@ -363,6 +375,18 @@ export interface ReadShadowPairsOpts {
   limit?: number;
 }
 
+export interface ShadowPairWindow {
+  since: string;
+  until: string;
+}
+
+export function shadowPairWindowKeys(window: ShadowPairWindow): ShadowPairWindow {
+  const since = shadowPairUtcKey(window.since, "since");
+  const until = shadowPairUtcKey(window.until, "until");
+  if (since >= until) throw new RangeError("shadow pair since must precede until");
+  return { since, until };
+}
+
 interface ShadowPairRow {
   pair_id: string;
   created_at: string;
@@ -388,6 +412,15 @@ interface ShadowPairRow {
   sandbox_failure_set_json: string;
   sandbox_result_counts_json: string;
 }
+
+const SELECT_SHADOW_PAIRS = `
+  SELECT pair_id, created_at, tag, repo, class,
+         testhost_rc, testhost_outcome, testhost_defer_reason, testhost_skip_reason, testhost_output_truncated, testhost_duration_ms,
+         testhost_cache_hit, testhost_failure_set_json, testhost_result_counts_json,
+         sandbox_rc, sandbox_outcome, sandbox_defer_reason, sandbox_skip_reason, sandbox_output_truncated, sandbox_duration_ms,
+         sandbox_cache_hit, sandbox_failure_set_json, sandbox_result_counts_json
+  FROM shadow_pairs
+`;
 
 function sideRecord(
   rc: number | null,
@@ -440,21 +473,52 @@ export function readShadowPairs(db: Database, opts: ReadShadowPairsOpts = {}): S
   params.push(Math.min(opts.limit ?? SHADOW_READ_MAX, SHADOW_READ_MAX));
 
   const rows = db
-    .prepare(
-      `
-        SELECT pair_id, created_at, tag, repo, class,
-               testhost_rc, testhost_outcome, testhost_defer_reason, testhost_skip_reason, testhost_output_truncated, testhost_duration_ms,
-               testhost_cache_hit, testhost_failure_set_json, testhost_result_counts_json,
-               sandbox_rc, sandbox_outcome, sandbox_defer_reason, sandbox_skip_reason, sandbox_output_truncated, sandbox_duration_ms,
-               sandbox_cache_hit, sandbox_failure_set_json, sandbox_result_counts_json
-        FROM shadow_pairs
-        ${where}
-        ORDER BY created_at DESC, pair_id ASC LIMIT ?
-      `,
-    )
-    .all(...params) as ShadowPairRow[];
+    .prepare<
+      ShadowPairRow,
+      (string | number)[]
+    >(`${SELECT_SHADOW_PAIRS} ${where} ORDER BY created_at DESC, pair_id ASC LIMIT ?`)
+    .all(...params);
+  return rows.map(mapShadowPairRow);
+}
 
-  return rows.map((row) => ({
+export function readShadowPairsInWindow(
+  db: Database,
+  repos: readonly string[],
+  window: ShadowPairWindow,
+): ShadowPairRecord[] {
+  const { since, until } = shadowPairWindowKeys(window);
+  // Bound the indexed scan by whole seconds, then compare the exact instants.
+  const rows = db
+    .prepare<ShadowPairRow, [string, string, string]>(
+      `${SELECT_SHADOW_PAIRS}
+       WHERE created_at >= ? AND created_at < ?
+         AND repo IN (SELECT value FROM json_each(?))
+       ORDER BY created_at DESC, pair_id ASC`,
+    )
+    .all(since.slice(0, 19), `${until.slice(0, 19)}~`, JSON.stringify(repos));
+
+  const selected: { instant: string; record: ShadowPairRecord }[] = [];
+  for (const row of rows) {
+    const instant = shadowPairUtcKey(row.created_at);
+    if (instant < since || instant >= until) continue;
+    if (
+      row.sandbox_cache_hit !== null &&
+      row.sandbox_cache_hit !== 0 &&
+      row.sandbox_cache_hit !== 1
+    ) {
+      row.sandbox_cache_hit = null;
+    }
+    selected.push({ instant, record: mapShadowPairRow(row) });
+  }
+  selected.sort((a, b) => {
+    if (a.instant !== b.instant) return a.instant > b.instant ? -1 : 1;
+    return Buffer.compare(Buffer.from(a.record.pairId), Buffer.from(b.record.pairId));
+  });
+  return selected.map(({ record }) => record);
+}
+
+function mapShadowPairRow(row: ShadowPairRow): ShadowPairRecord {
+  return {
     pairId: row.pair_id,
     createdAt: row.created_at,
     tag: row.tag,
@@ -491,5 +555,5 @@ export function readShadowPairs(db: Database, opts: ReadShadowPairsOpts = {}): S
       row.sandbox_outcome !== "not_run"
         ? row.sandbox_duration_ms - row.testhost_duration_ms
         : null,
-  }));
+  };
 }
