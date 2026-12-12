@@ -43,14 +43,19 @@ test("collectCheckedDeps skips directories without a manifest", () => {
 });
 
 test("findUnresolvedDeps reports only the deps that fail to resolve", () => {
+  const broken: CheckedDep = {
+    packageDir: "/repo/packages/mcp",
+    name: "broken",
+    spec: "file:../../../nova",
+  };
   const deps: CheckedDep[] = [
     { packageDir: "/repo/packages/core", name: "ok", spec: "^1" },
-    { packageDir: "/repo/packages/mcp", name: "broken", spec: "file:../../../nova" },
+    broken,
   ];
 
   const unresolved = findUnresolvedDeps(deps, (dep) => dep.name === "ok");
 
-  expect(unresolved).toEqual([deps[1]]);
+  expect(unresolved).toEqual([broken]);
 });
 
 test("describeUnresolvedDeps names the dependency and the declaring package", () => {
