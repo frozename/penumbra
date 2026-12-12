@@ -1366,7 +1366,7 @@ function installOpencode11826FetchFake(script: { events: unknown[]; askIds: stri
 
   const route = (path: string, method: string, body: unknown): Response => {
     if (method === "POST" && path === "/session") {
-      return jsonResponse({ sessionID: "sess_fake" });
+      return jsonResponse({ sessionID: "sess-123" });
     }
     if (method === "GET" && path === "/event") {
       return new Response(sseBody(script.events), {
@@ -1533,6 +1533,54 @@ const textThenToolEvents: unknown[] = [
   toolPartUpdate("completed"),
   { type: "session.idle" },
 ];
+
+test("#261: another session going idle cannot end this turn before its tool call", async () => {
+  const fake = installOpencode11826FetchFake({
+    askIds: [],
+    events: [
+      ...textPartEvents,
+      { type: "session.idle", properties: { sessionID: "other" } },
+      toolPartUpdate("completed"),
+      { type: "session.idle", properties: { sessionID: "sess-123" } },
+    ],
+  });
+  try {
+    const out = await createHttpBackedAdapter().dispatch(createInput());
+    expect(out.meta).toMatchObject({ tool_calls: 1 });
+  } finally {
+    fake.restore();
+  }
+});
+
+test("#261: foreign parts, deltas, errors and permission requests stay outside the turn", async () => {
+  const fake = installOpencode11826FetchFake({
+    askIds: ["per_abc123"],
+    events: [
+      ...textPartEvents,
+      {
+        type: "message.part.updated",
+        properties: { part: { sessionID: "other", type: "tool", id: "foreign" } },
+      },
+      {
+        type: "message.part.delta",
+        properties: { sessionID: "other", partID: "p-1", field: "text", delta: "foreign" },
+      },
+      permissionAskedEvent({ sessionID: "other" }),
+      { type: "session.error", properties: { sessionID: "other" } },
+      { type: "session.idle", properties: { sessionID: "sess-123" } },
+    ],
+  });
+  try {
+    const out = await createHttpBackedAdapter().dispatch(createInput());
+    expect(out).toEqual({
+      text: "Running the three review commands now.",
+      meta: { tool_calls: 0 },
+    });
+    expect(fake.calls.some((call) => call.includes("per_abc123"))).toBe(false);
+  } finally {
+    fake.restore();
+  }
+});
 
 test("#261: a text-only idle turn reports zero tool calls", async () => {
   const fake = installOpencode11826FetchFake({
