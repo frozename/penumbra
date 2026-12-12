@@ -1,3 +1,4 @@
+import type { WorkerAdmission } from "@penumbra/api-contract";
 import type { HandoffRow, Services, Watchdog } from "@penumbra/core";
 
 import type { OrphanHandoffRecoveryService } from "./orphan-handoff-recovery.js";
@@ -25,6 +26,7 @@ const STALL_GAP_MULTIPLIER = 2;
 const EVICTED_MEMORY_MULTIPLIER = 6;
 
 export class WatchdogService implements Watchdog {
+  private readonly admission = new Map<string, WorkerAdmission>();
   private lastHeartbeats = new Map<string, number>();
   private evictedLastSeen = new Map<string, number>();
   // Last time the daemon's event loop was observed running (a tick or a
@@ -43,7 +45,13 @@ export class WatchdogService implements Watchdog {
     this.tickIntervalMs = opts?.tickIntervalMs ?? DEFAULT_TICK_INTERVAL_MS;
   }
 
-  recordHeartbeat(worker_id: string): void {
+  workerAdmission(): (WorkerAdmission & { worker_id: string })[] {
+    return Array.from(this.admission, ([worker_id, sample]) => ({ ...sample, worker_id }));
+  }
+
+  recordHeartbeat(worker_id: string, sample?: WorkerAdmission): void {
+    if (sample) this.admission.set(worker_id, sample);
+    else this.admission.delete(worker_id);
     this.lastHeartbeats.set(worker_id, Date.now());
     this.evictedLastSeen.delete(worker_id);
   }
@@ -107,6 +115,7 @@ export class WatchdogService implements Watchdog {
         );
         this.processStaleWorker(worker_id, lastSeen, now, tickTs, recoveryService);
         this.lastHeartbeats.delete(worker_id);
+        this.admission.delete(worker_id);
         this.evictedLastSeen.set(worker_id, lastSeen);
       }
     }

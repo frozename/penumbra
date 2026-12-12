@@ -1,5 +1,19 @@
 import { z } from "zod";
 
+export const WorkerAdmissionSchema = z.object({
+  floor_gib: z.number().nonnegative(),
+  available_gib: z.number().nonnegative().nullable(),
+  explicit: z.boolean(),
+  sampled_at_ms: z.number().int().nonnegative(),
+  last_wait: z
+    .object({
+      outcome: z.enum(["admitted", "timeout", "aborted"]),
+      waited_ms: z.number().nonnegative(),
+    })
+    .nullable(),
+});
+export type WorkerAdmission = z.infer<typeof WorkerAdmissionSchema>;
+
 export const DispatchEventKindSchema = z.enum([
   "dispatch.start",
   "dispatch.worktree_setup",
@@ -36,6 +50,7 @@ export const DispatchEventKindSchema = z.enum([
   "watchdog.requeue_skipped_live",
   "watchdog.readopted_live_prior_attempt",
   "claim",
+  "claim.memory_timeout",
   "claim.provider_cap_refused",
   // #257: emitted when a claim is refused by a seat's own max_in_flight.
   "claim.seat_cap_refused",
