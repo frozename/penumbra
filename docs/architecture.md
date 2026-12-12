@@ -163,6 +163,20 @@ Penumbra speaks to heterogeneous agents through a single adapter interface in `p
 
 The adapter abstraction is what lets the dispatch lifecycle (handoff row → worktree → events → land) be identical regardless of which agent ran the work: the daemon and core machinery never know whether the agent was a local Qwen behind `openai-compat-http` or Claude over `claude-cli`. The live fleet roster (which concrete agents exist, their tags, timeouts, and routing metadata) is configuration, not code — it lives in `~/.config/penumbra/agents.yaml` and `routing.yaml`, as described in [`AGENTS.md`](../AGENTS.md#cross-agent-doc-center).
 
+### Remote OpenCode providers on stdio-acp seats
+
+A quiet ACP subprocess can still emit worker heartbeats while its connection to a remote model is dead. For OpenCode 1.18.26, set a read deadline in the existing provider's `options` in the OpenCode configuration loaded by the seat. Keep its other options, including the endpoint. For example, this fragment allows three minutes per pending SSE read.
+
+```json
+{
+  "chunkTimeout": 180000
+}
+```
+
+Choose a value above the longest expected gap between chunks, including the first read after headers during cold starts, and below the seat's `requestTimeoutMs`. [OpenCode 1.18.26's provider implementation](https://github.com/anomalyco/opencode/blob/v1.18.26/packages/opencode/src/provider/provider.ts) aborts a stalled read with `SSE read timed out`. Any chunk, including a keepalive, can satisfy the read. The timer starts only after an event-stream response arrives. The separate `headerTimeout` bounds the wait for headers and `timeout` bounds the entire request, including healthy streaming. All three values are in milliseconds.
+
+Before rollout, use a disposable provider fixture that sends headers and one SSE chunk, then holds the stream open. Check that the read fails at the configured deadline and that a stream with shorter gaps can run longer than that deadline. Check the worker timeline for `agent.turn_retry` if the worker retries. Its redacted error class reflects the error received over ACP. A worker-detected no-wire stall gets at most one retry. A provider timeout can surface as a different error class. The handoff claim count does not count these attempts.
+
 ## Background layer: sweepers and reactors
 
 The daemon runs a set of periodic background workers via the core supervisor. The reliability-relevant ones (`packages/daemon/src/sweepers`):
