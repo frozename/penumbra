@@ -19,6 +19,7 @@ import {
   type Services,
 } from "@penumbra/core";
 
+import { listCappedGroups } from "../services/provider-concurrency.js";
 import { readFleetPolicySnapshot } from "./fleet-evidence-reader.js";
 
 /**
@@ -181,9 +182,20 @@ function unavailableCodingSeats(
     .all();
   const inFlight = new Map(rows.map((row) => [row.seat, row.count]));
   const activeSeats = seats.filter((seat) => inFlight.has(seat.name));
+  const capacityGroups = new Map(
+    listCappedGroups(services).map((group) => [group.group, group.seatNames]),
+  );
   const unavailable = preferredSeats.filter((seat) => {
     if (seat.max_in_flight !== undefined && (inFlight.get(seat.name) ?? 0) >= seat.max_in_flight) {
       return true;
+    }
+    if (seat.capacity_group !== undefined) {
+      const memberNames = capacityGroups.get(seat.capacity_group.id) ?? [seat.name];
+      const groupInFlight = memberNames.reduce(
+        (total, memberName) => total + (inFlight.get(memberName) ?? 0),
+        0,
+      );
+      if (groupInFlight >= seat.capacity_group.max_in_flight) return true;
     }
     return sharedTags.some(
       (tag) =>

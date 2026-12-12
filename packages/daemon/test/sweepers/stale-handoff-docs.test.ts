@@ -13,6 +13,9 @@ test("AGENTS.md documents the stale-sweep liveness switches", async () => {
     "PENUMBRA_STALE_SWEEP_MAX_ALIVE_GRACE_MS",
   ].filter((name) => !agents.includes(name));
   expect(missing).toEqual([]);
+  expect(agents).toContain("defaults true");
+  expect(agents).toContain("default 14400000, 4 h");
+  expect(agents).toContain("daemon-recorded dispatch-start evidence");
 });
 
 test("AGENTS.md says a force-fail sends the worker a cancel and names the drain-hold exits", async () => {
@@ -33,5 +36,7 @@ test("architecture.md and concepts.md point at the force-fail cancel and livenes
     expect(doc).toContain("sends the worker a cancel");
     expect(doc).not.toContain("sends no cancel");
     expect(doc).toContain("PENUMBRA_STALE_SWEEP_LIVENESS_CHECK");
+    expect(doc).toContain("default 4 h");
+    expect(doc).toContain("daemon-recorded dispatch-start evidence");
   }
 });

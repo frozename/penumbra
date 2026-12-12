@@ -12,6 +12,7 @@ export const NON_MUTATING_TASK_TYPES = [
 ] as const satisfies readonly AgentTaskType[];
 
 export const AgentOutcomeSchema = z.enum([
+  "cancelled",
   "pr_opened",
   "merged",
   "merged_with_concerns",
@@ -24,6 +25,7 @@ export const AgentOutcomeSchema = z.enum([
   "partial",
   "bypassed",
   "completed_with_output",
+  "red_confirmed",
 ]);
 
 export const AgentSmokePassSchema = z.enum(["y", "n", "partial", "n/a"]);
@@ -136,6 +138,7 @@ export const AgentPerformanceRowSchema = z.object({
 export type AgentPerformanceRow = z.infer<typeof AgentPerformanceRowSchema>;
 
 export const MergeResultStatusSchema = z.enum([
+  "cancelled",
   "pr_opened",
   "pr_creation_failed",
   "typecheck_failed",
@@ -145,6 +148,7 @@ export const MergeResultStatusSchema = z.enum([
   "rebase_conflict",
   "no_changes",
   "verified",
+  "red_confirmed",
 ]);
 
 export const AgentPerformanceCaptureFromReconcilerSchema = z.object({
@@ -270,6 +274,8 @@ export type AgentRankOutput = z.infer<typeof AgentRankOutputSchema>;
 
 export function mapMergeStatusToAgentOutcome(status: string): AgentOutcome {
   switch (status) {
+    case "cancelled":
+      return "cancelled";
     case "pr_opened":
       return "pr_opened";
     case "no_changes":
@@ -285,6 +291,8 @@ export function mapMergeStatusToAgentOutcome(status: string): AgentOutcome {
       return "merged";
     case "verified":
       return "completed_with_output";
+    case "red_confirmed":
+      return "red_confirmed";
     case "rebase_conflict":
       return "failed";
     default:

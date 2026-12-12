@@ -459,3 +459,151 @@ test("onLeftDispatched does not re-emit a row the provider pass already re-offer
   expect(emitted.map((row) => row.handoff_id)).toEqual(["seat-waiting"]);
   expect(claimReofferRows(services, "seat-waiting")).toHaveLength(1);
 });
+
+function configureCapacityGroupCapOnly(services: Services, maxInFlight = 1): void {
+  services.providerQuotas = [];
+  services.agentchatConfig = {
+    agents: [
+      {
+        name: "group-a",
+        roles: [],
+        adapter: "stdio-acp",
+        pricing_mode: "subscription",
+        subscription_provider: "anthropic",
+        capacity_group: { id: "local-g", max_in_flight: maxInFlight },
+      },
+      {
+        name: "group-b",
+        roles: [],
+        adapter: "stdio-acp",
+        pricing_mode: "subscription",
+        subscription_provider: "anthropic",
+        capacity_group: { id: "local-g", max_in_flight: maxInFlight },
+      },
+      {
+        name: "ungrouped",
+        roles: [],
+        adapter: "stdio-acp",
+        pricing_mode: "subscription",
+        subscription_provider: "anthropic",
+      },
+    ],
+  };
+}
+
+test("a completed dispatch on one capacity-group member re-offers the oldest waiting row on another member", () => {
+  const { services, emitted, log } = setup();
+  configureCapacityGroupCapOnly(services);
+  seedApprovedHandoff(services, "group-running", { to: "group-a" });
+  seedApprovedHandoff(services, "group-waiting", { to: "group-b", tsOffsetMs: 1 });
+  seedApprovedHandoff(services, "ungrouped-waiting", { to: "ungrouped", tsOffsetMs: 2 });
+  expect(services.handoffWriter.claimDispatch("group-running", "W-A")).toBe(true);
+  emitted.length = 0;
+  const reactor = createProviderCapacityReoffer({ services });
+  reactor.start();
+
+  expect(services.handoffWriter.markCompleted("group-running", { expected_worker_id: "W-A" })).toBe(
+    true,
+  );
+
+  expect(emitted.map((row) => row.handoff_id)).toEqual(["group-waiting"]);
+  const rows = claimReofferRows(services, "group-waiting");
+  expect(rows).toHaveLength(1);
+  expect(JSON.parse(rows[0]?.meta_json ?? "{}")).toMatchObject({
+    capacity_group: "local-g",
+    cause: "left_dispatched",
+    freed_by: "group-running",
+    to_status: "completed",
+  });
+  expect(log.info).toHaveBeenCalledWith(
+    expect.objectContaining({
+      capacity_group: "local-g",
+      provider: null,
+      cause: "left_dispatched",
+      max_in_flight: 1,
+      in_flight_count: 0,
+      free: 1,
+      waiting: 1,
+      reoffered: ["group-waiting"],
+    }),
+    "provider capacity re-offer",
+  );
+});
+
+test("sweep() re-offers waiting rows for capped capacity groups and leaves ungrouped rows alone", () => {
+  const { services, emitted } = setup();
+  configureCapacityGroupCapOnly(services);
+  seedApprovedHandoff(services, "group-waiting", { to: "group-b" });
+  seedApprovedHandoff(services, "ungrouped-waiting", { to: "ungrouped", tsOffsetMs: 1 });
+  emitted.length = 0;
+
+  const outcomes = createProviderCapacityReoffer({ services }).sweep();
+
+  expect(outcomes).toHaveLength(1);
+  const summary = expectSummary(outcomes[0]);
+  expect(summary).toMatchObject({
+    capacity_group: "local-g",
+    provider: null,
+    cause: "sweep",
+    freed_by: null,
+    reoffered: ["group-waiting"],
+  });
+  expect(emitted.map((row) => row.handoff_id)).toEqual(["group-waiting"]);
+  expect(
+    JSON.parse(claimReofferRows(services, "group-waiting")[0]?.meta_json ?? "{}"),
+  ).toMatchObject({ cause: "sweep", capacity_group: "local-g" });
+});
+
+test("capacity-group skip outcomes carry capacity_group and ungrouped seats keep no-cap behavior", () => {
+  const { services, emitted } = setup();
+  configureCapacityGroupCapOnly(services);
+  seedApprovedHandoff(services, "group-running", { to: "group-a" });
+  seedApprovedHandoff(services, "group-waiting", { to: "group-b", tsOffsetMs: 1 });
+  expect(services.handoffWriter.claimDispatch("group-running", "W-A")).toBe(true);
+  emitted.length = 0;
+  const reactor = createProviderCapacityReoffer({ services });
+
+  const capped = reactor.onLeftDispatched({
+    kind: "left_dispatched",
+    handoff_id: "group-running",
+    to_agent: "group-a",
+    to_status: "completed",
+    ts: "2026-05-21T10:00:00.000Z",
+  });
+  expect(capped).toEqual({
+    skipped: "still_at_cap",
+    provider: null,
+    capacity_group: "local-g",
+    cause: "left_dispatched",
+  });
+
+  const ungrouped = reactor.onLeftDispatched({
+    kind: "left_dispatched",
+    handoff_id: "ungrouped-running",
+    to_agent: "ungrouped",
+    to_status: "completed",
+    ts: "2026-05-21T10:00:00.000Z",
+  });
+  expect(ungrouped).toEqual({ skipped: "no_cap", provider: null, cause: "left_dispatched" });
+  expect(emitted).toEqual([]);
+});
+
+test("onLeftDispatched does not re-emit a row the provider pass already re-offered for the same capacity group", () => {
+  const { services, emitted } = setup();
+  for (const name of ["claude-a", "claude-b"]) {
+    const seat = services.agentchatConfig?.agents?.find((agent) => agent.name === name);
+    if (!seat) throw new Error(`missing test seat ${name}`);
+    seat.capacity_group = { id: "local-g", max_in_flight: 1 };
+  }
+  seedApprovedHandoff(services, "running", { to: "claude-a" });
+  seedApprovedHandoff(services, "waiting", { to: "claude-b", tsOffsetMs: 1 });
+  expect(services.handoffWriter.claimDispatch("running", "W-A")).toBe(true);
+  emitted.length = 0;
+  const reactor = createProviderCapacityReoffer({ services });
+  reactor.start();
+
+  expect(services.handoffWriter.markCompleted("running", { expected_worker_id: "W-A" })).toBe(true);
+
+  expect(emitted.map((row) => row.handoff_id)).toEqual(["waiting"]);
+  expect(claimReofferRows(services, "waiting")).toHaveLength(1);
+});

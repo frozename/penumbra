@@ -271,6 +271,14 @@ test("stale sweeper force-resolve holds the slot until the worker reports dispat
     .query<never, [string, string]>("UPDATE handoffs SET ts=? WHERE handoff_id=?")
     .run("2026-05-04T11:50:00.000Z", "running");
   expect(services.handoffWriter.claimDispatch("running", "W-A")).toBe(true);
+  // claimDispatch stamps the real clock; pin the claim to the fixture's clock so
+  // the sweep measures dispatch age the way the daemon would at 12:00.
+  services.db
+    .query<
+      never,
+      [string, string]
+    >("UPDATE handoffs SET last_dispatch_started_at=? WHERE handoff_id=?")
+    .run("2026-05-04T11:50:01.000Z", "running");
   services.dispatchEventLog.record({
     handoff_id: "running",
     worker_id: "W-A",
@@ -331,6 +339,14 @@ test("stale sweeper force-resolve re-offers at once when the swept worker is not
     .query<never, [string, string]>("UPDATE handoffs SET ts=? WHERE handoff_id=?")
     .run("2026-05-04T11:50:00.000Z", "running");
   expect(services.handoffWriter.claimDispatch("running", "W-A")).toBe(true);
+  // claimDispatch stamps the real clock; pin the claim to the fixture's clock so
+  // the sweep measures dispatch age the way the daemon would at 12:00.
+  services.db
+    .query<
+      never,
+      [string, string]
+    >("UPDATE handoffs SET last_dispatch_started_at=? WHERE handoff_id=?")
+    .run("2026-05-04T11:50:01.000Z", "running");
   services.dispatchEventLog.record({
     handoff_id: "running",
     worker_id: "W-A",

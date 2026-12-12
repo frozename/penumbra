@@ -38,7 +38,8 @@ test("resolveCliStorageRoot uses process.env.PENUMBRA_STORAGE_ROOT when no opts 
     const root = resolveCliStorageRoot();
     expect(root).toBe("/env/path");
   } finally {
-    process.env.PENUMBRA_STORAGE_ROOT = original;
+    if (original === undefined) delete process.env["PENUMBRA_STORAGE_ROOT"];
+    else process.env["PENUMBRA_STORAGE_ROOT"] = original;
   }
 });
 
@@ -56,6 +57,7 @@ test("resolveCliStorageRoot falls back to autodiscovery when no opts and no env 
     expect(root).toBe(dir);
   } finally {
     rmSync(dir, { recursive: true, force: true });
-    process.env.PENUMBRA_STORAGE_ROOT = original;
+    if (original === undefined) delete process.env["PENUMBRA_STORAGE_ROOT"];
+    else process.env["PENUMBRA_STORAGE_ROOT"] = original;
   }
 });

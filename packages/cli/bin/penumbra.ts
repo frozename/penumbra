@@ -28,6 +28,10 @@ import {
   runDispatchTimeline,
 } from "../src/commands/dispatch.js";
 import { runExport } from "../src/commands/export.js";
+import {
+  parseShadowReportOverrides,
+  runHeavyJobsShadowReport,
+} from "../src/commands/heavy-jobs-shadow-report.js";
 import { runCodexHook } from "../src/commands/hook-codex.js";
 import { runHook } from "../src/commands/hook.js";
 import { runImport } from "../src/commands/import.js";
@@ -1345,12 +1349,44 @@ switch (cmd) {
       process.exit(2);
     }
     break;
+  case "heavy-jobs":
+    {
+      const sub = process.argv[3];
+      const command = "penumbra heavy-jobs shadow-report";
+      if (sub !== "shadow-report") {
+        exitWithUsage(
+          "penumbra heavy-jobs",
+          `unknown subcommand: ${sub ?? "<missing>"}; expected shadow-report`,
+        );
+      }
+      try {
+        const since = readCommandFlagValue(command, "--since");
+        if (since !== undefined && !Number.isFinite(Date.parse(since))) {
+          exitWithUsage(command, `--since must be an ISO-8601 timestamp: ${since}`);
+        }
+        const overrides = parseShadowReportOverrides(command, (flag) =>
+          readCommandFlagValue(command, flag),
+        );
+        const report = runHeavyJobsShadowReport({
+          dbPath: join(bootstrapRoot, "db.sqlite"),
+          json: process.argv.includes("--json"),
+          ...(since !== undefined ? { sinceIso: since } : {}),
+          ...(overrides.gufoRatioMax !== undefined ? { gufoRatioMax: overrides.gufoRatioMax } : {}),
+          thresholds: overrides,
+        });
+        process.exit(report.status === "pass" ? 0 : 1);
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(2);
+      }
+    }
+    break;
   case "help":
   case "--help":
   case "-h":
   case undefined:
     emit(
-      "usage: penumbra <init|codex-setup|start|stop|status|update|export|import|repair|tail|recent|memory|cost|agent|dispatch|recall|workflow|plan|registrar|hook|hooks|task|maestro|long-lived|chain|statusline|console|worktree|notes|config>",
+      "usage: penumbra <init|codex-setup|start|stop|status|update|export|import|repair|tail|recent|memory|cost|agent|dispatch|recall|workflow|plan|registrar|hook|hooks|task|maestro|long-lived|chain|statusline|console|worktree|notes|config|heavy-jobs>",
     );
     process.exit(0);
     break;

@@ -382,13 +382,14 @@ export const SUCCESS_OUTCOME_VALUES = [
   "pr_opened",
   "merged_with_concerns",
   "completed_with_output",
+  "red_confirmed",
 ] as const;
 // Single source for outcomes that should NOT count toward success_rate
 // denominators. The SQL summary path (buildRecommendations) and the in-memory
 // rank path (rowOutcomeBucket + the visibleRows filter in buildRank) must
 // derive from this array — change it here, never inline, or the two paths
 // diverge on which seats appear in the ranked pool.
-export const NEUTRAL_OUTCOME_VALUES = ["no_changes", "bypassed"] as const;
+export const NEUTRAL_OUTCOME_VALUES = ["no_changes", "bypassed", "cancelled"] as const;
 export const ENVIRONMENT_FAILURE_VALUE = "y" as const;
 export const GATE_OUTCOME_PASS_VALUES = ["passed", "skipped"] as const;
 
@@ -488,6 +489,7 @@ function rowOutcomeScore(row: PerformanceRow): number {
     case "merged":
     case "pr_opened":
     case "completed_with_output":
+    case "red_confirmed":
       return 1;
     case "merged_with_concerns":
       return 0.85;
@@ -502,6 +504,7 @@ function rowOutcomeScore(row: PerformanceRow): number {
       return 0;
     case "no_changes":
     case "bypassed":
+    case "cancelled":
       return 0.5;
     default:
       return 0;

@@ -1,6 +1,8 @@
 import type { DispatchEventInput } from "@penumbra/core";
 
 import { describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import { PassThrough } from "node:stream";
 
 import type { McpServerStdio } from "@src/adapters/acp-types.js";
@@ -538,20 +540,135 @@ describe("stdio-acp ACP tool payload capture (#341)", () => {
     expect(failedEvents[0]?.meta).not.toHaveProperty("output");
   });
 
-  it("emits the ACP title or kind as toolName, and null when neither is sent", async () => {
+  it.each(["penumbra", "piAcp", "pi_acp"] as const)(
+    "reads cumulative usage from the _meta.%s nested key",
+    async (container) => {
+      const { adapter, captured } = createRawToolPayloadHarness([
+        {
+          sessionUpdate: "usage_update",
+          used: 100,
+          size: 100000,
+          _meta: { [container]: { cumulative_used: 9876 } },
+        },
+      ]);
+
+      await dispatch(adapter, { prompt: "hello", signal: new AbortController().signal });
+
+      expect(captured).toEqual([
+        { kind: "usage_update", used: 100, size: 100000, cumulative_used: 9876 },
+      ]);
+    },
+  );
+
+  it("emits the ACP title as toolName and carries the cached ACP kind separately", async () => {
     const { adapter, captured } = createRawToolPayloadHarness([
       { sessionUpdate: "tool_call", toolCallId: "tu_kind", kind: "execute", status: "pending" },
       { sessionUpdate: "tool_call_update", toolCallId: "tu_kind", status: "completed" },
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "tu_edit",
+        title: "Edited /repo/file.ts",
+        kind: "edit",
+        status: "pending",
+      },
+      { sessionUpdate: "tool_call_update", toolCallId: "tu_edit", status: "completed" },
       { sessionUpdate: "tool_call", toolCallId: "tu_anon", status: "pending" },
       { sessionUpdate: "tool_call_update", toolCallId: "tu_anon", status: "completed" },
     ]);
     await dispatch(adapter, { prompt: "hello", signal: new AbortController().signal });
     expect(captured).toEqual([
-      { kind: "tool_call", toolCallId: "tu_kind", toolName: "execute", status: "pending" },
-      { kind: "tool_call_update", toolCallId: "tu_kind", toolName: "execute", status: "completed" },
+      {
+        kind: "tool_call",
+        toolCallId: "tu_kind",
+        toolName: "execute",
+        toolKind: "execute",
+        status: "pending",
+      },
+      {
+        kind: "tool_call_update",
+        toolCallId: "tu_kind",
+        toolName: "execute",
+        toolKind: "execute",
+        status: "completed",
+      },
+      {
+        kind: "tool_call",
+        toolCallId: "tu_edit",
+        toolName: "Edited /repo/file.ts",
+        toolKind: "edit",
+        status: "pending",
+      },
+      {
+        kind: "tool_call_update",
+        toolCallId: "tu_edit",
+        toolName: "Edited /repo/file.ts",
+        toolKind: "edit",
+        status: "completed",
+      },
       { kind: "tool_call", toolCallId: "tu_anon", toolName: null, status: "pending" },
       { kind: "tool_call_update", toolCallId: "tu_anon", toolName: null, status: "completed" },
     ]);
+  });
+
+  it("keeps the first non-empty tool title and kind for a tool call", async () => {
+    const { adapter, captured } = createRawToolPayloadHarness([
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "tu_stable",
+        title: "Read file A",
+        kind: "read",
+        status: "pending",
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tu_stable",
+        title: "Edited B",
+        kind: "edit",
+        status: "in_progress",
+      },
+      { sessionUpdate: "tool_call_update", toolCallId: "tu_stable", status: "completed" },
+    ]);
+
+    await dispatch(adapter, { prompt: "hello", signal: new AbortController().signal });
+
+    expect(
+      captured
+        .filter((event) => event.kind === "tool_call" || event.kind === "tool_call_update")
+        .map((event) => ({
+          toolName: "toolName" in event ? event.toolName : undefined,
+          toolKind: "toolKind" in event ? event.toolKind : undefined,
+        })),
+    ).toEqual([
+      { toolName: "Read file A", toolKind: "read" },
+      { toolName: "Read file A", toolKind: "read" },
+      { toolName: "Read file A", toolKind: "read" },
+    ]);
+  });
+
+  it("fills a missing tool title from the first titled update only", async () => {
+    const { adapter, captured } = createRawToolPayloadHarness([
+      { sessionUpdate: "tool_call", toolCallId: "tu_late_title", status: "pending" },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tu_late_title",
+        title: "Read file A",
+        status: "in_progress",
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tu_late_title",
+        title: "Edited B",
+        status: "completed",
+      },
+    ]);
+
+    await dispatch(adapter, { prompt: "hello", signal: new AbortController().signal });
+
+    expect(
+      captured
+        .filter((event) => event.kind === "tool_call" || event.kind === "tool_call_update")
+        .map((event) => ("toolName" in event ? event.toolName : undefined)),
+    ).toEqual([null, "Read file A", "Read file A"]);
   });
 
   it("keeps the raw tool output out of the failed lifecycle meta (#359)", async () => {
@@ -1841,6 +1958,7 @@ describe("StdioAcpAdapter", () => {
             used: 1234,
             size: 200000,
             cost: { amount: 0.05, currency: "USD" },
+            cumulative_used: 9876,
           },
         },
       }) + "\n",
@@ -1852,6 +1970,7 @@ describe("StdioAcpAdapter", () => {
       used: 1234,
       size: 200000,
       cost: { amount: 0.05, currency: "USD" },
+      cumulative_used: 9876,
     });
 
     // Cleanup: complete the prompt so dispatch resolves
@@ -1861,6 +1980,276 @@ describe("StdioAcpAdapter", () => {
     await dispatchPromise.catch((): void => {
       // tolerate reject; we're only asserting the emit
     });
+  });
+
+  it("does not re-arm the idle timer when a terminal tool call fails", async () => {
+    vi.useFakeTimers();
+    function immediateRealpath(input: fs.PathLike): Promise<string>;
+    function immediateRealpath(
+      input: fs.PathLike,
+      options: fs.BufferEncodingOption,
+    ): Promise<Buffer<ArrayBuffer>>;
+    function immediateRealpath(
+      input: fs.PathLike,
+      options?: fs.ObjectEncodingOptions | BufferEncoding | null,
+    ): Promise<string | Buffer>;
+    function immediateRealpath(input: fs.PathLike): Promise<string | Buffer<ArrayBuffer>> {
+      return Promise.resolve(String(input));
+    }
+    const realpathSpy = vi.spyOn(fsPromises, "realpath").mockImplementation(immediateRealpath);
+    try {
+      let terminalCreateHandler: ((params: unknown) => unknown) | undefined;
+      let rejectTerminalCreate!: (err: Error) => void;
+      let terminalCreateStarted = false;
+      const promptHang = new Promise<unknown>(() => {
+        /* the model turn stays open */
+      });
+      const handle = makeMockAcpHandle({
+        exited: new Promise<number | null>(() => {
+          /* never resolves */
+        }),
+      });
+      const startServer: AcpStartServerMock = vi.fn(startStdioAcpServerStub);
+      startServer.mockResolvedValue(handle);
+      const adapter = new StdioAcpAdapter(
+        { binary: "mock-acp", requestTimeoutMs: 200, terminal: true, cwd: "/tmp" },
+        {
+          startServer,
+          createClient: (): StdioAcpClient =>
+            makeMockAcpClient({
+              onRequest: (method: string, handler: (params: unknown) => unknown): void => {
+                if (method === "terminal/create") terminalCreateHandler = handler;
+              },
+              on: vi.fn<StdioAcpClient["on"]>(),
+              request: makeStandardClientRequest({
+                sessionId: "idle-failure-session",
+                onSessionPrompt: (): Promise<unknown> => promptHang,
+              }),
+            }),
+        },
+      );
+
+      const dispatchPromise = dispatch(adapter, {
+        prompt: "hello",
+        signal: new AbortController().signal,
+        executor: {
+          terminalCreate: (): Promise<unknown> =>
+            new Promise((_resolve, reject) => {
+              terminalCreateStarted = true;
+              rejectTerminalCreate = reject;
+            }),
+        } as unknown as WriteToolsExecutor,
+      });
+      const settled: { error: Error | null } = { error: null };
+      void dispatchPromise.catch((err: unknown) => {
+        settled.error = err instanceof Error ? err : new Error(String(err));
+      });
+
+      await flushMicrotasks();
+      vi.advanceTimersByTime(100);
+      if (!terminalCreateHandler) throw new Error("missing terminal/create handler");
+      const toolPromise = Promise.resolve(terminalCreateHandler({ command: "echo hi" }));
+      const toolRejection = toolPromise.catch((err: unknown) => err);
+      await flushMicrotasks(30);
+      expect(terminalCreateStarted).toBe(true);
+
+      vi.advanceTimersByTime(50);
+      rejectTerminalCreate(new Error("terminal failed"));
+      await flushMicrotasks(30);
+      expect(await toolRejection).toBeInstanceOf(Error);
+
+      vi.advanceTimersByTime(49);
+      await flushMicrotasks();
+      expect(settled.error).toBeNull();
+
+      vi.advanceTimersByTime(1);
+      await flushMicrotasks(30);
+      expect(settled.error?.message).toMatch(/no wire activity .* for 200ms/);
+    } finally {
+      realpathSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not stall-kill immediately when a long-running pending tool reports failure", async () => {
+    vi.useFakeTimers();
+    try {
+      const handle = makeMockAcpHandle({
+        exited: new Promise<number | null>(() => {
+          /* never resolves */
+        }),
+      });
+      const startServer: AcpStartServerMock = vi.fn(startStdioAcpServerStub);
+      startServer.mockResolvedValue(handle);
+      const adapter = new StdioAcpAdapter(
+        {
+          binary: "mock-acp",
+          requestTimeoutMs: 200,
+          mcpServers: [makePenumbraMcpServer()],
+        },
+        {
+          startServer,
+          createClient: (h: StdioAcpHandle): StdioAcpClient =>
+            new StdioAcpClient({ stdin: h.stdin, stdout: h.stdout }),
+        },
+      );
+
+      const dispatchPromise = dispatch(adapter, {
+        prompt: "hello",
+        signal: new AbortController().signal,
+      });
+      const settled: { error: Error | null } = { error: null };
+      void dispatchPromise.catch((err: unknown) => {
+        settled.error = err instanceof Error ? err : new Error(String(err));
+      });
+      const flushWire = async (): Promise<void> => {
+        await new Promise<void>((resolve) => {
+          process.nextTick(resolve);
+        });
+        await flushMicrotasks(30);
+      };
+      const writeUpdate = async (update: Record<string, unknown>): Promise<void> => {
+        handle.stdout.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { sessionId: "session-123", update },
+          }) + "\n",
+        );
+        await flushWire();
+      };
+
+      await flushWire();
+      handle.stdout.write(
+        JSON.stringify({ jsonrpc: "2.0", result: { protocolVersion: 1, authMethods: [] }, id: 1 }) +
+          "\n",
+      );
+      await flushWire();
+      handle.stdout.write(
+        JSON.stringify({ jsonrpc: "2.0", result: { sessionId: "session-123" }, id: 2 }) + "\n",
+      );
+      await flushWire();
+
+      vi.advanceTimersByTime(50);
+      await writeUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-long-running",
+        title: "shell",
+        status: "pending",
+        rawInput: { command: "echo hi" },
+      });
+      vi.advanceTimersByTime(160);
+      await writeUpdate({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc-long-running",
+        status: "failed",
+        rawOutput: { error: "tool failed" },
+      });
+
+      vi.advanceTimersByTime(1);
+      await flushWire();
+      expect(settled.error).toBeNull();
+
+      vi.advanceTimersByTime(38);
+      await flushWire();
+      expect(settled.error).toBeNull();
+
+      vi.advanceTimersByTime(1);
+      await flushWire();
+      expect(settled.error?.message).toMatch(/no wire activity .* for 200ms/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("measures the idle stall from the last non-failure session/update activity", async () => {
+    vi.useFakeTimers();
+    try {
+      const handle = makeMockAcpHandle({
+        exited: new Promise<number | null>(() => {
+          /* never resolves */
+        }),
+      });
+      const startServer: AcpStartServerMock = vi.fn(startStdioAcpServerStub);
+      startServer.mockResolvedValue(handle);
+      const adapter = new StdioAcpAdapter(
+        {
+          binary: "mock-acp",
+          requestTimeoutMs: 200,
+          mcpServers: [makePenumbraMcpServer()],
+        },
+        {
+          startServer,
+          createClient: (h: StdioAcpHandle): StdioAcpClient =>
+            new StdioAcpClient({ stdin: h.stdin, stdout: h.stdout }),
+        },
+      );
+
+      const dispatchPromise = dispatch(adapter, {
+        prompt: "hello",
+        signal: new AbortController().signal,
+      });
+      const settled: { error: Error | null } = { error: null };
+      void dispatchPromise.catch((err: unknown) => {
+        settled.error = err instanceof Error ? err : new Error(String(err));
+      });
+      const flushWire = async (): Promise<void> => {
+        await new Promise<void>((resolve) => {
+          process.nextTick(resolve);
+        });
+        await flushMicrotasks(30);
+      };
+      const writeUpdate = async (update: Record<string, unknown>): Promise<void> => {
+        handle.stdout.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { sessionId: "session-123", update },
+          }) + "\n",
+        );
+        await flushWire();
+      };
+
+      await flushWire();
+      handle.stdout.write(
+        JSON.stringify({ jsonrpc: "2.0", result: { protocolVersion: 1, authMethods: [] }, id: 1 }) +
+          "\n",
+      );
+      await flushWire();
+      handle.stdout.write(
+        JSON.stringify({ jsonrpc: "2.0", result: { sessionId: "session-123" }, id: 2 }) + "\n",
+      );
+      await flushWire();
+
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const toolCallId = `tc-idle-${String(attempt)}`;
+        await writeUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId,
+          title: "shell",
+          status: "pending",
+          rawInput: { command: "echo hi" },
+        });
+        vi.advanceTimersByTime(20);
+        await writeUpdate({
+          sessionUpdate: "tool_call_update",
+          toolCallId,
+          status: "failed",
+          rawOutput: { error: "tool failed" },
+        });
+        vi.advanceTimersByTime(20);
+      }
+
+      vi.advanceTimersByTime(79);
+      await flushWire();
+      expect(settled.error).toBeNull();
+
+      vi.advanceTimersByTime(1);
+      await flushWire();
+      expect(settled.error?.message).toMatch(/no wire activity .* for 200ms/);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("rejects when session/prompt hangs past requestTimeoutMs and kills the server", async () => {
@@ -2682,6 +3071,12 @@ describe("StdioAcpAdapter", () => {
     vi.useFakeTimers();
     try {
       const events: DispatchEventInput[] = [];
+      const notifications: NotificationEvent[] = [];
+      const capturePort = makeMockCapturePort({
+        emit: (event: NotificationEvent): void => {
+          notifications.push(event);
+        },
+      });
       let resolvePrompt!: (value: { stopReason: string }) => void;
       const promptHang = new Promise<{ stopReason: string }>((resolve) => {
         resolvePrompt = resolve;
@@ -2696,7 +3091,7 @@ describe("StdioAcpAdapter", () => {
       startServer.mockResolvedValue(handle);
 
       const adapter = new StdioAcpAdapter(
-        { binary: "mock-acp" },
+        { binary: "mock-acp", capturePort },
         {
           startServer,
           createClient: (): StdioAcpClient =>
@@ -2732,6 +3127,7 @@ describe("StdioAcpAdapter", () => {
         meta: { adapter: "stdio-acp", session_id: "hb-session" },
       });
       expect(heartbeats[0]?.meta?.idle_ms).toBeGreaterThanOrEqual(45_000);
+      expect(notifications.filter((event) => event.kind === "agent_heartbeat")).toHaveLength(1);
 
       resolvePrompt({ stopReason: "end_turn" });
       await dispatchPromise;

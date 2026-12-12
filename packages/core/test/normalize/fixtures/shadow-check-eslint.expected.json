@@ -1,0 +1,10 @@
+{
+  "counts": {
+    "errors": 3
+  },
+  "failureSet": [
+    "/Volumes/AI-DATA/maestro/repos/personal/penumbra-worktrees/x/packages/core/src/db/shadow-pairs.ts:12:10 unicorn/no-array-for-each",
+    "/Volumes/AI-DATA/maestro/repos/personal/penumbra-worktrees/x/packages/core/src/db/shadow-pairs.ts:88:3 no-console",
+    "/Volumes/AI-DATA/maestro/repos/personal/penumbra-worktrees/x/packages/core/src/normalize/shadow-check-output.ts:40:1 @typescript-eslint/explicit-function-return-type"
+  ]
+}

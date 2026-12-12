@@ -164,7 +164,8 @@ async function withTempHome<T>(fn: (home: string) => T | Promise<T>): Promise<T>
   try {
     return await fn(home);
   } finally {
-    process.env.HOME = previousHome;
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
     if (previousWorkersConfigPath === undefined) {
       delete process.env.PENUMBRA_WORKERS_CONFIG_PATH;
     } else {

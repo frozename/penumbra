@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import * as nodeFs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -91,6 +91,59 @@ describe("loadAgentChatConfigFromDir", () => {
 
     expect(() => loadAgentChatConfigFromDir(dir)).toThrow(/agents\.yaml/);
     expect(() => loadAgentChatConfigFromDir(dir)).toThrow(/agents\.0\.name/);
+  });
+
+  test("drops malformed request payload extras at runtime with one warning per seat", () => {
+    const dir = makeTempDir();
+    writeConfigDir(dir, {
+      agents: `agents:
+  - name: malformed-judge
+    adapter: openai-compat-http
+    api_provider: local
+    roles:
+      - dreaming-judge
+    options:
+      baseUrl: http://localhost:1111/v1
+      model: judge-model
+      requestExtras:
+        reasoning_effort: turbo
+        temperature: 0.2
+      extraBody:
+        chat_template_kwargs: not-an-object
+        temperature: 0.1
+  - name: valid-judge
+    adapter: openai-compat-http
+    api_provider: local
+    roles:
+      - dreaming-judge
+    options:
+      baseUrl: http://localhost:2222/v1
+      requestExtras:
+        chat_template_kwargs:
+          enable_thinking: false
+`,
+    });
+    const warn = spyOn(console, "warn").mockImplementation((): void => undefined);
+
+    try {
+      const loaded = loadAgentChatConfigFromDir(dir);
+      const malformed = loaded.agents.find((agent) => agent.name === "malformed-judge");
+      const valid = loaded.agents.find((agent) => agent.name === "valid-judge");
+
+      expect(malformed?.options.model).toBe("judge-model");
+      expect(Object.hasOwn(malformed?.options ?? {}, "requestExtras")).toBe(false);
+      expect(Object.hasOwn(malformed?.options ?? {}, "extraBody")).toBe(false);
+      expect(valid?.options.requestExtras).toEqual({
+        chat_template_kwargs: { enable_thinking: false },
+      });
+      expect(warn).toHaveBeenCalledTimes(1);
+      const warning = String(warn.mock.calls[0]?.[0]);
+      expect(warning).toContain("malformed-judge");
+      expect(warning).toContain("requestExtras");
+      expect(warning).toContain("extraBody");
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   test("rejects mistyped pressure cap window labels", () => {

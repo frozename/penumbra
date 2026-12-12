@@ -40,7 +40,16 @@ export {
   allowedKeysFor,
   CARRIER_TOOL_OPTION_KEYS,
   GENERATION_MAX_TOKENS_CAP,
+  type HeavyJobsConfig,
+  HeavyJobsConfigSchema,
+  type HeavyJobsRemoteConfig,
+  HeavyJobsRemoteConfigSchema,
+  type NoProgressLoopConfig,
+  NoProgressLoopConfigSchema,
   refineAgentConfigAdapterOptions,
+  sanitizeFleetRequestPayloadExtrasForRuntime,
+  type ToolFailureLoopConfig,
+  ToolFailureLoopConfigSchema,
   UNIVERSAL_OPTION_KEYS,
 } from "./files/agents.js";
 export {

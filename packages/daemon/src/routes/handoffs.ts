@@ -4,6 +4,7 @@ import {
   ApproveHandoffRequestSchema,
   buildDispatchAuditReportForHandoff,
   CreateHandoffRequestSchema,
+  type HandoffRow,
   type HandoffStatus,
   HandoffStatusSchema,
   type PermissionProfile,
@@ -20,11 +21,15 @@ import type { ExtraWorkerConfig } from "../workers/config.js";
 
 import { getPrincipal, requireWorkerPrincipalMatch } from "../auth.js";
 import { maybeTeardownLongLivedTick } from "../long-lived/teardown.js";
+import { priorAttemptEvidence } from "../services/prior-attempt-evidence.js";
 import {
+  type CapacityGroupConcurrencyDecision,
   countProviderInFlight,
   type ProviderConcurrencyDecision,
+  recordCapacityGroupCapRefusal,
   recordProviderCapRefusal,
   recordSeatCapRefusal,
+  resolveCapacityGroupDecision,
   resolveProviderConcurrencyDecision,
   resolveSeatConcurrencyDecision,
   type SeatConcurrencyDecision,
@@ -419,6 +424,46 @@ function enforceSeatConcurrencyCap(
   return { decision };
 }
 
+function groupConcurrencyCapResponse(
+  services: DaemonServices,
+  handoff_id: string,
+  worker_id: string,
+  decision: CapacityGroupConcurrencyDecision,
+  path: "precheck" | "cas_loss",
+): Response {
+  // Same retryable-status constraint as providerConcurrencyCapResponse.
+  recordCapacityGroupCapRefusal(services, { handoff_id, worker_id, decision, path });
+  return json(
+    {
+      error: {
+        code: "capacity_group_concurrency_cap",
+        message: `handoff ${handoff_id} targets capacity group ${decision.group}; the capacity group is at its in-flight dispatch cap`,
+      },
+      group: decision.group,
+      max_in_flight: decision.max_in_flight,
+      in_flight_count: decision.in_flight_count,
+    },
+    429,
+  );
+}
+
+function enforceCapacityGroupConcurrencyCap(
+  services: DaemonServices,
+  handoff: { to_agent: string },
+  handoff_id: string,
+  worker_id: string,
+): { decision: CapacityGroupConcurrencyDecision | null; response?: Response } {
+  const decision = resolveCapacityGroupDecision(services, handoff);
+  if (!decision) return { decision: null };
+  if (decision.in_flight_count >= decision.max_in_flight) {
+    return {
+      decision,
+      response: groupConcurrencyCapResponse(services, handoff_id, worker_id, decision, "precheck"),
+    };
+  }
+  return { decision };
+}
+
 function enforceClaimCaps(
   services: DaemonServices,
   handoff: { to_agent: string },
@@ -428,6 +473,7 @@ function enforceClaimCaps(
   response?: Response;
   providerDecision: ProviderConcurrencyDecision | null;
   seatDecision: SeatConcurrencyDecision | null;
+  groupDecision: CapacityGroupConcurrencyDecision | null;
 } {
   const providerCap = enforceProviderConcurrencyCap(services, handoff, handoff_id, worker_id);
   if (providerCap.response) {
@@ -435,13 +481,24 @@ function enforceClaimCaps(
       response: providerCap.response,
       providerDecision: providerCap.decision,
       seatDecision: null,
+      groupDecision: null,
     };
   }
   const seatCap = enforceSeatConcurrencyCap(services, handoff, handoff_id, worker_id);
+  if (seatCap.response) {
+    return {
+      response: seatCap.response,
+      providerDecision: providerCap.decision,
+      seatDecision: seatCap.decision,
+      groupDecision: null,
+    };
+  }
+  const groupCap = enforceCapacityGroupConcurrencyCap(services, handoff, handoff_id, worker_id);
   return {
-    response: seatCap.response,
+    response: groupCap.response,
     providerDecision: providerCap.decision,
     seatDecision: seatCap.decision,
+    groupDecision: groupCap.decision,
   };
 }
 
@@ -1105,6 +1162,67 @@ function recordClaimDispatchEvent(
   });
 }
 
+function isClaimableCasLossRow(after: HandoffRow | null): boolean {
+  return after?.status === "approved" || after?.status === "redirected";
+}
+
+function providerCapCasLossResponse(
+  services: DaemonServices,
+  handoff_id: string,
+  worker_id: string,
+  decision: ProviderConcurrencyDecision | null,
+  after: HandoffRow | null,
+): Response | null {
+  if (!decision || !isClaimableCasLossRow(after)) return null;
+  const in_flight_count = countProviderInFlight(services, decision.providerSeatNames);
+  if (in_flight_count < decision.max_in_flight) return null;
+  return providerConcurrencyCapResponse(
+    services,
+    handoff_id,
+    worker_id,
+    { ...decision, in_flight_count },
+    "cas_loss",
+  );
+}
+
+function seatCapCasLossResponse(
+  services: DaemonServices,
+  handoff_id: string,
+  worker_id: string,
+  decision: SeatConcurrencyDecision | null,
+  after: HandoffRow | null,
+): Response | null {
+  if (!decision || !isClaimableCasLossRow(after)) return null;
+  const in_flight_count = countProviderInFlight(services, [decision.seat]);
+  if (in_flight_count < decision.max_in_flight) return null;
+  return seatConcurrencyCapResponse(
+    services,
+    handoff_id,
+    worker_id,
+    { ...decision, in_flight_count },
+    "cas_loss",
+  );
+}
+
+function groupCapCasLossResponse(
+  services: DaemonServices,
+  handoff_id: string,
+  worker_id: string,
+  decision: CapacityGroupConcurrencyDecision | null,
+  after: HandoffRow | null,
+): Response | null {
+  if (!decision || !isClaimableCasLossRow(after)) return null;
+  const in_flight_count = countProviderInFlight(services, decision.memberSeatNames);
+  if (in_flight_count < decision.max_in_flight) return null;
+  return groupConcurrencyCapResponse(
+    services,
+    handoff_id,
+    worker_id,
+    { ...decision, in_flight_count },
+    "cas_loss",
+  );
+}
+
 function buildClaimConflictResponse(
   services: DaemonServices,
   handoff_id: string,
@@ -1112,41 +1230,22 @@ function buildClaimConflictResponse(
   spreadDecision: ClaimSpreadDecision | null,
   providerDecision: ProviderConcurrencyDecision | null,
   seatDecision: SeatConcurrencyDecision | null,
+  groupDecision: CapacityGroupConcurrencyDecision | null,
 ): Response {
   const after = services.handoffReader.get(handoff_id);
   if (
     spreadDecision &&
-    after &&
-    (after.status === "approved" || after.status === "redirected") &&
+    isClaimableCasLossRow(after) &&
     countWorkflowGroupClaimsForWorker(services, spreadDecision.workflow_run_id, worker_id) >=
       spreadDecision.max_per_worker
   ) {
     return claimSpreadCapResponse(handoff_id, spreadDecision);
   }
-  if (providerDecision && after && (after.status === "approved" || after.status === "redirected")) {
-    const in_flight_count = countProviderInFlight(services, providerDecision.providerSeatNames);
-    if (in_flight_count >= providerDecision.max_in_flight) {
-      return providerConcurrencyCapResponse(
-        services,
-        handoff_id,
-        worker_id,
-        { ...providerDecision, in_flight_count },
-        "cas_loss",
-      );
-    }
-  }
-  if (seatDecision && after && (after.status === "approved" || after.status === "redirected")) {
-    const in_flight_count = countProviderInFlight(services, [seatDecision.seat]);
-    if (in_flight_count >= seatDecision.max_in_flight) {
-      return seatConcurrencyCapResponse(
-        services,
-        handoff_id,
-        worker_id,
-        { ...seatDecision, in_flight_count },
-        "cas_loss",
-      );
-    }
-  }
+  const capResponse =
+    providerCapCasLossResponse(services, handoff_id, worker_id, providerDecision, after) ??
+    seatCapCasLossResponse(services, handoff_id, worker_id, seatDecision, after) ??
+    groupCapCasLossResponse(services, handoff_id, worker_id, groupDecision, after);
+  if (capResponse) return capResponse;
   return json(
     {
       error: {
@@ -1301,7 +1400,7 @@ export async function handoffsClaimRoute(
 
   const caps = enforceClaimCaps(services, cur, handoff_id, body.data.worker_id);
   if (caps.response) return caps.response;
-  const { providerDecision, seatDecision } = caps;
+  const { providerDecision, seatDecision, groupDecision } = caps;
 
   const won = services.handoffWriter.claimDispatch(handoff_id, body.data.worker_id, {
     workflow_run_id: spreadDecision?.workflow_run_id,
@@ -1309,6 +1408,8 @@ export async function handoffsClaimRoute(
     providerSeatNames: providerDecision?.providerSeatNames,
     maxProviderInFlight: providerDecision?.max_in_flight,
     maxSeatInFlight: seatDecision?.max_in_flight,
+    groupSeatNames: groupDecision?.memberSeatNames,
+    maxGroupInFlight: groupDecision?.max_in_flight,
   });
   if (!won) {
     return (
@@ -1320,6 +1421,7 @@ export async function handoffsClaimRoute(
         spreadDecision,
         providerDecision,
         seatDecision,
+        groupDecision,
       )
     );
   }
@@ -1332,7 +1434,18 @@ export async function handoffsClaimRoute(
     handoff_id,
     cur.dispatch_attempts + 1,
   );
-  return json({ handoff_id, status: "dispatched" });
+  return json(claimedResponseBody(services, handoff_id, cur.dispatch_attempts));
+}
+
+function claimedResponseBody(
+  services: DaemonServices,
+  handoff_id: string,
+  priorAttempts: number,
+): { handoff_id: string; status: "dispatched"; prior_attempt_dead?: boolean } {
+  if (priorAttempts === 0) return { handoff_id, status: "dispatched" };
+  // A re-claim may adopt the prior attempt's worktree only with this proof.
+  const evidence = priorAttemptEvidence(services, handoff_id, workerHeartbeatStaleMs());
+  return { handoff_id, status: "dispatched", prior_attempt_dead: evidence.dead };
 }
 
 export async function handoffsRecordBranchRoute(
@@ -1522,6 +1635,56 @@ export function handoffsStatusRoute(
   });
 }
 
+/**
+ * A re-claim of a requeued handoff failed because the prior attempt's
+ * worktree is still in use (or the prior attempt was not proven dead). If
+ * that prior attempt's session is still reporting, the requeue was a false
+ * positive: give the dispatch back to the worker that held the prior attempt
+ * (the `from_worker_id` of the latest `worker.recovery.requeued`) instead of
+ * failing work that is still running. Only activity reported after the
+ * requeue counts as live, and the reclaimer itself is never the target.
+ */
+function readoptLivePriorAttempt(
+  services: Services,
+  handoff_id: string,
+  reason: string,
+  reclaimerWorkerId: string | undefined,
+  ts: string,
+): boolean {
+  if (reclaimerWorkerId === undefined) return false;
+  if (!reason.includes("worktree_in_use_by_prior_attempt")) return false;
+  const evidence = priorAttemptEvidence(services, handoff_id, workerHeartbeatStaleMs());
+  if (evidence.prior_worker_id === null || evidence.last_activity_ts === null) return false;
+  // Never hand the dispatch back to the worker that is re-claiming it: when
+  // a seat restarted under the same worker id, that worker is not running the
+  // prior attempt, and the row would sit dispatched with nothing recovering it.
+  if (evidence.prior_worker_id === reclaimerWorkerId) return false;
+  const priorWorkerId = evidence.prior_worker_id;
+  const won = services.handoffWriter.readoptDispatchedByPriorWorker(
+    handoff_id,
+    reclaimerWorkerId,
+    priorWorkerId,
+  );
+  if (!won) return false;
+  services.dispatchEventLog.record({
+    handoff_id,
+    worker_id: priorWorkerId,
+    source: "daemon",
+    kind: "watchdog.readopted_live_prior_attempt",
+    ts,
+    meta: {
+      prior_worker_id: priorWorkerId,
+      reclaim_worker_id: reclaimerWorkerId,
+      prior_last_activity_ts: evidence.last_activity_ts,
+    },
+  });
+  services.log.warn(
+    { handoff_id, prior_worker_id: priorWorkerId, reclaim_worker_id: reclaimerWorkerId },
+    "re-claim found the prior attempt still live; handed the dispatch back to it",
+  );
+  return true;
+}
+
 export async function handoffsFailRoute(
   req: Request,
   handoff_id: string,
@@ -1568,6 +1731,15 @@ export async function handoffsFailRoute(
   }
 
   const ts = services.clock().toISOString();
+  const readopted = readoptLivePriorAttempt(
+    services,
+    handoff_id,
+    body.data.reason,
+    expected_worker_id,
+    ts,
+  );
+  if (readopted) return json({ handoff_id, status: "dispatched" });
+
   const won = services.handoffWriter.markFailed(handoff_id, {
     reason: body.data.reason,
     ts,

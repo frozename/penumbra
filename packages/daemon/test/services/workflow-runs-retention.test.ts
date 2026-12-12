@@ -42,6 +42,22 @@ async function collect(): Promise<void> {
   Bun.gc(true);
 }
 
+async function countRetainedHydratedPayloads(refs: WeakRef<object>[]): Promise<number> {
+  let retained = refs.length;
+  // Collect on a fresh stack and give JSC a bounded number of turns to drop
+  // conservative roots. No hydrated payload may remain reachable.
+  for (let attempt = 0; attempt < 10 && retained > 0; attempt++) {
+    await new Promise<void>((resolve) => {
+      setImmediate(() => {
+        Bun.gc(true);
+        resolve();
+      });
+    });
+    retained = refs.filter((ref) => ref.deref() !== undefined).length;
+  }
+  return retained;
+}
+
 for (const kind of ["result", "error"] as const) {
   test(`persisted workflow ${kind} retention stays bounded after 100 waiter deliveries`, async () => {
     const { registry, close } = fixture();
@@ -93,8 +109,7 @@ for (const kind of ["result", "error"] as const) {
         expect(waited?.[kind]).toEqual(status?.[kind]);
         return [new WeakRef(status![kind] as object), new WeakRef(waited![kind] as object)];
       })();
-      await collect();
-      expect(refs.filter((ref) => ref.deref() !== undefined).length).toBe(0);
+      expect(await countRetainedHydratedPayloads(refs)).toBe(0);
       expect((await registry.getStatus(id))?.[kind]).toEqual({ data: "x".repeat(100_000) });
     } finally {
       close();

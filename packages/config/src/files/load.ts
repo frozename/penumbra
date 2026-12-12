@@ -4,7 +4,7 @@ import { ZodError, type ZodType } from "zod";
 
 import type { AgentChatConfig } from "./agentchat-types.js";
 
-import { AgentsConfigSchema } from "./agents.js";
+import { AgentsConfigSchema, sanitizeFleetRequestPayloadExtrasForRuntime } from "./agents.js";
 import { assertHandBilledSeatsWhitelisted } from "./billing-gate.js";
 import { existsPath, readUtf8 } from "./node-fs.js";
 import { QuotasConfigSchema } from "./quotas.js";
@@ -49,7 +49,9 @@ function parseConfigFile<T>(
   try {
     const content = readUtf8(filePath);
     const parsed: unknown = parseYaml(content);
-    return schema.parse(parsed);
+    const runtimeParsed =
+      name === "agents.yaml" ? sanitizeFleetRequestPayloadExtrasForRuntime(parsed) : parsed;
+    return schema.parse(runtimeParsed);
   } catch (error) {
     if (error instanceof ZodError) {
       throw new Error(`${filePath}: ${formatZodIssue(error)}`);

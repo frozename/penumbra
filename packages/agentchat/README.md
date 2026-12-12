@@ -93,6 +93,33 @@ stops and leaves the handoff `pending`; approve it manually:
 agentchat approve de09486b
 ```
 
+## Dispatch guardrails
+
+Each agent can tune the no-progress breaker next to `tool_failure_loop`:
+
+```yaml
+- name: local-acp
+  adapter: stdio-acp
+  options: { binary: pi-acp }
+  no_progress_loop:
+    consecutive_identical_replies: 20 # default
+    repeated_tool_signatures: 20 # default
+    window_ms: 1200000 # default: 20 minutes
+```
+
+The identical-reply arm trips when consecutive substantive assistant replies are
+identical after Unicode and whitespace normalization and no tool call intervenes.
+Streaming fragments shorter than 64 normalized characters do not count as replies;
+they are still covered by the window arm. The window arm trips when tool activity
+and new non-duplicate assistant content have both been absent for `window_ms`
+while usage or heartbeat traffic shows the session is still alive. A pending tool
+call counts as progress and suppresses the window until the tool reaches a
+terminal state.
+
+A trip aborts the dispatch with `no_progress_loop`. That error is structural and
+non-retryable, so the worker marks the handoff failed instead of re-prompting the
+same loop.
+
 ## Mention semantics
 
 - `@<role>` (e.g. `@executor`) → resolves via `default_roles`

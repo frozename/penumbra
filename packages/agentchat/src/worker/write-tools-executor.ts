@@ -13,8 +13,11 @@ import path, { dirname, isAbsolute, relative, resolve } from "node:path";
 import type { ToolCallContext } from "../sdk/adapter.js";
 import type { PermissionCallback } from "./permission-callback.js";
 import type { SandboxConfig } from "./sandbox-config.js";
+import type { ShadowHeavyRunner, ShadowPreparation } from "./shadow-heavy.js";
+import type { ResolvedRemoteHeavyConfig } from "./testhost-executor.js";
 
 import {
+  analyzeHeavyCommand,
   assertSandboxExecAvailable,
   computeSandboxEnvKeys,
   spawnSandboxed,
@@ -64,6 +67,11 @@ export interface WriteToolsExecutorOpts {
    * into a global OOM (penumbra#250).
    */
   heavyJobGate?: HeavyJobGate;
+  /** Hot-reloading testhost-run config getter for terminal-heavy remote execution. */
+  remoteHeavy?: () => ResolvedRemoteHeavyConfig | null;
+  remoteShadow?: ShadowHeavyRunner;
+  remoteLog?: Pick<Logger, "info" | "warn">;
+  remoteRepo?: string;
 }
 
 export interface ExitStatus {
@@ -250,12 +258,29 @@ export class WriteToolsExecutor {
       if (!(err instanceof FsPathError)) throw err;
       if (err.code === "outside_worktree") throw new OutsideWorktreeError(err.message);
       if (err.code === "not_found") return await this.resolveMissingPath(p);
+      if (err.code === "worktree_missing") throw err;
       throw new IoError(err.message);
     }
   }
 
+  private async resolveWorktreeReal(): Promise<string> {
+    const worktreeAbs = resolve(this.opts.worktreeRoot);
+    try {
+      return await realpath(worktreeAbs);
+    } catch (err) {
+      const code = errorCode(err);
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        throw new FsPathError(
+          "worktree_missing",
+          `worktree_missing: worktree does not exist: ${worktreeAbs}`,
+        );
+      }
+      throw new IoError(`failed to resolve worktree: ${errorMessage(err)}`);
+    }
+  }
+
   private async resolveMissingPath(p: string): Promise<string> {
-    const worktreeReal = await realpath(resolve(this.opts.worktreeRoot));
+    const worktreeReal = await this.resolveWorktreeReal();
     const candidate = isAbsolute(p) ? resolve(p) : resolve(worktreeReal, p);
     const existingReal = await this.findExistingAncestor(candidate);
     if (existingReal) {
@@ -291,7 +316,7 @@ export class WriteToolsExecutor {
         throw new IoError(`failed to stat parent ${userPath}: ${errorMessage(err)}`);
     }
 
-    const worktreeReal = await realpath(resolve(this.opts.worktreeRoot));
+    const worktreeReal = await this.resolveWorktreeReal();
     const relativeTarget = relative(worktreeReal, resolvedReal);
     const parts = relativeTarget.split(path.sep).filter(Boolean);
     if (parts.length > 4) throw new IoError(`parent depth too deep for auto-create: ${userPath}`);
@@ -371,9 +396,15 @@ export class WriteToolsExecutor {
     }
     this.pendingReservations++;
     let registeredId: string | undefined;
+    let remotePreparation: ShadowPreparation | undefined;
     try {
       await this.gate(ctx);
-
+      const config = this.opts.remoteHeavy?.();
+      const analysis =
+        config?.backend === "shadow" && config.terminals ? analyzeHeavyCommand(args.argv) : null;
+      if (config && analysis !== null && analysis.jobClass !== "build" && !analysis.background) {
+        remotePreparation = this.opts.remoteShadow?.prepare(config, this.opts.worktreeRoot);
+      }
       const cwd = await this.resolveTerminalCwd(args.cwd);
       const terminal_id = randomUUID();
       const controller = new AbortController();
@@ -389,6 +420,13 @@ export class WriteToolsExecutor {
         path: this.opts.sandboxConfig.path,
         sandboxProfile: await this.renderTerminalSandboxProfile(),
         heavyJobGate: this.opts.heavyJobGate,
+        worktreeRoot: this.opts.worktreeRoot,
+        remoteHeavy: this.opts.remoteHeavy,
+        remoteShadow: this.opts.remoteShadow,
+        remotePreparation,
+        remoteLog: this.opts.remoteLog,
+        remoteRepo: this.opts.remoteRepo,
+        remoteTag: `penumbra:terminal:${this.opts.handoffId}`,
       });
 
       const handle: TerminalHandle = {
@@ -406,6 +444,7 @@ export class WriteToolsExecutor {
       registeredId = terminal_id;
 
       void done
+        .finally(() => remotePreparation?.dispose())
         .then(async (r) => {
           handle.output = r.output;
           handle.truncated = r.truncated;
@@ -419,6 +458,10 @@ export class WriteToolsExecutor {
             output_truncated: r.truncated,
             duration_ms: r.durationMs,
             handoff_id: this.opts.handoffId,
+            ...(r.executor !== undefined ? { executor: r.executor } : {}),
+            ...(r.executorFallbackReason !== undefined
+              ? { executor_fallback_reason: r.executorFallbackReason }
+              : {}),
           });
           if (r.killReason) {
             await this.opts.auditEmitter.emit("terminal.killed", {
@@ -456,6 +499,7 @@ export class WriteToolsExecutor {
       }
       throw err;
     } finally {
+      if (registeredId === undefined) remotePreparation?.dispose();
       this.pendingReservations--;
     }
   }
@@ -560,15 +604,16 @@ export class WriteToolsExecutor {
   }
 
   private async resolveTerminalCwd(cwdArg?: string): Promise<string> {
-    if (!cwdArg || cwdArg === "." || cwdArg === "/") {
-      return this.opts.worktreeRoot;
-    }
+    const useWorktreeRoot = !cwdArg || cwdArg === "." || cwdArg === "/";
+    const effectiveCwd = useWorktreeRoot ? this.opts.worktreeRoot : cwdArg;
 
     try {
-      return await resolveInsideWorktree(cwdArg, this.opts.worktreeRoot);
+      const resolved = await resolveInsideWorktree(effectiveCwd, this.opts.worktreeRoot);
+      return useWorktreeRoot ? this.opts.worktreeRoot : resolved;
     } catch (err) {
       if (err instanceof FsPathError) {
         if (err.code === "outside_worktree") throw new OutsideWorktreeError(err.message);
+        if (err.code === "worktree_missing") throw err;
         throw new IoError(err.message);
       }
       throw new IoError(`bad cwd: ${errorMessage(err)}`);

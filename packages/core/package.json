@@ -11,7 +11,9 @@
   "exports": {
     ".": "./src/index.ts",
     "./db/schema": "./src/db/schema.ts",
+    "./db/shadow-pairs": "./src/db/shadow-pairs.ts",
     "./dispatch/capsule": "./src/dispatch/capsule/index.ts",
+    "./permissions/shell-wait-detector": "./src/permissions/shell-wait-detector.ts",
     "./tasks/ledger-bridge.js": "./src/tasks/ledger-bridge.ts",
     "./long-lived/types": "./src/long-lived/types.ts",
     "./long-lived/retired-agents": "./src/long-lived/retired-agents.ts",
@@ -19,6 +21,7 @@
     "./long-lived/thread-notes-trim": "./src/long-lived/thread-notes-trim.ts",
     "./testing": "./src/testing/index.ts",
     "./writers/t2-settle": "./src/writers/t2-settle.ts",
+    "./normalize/shadow-check-output": "./src/normalize/shadow-check-output.ts",
     "./evals/*": "./src/evals/*.ts"
   },
   "dependencies": {
@@ -31,6 +34,7 @@
     "yaml": "^2.5.0"
   },
   "devDependencies": {
-    "@types/node": "^25.6.0"
+    "@types/node": "^25.6.0",
+    "tar": "7.5.24"
   }
 }

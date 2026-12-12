@@ -8,10 +8,17 @@ import type {
   TaskClass,
   WorktreeHandle,
 } from "@penumbra/core";
+import type { WriteShadowPairInput } from "@penumbra/core/db/shadow-pairs";
 
 import { resolveDaemonStorageRoot } from "@penumbra/core";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+
+export interface FleetReceiptIssuerRequest {
+  requestId: string;
+  url: string;
+  body: Uint8Array<ArrayBuffer>;
+}
 
 export interface PenumbraClientOpts {
   storageRoot?: string;
@@ -352,9 +359,42 @@ export class PenumbraClient {
   async claimHandoff(
     id: string,
     worker_id: string,
-  ): Promise<{ handoff_id: string; status: string }> {
+  ): Promise<{ handoff_id: string; status: string; prior_attempt_dead?: boolean }> {
     return await this.postWorker(`/handoffs/${id}/claim`, { worker_id });
   }
+  async fleetRequestReceipt(
+    handoff: string,
+    request: FleetReceiptIssuerRequest,
+    signal: AbortSignal,
+  ): Promise<string | null> {
+    // A receipt must be minted by the credential that won the claim. Re-registering
+    // on 401 would create a different credential and cannot restore that authority.
+    const path = `/handoffs/${encodeURIComponent(handoff)}/fleet-request-receipt`;
+    const { baseUrl } = this.resolve();
+    const token = this.requireWorkerToken(path);
+    const response = await this.fetcher(`${baseUrl}${path}`, {
+      method: "POST",
+      redirect: "error",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "x-penumbra-fleet-request-id": request.requestId,
+        "x-penumbra-fleet-request-url": request.url,
+      },
+      body: request.body,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return null;
+    }
+    const payload = await readJsonOrNull(response);
+    const receipt = isJsonObject(payload) ? payload["receipt"] : undefined;
+    return typeof receipt === "string" && receipt.length > 0 && receipt.length <= 4096
+      ? receipt
+      : null;
+  }
+
   async recordHandoffBranchName(
     id: string,
     branch_name: string,
@@ -503,6 +543,26 @@ export class PenumbraClient {
       }[];
     }>(`/routing/bias${qs ? `?${qs}` : ""}`);
     return res.biases;
+  }
+  async probeShadowPairs(worker_id: string, signal: AbortSignal): Promise<boolean> {
+    const response = await this.postWorker<{ available?: boolean }>(
+      "/worker/heartbeat",
+      { worker_id, shadow_probe: true },
+      { signal },
+    );
+    return response.available === true;
+  }
+  async postShadowPair(
+    worker_id: string,
+    shadow_pair: WriteShadowPairInput,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const response = await this.postWorker<{ ok?: boolean; stored?: boolean }>(
+      "/worker/heartbeat",
+      { worker_id, shadow_pair },
+      { signal },
+    );
+    if (response.stored !== true) throw new Error("daemon did not acknowledge the shadow pair");
   }
   async postHeartbeat(worker_id: string, signal?: AbortSignal): Promise<void> {
     await this.postWorker("/worker/heartbeat", { worker_id }, { signal });

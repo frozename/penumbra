@@ -86,6 +86,22 @@ export interface CreateOpts {
   project_id?: string;
   isolated_install?: boolean;
   signal?: AbortSignal;
+  /**
+   * Set for a re-claim of a requeued handoff (a prior dispatch attempt ran). When
+   * the handoff's worktree already exists from the prior attempt, adopt it if
+   * its git state is sane instead of failing with `worktree_path_exists`;
+   * otherwise fail with `worktree_in_use_by_prior_attempt`. Never set this
+   * for a first attempt: two live claimers of one handoff must still collide.
+   */
+  reusePriorAttempt?: boolean;
+  /**
+   * The daemon's evidence (returned by the claim) that the prior attempt is
+   * gone: its session reported nothing within the stale threshold AND its
+   * worker is known dead or ended that dispatch. Adoption requires this to be
+   * exactly `true`; a falsely requeued session may still be working in the
+   * worktree, and adopting it would put two agents in one directory.
+   */
+  priorAttemptDead?: boolean;
 }
 
 export type ResolveProjectRoot = (project_id: string) => string | undefined;
@@ -581,9 +597,7 @@ export class WorktreeManager {
   }
 
   async createWorktree(handoffId: string, opts?: CreateOpts): Promise<WorktreeHandle> {
-    if (this.worktrees.has(handoffId)) {
-      throw new Error(`Worktree for handoff ${handoffId} already exists`);
-    }
+    this.assertNotTracked(handoffId, opts);
 
     const project_id = opts?.project_id;
     if (
@@ -614,7 +628,7 @@ export class WorktreeManager {
     // worktree. Throw non-destructively — a pre-existing wtPath was not
     // created by THIS call and is not ours to remove.
     if (fs.existsSync(wtPath)) {
-      throw new Error(`worktree_path_exists: ${wtPath}`);
+      return await this.existingWorktreePath(handoffId, wtPath, requestedBranchName, opts);
     }
 
     // Kept outside the destructive-cleanup try so a `git worktree add`
@@ -678,6 +692,110 @@ export class WorktreeManager {
       await this.removePartialWorktree(wtPath, repoRoot, createdBranchName);
       throw err;
     }
+  }
+
+  private assertNotTracked(handoffId: string, opts: CreateOpts | undefined): void {
+    const tracked = this.worktrees.get(handoffId);
+    if (tracked === undefined) return;
+    if (opts?.reusePriorAttempt !== true) {
+      throw new Error(`Worktree for handoff ${handoffId} already exists`);
+    }
+    // A restarted worker rediscovers the prior attempt's worktree at boot and
+    // may adopt it below once the prior attempt is proven dead. Without that
+    // proof this worker may still be running the prior attempt itself.
+    if (opts.priorAttemptDead !== true) {
+      throw new Error(
+        `worktree_in_use_by_prior_attempt: ${tracked.path} (prior attempt not proven dead)`,
+      );
+    }
+  }
+
+  private async existingWorktreePath(
+    handoffId: string,
+    wtPath: string,
+    requestedBranchName: string,
+    opts: CreateOpts | undefined,
+  ): Promise<WorktreeHandle> {
+    if (opts?.reusePriorAttempt !== true) {
+      throw new Error(`worktree_path_exists: ${wtPath}`);
+    }
+    if (opts.priorAttemptDead !== true) {
+      // Non-destructive: the prior attempt's session may still be working in
+      // this worktree (a falsely requeued dispatch). The daemon hands the
+      // dispatch back to the prior worker when this failure is reported.
+      throw new Error(
+        `worktree_in_use_by_prior_attempt: ${wtPath} (prior attempt not proven dead)`,
+      );
+    }
+    return await this.adoptPriorAttemptWorktree(
+      handoffId,
+      wtPath,
+      requestedBranchName,
+      opts.project_id,
+    );
+  }
+
+  /**
+   * Adopt the worktree a prior (requeued) attempt of the same handoff left
+   * behind. Non-destructive either way: a worktree whose state is not
+   * provably reusable is left untouched and the claim fails with
+   * `worktree_in_use_by_prior_attempt`.
+   */
+  private async adoptPriorAttemptWorktree(
+    handoffId: string,
+    wtPath: string,
+    requestedBranchName: string,
+    project_id: string | undefined,
+  ): Promise<WorktreeHandle> {
+    const unsafe = (why: string): Error =>
+      new Error(`worktree_in_use_by_prior_attempt: ${wtPath} (${why})`);
+    const gitDir = resolveWorktreeGitDirSync(wtPath);
+    if (gitDir === null) throw unsafe("not a git worktree");
+    const worktreeMode = inferWorktreeMode(wtPath);
+    if (!isWorktreeReadySync(wtPath, worktreeMode, handoffId)) {
+      throw unsafe("prior attempt never finished worktree setup");
+    }
+    const actualBranch = this.readActualBranchNameSync(wtPath);
+    if (
+      actualBranch === null ||
+      (actualBranch !== requestedBranchName &&
+        !new RegExp(`^${escapeRegExp(requestedBranchName)}-\\d+$`).test(actualBranch))
+    ) {
+      throw unsafe(`branch ${actualBranch ?? "<detached>"} is not ${requestedBranchName}`);
+    }
+    for (const marker of IN_PROGRESS_GIT_MARKERS) {
+      if (fs.existsSync(path.join(gitDir, marker))) {
+        throw unsafe(`git operation in progress (${marker})`);
+      }
+    }
+    try {
+      await this.git(["-C", wtPath, "rev-parse", "--verify", "HEAD"]);
+    } catch {
+      throw unsafe("HEAD does not resolve");
+    }
+    let createdAt = new Date().toISOString();
+    try {
+      createdAt = new Date(effectiveCreationTime(fs.statSync(wtPath))).toISOString();
+    } catch {
+      // ignore stat errors
+    }
+    const handle: WorktreeHandle = {
+      handoffId,
+      path: wtPath,
+      branchName: actualBranch,
+      storageRoot: path.join(wtPath, ".test-storage"),
+      createdAt,
+      status: "created",
+      projectId: project_id,
+      worktreeMode,
+      gitHooks: classifyGitHooks(wtPath, await this.readHooksPath(wtPath)),
+    };
+    this.log.warn(
+      { handoffId, path: wtPath, branchName: actualBranch },
+      "re-claim adopted the prior attempt's worktree",
+    );
+    this.worktrees.set(handoffId, handle);
+    return handle;
   }
 
   /**
@@ -1205,6 +1323,36 @@ export class WorktreeManager {
 
     this.worktrees.delete(handoffId);
     return { worktreeRemoved: true, branchDeleted, branchSha };
+  }
+}
+
+// A worktree with any of these in its git dir is mid-operation (or a git
+// process is live in it); adopting it for a new attempt is unsafe.
+const IN_PROGRESS_GIT_MARKERS = [
+  "index.lock",
+  "rebase-merge",
+  "rebase-apply",
+  "MERGE_HEAD",
+  "CHERRY_PICK_HEAD",
+  "REVERT_HEAD",
+  "BISECT_LOG",
+];
+
+function escapeRegExp(value: string): string {
+  return value.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function resolveWorktreeGitDirSync(wtPath: string): string | null {
+  try {
+    const dotGit = path.join(wtPath, ".git");
+    if (!fs.statSync(dotGit).isFile()) return null;
+    const raw = fs.readFileSync(dotGit, "utf8").trim();
+    const parsed = /^gitdir:\s*(\S.*)$/i.exec(raw)?.[1];
+    if (parsed === undefined) return null;
+    const gitDir = path.isAbsolute(parsed) ? parsed : path.resolve(wtPath, parsed);
+    return fs.existsSync(path.join(gitDir, "HEAD")) ? gitDir : null;
+  } catch {
+    return null;
   }
 }
 

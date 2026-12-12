@@ -70,7 +70,11 @@ import {
 } from "../src/worker/code-staleness.js";
 import { handleAgentchatReload } from "../src/worker/config-reload.js";
 import { runWorkerControlListener } from "../src/worker/control-listener.js";
-import { type DiscordNotificationEvent, renderDiscordEvent } from "../src/worker/discord-events.js";
+import {
+  type DiscordNotificationEvent,
+  mergeResultDiscordStatus,
+  renderDiscordEvent,
+} from "../src/worker/discord-events.js";
 import { postToDiscord } from "../src/worker/discord-notifier.js";
 import { createDiscordRateLimiter } from "../src/worker/discord-rate-limit.js";
 import { buildDispatchHandoffInput } from "../src/worker/dispatch-handoff-input.js";
@@ -100,14 +104,16 @@ import {
 } from "../src/worker/permission-event-source.js";
 import { createPrewarmLoop, type PrewarmLoop } from "../src/worker/prewarm-loop.js";
 import { computePrewarmTargets, type PrewarmTarget } from "../src/worker/prewarm-targets.js";
-import { resolveDispatchCwd } from "../src/worker/project-cwd.js";
+import { resolveDispatchCwdWithReload } from "../src/worker/project-cwd.js";
 import { WorkerProjectRegistry } from "../src/worker/project-registry.js";
 import { RecallEnricher } from "../src/worker/recall-enricher.js";
+import { createAgentchatWorkerRemoteHeavy } from "../src/worker/remote-heavy-wiring.js";
 import { resolveSandboxConfig } from "../src/worker/sandbox-config.js";
 import {
   resolveScratchDispatch,
   type ScratchDispatchResolution,
 } from "../src/worker/scratch-dispatch.js";
+import { cleanStaleShadowSnapshots } from "../src/worker/shadow-snapshot.js";
 import { createWorkerShutdown } from "../src/worker/shutdown.js";
 import {
   buildRetryPayloadOrNull,
@@ -454,26 +460,6 @@ async function maybePostDiscordChainEnd(handoff: HandoffRow, reason: string): Pr
       "discord chain-end notification failed",
     );
   }
-}
-
-const MERGE_STATUS_MAP = {
-  verified: "verified",
-  pr_opened: "pr_opened",
-  pr_creation_failed: "pr_creation_failed",
-  typecheck_failed: "typecheck_failed",
-} as const;
-
-function mergeResultDiscordStatus(
-  status: MergeResult["status"],
-): "verified" | "pr_opened" | "pr_creation_failed" | "typecheck_failed" | "test_failed" {
-  return (
-    (
-      MERGE_STATUS_MAP as Record<
-        string,
-        "verified" | "pr_opened" | "pr_creation_failed" | "typecheck_failed"
-      >
-    )[status] ?? "test_failed"
-  );
 }
 
 async function maybePostDiscordMergeResult(handoffId: string, result: MergeResult): Promise<void> {
@@ -1092,6 +1078,19 @@ const thoughtAnalyzerDeps: ThoughtAnalyzerDeps = {
   },
 };
 
+const workerRemoteHeavy = createAgentchatWorkerRemoteHeavy(() => config.heavy_jobs, {
+  log,
+  channel: {
+    available: (signal) => client.probeShadowPairs(workerId, signal),
+    record: (pair, signal) => client.postShadowPair(workerId, pair, signal),
+  },
+});
+void cleanStaleShadowSnapshots().catch((err: unknown) => {
+  log.warn({ err: String(err) }, "shadow snapshot janitor failed");
+});
+const reconciles = new Set<Promise<unknown>>();
+const reconcileAbort = new AbortController();
+
 const reconcileWorktree = createMergeReconciler({
   worktreeManager,
   postProgress: (id: string, payload: Record<string, unknown>): Promise<void> =>
@@ -1109,6 +1108,7 @@ const reconcileWorktree = createMergeReconciler({
     projectId === undefined ? undefined : projectRegistry.get(projectId)?.package_manager,
   settings,
   heavyStageGate: jobResources.heavyStageGate,
+  remoteHeavyRunner: workerRemoteHeavy.reconcilerRunner,
   emitVerdict: (verdict) =>
     client
       .observe({
@@ -1217,6 +1217,10 @@ function buildDispatchExecutor(
     dispatchId: handoff.handoff_id,
     permissionProfile: handoff.permission_profile ?? null,
     heavyJobGate: jobResources.heavyStageGate,
+    remoteHeavy: workerRemoteHeavy.terminalConfig,
+    remoteShadow: workerRemoteHeavy.shadow,
+    remoteLog: log,
+    remoteRepo: handoff.project_id ?? undefined,
   });
 }
 
@@ -1409,7 +1413,7 @@ async function runDispatch(
   // termination OR an unhandled throw from anything in the chain — we MUST
   // ensure the row leaves 'dispatched' (completed on success, or failed on
   // exhausted adapter retries) so it doesn't get stuck until manual recovery.
-  const dispatchCwd = resolveDispatchCwd({
+  const dispatchCwd = await resolveDispatchCwdWithReload({
     project_id: handoff.project_id ?? undefined,
     defaultCwd: process.cwd(),
     projectRegistry,
@@ -1606,12 +1610,17 @@ const dispatcher = createWorkerDispatcher({
     );
     if (reason === "completed") {
       // Trigger the merge reconciler asynchronously without blocking completion
-      void reconcileWorktree(typedHandoff.handoff_id).catch((err: unknown) => {
+      const reconciliation = reconcileWorktree(
+        typedHandoff.handoff_id,
+        reconcileAbort.signal,
+      ).catch((err: unknown) => {
         log.error(
           { handoff_id: typedHandoff.handoff_id, err: String(err) },
           "worktree reconciliation failed",
         );
       });
+      reconciles.add(reconciliation);
+      void reconciliation.finally(() => reconciles.delete(reconciliation));
     }
   },
   onClaimRetryable: (id) => eventSourceRef?.forget(id),
@@ -1813,6 +1822,7 @@ const heartbeatLoop = startHeartbeatLoop({
   // recovered daemon sees replayed reports quickly. Never awaited — a slow
   // drain must not delay the 15 s cadence.
   onHealthy: () => {
+    void workerRemoteHeavy.refreshShadowStorage();
     void workerBoot.drainOutbox().catch((err: unknown) => {
       log.warn({ err: String(err) }, "onHealthy outbox drain failed");
     });
@@ -1845,6 +1855,7 @@ void runWorkerControlListener({
       loadConfig: () => {
         const previous = config;
         config = loadConfigPathOrDir(configPath);
+        void workerRemoteHeavy.refreshShadowStorage();
         return { previous, next: config };
       },
       // #296: analyzer pools and analyze.* take effect on reload; capture
@@ -1878,6 +1889,11 @@ const shutdown = createWorkerShutdown({
   controlAbort,
   heartbeatLoop,
   prewarmAbort,
+  reconcileAbort,
+  closeShadows: () => workerRemoteHeavy.shadow.close(),
+  reconcileIdle: async () => {
+    await Promise.allSettled([...reconciles]);
+  },
   prewarmLoop,
   getPrewarmLoop: () => prewarmLoop,
   usagePoller,

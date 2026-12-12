@@ -7,11 +7,14 @@ import {
   AgentPoolSchema,
   CANONICAL_PROVIDER_VALUE_RE,
   EnforcesPermissionProfilesSchema,
+  HeavyJobsConfigSchema,
+  NoProgressLoopConfigSchema,
   refineAgentConfigAdapterOptions,
+  ToolFailureLoopConfigSchema,
 } from "@penumbra/config";
 import { z } from "zod";
 
-export { AgentOptionsSchema };
+export { AgentOptionsSchema, NoProgressLoopConfigSchema, ToolFailureLoopConfigSchema };
 export { AgentPinSchema, AgentPoolSchema };
 export type { AgentOptions };
 
@@ -64,6 +67,9 @@ export const LongLivedBoundsSchema = z.object({
   max_sub_dispatches: z.number().int().nonnegative(),
 });
 export type LongLivedBounds = z.infer<typeof LongLivedBoundsSchema>;
+
+export type ToolFailureLoopConfig = z.infer<typeof ToolFailureLoopConfigSchema>;
+export type NoProgressLoopConfig = z.infer<typeof NoProgressLoopConfigSchema>;
 
 export const LongLivedActionTiersSchema = z
   .object({
@@ -174,6 +180,20 @@ export const AgentConfigSchema = z
     cost_cents_per_run: z.number().nonnegative().optional(),
     /** #257: per-seat cap on concurrently in-flight dispatches, enforced with the provider-wide cap. */
     max_in_flight: z.number().int().positive().optional(),
+    /** Optional wall-clock bound for one chain dispatch. Unset means no additional bound. */
+    max_wall_clock_ms: z.number().int().positive().max(2_147_483_647).optional(),
+    /** Optional cumulative token-usage bound for one chain dispatch. ACP `usage_update.used` is current context occupancy and can fall after compaction, so the dispatch guard accumulates each occupancy report; a bridge-provided `cumulative_used` total takes precedence. Unset means no additional bound. */
+    max_tokens: z.number().int().positive().optional(),
+    /** Per-seat overrides for the runaway identical-tool-failure breaker. */
+    tool_failure_loop: ToolFailureLoopConfigSchema.optional(),
+    /** Per-seat overrides for the no-progress dispatch breaker. */
+    no_progress_loop: NoProgressLoopConfigSchema.optional(),
+    capacity_group: z
+      .strictObject({
+        id: z.string().min(1),
+        max_in_flight: z.number().int().positive(),
+      })
+      .optional(),
     /** Marks whether the agent can be assigned maestro spawn tasks. */
     maestro_capable: z.boolean().optional(),
     /** Optional per-agent task types this agent supports for maestro routing. */
@@ -515,6 +535,7 @@ export const AgentChatConfigSchema = z.object({
   notifications: NotificationConfigSchema,
   thoughts: ThoughtsConfigSchema,
   shell: ShellConfigSchema,
+  heavy_jobs: HeavyJobsConfigSchema,
 });
 export type AgentChatConfig = z.input<typeof AgentChatConfigSchema>;
 export type ParsedAgentChatConfig = z.output<typeof AgentChatConfigSchema>;

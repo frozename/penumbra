@@ -22,6 +22,7 @@ export interface CapturePortOpts {
    * audit. agent-thought is never redacted.
    */
   maestroRedactor?: MaestroOutputRedactor;
+  onNotification?: (event: NotificationEvent) => void;
   closeTimeoutMs?: number;
 }
 
@@ -31,15 +32,18 @@ interface RegularNotificationEvent {
     | "agent_thought_chunk"
     | "tool_call"
     | "tool_call_update"
-    | "usage_update";
+    | "usage_update"
+    | "agent_heartbeat";
   toolCallId?: string;
   toolName?: string | null;
+  toolKind?: string | null;
   status?: "pending" | "in_progress" | "completed" | "failed" | "canceled";
   content?: string;
   input?: unknown;
   output?: unknown;
   used?: number;
   size?: number;
+  cumulative_used?: number;
   tokens_input?: number;
   tokens_cache_read?: number;
   tokens_cache_write?: number;
@@ -221,6 +225,8 @@ export class CapturePort {
         case "usage_update":
           this.handleUsageUpdate(ev);
           break;
+        case "agent_heartbeat":
+          break;
         case "capacity_error":
           this.handleCapacityError(ev);
           break;
@@ -228,6 +234,7 @@ export class CapturePort {
           this.handleQuotaExhausted(ev);
           break;
       }
+      this.opts.onNotification?.(ev);
     } catch {
       // emit never throws
     }
@@ -328,6 +335,9 @@ export class CapturePort {
       handoff_id: this.opts.handoffId,
       used: ev.used,
       size: ev.size,
+      ...(typeof ev.cumulative_used === "number" && Number.isFinite(ev.cumulative_used)
+        ? { cumulative_used: ev.cumulative_used }
+        : {}),
       ...usageTokenPayload(ev),
       currency: ev.cost?.currency ?? null,
       raw_cost: ev.cost ?? null,

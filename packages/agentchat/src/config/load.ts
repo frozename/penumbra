@@ -1,4 +1,7 @@
-import { assertHandBilledSeatsWhitelistedWithPrefix } from "@penumbra/config";
+import {
+  assertHandBilledSeatsWhitelistedWithPrefix,
+  sanitizeFleetRequestPayloadExtrasForRuntime,
+} from "@penumbra/config";
 // packages/agentchat/src/config/load.ts
 import { load as parseYaml } from "js-yaml";
 import { readFileSync, statSync } from "node:fs";
@@ -13,7 +16,7 @@ import {
 
 export function loadConfig(path: string): ParsedAgentChatConfig {
   const raw = readFileSync(path, "utf8");
-  const parsed = parseYaml(raw);
+  const parsed = sanitizeFleetRequestPayloadExtrasForRuntime(parseYaml(raw));
   const result = AgentChatConfigSchema.safeParse(parsed);
   if (!result.success) {
     const message = result.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ");
@@ -37,7 +40,9 @@ export function loadConfigFromDir(dir: string): ParsedAgentChatConfig {
     ...(parseYaml(readFileSync(join(dir, "routing.yaml"), "utf8")) as Record<string, unknown>),
     ...(parseYaml(readFileSync(join(dir, "quotas.yaml"), "utf8")) as Record<string, unknown>),
   };
-  const result = AgentChatConfigSchema.safeParse(merged);
+  const result = AgentChatConfigSchema.safeParse(
+    sanitizeFleetRequestPayloadExtrasForRuntime(merged),
+  );
   if (!result.success) {
     const message = result.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ");
     throw new Error(`agentchat config (split dir ${dir}) invalid: ${message}`);

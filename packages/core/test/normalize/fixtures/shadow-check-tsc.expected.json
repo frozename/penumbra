@@ -1,0 +1,11 @@
+{
+  "counts": {
+    "errors": 4
+  },
+  "failureSet": [
+    "error TS5058: Compiler option 'paths' cannot be set without using the 'baseUrl' option.",
+    "packages/core/src/db/shadow-pairs.ts:214:10 TS2322",
+    "packages/core/src/normalize/shadow-check-output.ts:88:3 TS2551",
+    "packages/core/test/db/shadow-pairs.test.ts:5:1 TS2304"
+  ]
+}

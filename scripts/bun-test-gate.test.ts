@@ -13,7 +13,7 @@ async function runGate(
   whileRunning?: () => Promise<void>,
   env: Record<string, string | undefined> = process.env,
 ): Promise<{ exitCode: number; output: string }> {
-  const proc = Bun.spawn(["bun", gatePath, testPath], {
+  const proc = Bun.spawn([process.execPath, gatePath, testPath], {
     cwd: repoRoot,
     env,
     stderr: "pipe",
@@ -275,6 +275,51 @@ test("never runs", () => {});
     rmSync(dir, { force: true, recursive: true });
   }
 });
+
+const cleanSummary = " 1 pass\n 0 fail\nRan 1 test across 1 file.";
+const linuxTeardown = "panic(main thread): A C++ exception occurred\nBun has crashed.";
+const macTeardown = "panic: A C++ exception occurred\nBun has crashed.";
+
+test.each([
+  ["trap exit", "133", "", `${cleanSummary}\n${linuxTeardown}`, true],
+  ["abort exit", "134", "", `${cleanSummary}\n${macTeardown}`, true],
+  ["trap signal", "1", "TRAP", `${cleanSummary}\n${linuxTeardown}`, true],
+  ["abort signal", "1", "ABRT", `${cleanSummary}\n${macTeardown}`, true],
+  ["ordinary exit", "1", "", `${cleanSummary}\n${macTeardown}`, false],
+  ["different panic", "134", "", `${cleanSummary}\npanic: unrelated\nBun has crashed.`, false],
+  ["no summary", "134", "", macTeardown, false],
+  ["panic before summary", "134", "", `${macTeardown}\n${cleanSummary}`, false],
+  ["test failure", "134", "", ` 1 pass\n 1 fail\nRan 2 tests.\n${macTeardown}`, false],
+  ["load error", "134", "", ` 1 pass\n 0 fail\n 1 error\nRan 1 test.\n${macTeardown}`, false],
+] as const)(
+  "bun-test-gate classifies NAPI teardown with %s",
+  async (_, code, signal, output, pass) => {
+    const dir = mkdtempSync(join(tmpdir(), "bun-test-gate-teardown-"));
+    try {
+      writeFileSync(
+        join(dir, "bun"),
+        `#!/bin/sh
+printf '%s\\n' "$GATE_TEST_OUTPUT" >&2
+if [ -n "$GATE_TEST_SIGNAL" ]; then
+  kill -"$GATE_TEST_SIGNAL" "$$"
+fi
+exit "$GATE_TEST_EXIT"
+`,
+        { mode: 0o755 },
+      );
+      const result = await runGate("unused", undefined, {
+        ...process.env,
+        PATH: dir,
+        GATE_TEST_OUTPUT: output,
+        GATE_TEST_EXIT: code,
+        GATE_TEST_SIGNAL: signal,
+      });
+      expect(result.exitCode === 0).toBe(pass);
+    } finally {
+      rmSync(dir, { force: true, recursive: true });
+    }
+  },
+);
 
 test("bun-test-gate points AGY_BINARY at the check-ci sentinel when the caller leaves it unset", async () => {
   const dir = mkdtempSync(join(tmpdir(), "bun-test-gate-agy-sentinel-"));
