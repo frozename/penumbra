@@ -28,6 +28,7 @@ export const CommitIntegrityEvidenceSchema = z
     base_sha: GitShaSchema,
     head_sha: GitShaSchema,
     base_is_ancestor: z.boolean(),
+    baseline_unavailable: z.literal(true).optional(),
     identity: z.object({ name: z.string(), email: z.string() }),
     mismatched_commits: z.array(GitShaSchema),
     // mismatched_commits lists only the first few; this counts every mismatch
