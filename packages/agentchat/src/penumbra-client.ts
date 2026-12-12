@@ -1,3 +1,4 @@
+import type { WorkerAdmission } from "@penumbra/api-contract";
 import type {
   ApprovePermissionRequest,
   CreatePermissionRequest,
@@ -565,8 +566,12 @@ export class PenumbraClient {
     );
     if (response.stored !== true) throw new Error("daemon did not acknowledge the shadow pair");
   }
-  async postHeartbeat(worker_id: string, signal?: AbortSignal): Promise<void> {
-    await this.postWorker("/worker/heartbeat", { worker_id }, { signal });
+  async postHeartbeat(
+    worker_id: string,
+    signal?: AbortSignal,
+    admission?: WorkerAdmission,
+  ): Promise<void> {
+    await this.postWorker("/worker/heartbeat", { worker_id, admission }, { signal });
   }
   async reregisterWorker(): Promise<void> {
     if (this.workerId === null) throw new Error("worker_id is not registered");
