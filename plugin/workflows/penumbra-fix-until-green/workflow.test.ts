@@ -2297,3 +2297,41 @@ test("#393: without progress stops agy failures retain the legacy repair loop", 
   expect(result.ok).toBe(true);
   expect(result.rounds_used).toBe(2);
 });
+
+test("#393: a reconciler baseline timeout stops without repair or escalation", async () => {
+  const { result, ctx } = await runWorkflow(
+    {
+      fanoutResponses: [
+        { response: ENV("verification environment error (tests): baseline tests timed out") },
+        { response: "CHECK_RESULT: PASS" },
+      ],
+    },
+    { max_rounds: 2, verify_check: false, progress_stops: true, escalate_to: "opus" },
+  );
+  expect(result.stop_reason).toBe("environment_unavailable");
+  expect(result.green).toBe(false);
+  expect(ctx.capturedChainStarts).toHaveLength(1);
+});
+
+test("#393: a reconciler environment summary owns the diagnostics in its detail", () => {
+  expect(classifyFailure("verification environment error (typecheck): " + TS2322)).toBe(
+    "environment_unavailable",
+  );
+  expect(
+    classifyFailure(
+      "verification environment error (tests): baseline ran no successful tests and reported only load errors",
+    ),
+  ).toBe("environment_unavailable");
+  expect(classifyFailure(TS2322 + "\nverification environment error (tests): timeout")).toBe(
+    "actionable",
+  );
+  expect(classifyFailure("verification environment error (invalid): " + TS2322)).toBe("actionable");
+});
+
+test("#393: a reconciler summary can follow an unfenced FAIL marker", () => {
+  expect(
+    classifyFailure(
+      "CHECK_RESULT: FAIL\nverification environment error (tests): baseline tests timed out",
+    ),
+  ).toBe("environment_unavailable");
+});
