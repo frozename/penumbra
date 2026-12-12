@@ -4650,6 +4650,36 @@ async function startExecutorChain(services: Services): Promise<Response> {
   );
 }
 
+test("a thought analyzer skips a cooled seat before enqueue and admits it after reset (#298)", async () => {
+  const services = quotaCooldownServices();
+  seedQuotaCooldown(services, "google");
+  const start = (agent: string, dispatchKind?: "thought_analyzer"): Promise<Response> =>
+    chainsStartRoute(
+      new Request("http://x/chains/start", {
+        method: "POST",
+        body: JSON.stringify({
+          initial_agent: agent,
+          message: "extract evidence",
+          task_type: "unknown",
+          dispatch_kind: dispatchKind,
+        }),
+      }),
+      services,
+    );
+
+  const cooled = await start("cooled-first", "thought_analyzer");
+  expect(cooled.status).toBe(429);
+  expect(await cooled.json()).toMatchObject({
+    error: { code: "provider_quota_exhausted", agent: "cooled-first" },
+  });
+  expect(services.db.query("SELECT COUNT(*) AS n FROM handoffs").get()).toEqual({ n: 0 });
+  expect((await start("pressured-second", "thought_analyzer")).status).toBe(200);
+  expect((await start("cooled-first")).status).toBe(200);
+  const afterReset = new Date(services.clock().getTime() + 6 * 60 * 60 * 1000);
+  services.clock = (): Date => afterReset;
+  expect((await start("cooled-first", "thought_analyzer")).status).toBe(200);
+});
+
 test("chain_start legacy refill skips a quota-cooled first role holder (#298)", async () => {
   const services = quotaCooldownServices();
   seedQuotaCooldown(services, "google");

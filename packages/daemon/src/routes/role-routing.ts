@@ -44,8 +44,11 @@ export function readActiveRoutingBiases(services: Services): RoutingBias[] | und
  * returns null and the caller fails closed. A pressure read error, or no
  * cooldown at all, keeps the legacy roleAgents[0] pick byte-identical.
  */
-export function pickRoleRefillAgent(services: Services, roleAgents: string[]): string | null {
-  const first = roleAgents[0] ?? null;
+export function firstAgentOutsideCooldown(
+  services: Services,
+  agentsInOrder: string[],
+): string | null {
+  const first = agentsInOrder[0] ?? null;
   let pressure: ReturnType<typeof readSubscriptionPressure>;
   try {
     pressure = readSubscriptionPressure(services.db, { now: services.clock });
@@ -54,7 +57,7 @@ export function pickRoleRefillAgent(services: Services, roleAgents: string[]): s
   }
   const agents = services.agentRouting?.agents ?? [];
   return (
-    roleAgents.find((name) => {
+    agentsInOrder.find((name) => {
       const agent = agents.find((candidate) => candidate.name === name);
       const provider = agent ? resolveProvider(agent) : null;
       return provider === null || !isUnderCooldown(provider, pressure);
