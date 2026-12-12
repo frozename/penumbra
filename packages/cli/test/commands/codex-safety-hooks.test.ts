@@ -15,7 +15,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { normalizeCodexGuardInput, runCodexSafetyHook } from "@src/commands/codex-safety-hook.js";
+import {
+  normalizeCodexGuardInput,
+  runCodexSafetyHook,
+  sendGuardInput,
+} from "@src/commands/codex-safety-hook.js";
 
 interface CliResult {
   exit: number;
@@ -656,3 +660,38 @@ test("oversized guard output fails promptly after killing and reaping the owned 
     rmSync(root, { recursive: true, force: true });
   }
 }, 18_000);
+
+test("an early nonzero exit remains diagnosable with a pending input write", async () => {
+  const root = mkdtempSync(join(tmpdir(), "guard-early-exit-"));
+  try {
+    const guardPath = writeProcessGuard(root, "early.sh", ["exit 127"]);
+    const result = await runCli({
+      rawEvent: rawPreToolUse("Bash", { command: "x".repeat(128 * 1024) }, root),
+      guardPath,
+      sentinelPath: join(root, "sentinel"),
+    });
+    expect(result.exit).toBe(1);
+    expect(parsedOutput(result).systemMessage).toBe(
+      "penumbra codex-safety: managed guard failed with exit 127",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a broken input pipe can preserve a runner failure but never turn into successful inspection", async () => {
+  const error = Object.assign(new Error("broken pipe"), { code: "EPIPE" });
+  for (const stage of ["write", "end"]) {
+    const stdin = {
+      write: (): number | Promise<number> =>
+        stage === "write" ? Promise.reject<number>(error) : 1,
+      end: (): Promise<number> => Promise.reject<number>(error),
+    };
+    for (const code of [0, 2, 127]) {
+      const result = await sendGuardInput({ stdin, exited: Promise.resolve(code) }, "input").catch(
+        (e: unknown) => e,
+      );
+      expect(result).toBe(code === 127 ? undefined : error);
+    }
+  }
+});
