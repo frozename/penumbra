@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import type { ModelAliasMap } from "../packages/config/src/files/model-aliases.js";
 import type { AaModelSnapshot } from "../packages/core/src/routing/schemas.js";
 
-import { buildAliasCoverageReport } from "./check-alias-coverage.ts";
+import { buildAliasCoverageReport } from "./check-alias-coverage.js";
 
 describe("check-alias-coverage", () => {
   test("buckets seat names into matched / dark (aliased, no snapshot match) / missing (no alias) using reconcileAliases", () => {

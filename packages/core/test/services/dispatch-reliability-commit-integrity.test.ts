@@ -123,6 +123,21 @@ describe("classifyDispatchReliability commit integrity", () => {
     expect(report.summary).toContain("could not run");
   });
 
+  test("requires manual review when an adopted worktree lacks its original baseline (#237)", () => {
+    const report = classifyDispatchReliability(
+      baseInput({
+        commitIntegrity: {
+          ...CLEAN,
+          head_sha: CLEAN.base_sha,
+          mismatched_total: null,
+          baseline_unavailable: true,
+        },
+      }),
+    );
+    expect(report.trustworthy).toBe(false);
+    expect(report.recommended_action).toBe("review_manually");
+  });
+
   test("accepts a failed identity check when the branch head is the base", () => {
     const report = classifyDispatchReliability(
       baseInput({

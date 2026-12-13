@@ -40,6 +40,7 @@ export function makeInspection(
     head_sha: headSha,
     branch_name: branchName,
     base_ref: "main",
+    base_scope: "task",
     base_fallback: false,
     base_attempted_ref: "main",
     base_fallback_reason: null,

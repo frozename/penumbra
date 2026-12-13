@@ -27,7 +27,9 @@ export interface WorktreeSnapshot {
 }
 
 export interface WorktreeSnapshotDeps {
-  getWorktree: (handoffId: string) => Pick<WorktreeHandle, "branchName" | "path"> | null;
+  getWorktree: (
+    handoffId: string,
+  ) => Pick<WorktreeHandle, "branchName" | "path" | "dispatchBaseline"> | null;
   runner?: WorktreeCommandRunner;
   env?: NodeJS.ProcessEnv;
 }
@@ -96,6 +98,10 @@ export async function getWorktreeSnapshot(
   ]);
   const dirty = status.trim().length > 0;
   const committed = countLines(reflog) > 1;
-  const commitIntegrity = await probeCommitIntegrity(wt.path, branchName, { runner, env });
+  const commitIntegrity = await probeCommitIntegrity(wt.path, branchName, {
+    runner,
+    env,
+    baseline: wt.dispatchBaseline ?? null,
+  });
   return { worktreeChanged: dirty || committed, dirty, committed, commitIntegrity };
 }

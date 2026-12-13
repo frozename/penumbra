@@ -529,3 +529,48 @@ test("shadow telemetry stays gated and dedupes only authenticated worker writes"
   expect(readShadowPairs(services.db)).toHaveLength(0);
   services.db.close();
 });
+
+test("#258: authenticated admission samples appear in metrics until replaced or evicted", async () => {
+  const services = tempServices();
+  const watchdog = new WatchdogService(services);
+  services.watchdog = watchdog;
+  const token = "fixture";
+  const handler = createDaemonFetchHandler({ services, token });
+  const worker_id = "w258";
+  const { worker_token } = await registerWorkerForTest({
+    baseUrl: "http://x",
+    sharedBearer: token,
+    worker_id,
+    fetcher: makeFetcher(handler),
+  });
+  const sample = {
+    floor_gib: 20,
+    available_gib: 5,
+    explicit: false,
+    sampled_at_ms: 123,
+    last_wait: { outcome: "timeout", waited_ms: 900000 },
+  };
+  const beat = (admission?: unknown): Promise<Response> =>
+    handler(
+      new Request("http://x/worker/heartbeat", {
+        method: "POST",
+        headers: { authorization: `Bearer ${worker_token}` },
+        body: JSON.stringify({ worker_id, admission }),
+      }),
+    );
+  const metrics = async (): Promise<unknown> =>
+    await (
+      await handler(
+        new Request("http://x/metrics", { headers: { authorization: `Bearer ${token}` } }),
+      )
+    ).json();
+  expect((await beat(sample)).status).toBe(200);
+  expect(await metrics()).toMatchObject({ worker_admission: [{ worker_id, ...sample }] });
+  expect((await beat({ ...sample, floor_gib: -1 })).status).toBe(400);
+  expect((await beat()).status).toBe(200);
+  expect(await metrics()).toMatchObject({ worker_admission: [] });
+  await beat(sample);
+  watchdogHeartbeats(watchdog).set(worker_id, 0);
+  await watchdog.tick();
+  expect(await metrics()).toMatchObject({ worker_admission: [] });
+});

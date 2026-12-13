@@ -272,7 +272,7 @@ async function runChildTick(stubEmbed: boolean): Promise<ChildResult> {
       embedder,
       clock: (): Date => new Date(),
       uuid: createUuidSequence(),
-      llm: (transcript: string): Promise<string> => judge.invoke(transcript),
+      llm: (transcript: string): Promise<T2MemoryExtraction[]> => judge.invoke(transcript),
     });
     const [rollupId] = t2.detectEligibleRollups(0, new Date());
     const selectedRollupId = rollupId ?? latestRollupId(db);
