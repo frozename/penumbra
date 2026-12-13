@@ -1,0 +1,17 @@
+{
+  "providers": {
+    "llamactl": {
+      "baseUrl": "https://llamactl.invalid/included",
+      "api": "anthropic-messages",
+      "apiKey": "$LLAMACTL_INCLUDED_TOKEN",
+      "models": [
+        {
+          "id": "anthropic-fast",
+          "name": "anthropic-fast",
+          "contextWindow": 81920,
+          "maxTokens": 4096
+        }
+      ]
+    }
+  }
+}

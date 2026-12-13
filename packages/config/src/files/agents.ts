@@ -498,6 +498,7 @@ export const AgentConfigSchema = z
     tool_failure_loop: ToolFailureLoopConfigSchema.optional(),
     /** Per-seat overrides for the no-progress dispatch breaker. */
     no_progress_loop: NoProgressLoopConfigSchema.optional(),
+    allowed_project_ids: z.array(z.string().min(1)).optional(),
     capacity_group: z
       .strictObject({
         id: z.string().min(1),

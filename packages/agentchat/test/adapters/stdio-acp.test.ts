@@ -1,6 +1,7 @@
 import type { DispatchEventInput } from "@penumbra/core";
 
 import { describe, expect, it, vi } from "bun:test";
+import { rejects } from "node:assert/strict";
 import * as fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import { PassThrough } from "node:stream";
@@ -271,6 +272,7 @@ function createPermissionHarness(
  */
 async function finalTextForSessionUpdates(
   updates: readonly Record<string, unknown>[],
+  stopReason = "end_turn",
 ): Promise<string> {
   const handle = makeMockAcpHandle();
   const startServer: AcpStartServerMock = vi.fn(startStdioAcpServerStub);
@@ -309,9 +311,7 @@ async function finalTextForSessionUpdates(
     );
   }
   await sleep(10);
-  handle.stdout.write(
-    JSON.stringify({ jsonrpc: "2.0", result: { stopReason: "end_turn" }, id: 3 }) + "\n",
-  );
+  handle.stdout.write(JSON.stringify({ jsonrpc: "2.0", result: { stopReason }, id: 3 }) + "\n");
 
   const result = await dispatchPromise;
   return result.text;
@@ -1460,6 +1460,20 @@ describe("StdioAcpAdapter", () => {
     const result = await dispatchPromise;
     expect(result.text).toBe("world");
     expect(handle.kill).toHaveBeenCalled();
+  });
+
+  it("does not accept a truncated turn even when a partial answer was streamed", async () => {
+    await rejects(
+      finalTextForSessionUpdates([messageChunkUpdate("partial")], "max_tokens"),
+      /max_tokens/,
+    );
+  });
+
+  it("does not accept a partial answer when the peer cancels after streaming", async () => {
+    await rejects(
+      finalTextForSessionUpdates([messageChunkUpdate("partial")], "cancelled"),
+      /cancelled/,
+    );
   });
 
   it("starts the message segment after a tool_call on its own line", async () => {

@@ -1312,3 +1312,28 @@ test("a cancel requested after the claim still resolves the dispatched handoff a
     resolved_by: "cancel",
   });
 });
+
+test("a changed seat allowlist blocks an approved handoff before claim", async () => {
+  const services = tempServices();
+  const handler = createDaemonFetchHandler({ services, token: SHARED_TOKEN });
+  seedApprovedHandoff(services, "scope", "other", { to: "external" });
+  services.agentchatConfig = {
+    agents: [{ name: "external", roles: [], adapter: "stdio-acp", allowed_project_ids: ["cell"] }],
+  };
+  const { worker_token } = await registerWorkerForTest({
+    baseUrl: "http://x",
+    sharedBearer: SHARED_TOKEN,
+    worker_id: "W-A",
+    fetcher: makeFetcher(handler),
+  });
+  const res = await handler(
+    new Request("http://x/handoffs/scope/claim", {
+      method: "POST",
+      headers: { authorization: `Bearer ${worker_token}` },
+      body: JSON.stringify({ worker_id: "W-A" }),
+    }),
+  );
+  expect(res.status).toBe(403);
+  expect(await readErrorCode(res)).toBe("seat_project_denied");
+  expect(services.handoffReader.get("scope")?.status).toBe("approved");
+});

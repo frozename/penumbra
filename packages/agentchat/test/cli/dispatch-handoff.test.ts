@@ -584,6 +584,61 @@ test("runChatTurn error retries and eventually succeeds (no markFailed)", async 
   expect(delay.mock.calls.map((c) => c[0])).toEqual([200, 400]);
 });
 
+test.each(["returned", "thrown"])(
+  "explicit project context preserves the first %s turn error",
+  async (mode) => {
+    const onEvent = mock<OnEventMockFn>();
+    const failure = mode === "returned" ? "adapter blew up" : "transport closed";
+    const runChatTurn = mock<ChatTurnMockFn>().mockResolvedValue({
+      text: "",
+      prompt_event_id: "p",
+      response_event_id: "r",
+      next_mention: null,
+      mentions: [],
+      error: { message: failure },
+    });
+    if (mode === "thrown") runChatTurn.mockRejectedValue(new Error(failure));
+    const createHandoff = mock();
+    const markFailed = mock().mockResolvedValue({ handoff_id: "h0", status: "failed" });
+    const delay = mock<DelayMockFn>().mockResolvedValue(undefined);
+
+    const res = await dispatchHandoff({
+      handoff: { ...baseHandoff, project_id: "sample" },
+      config: {
+        ...cfg,
+        agents: cfg.agents.map((a) =>
+          a.name === "planner" ? { ...a, allowed_project_ids: ["sample"] } : a,
+        ),
+      },
+      conversation: mockConv,
+      transcript: [],
+      transcriptBudget: 1000,
+      hopsSoFar: 0,
+      maxHops: 5,
+      trustMode: "all",
+      observe: observeStub,
+      eventContext: { handoffId: "h0", workerId: "w-1" },
+      onEvent,
+      createHandoff,
+      approve: mock(),
+      runChatTurn,
+      markFailed,
+      delay,
+    });
+
+    expect(res.terminatedReason).toBe("error");
+    expect(res.next).toBeNull();
+    expect(res.cappedHandoffId).toBe("h0");
+    expect(createHandoff).not.toHaveBeenCalled();
+    expect(runChatTurn).toHaveBeenCalledTimes(1);
+    expect(onEvent.mock.calls.some(([e]) => e.kind === "agent.turn_retry")).toBe(false);
+    expect(delay).not.toHaveBeenCalled();
+    expect(res.adapterError?.message).toBe(failure);
+    expect(markFailed).toHaveBeenCalledTimes(1);
+    expect(markFailed).toHaveBeenCalledWith("h0", failure);
+  },
+);
+
 test("runChatTurn error exhausts retries → markFailed then throws", async () => {
   const runChatTurn = mock<ChatTurnMockFn>().mockResolvedValue({
     text: "",

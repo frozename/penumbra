@@ -106,6 +106,7 @@ export interface AgentRoutingConfig {
     adapter?: string;
     // Permission profiles this seat can enforce (e.g. ["review_readonly"]).
     // Read by agentEnforcesPermissionProfile for profile-constrained routing.
+    allowed_project_ids?: readonly string[];
     enforces_permission_profiles?: readonly string[];
   }[];
   default_roles: Record<string, string>;
@@ -305,6 +306,7 @@ export interface Services {
       capacity_group?: { id: string; max_in_flight: number };
       maestro_capable?: boolean;
       auto_approve_to?: string[];
+      allowed_project_ids?: readonly string[];
       enforces_permission_profiles?: readonly string[];
     }[];
   };

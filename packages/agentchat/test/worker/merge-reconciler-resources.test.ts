@@ -544,8 +544,8 @@ test.skipIf(process.platform === "win32")(
       await settled;
     }
     expect(outcome).toBe("settled");
+    expect(await processGroupGoneWithin(pid, 1_000)).toBe(true);
     expect(Date.now() - startedAt).toBeLessThan(5_000);
-    expect(processGroupExists(pid)).toBe(false);
     expect(result?.status).toBe("cancelled");
   },
   9_000,

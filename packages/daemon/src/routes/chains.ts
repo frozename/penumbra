@@ -30,6 +30,7 @@ import {
   routeAgent,
   type RoutingBias,
   type RoutingDecision,
+  seatAllowsProject,
   type Services,
   slugifyBranchSegment,
   type TaskClass,
@@ -58,6 +59,7 @@ import {
 } from "./role-routing.js";
 import {
   profiledLiveWorkerGateResponse,
+  scopedSeatGate,
   scratchLiveWorkerGateResponse,
 } from "./worker-profile-gate.js";
 interface InitialRoute {
@@ -84,6 +86,7 @@ type AgentChatConfigLike = {
   agents?: {
     name: string;
     adapter?: string;
+    allowed_project_ids?: readonly string[];
     enforces_permission_profiles?: readonly string[];
     pricing_mode?: "api" | "subscription";
     subscription_provider?: string;
@@ -1345,9 +1348,10 @@ function seatEnforcesInputProfile(
   input: ChainStartRequestWithLongLived,
   agentName: string,
 ): boolean {
+  const seat = cfg.agents?.find((candidate) => candidate.name === agentName);
+  if (!seatAllowsProject(seat?.allowed_project_ids, input.project_id)) return false;
   const profile = input.permission_profile;
   if (profile === undefined) return true;
-  const seat = cfg.agents?.find((candidate) => candidate.name === agentName);
   return agentEnforcesPermissionProfile(seat, profile);
 }
 
@@ -1761,6 +1765,23 @@ function resolveRoutingWithFallbacks(
     }
   }
 
+  if (
+    initialRoute &&
+    initialRoute.agent !== routedAgent &&
+    services.agentchatConfig?.agents?.some(
+      (a) => a.name === initialRoute.agent && a.allowed_project_ids !== undefined,
+    )
+  ) {
+    return {
+      response: json({ error: { code: "scoped_fallback_denied" } }, 503),
+      route: null,
+      routedAgent: "",
+      routedRole: null,
+      requestedAgent: null,
+      routingResolutionReason: null,
+      routingDecision: null,
+    };
+  }
   return {
     response: null,
     route,
@@ -1888,6 +1909,33 @@ function rejectCooledAnalyzer(
   return null;
 }
 
+function chainSeatGate(
+  services: Services,
+  routedAgent: string,
+  input: ChainStartRequestWithLongLived,
+): Response | null {
+  const seatResponse =
+    scopedSeatGate(services, routedAgent, input.project_id) ??
+    rejectRetiredAgent(routedAgent) ??
+    enforcePermissionProfileSeatGate(services, routedAgent, input.permission_profile) ??
+    rejectCooledAnalyzer(services, input, routedAgent);
+  if (seatResponse) return seatResponse;
+
+  // A profiled dispatch also requires at least one live worker that declared
+  // enforcement at registration — otherwise the approved handoff is
+  // unclaimable-by-design and starves in the queue instead of failing here.
+  if (input.permission_profile !== undefined) {
+    const profileWorkerResponse = profiledLiveWorkerGateResponse(
+      services,
+      input.permission_profile,
+      input.project_id ?? null,
+    );
+    if (profileWorkerResponse) return profileWorkerResponse;
+  }
+
+  return null;
+}
+
 // eslint-disable-next-line sonarjs/cognitive-complexity -- Preserve chain-start orchestration while grandfathering its pre-existing complexity.
 async function startActiveChain(
   input: ChainStartRequestWithLongLived,
@@ -1969,24 +2017,12 @@ async function startActiveChain(
     routingDecision,
   } = routing;
 
-  const seatResponse =
-    rejectRetiredAgent(routedAgent) ??
-    enforcePermissionProfileSeatGate(services, routedAgent, input.permission_profile) ??
-    rejectCooledAnalyzer(services, input, routedAgent);
-  if (seatResponse) return seatResponse;
+  const scope = services.agentchatConfig?.agents?.find(
+    (a) => a.name === routedAgent,
+  )?.allowed_project_ids;
 
-  // A profiled dispatch also requires at least one live worker that declared
-  // enforcement at registration — otherwise the approved handoff is
-  // unclaimable-by-design and starves in the queue instead of failing here.
-  if (input.permission_profile !== undefined) {
-    const profileWorkerResponse = profiledLiveWorkerGateResponse(
-      services,
-      input.permission_profile,
-      input.project_id ?? null,
-    );
-    if (profileWorkerResponse) return profileWorkerResponse;
-  }
-
+  const gate = chainSeatGate(services, routedAgent, input);
+  if (gate) return gate;
   const depthResponse = enforceRecursionDepthGuard(input, services);
   if (depthResponse) return depthResponse;
 
@@ -2114,7 +2150,12 @@ async function startActiveChain(
   if (stamped.errorResponse) return stamped.errorResponse;
 
   const lane_id: string | null = taskClass !== undefined ? `lane-${services.uuid()}` : null;
-  const autoRecall = await maybeRunAutoRecall(input, services, taskClass, stamped.message);
+  const autoRecall = await maybeRunAutoRecall(
+    input,
+    services,
+    scope === undefined ? taskClass : undefined,
+    stamped.message,
+  );
   const handoffMessage = autoRecall.handoffMessage;
   const { recalled_memory_ids, recalled_memories, recalled_query } = autoRecall;
 
@@ -3027,7 +3068,15 @@ function resolveInitialRoute(opts: {
     agentRouting &&
     (roleAgents.length > 0 || shouldExploreZeroHolderRole)
   ) {
-    return resolveRoleRoute(opts, roleAgents);
+    return resolveRoleRoute(
+      opts,
+      roleAgents.filter((name) =>
+        seatAllowsProject(
+          agentRouting.agents.find((a) => a.name === name)?.allowed_project_ids,
+          opts.harness?.projectId,
+        ),
+      ),
+    );
   }
 
   if (agentRegistry?.includes(opts.initialAgent)) {

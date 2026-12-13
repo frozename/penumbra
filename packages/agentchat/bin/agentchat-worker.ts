@@ -1417,6 +1417,17 @@ async function runDispatch(
   // termination OR an unhandled throw from anything in the chain — we MUST
   // ensure the row leaves 'dispatched' (completed on success, or failed on
   // exhausted adapter retries) so it doesn't get stuck until manual recovery.
+  const agentCfg = config.agents.find((a) => a.name === handoff.to_agent);
+  const agentOptions = agentCfg?.options ?? {};
+  const permissionProfile = handoff.permission_profile ?? null;
+  // Final fail-closed check after the daemon claim gate: a stale claim or a
+  // config reload must never run a profiled handoff on a non-enforcing seat.
+  const contextMode = assertProfileDispatchSeat({
+    projectId: handoff.project_id,
+    agentName: handoff.to_agent,
+    permissionProfile,
+    seat: agentCfg,
+  });
   const dispatchCwd = await resolveDispatchCwdWithReload({
     project_id: handoff.project_id ?? undefined,
     defaultCwd: process.cwd(),
@@ -1425,28 +1436,22 @@ async function runDispatch(
   const scopedConfig = applyAgentCwdOverride(config, handoff.to_agent, dispatchCwd);
   const transcript = await loadConversationTranscript(handoff.conversation_id);
   // Drop the current handoff's row by handoff_id — dispatchHandoff re-adds it via the wrapper.
-  const transcriptForBuild = transcript
-    .filter((t) => t.handoff_id !== handoff.handoff_id)
-    .map((t) => ({ agent: t.agent, text: t.text }));
+  const transcriptForBuild =
+    contextMode === "explicit-only"
+      ? []
+      : transcript
+          .filter((t) => t.handoff_id !== handoff.handoff_id)
+          .map((t) => ({ agent: t.agent, text: t.text }));
   // Count prior hops: non-user entries in the full transcript (each represents one completed
   // hop's output; the current handoff's row counts because it carries the previous hop's reply).
   const hopsSoFar = transcript.filter((t) => t.agent !== "user").length;
   // Enrich handoff for dispatcher progress reporting
   handoff.hop_idx = hopsSoFar;
 
-  const projectContext = loadProjectContext(handoff.project_id);
+  const projectContext =
+    contextMode === "explicit-only" ? undefined : loadProjectContext(handoff.project_id);
   const trustMode = handoff.chain_trust_mode ?? defaultTrust;
   const maxHops = handoff.chain_max_hops ?? defaultMaxHops;
-  const agentCfg = config.agents.find((a) => a.name === handoff.to_agent);
-  const agentOptions = agentCfg?.options ?? {};
-  const permissionProfile = handoff.permission_profile ?? null;
-  // Final fail-closed check after the daemon claim gate: a stale claim or a
-  // config reload must never run a profiled handoff on a non-enforcing seat.
-  assertProfileDispatchSeat({
-    agentName: handoff.to_agent,
-    permissionProfile,
-    seat: agentCfg,
-  });
   // Orchestrate-maestro dispatches get the task-board resolution tools
   // (task.get/complete/fail) injected so the worker can self-complete its
   // task; no-op for every other dispatch kind. Mirrored into overrideConfig
@@ -1493,11 +1498,10 @@ async function runDispatch(
     throw err;
   }
 
-  const dispatchedHandoff = await maybeApplyRecallEnrichment(
-    agentCfg,
-    handoff,
-    setup.dispatchedHandoff,
-  );
+  const dispatchedHandoff =
+    contextMode === "explicit-only"
+      ? setup.dispatchedHandoff
+      : await maybeApplyRecallEnrichment(agentCfg, handoff, setup.dispatchedHandoff);
 
   try {
     return await dispatchHandoff({

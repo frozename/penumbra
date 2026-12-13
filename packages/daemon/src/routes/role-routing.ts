@@ -16,6 +16,7 @@ import {
   type RouterAaSnapshot,
   type RoutingBias,
   type RoutingDecision,
+  seatAllowsProject,
   type Services,
 } from "@penumbra/core";
 
@@ -317,6 +318,7 @@ export function resolveSingleRoute(
   message: string,
   taskType?: AgentTaskType,
   hints?: RouterRoutingHints,
+  projectId = hints?.projectId,
 ): RoleRoute | null {
   const agentRouting = services.agentRouting;
   if (!agentRouting) return null;
@@ -337,11 +339,20 @@ export function resolveSingleRoute(
   } catch {
     // degrade gracefully
   }
+  // The automatic router can explore non-holders. An exclusively scoped
+  // role must retain its boundary even when every holder is unavailable.
+  const holders = agentRouting.agents.filter((agent) => agent.roles.includes(role));
+  const closedRole =
+    holders.length > 0 && holders.every((agent) => agent.allowed_project_ids !== undefined);
+  const agents = (closedRole ? holders : agentRouting.agents).filter((agent) =>
+    seatAllowsProject(agent.allowed_project_ids, projectId),
+  );
+  if (agents.length === 0) return null;
   const agentchatConfig = {
     // agentRouting.agents already carries adapter via
     // loadAgentRoutingFromConfig, so the scorer can apply the tool-free
     // penalty for callers that set tool_free:true on RouteAgentInput.
-    agents: agentRouting.agents,
+    agents,
     role_routing: agentRoutingWithRoleRouting.role_routing,
   };
 
@@ -367,7 +378,9 @@ export function resolveSingleRoute(
             throw new RouterHardConstraintExhaustedError(decision);
           }
         } else {
-          return { agent: decision.selected.agent, role, taskType: resolvedTaskType };
+          const selected = decision.selected.agent;
+          if (closedRole && !agents.some((agent) => agent.name === selected)) return null;
+          return { agent: selected, role, taskType: resolvedTaskType };
         }
       }
       // recommend/shadow: the decision is recorded above; routing itself
@@ -397,5 +410,6 @@ export function resolveSingleRoute(
   if (out.exhaustedReason === "bias_excluded") {
     throw new RoutingBiasExhaustedError(role, resolvedTaskType);
   }
+  if (closedRole && !agents.some((agent) => agent.name === out.route?.agent)) return null;
   return out.route;
 }

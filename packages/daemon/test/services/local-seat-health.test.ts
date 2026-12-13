@@ -58,6 +58,32 @@ describe("local seat health service", () => {
     expect(service.getUnhealthyAgents()).toEqual(new Set(["local-bge"]));
   });
 
+  test("rejects a future probe after clock rollback and probes again before readmission", async () => {
+    let now = 1000;
+    let calls = 0;
+    const service = createLocalSeatHealthService({
+      agents: () => [localSeat],
+      ttlMs: 20,
+      now: () => now,
+      fetch: () => {
+        calls++;
+        return Promise.resolve(Response.json({ data: [{ id: "bge-m3" }] }));
+      },
+    });
+    await service.refresh();
+    now = 999;
+    expect(service.getUnhealthyAgents()).toEqual(new Set(["local-bge"]));
+    await service.refresh();
+    expect(calls).toBe(2);
+    expect(service.getUnhealthyAgents()).toEqual(new Set());
+    now = 1018;
+    expect(service.getUnhealthyAgents()).toEqual(new Set());
+    now = 1019;
+    expect(service.getUnhealthyAgents()).toEqual(new Set(["local-bge"]));
+    await service.refresh();
+    expect(calls).toBe(3);
+  });
+
   test("does not re-probe a local seat inside the TTL window", async () => {
     let now = 1_000;
     let calls = 0;
@@ -622,4 +648,28 @@ describe("TLS failures (#256)", () => {
     expect(warns).toHaveLength(1);
     expect(warns[0]?.obj["state"]).toBe("tls_error");
   });
+});
+
+test("scheduled checks refresh project-scoped capacity before the strict expiry", async () => {
+  let time = 100;
+  const scoped = {
+    name: "scoped",
+    allowed_project_ids: ["one"],
+    health: { url: "http://127.0.0.1:7947/included/v1", expect_model: "fast" },
+  };
+  const service = createLocalSeatHealthService({
+    agents: () => [localSeat, scoped],
+    now: () => time,
+    ttlMs: 20_000,
+    fetch: () => Promise.resolve(Response.json({ data: [{ id: "fast" }, { id: "bge-m3" }] })),
+  });
+  await service.refresh();
+  time += 10_000;
+  await service.tick();
+  expect(service.getSeatHealth("scoped")?.checkedAtMs).toBe(time);
+  expect(service.getSeatHealth(localSeat.name)?.checkedAtMs).toBe(100);
+  time += 10_000;
+  expect(service.getUnhealthyAgents().has("scoped")).toBe(false);
+  time += 10_000;
+  expect(service.getUnhealthyAgents().has("scoped")).toBe(true);
 });
