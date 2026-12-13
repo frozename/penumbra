@@ -27,6 +27,7 @@ const gradeSchema = z.strictObject({
   requestIds: z.array(id).min(1).max(256),
   submittedAtMs: ms,
   finishedAtMs: ms,
+  cancelledAtMs: ms.optional(),
   observation: FleetCalibrationObservationSchema,
 });
 const terminalSchema = z.strictObject({
@@ -49,6 +50,7 @@ type Grade = z.infer<typeof gradeSchema>;
 type Terminal = z.infer<typeof terminalSchema>;
 type Observation = Grade["observation"];
 type Refusal =
+  | "cancelled_attempt"
   | "incomplete_request_set"
   | "identity_mismatch"
   | "outside_attempt"
@@ -106,6 +108,8 @@ function verifyAttempt(
   grade: Grade,
   events: Map<string, Terminal> | undefined,
 ): { reason: Refusal } | { observation: Observation } {
+  // Owner completion can precede a dispatch cancellation during independent grading.
+  if (grade.cancelledAtMs !== undefined) return { reason: "cancelled_attempt" };
   const ids = new Set(grade.requestIds);
   if (
     !events ||

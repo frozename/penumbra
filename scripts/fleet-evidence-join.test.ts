@@ -94,3 +94,53 @@ test("rejects replay and duplicate grading, even when labels or input order diff
     ),
   ).toThrow("duplicate dispatch claim");
 });
+
+test("a cancellation after the final owner response excludes only that attempt", () => {
+  const cancelled = {
+    ...grade,
+    cancelledAtMs: 1_080,
+    observation: { ...grade.observation, attempt: "cancelled" },
+  };
+  const switched = {
+    ...identity,
+    profileDigest: "e".repeat(64),
+    seat: "seat-b",
+    model: "model-b",
+  };
+  const binding = {
+    ...switched,
+    generationId: "generation-b",
+    handoff: "handoff-b",
+    claim: "f".repeat(64),
+  };
+  const next = {
+    ...grade,
+    ...binding,
+    submittedAtMs: 1_100,
+    finishedAtMs: 1_200,
+    observation: { ...grade.observation, ...switched, attempt: "switched" },
+  };
+  const terminals = [
+    terminal,
+    later,
+    { ...terminal, ...binding, startedAtMs: 1_110, endedAtMs: 1_130 },
+    { ...later, ...binding, startedAtMs: 1_131, endedAtMs: 1_150 },
+  ];
+  const join = (first: typeof grade): ReturnType<typeof joinFleetTerminalEvidence> =>
+    joinFleetTerminalEvidence(
+      { schemaVersion: 1, attempts: [first, next] },
+      { schemaVersion: 1, terminals },
+    );
+  const paired = join(grade);
+  expect(paired.acceptedAttempts).toBe(2);
+  expect(paired.measurements.workloads.implement_small?.candidates.map((row) => row.seat)).toEqual([
+    "seat-a",
+    "seat-b",
+  ]);
+  const result = join(cancelled);
+  expect(result.rejected).toEqual([{ attempt: "cancelled", reason: "cancelled_attempt" }]);
+  expect(result.acceptedAttempts).toBe(1);
+  expect(result.measurements.workloads.implement_small?.candidates.map((row) => row.seat)).toEqual([
+    "seat-b",
+  ]);
+});
