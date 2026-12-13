@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { stringify } from "yaml";
 
 import {
@@ -20,6 +20,7 @@ import {
   type Policy,
   runGates,
   validatePolicy,
+  verifyHooks,
 } from "@src/commands/delivery-policy.js";
 
 const dirs: string[] = [];
@@ -423,3 +424,96 @@ test("required checks allow localized names and matrix separators", () => {
   f.set([p]);
   expect(deliveryPolicies(f.storage)).toEqual([p]);
 });
+
+test.skipIf(process.platform !== "darwin")(
+  "a pinned npm gate can read its package but not adjacent packages or installer files",
+  () => {
+    const f = fixture();
+    f.prepare();
+    const dist = join(f.storage, "runtime");
+    const bin = join(dist, "bin");
+    const lib = join(dist, "lib/node_modules/npm");
+    const cli = join(lib, "bin/npm-cli.js");
+    mkdirSync(bin, { recursive: true });
+    mkdirSync(dirname(cli), { recursive: true });
+    writeFileSync(join(bin, "node"), '#!/bin/sh\nexec /bin/sh "$@"\n', { mode: 0o700 });
+    writeFileSync(join(lib, "package.json"), "{}");
+    writeFileSync(join(dist, "lib/node_modules/other"), "private");
+    writeFileSync(join(bin, "other"), "private");
+    writeFileSync(
+      cli,
+      `#!/usr/bin/env node
+set -eu
+cat "${lib}/package.json" > result
+if cat "${dist}/lib/node_modules/other" >/dev/null 2>&1; then exit 1; fi
+if cat "${bin}/other" >/dev/null 2>&1; then exit 1; fi
+`,
+      { mode: 0o700 },
+    );
+    const npm = join(bin, "npm");
+    symlinkSync(cli, npm);
+    runGates({ ...f.policy, commands: [npm + " run check"] }, f.cwd);
+    expect(readFileSync(join(f.cwd, "result"), "utf8")).toBe("{}");
+    const alias = join(f.storage, "alias");
+    symlinkSync(dist, alias);
+    rmSync(join(f.cwd, "result"));
+    runGates({ ...f.policy, commands: [join(alias, "bin/npm") + " run check"] }, f.cwd);
+    expect(readFileSync(join(f.cwd, "result"), "utf8")).toBe("{}");
+    rmSync(npm);
+    const unrelated = join(f.storage, "different/bin/npm-cli.js");
+    mkdirSync(dirname(unrelated), { recursive: true });
+    writeFileSync(unrelated, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+    symlinkSync(unrelated, npm);
+    expect(() => {
+      runGates({ ...f.policy, commands: [npm + " run check"] }, f.cwd);
+    }).toThrow("Unexpected npm distribution");
+  },
+  30000,
+);
+
+test("tracked Git hooks must be active and executable in the delivery worktree", () => {
+  const f = fixture();
+  f.prepare();
+  const dir = join(f.cwd, ".githooks");
+  mkdirSync(dir);
+  for (const name of ["pre-commit", "commit-msg", "pre-push"])
+    writeFileSync(join(dir, name), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  f.git("-C", f.cwd, "add", ".githooks");
+  f.git("config", "core.hooksPath", ".husky/_");
+  expect(() => {
+    verifyHooks(f.cwd);
+  }).toThrow();
+  f.git("config", "core.hooksPath", ".githooks");
+  verifyHooks(f.cwd);
+  chmodSync(join(dir, "pre-push"), 0o600);
+  expect(() => {
+    verifyHooks(f.cwd);
+  }).toThrow();
+  chmodSync(join(dir, "pre-push"), 0o700);
+  rmSync(join(dir, "commit-msg"));
+  symlinkSync(join(dir, "pre-commit"), join(dir, "commit-msg"));
+  expect(() => {
+    verifyHooks(f.cwd);
+  }).toThrow();
+  rmSync(join(dir, "commit-msg"));
+  writeFileSync(join(dir, "commit-msg"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  mkdirSync(join(f.cwd, ".husky"));
+  writeFileSync(join(f.cwd, ".husky/pre-commit"), "exit 0\n");
+  f.git("-C", f.cwd, "add", ".husky/pre-commit");
+  expect(() => {
+    verifyHooks(f.cwd);
+  }).toThrow();
+}, 30000);
+
+test.skipIf(process.platform !== "darwin" || !existsSync("/opt/homebrew/bin/npm"))(
+  "a Homebrew npm reached via another absolute path retains its host profile",
+  () => {
+    const f = fixture();
+    f.prepare();
+    const npm = join(f.storage, "host", "bin", "npm");
+    mkdirSync(dirname(npm), { recursive: true });
+    symlinkSync("/opt/homebrew/bin/npm", npm);
+    runGates({ ...f.policy, commands: [npm + " --version"] }, f.cwd);
+  },
+  30000,
+);

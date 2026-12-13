@@ -263,23 +263,43 @@ export function hookBin(p: Policy): string {
 }
 
 export function verifyHooks(cwd: string): void {
-  const paths = new Set(git(cwd, "ls-files", "--", ".husky").split("\n"));
-  const hooks = [
-    "pre-commit",
-    "prepare-commit-msg",
-    "commit-msg",
-    "post-commit",
-    "pre-push",
-  ].filter((name) => paths.has(".husky/" + name));
+  const paths = new Set(git(cwd, "ls-files", "--", ".husky", ".githooks").split("\n"));
+  const names = ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "pre-push"];
+  const husky = names.filter((name) => paths.has(".husky/" + name));
+  const tracked = names.filter((name) => paths.has(".githooks/" + name));
+  const hooks = [...husky, ...tracked];
   if (!hooks.length) return;
   const dir = git(cwd, "config", "--get", "core.hooksPath");
-  if (dir !== ".husky/_" && dir !== ".husky") throw new Error("Unexpected Git hooks directory");
+  if (
+    (husky.length && dir !== ".husky/_" && dir !== ".husky") ||
+    (tracked.length && dir !== ".githooks")
+  )
+    throw new Error("Unexpected Git hooks directory");
   for (const hook of hooks) {
     const file = join(cwd, dir, hook);
     const st = lstatSync(file);
     if (!st.isFile() || realpathSync(file) !== file || !(st.mode & 0o100))
       throw new Error("Missing executable Git hook");
   }
+}
+
+function npmProfile(tool: string, binary: string, parameters: string[]): string {
+  if (!isAbsolute(tool) || !tool.endsWith("/npm")) return "";
+  if (binary.startsWith("/opt/homebrew/Cellar/") || binary.startsWith("/usr/local/Cellar/"))
+    return "";
+  const bin = realpathSync(dirname(tool));
+  const node = join(bin, "node");
+  const pkg = join(bin, "../lib/node_modules/npm");
+  const info = lstatSync(node, { throwIfNoEntry: false });
+  if (
+    !bin.endsWith("/bin") ||
+    binary !== join(pkg, "bin/npm-cli.js") ||
+    !info?.isFile() ||
+    !(info.mode & 0o100)
+  )
+    throw new Error("Unexpected npm distribution");
+  parameters.push("-D", "NODE=" + node, "-D", "NPM=" + pkg);
+  return '(allow file-read* (literal (param "NODE")) (subpath (param "NPM")))';
 }
 
 function gateCommand(
@@ -307,7 +327,7 @@ function gateCommand(
     "-D",
     "TOOL=" + binary,
   ];
-  let profile = gateProfile;
+  let profile = gateProfile + npmProfile(tool, binary, parameters);
   // Bun reads each ancestor directory during module resolution. Never grant the subtrees.
   const parents = new Set<string>();
   for (const target of [cwd, home, binary]) {
