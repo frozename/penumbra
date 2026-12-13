@@ -259,6 +259,16 @@ function describeIdentityMismatch(ci: CommitIntegrityEvidence, total: number): s
 function classifyCommitIntegrity(ctx: ClassificationContext): DispatchReliabilityReport | null {
   const ci = ctx.input.commitIntegrity;
   if (!ctx.terminal || !ci) return null;
+  if (ci.baseline_unavailable) {
+    return makeReport(
+      ctx,
+      "commit_identity_mismatch",
+      false,
+      "Worker did not retain the provisioned commit baseline. Review the dispatch manually.",
+      "review_manually",
+      [],
+    );
+  }
   if (!ci.base_is_ancestor) {
     return makeReport(
       ctx,

@@ -148,7 +148,58 @@ describe("getWorktreeSnapshot against a WorktreeManager worktree", () => {
     expect(result.commitIntegrity?.head_sha).toBe(headSha);
   });
 
-  it("probes commit integrity with the caller's env", async () => {
+  it("uses the provisioned base and identity after worktree configuration changes (#237)", async () => {
+    const base = await git(repoDir, ["rev-parse", "HEAD"]);
+    const { path: cwd } = await manager.createWorktree(HANDOFF_ID);
+    await git(cwd, ["config", "--worktree", "user.name", "Other Author"]);
+    await git(cwd, ["commit", "--allow-empty", "-m", "different author"]);
+    const head = await git(cwd, ["rev-parse", "HEAD"]);
+    await git(cwd, ["config", "--worktree", "penumbra.dispatchBase", head]);
+    expect((await snapshot()).commitIntegrity).toMatchObject({
+      base_sha: base,
+      identity: OWNER,
+      mismatched_total: 1,
+      mismatched_commits: [head],
+    });
+  });
+
+  it("includes foreign commits shared by a new local side branch (#237)", async () => {
+    const { path: cwd } = await manager.createWorktree(HANDOFF_ID);
+    await git(cwd, ["commit", "--allow-empty", "-m", "different author"], {
+      GIT_AUTHOR_NAME: "Other Author",
+    });
+    const head = await git(cwd, ["rev-parse", "HEAD"]);
+    await git(cwd, ["branch", "extra-local-ref"]);
+    expect((await snapshot()).commitIntegrity).toMatchObject({
+      identity: OWNER,
+      mismatched_total: 1,
+      mismatched_commits: [head],
+    });
+  });
+
+  it("uses Git's normalized spelling of the provisioned identity (#237)", async () => {
+    await git(repoDir, ["config", "user.name", OWNER.name + ","]);
+    const { path: cwd } = await manager.createWorktree(HANDOFF_ID);
+    await git(cwd, ["commit", "--allow-empty", "-m", "normal spelling"]);
+    expect((await snapshot()).commitIntegrity).toMatchObject({
+      identity: OWNER,
+      mismatched_total: 0,
+    });
+  });
+
+  it("marks evidence without a retained baseline for manual review (#237)", async () => {
+    const handle = await manager.createWorktree(HANDOFF_ID);
+    const result = await getWorktreeSnapshot(HANDOFF_ID, {
+      getWorktree: () => ({ path: handle.path, branchName: handle.branchName }),
+      env: FIXTURE_ENV,
+    });
+    expect(result.commitIntegrity).toMatchObject({
+      baseline_unavailable: true,
+      mismatched_total: null,
+    });
+  });
+
+  it("keeps the provisioned identity across caller environment changes", async () => {
     await manager.createWorktree(HANDOFF_ID);
 
     const result = await getWorktreeSnapshot(HANDOFF_ID, {
@@ -161,10 +212,7 @@ describe("getWorktreeSnapshot against a WorktreeManager worktree", () => {
       },
     });
 
-    expect(result.commitIntegrity?.identity).toEqual({
-      name: "Env Override",
-      email: OWNER.email,
-    });
+    expect(result.commitIntegrity?.identity).toEqual(OWNER);
   });
 
   it("still probes commit integrity when git status and reflog fail", async () => {

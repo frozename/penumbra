@@ -316,3 +316,28 @@ describe("penumbra status last claim (#259)", () => {
     expect(daemon.calls.map((c) => new URL(c.url).pathname)).toEqual(["/metrics"]);
   });
 });
+
+test("#258: status includes admission from metrics and tolerates older daemons", async () => {
+  const daemon = fakeDaemon(handoffRows([]));
+  const worker_admission = [
+    {
+      worker_id: "w",
+      floor_gib: 20,
+      available_gib: 5,
+      explicit: false,
+      sampled_at_ms: 123,
+      last_wait: null,
+    },
+  ];
+  const result = await runStatus({
+    storageRoot: dir,
+    fetchImpl: (url, init) =>
+      url.endsWith("/metrics")
+        ? Promise.resolve(Response.json({ ...METRICS, worker_admission }))
+        : daemon.fetchImpl(url, init),
+  });
+  expect(result.worker_admission).toEqual(worker_admission);
+  expect(
+    (await runStatus({ storageRoot: dir, fetchImpl: daemon.fetchImpl })).worker_admission,
+  ).toBeUndefined();
+});

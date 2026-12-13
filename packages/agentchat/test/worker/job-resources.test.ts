@@ -300,3 +300,37 @@ test("recheck never warns for an explicit floor", async () => {
   await res.recheckAdmissionFloor();
   expect(calls().length).toBe(0);
 });
+
+test("#258: worker reports the latest sample and only a real timeout emits handoff evidence", async () => {
+  let available = 5;
+  const events: unknown[] = [];
+  const res = await setupWorkerJobResources(log, {
+    env: { PENUMBRA_JOB_ADMIT_MIN_GIB: "20", PENUMBRA_JOB_ADMIT_WAIT_S: "0" },
+    prime,
+    lock: lock("job-resources-258"),
+    memory: { platform: "linux", readMeminfo: () => meminfo(available)() },
+    onTimeout: (event) => events.push(event),
+  });
+  expect(res.admissionStatus()).toMatchObject({
+    floor_gib: 20,
+    explicit: true,
+    available_gib: 5,
+    last_wait: null,
+  });
+  const signal = new AbortController().signal;
+  expect(await res.admitClaim({ handoff_id: "h1" }, signal)).toBe(false);
+  expect(events).toMatchObject([
+    { handoff_id: "h1", kind: "claim.memory_timeout", meta: { available_gib: 5, floor_gib: 20 } },
+  ]);
+  available = 25;
+  await res.recheckAdmissionFloor();
+  expect(res.admissionStatus()).toMatchObject({
+    available_gib: 25,
+    last_wait: { outcome: "timeout" },
+  });
+  expect(await res.admitClaim({ handoff_id: "h2" }, signal)).toBe(true);
+  expect(res.admissionStatus().last_wait?.outcome).toBe("admitted");
+  expect(await res.admitClaim({ handoff_id: "h3" }, AbortSignal.abort())).toBe(false);
+  expect(res.admissionStatus().last_wait?.outcome).toBe("aborted");
+  expect(events).toHaveLength(1);
+});

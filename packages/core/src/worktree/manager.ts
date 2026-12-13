@@ -74,6 +74,12 @@ export interface WorktreeHandle {
   worktreeMode: WorktreeMode;
   // Set by createWorktree; absent on rediscovered handles.
   gitHooks?: WorktreeGitHooks;
+  readonly dispatchBaseline?: {
+    baseSha: string;
+    authorIdent: string;
+    localTips: string[];
+    parentRef?: string;
+  };
 }
 
 export interface OrphanWorktreeHandle {
@@ -638,8 +644,8 @@ export class WorktreeManager {
 
     let createdBranchName: string | null = null;
     try {
-      await this.configureWorktreeIdentity(wtPath, repoRoot, baseRef);
-      await this.recordDispatchBase(wtPath);
+      const identity = await this.configureWorktreeIdentity(wtPath, repoRoot, baseRef);
+      const baseline = await this.recordDispatchBase(wtPath, repoRoot, baseRef, identity);
 
       const branchName = await this.checkoutNewBranchWithCollisionRetry(
         repoRoot,
@@ -686,6 +692,8 @@ export class WorktreeManager {
         gitHooks,
       };
 
+      // Keep the pre-dispatch evidence off the wire and out of the worktree.
+      Object.defineProperty(handle, "dispatchBaseline", { value: baseline });
       this.worktrees.set(handoffId, handle);
       return handle;
     } catch (err) {
@@ -906,7 +914,7 @@ export class WorktreeManager {
     wtPath: string,
     repoRoot: string,
     baseRef: string,
-  ): Promise<void> {
+  ): Promise<{ name: string; email: string }> {
     const { name, email } = await this.resolveParentGitIdentity(repoRoot, baseRef);
 
     // Enable per-worktree config files. This is a persistent, repo-wide
@@ -936,14 +944,52 @@ export class WorktreeManager {
 
     await this.git(["-C", wtPath, "config", "--worktree", "user.name", name]);
     await this.git(["-C", wtPath, "config", "--worktree", "user.email", email]);
+    return { name, email };
   }
 
-  private async recordDispatchBase(wtPath: string): Promise<void> {
+  private async recordDispatchBase(
+    wtPath: string,
+    repoRoot: string,
+    baseRef: string,
+    identity: { name: string; email: string },
+  ): Promise<WorktreeHandle["dispatchBaseline"]> {
     try {
       const { stdout } = await this.git(["-C", wtPath, "rev-parse", "HEAD"]);
       const sha = stdout.trim();
       if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) {
         await this.git(["-C", wtPath, "config", "--worktree", DISPATCH_BASE_CONFIG_KEY, sha]);
+        const tips = await this.git([
+          "-C",
+          repoRoot,
+          "for-each-ref",
+          "--format=%(objectname)",
+          "refs/heads/",
+        ]);
+        const localTips = [
+          ...new Set(
+            tips.stdout.split(/\s+/).filter((tip) => /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(tip)),
+          ),
+        ];
+        const parent = await this.git([
+          "-C",
+          repoRoot,
+          "rev-parse",
+          "--symbolic-full-name",
+          "--verify",
+          baseRef,
+        ]);
+        const parentRef = parent.stdout.trim();
+        // Ask Git to apply the same name normalization it uses for a commit.
+        const author = await this.runner("git", ["-C", wtPath, "var", "GIT_AUTHOR_IDENT"], {
+          encoding: "utf8",
+          env: { ...process.env, GIT_AUTHOR_NAME: identity.name, GIT_AUTHOR_EMAIL: identity.email },
+        });
+        return {
+          baseSha: sha,
+          authorIdent: author.stdout.trim(),
+          localTips,
+          ...(parentRef.startsWith("refs/heads/") ? { parentRef } : {}),
+        };
       }
     } catch (err) {
       this.log.warn(
@@ -951,6 +997,7 @@ export class WorktreeManager {
         "dispatch base record failed",
       );
     }
+    return undefined;
   }
 
   private async resolveParentGitIdentity(

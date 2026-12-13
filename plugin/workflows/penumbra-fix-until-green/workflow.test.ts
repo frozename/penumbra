@@ -2261,3 +2261,77 @@ test("failureFingerprint returns null for evidence that normalises away entirely
   expect(failureFingerprint("deadbeefcafe")).toBeNull();
   expect(failureFingerprint("src/a.ts(3,7): error TS2322: stuck")).not.toBeNull();
 });
+
+for (const failure of [
+  'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED"}',
+  'agy exited: AGY_ERROR: {"error_code": 429}',
+]) {
+  test(`#393: opt-in progress stops suppress repair and escalation for ${failure}`, async () => {
+    const { result, ctx } = await runWorkflow(
+      { fanoutResponses: [{ response: ENV(failure) }, { response: "CHECK_RESULT: PASS" }] },
+      { max_rounds: 3, verify_check: false, progress_stops: true, escalate_to: "opus" },
+    );
+    expect(result.stop_reason).toBe("capacity_unavailable");
+    expect(result.ok).toBe(false);
+    expect(ctx.capturedChainStarts).toHaveLength(1);
+    expect(classifyFailure(failure + "\n" + TS2322)).toBe("actionable");
+  });
+}
+
+test("#393: unrelated JSON and out-of-range codes do not signal agy quota", () => {
+  expect(classifyFailure('{"status":"RESOURCE_EXHAUSTED"}')).toBe("actionable");
+  expect(classifyFailure('AGY_ERROR: {"error_code":4290}')).toBe("actionable");
+  expect(classifyFailure('AGY_ERROR: {}\n{"error_code":429}')).toBe("actionable");
+});
+
+test("#393: without progress stops agy failures retain the legacy repair loop", async () => {
+  const { result } = await runWorkflow(
+    {
+      fanoutResponses: [
+        { response: ENV('AGY_ERROR: {"status":"RESOURCE_EXHAUSTED"}') },
+        { response: "CHECK_RESULT: PASS" },
+      ],
+    },
+    { max_rounds: 3, verify_check: false },
+  );
+  expect(result.ok).toBe(true);
+  expect(result.rounds_used).toBe(2);
+});
+
+test("#393: a reconciler baseline timeout stops without repair or escalation", async () => {
+  const { result, ctx } = await runWorkflow(
+    {
+      fanoutResponses: [
+        { response: ENV("verification environment error (tests): baseline tests timed out") },
+        { response: "CHECK_RESULT: PASS" },
+      ],
+    },
+    { max_rounds: 2, verify_check: false, progress_stops: true, escalate_to: "opus" },
+  );
+  expect(result.stop_reason).toBe("environment_unavailable");
+  expect(result.green).toBe(false);
+  expect(ctx.capturedChainStarts).toHaveLength(1);
+});
+
+test("#393: a reconciler environment summary owns the diagnostics in its detail", () => {
+  expect(classifyFailure("verification environment error (typecheck): " + TS2322)).toBe(
+    "environment_unavailable",
+  );
+  expect(
+    classifyFailure(
+      "verification environment error (tests): baseline ran no successful tests and reported only load errors",
+    ),
+  ).toBe("environment_unavailable");
+  expect(classifyFailure(TS2322 + "\nverification environment error (tests): timeout")).toBe(
+    "actionable",
+  );
+  expect(classifyFailure("verification environment error (invalid): " + TS2322)).toBe("actionable");
+});
+
+test("#393: a reconciler summary can follow an unfenced FAIL marker", () => {
+  expect(
+    classifyFailure(
+      "CHECK_RESULT: FAIL\nverification environment error (tests): baseline tests timed out",
+    ),
+  ).toBe("environment_unavailable");
+});

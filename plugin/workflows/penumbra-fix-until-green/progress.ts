@@ -120,6 +120,7 @@ const ENVIRONMENT_PATTERNS = [
 ];
 
 const CAPACITY_PATTERNS = [
+  /\bAGY_ERROR:[^\r\n]*(?:"status"[ \t]*:[ \t]*"RESOURCE_EXHAUSTED"|"error_code"[ \t]*:[ \t]*429(?!\d))/i,
   /\bHTTP\/?\s?429\b/i,
   /\bstatus(?: code)?[:= ]\s*429\b/i,
   /\b429 Too Many Requests\b/i,
@@ -130,12 +131,20 @@ const CAPACITY_PATTERNS = [
 ];
 
 /**
- * Classify failure evidence. Fixable evidence always wins: any actionable
+ * The reconciler wraps infrastructure failures in a stage-specific summary.
+ * Its detail can include diagnostics from the baseline. Otherwise an actionable
  * marker (compiler errors, test assertions, source locations) overrides
  * environment and capacity matches. Provider-shaped capacity patterns are
  * anchored so a bare `429` in test output never trips them.
  */
 export function classifyFailure(evidence: string): FailureClassification {
+  if (
+    /^(?:CHECK_RESULT:\s*FAIL\s+)?verification environment error \((?:tests|typecheck)\):/i.test(
+      evidence.trimStart(),
+    )
+  ) {
+    return "environment_unavailable";
+  }
   if (ACTIONABLE_PATTERNS.some((pattern) => pattern.test(evidence))) return "actionable";
   if (ENVIRONMENT_PATTERNS.some((pattern) => pattern.test(evidence))) {
     return "environment_unavailable";
