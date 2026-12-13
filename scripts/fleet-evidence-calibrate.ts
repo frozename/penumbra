@@ -11,7 +11,7 @@ function graded({ outcome }: { outcome: string }): boolean {
   return outcome === "accepted" || outcome === "incorrect_output";
 }
 
-const observation = z
+export const FleetCalibrationObservationSchema = z
   .strictObject({
     attempt: identity,
     seat: identity,
@@ -34,9 +34,9 @@ const observation = z
   });
 const calibration = z.strictObject({
   schemaVersion: z.literal(1),
-  observations: z.array(observation).min(1).max(10_000),
+  observations: z.array(FleetCalibrationObservationSchema).min(1).max(10_000),
 });
-type Observation = z.infer<typeof observation>;
+type Observation = z.infer<typeof FleetCalibrationObservationSchema>;
 type TaskType = Observation["taskType"];
 type Measurement = Pick<
   Observation,
