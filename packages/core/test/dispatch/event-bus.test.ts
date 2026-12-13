@@ -177,3 +177,17 @@ describe("DispatchEventBus delivery semantics", () => {
     await sub.return?.();
   });
 });
+
+test("subscriber count follows independent iterator shutdown, including a pending read", async () => {
+  const bus = new DispatchEventBus();
+  const first = bus.subscribe();
+  const second = bus.subscribe();
+  const waiting = second.next();
+  expect(bus.subscriberCount).toBe(2);
+  await first.return?.();
+  await first.return?.();
+  expect(bus.subscriberCount).toBe(1);
+  await second.return?.();
+  expect((await waiting).done).toBe(true);
+  expect(bus.subscriberCount).toBe(0);
+});
