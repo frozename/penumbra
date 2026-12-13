@@ -350,7 +350,7 @@ function gateCommand(
   return ["/usr/bin/sandbox-exec", ...parameters, "-f", file, executable, ...args];
 }
 
-export function runGates(p: Policy, cwd: string): void {
+export function runGates(p: Policy, cwd: string, admit?: () => void): void {
   const registeredTests = validatedTests(p);
   const gitDir = isolated(p, cwd);
   const scratch = realpathSync(mkdtempSync(join(tmpdir(), "penumbra-gates-")));
@@ -359,6 +359,7 @@ export function runGates(p: Policy, cwd: string): void {
     mkdirSync(home, { mode: 0o700 });
     const deadline = Date.now() + 3600000;
     for (const [index, command] of p.commands.entries()) {
+      admit?.();
       const [tool, ...args] = command.split(" ");
       const timeout = deadline - Date.now();
       if (!tool || timeout <= 0) throw new Error("Verification timeout");

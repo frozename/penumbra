@@ -1,5 +1,7 @@
 import type { Database } from "bun:sqlite";
 
+import { getJobResourceEnv } from "@penumbra/config";
+import { HeavyJobLock } from "@penumbra/core";
 import { Database as Lock } from "bun:sqlite";
 import { realpathSync } from "node:fs";
 import { join } from "node:path";
@@ -30,12 +32,42 @@ import {
   type Queued,
   requireProof,
 } from "./delivery-tree.js";
+
+interface Capacity {
+  ready: () => boolean;
+  release: () => Promise<void>;
+}
+
+class Deferred extends Error {}
+
+async function acquireCapacity(): Promise<Capacity | null> {
+  const lock = new HeavyJobLock({ path: getJobResourceEnv().heavyLockPath });
+  const lease = await lock.acquire({ timeoutMs: 1000, requireCrossProcess: true });
+  if (!lease) return null;
+  return {
+    release: () => lease.release(),
+    ready: (): boolean => {
+      if (!lease.crossProcessHeld?.() || process.platform !== "darwin") return false;
+      const result = Bun.spawnSync(
+        ["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
+        {
+          env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin" },
+          stdin: "ignore",
+          timeout: 2000,
+        },
+      );
+      return result.success && result.stdout.toString().trim() === "1";
+    },
+  };
+}
+
 export interface Runtime {
+  acquire: () => Promise<Capacity | null>;
   submit?: (request: unknown, lane: string) => string;
   validate: (p: Policy) => void;
   head: (p: Policy) => string;
   accept: (code: string, suite: string) => boolean;
-  gates: (p: Policy, cwd: string) => void;
+  gates: (p: Policy, cwd: string, admit: () => void) => void;
   review: typeof reviewCandidate;
   observe?: typeof observeDraft;
   publish: (input: DraftInput) => ReturnType<typeof publishDraft>;
@@ -64,6 +96,7 @@ interface RecordState {
   commit?: string;
   number?: number;
   url?: string;
+  deferred?: "capacity";
   ciFailure?: { at: number; latest: "pending" | "passed" | "failed" | "unavailable" };
 }
 function init(db: Database): void {
@@ -155,6 +188,40 @@ function observeOrSkip(
   return row !== undefined && terminal.has(row.state);
 }
 
+function saveDelivery(db: Database, id: string, r: RecordState, state: string): void {
+  r.state = state;
+  r.updated = Date.now();
+  if (state === "failed") r.ciFailure ??= { at: r.updated, latest: "failed" };
+  const key = state === "duplicate" ? "duplicate:" + id : hash(JSON.stringify([r.repo, r.digest]));
+  db.run(
+    "INSERT INTO deliveries VALUES(?,?,?) ON CONFLICT(job) DO UPDATE SET evidence=excluded.evidence,identity=excluded.identity",
+    [id, key, JSON.stringify(r)],
+  );
+}
+
+function guardCapacity(lease: Capacity | null): () => void {
+  return (): void => {
+    try {
+      if (lease?.ready()) return;
+    } catch {
+      // A missing sample must not invalidate a completed review.
+    }
+    throw new Deferred();
+  };
+}
+
+function saveFailure(
+  row: RecordState,
+  error: unknown,
+  failure: string,
+  save: (row: RecordState, state: string) => void,
+): void {
+  if (error instanceof Deferred) {
+    row.deferred = "capacity";
+    save(row, row.state);
+  } else save(row, failure);
+}
+
 async function advance(
   db: Database,
   storage: string,
@@ -167,18 +234,12 @@ async function advance(
     .get(q.id);
   let row = old ? (JSON.parse(old.evidence) as RecordState) : undefined;
   const save = (r: RecordState, state: string): void => {
-    r.state = state;
-    r.updated = Date.now();
-    if (state === "failed") r.ciFailure ??= { at: r.updated, latest: "failed" };
-    const key =
-      state === "duplicate" ? "duplicate:" + q.id : hash(JSON.stringify([r.repo, r.digest]));
-    db.run(
-      "INSERT INTO deliveries VALUES(?,?,?) ON CONFLICT(job) DO UPDATE SET evidence=excluded.evidence,identity=excluded.identity",
-      [q.id, key, JSON.stringify(r)],
-    );
+    saveDelivery(db, q.id, r, state);
   };
   if (observeOrSkip(row, p, rt, save)) return;
+  delete row?.deferred;
   let failure = "blocked";
+  let lease: Capacity | null = null;
   try {
     rt.validate(p);
     const c = candidate(storage, q, p);
@@ -220,6 +281,9 @@ async function advance(
         row.review &&
         row.review !== row.implementation,
     );
+    lease = await rt.acquire().catch(() => null);
+    const admit = guardCapacity(lease);
+    admit();
     const cwd = join(storage, "scoped-work", "trees", q.id);
     const { base, digest } = row;
     if (row.state === "approved") {
@@ -231,7 +295,7 @@ async function advance(
       requireProof(remote === base);
       failure = "rejected";
       requireProof(rt.accept(c.code, c.acceptance));
-      rt.gates(p, cwd);
+      rt.gates(p, cwd, admit);
       failure = "invalid";
       stillBound();
       intact(cwd, base, digest);
@@ -256,15 +320,19 @@ async function advance(
       save,
       c.b.title,
       hookBin(p),
+      admit,
     );
     requireProof(row.commit);
     intact(cwd, base, digest, row.commit);
     stillBound();
     rt.validate(p);
     failure = row.state;
+    admit();
     publishVerified(row, p, c, rt, cwd, save);
-  } catch {
-    save(row ?? unstarted(q, p, failure), failure);
+  } catch (error) {
+    saveFailure(row ?? unstarted(q, p, failure), error, failure, save);
+  } finally {
+    await lease?.release();
   }
 }
 export async function deliver(
@@ -315,6 +383,7 @@ export async function schedule(
     head: (p) => preflight({ ...p, cwd: p.root }),
     accept: (code, suite) => checkCandidate(code, suite, []),
     gates: runGates,
+    acquire: acquireCapacity,
     review,
     publish,
     observe: observeDraft,
@@ -491,6 +560,7 @@ function commitVerified(
   save: (row: RecordState, state: string) => void,
   title: string,
   bin: string,
+  admit: () => void,
 ): void {
   const { base, digest } = row;
   if (row.state === "verified") {
@@ -503,6 +573,7 @@ function commitVerified(
       requireProof(current === base);
       failure("rejected");
       verifyHooks(cwd);
+      admit();
       commitWithHooks(cwd, bin, title);
     }
     failure("invalid");

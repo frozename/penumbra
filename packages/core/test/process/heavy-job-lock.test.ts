@@ -340,3 +340,32 @@ describe("createHeavyJobGate", () => {
     await held?.release();
   });
 });
+
+test("strict heavy admission refuses a local-only lease and frees the mutex", async () => {
+  for (const opts of [
+    { flockBin: null, crossProcessFallback: "none" as const },
+    { flockBin: "/bin/false" },
+    { flockBin: null, path: join(root, "missing-parent", "lock") },
+  ]) {
+    if (opts.path) await Bun.write(join(root, "missing-parent"), "not a directory");
+    const lock = new HeavyJobLock({ path: join(root, "strict"), ...opts, log });
+    expect(await lock.acquire({ timeoutMs: 1000, requireCrossProcess: true })).toBeNull();
+    const legacy = await lock.acquire({ timeoutMs: 200 });
+    expect(legacy).not.toBeNull();
+    await legacy?.release();
+  }
+});
+
+test("strict heavy admission reports host ownership only while holding the lease", async () => {
+  const path = join(root, "host.lock");
+  const lock = new HeavyJobLock({ path, flockBin: null, log });
+  const other = new HeavyJobLock({ path, flockBin: null, log });
+  const lease = await lock.acquire({ timeoutMs: 200, requireCrossProcess: true });
+  expect(lease?.crossProcessHeld?.()).toBe(true);
+  expect(await other.acquire({ timeoutMs: 20, requireCrossProcess: true })).toBeNull();
+  await lease?.release();
+  expect(lease?.crossProcessHeld?.()).toBe(false);
+  const next = await other.acquire({ timeoutMs: 200, requireCrossProcess: true });
+  expect(next?.crossProcessHeld?.()).toBe(true);
+  await next?.release();
+});

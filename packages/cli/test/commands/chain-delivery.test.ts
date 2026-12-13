@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, mock, test } from "bun:test";
 import {
   existsSync,
   mkdirSync,
@@ -22,6 +22,7 @@ afterEach(() => {
 });
 type Evidence = ReturnType<typeof deliveryStatus>[number];
 type Review = ReturnType<Runtime["review"]>;
+type Admission = ReturnType<Runtime["acquire"]>;
 type Published = ReturnType<Runtime["publish"]>;
 interface Fixture {
   storage: string;
@@ -117,6 +118,7 @@ async function fixture(
   };
   const counts = { review: 0, accept: 0, gates: 0, push: 0 };
   const rt: Runtime = {
+    acquire: () => Promise.resolve({ ready: () => true, release: () => Promise.resolve() }),
     validate: () => undefined,
     head: () => base,
     accept: () => {
@@ -676,4 +678,46 @@ test("a failed draft from an older release retains the original failure time", a
     ciFailure: { at: 123, latest: "passed" },
   });
   expect(f.counts).toMatchObject({ review: 1, gates: 1, push: 1 });
+}, 60000);
+
+test("busy heavy admission and memory pressure defer without repeating review", async () => {
+  const f = await fixture();
+  let capacity = false;
+  const release = mock(() => Promise.resolve());
+  f.rt.acquire = (): Admission => Promise.resolve(null);
+  expect(await f.tick()).toMatchObject({ state: "approved", deferred: "capacity" });
+  f.rt.acquire = (): Admission => Promise.resolve({ ready: () => capacity, release });
+  expect(await f.tick()).toMatchObject({ state: "approved", deferred: "capacity" });
+  expect(f.counts).toMatchObject({ review: 1, gates: 0, push: 0 });
+  capacity = true;
+  const gates = f.rt.gates;
+  f.rt.gates = (...args): void => {
+    gates(...args);
+    capacity = false;
+  };
+  expect(await f.tick()).toMatchObject({ state: "verified", deferred: "capacity" });
+  expect(f.counts.push).toBe(0);
+  capacity = true;
+  const result = await f.tick();
+  expect(result?.state).toBe("passed");
+  expect(result?.deferred).toBeUndefined();
+  expect(f.counts).toMatchObject({ review: 1, gates: 1, push: 1 });
+  expect(release).toHaveBeenCalledTimes(3);
+}, 60000);
+
+test("an unreadable pressure probe defers and later work still checks the receipt", async () => {
+  const f = await fixture();
+  f.rt.acquire = (): Admission =>
+    Promise.resolve({
+      ready: () => {
+        throw new Error("no sample");
+      },
+      release: () => Promise.resolve(),
+    });
+  expect(await f.tick()).toMatchObject({ state: "approved", deferred: "capacity" });
+  writeFileSync(join(f.worktree, f.target), "changed");
+  const row = await f.tick();
+  expect(row?.state).toBe("blocked");
+  expect(row?.deferred).toBeUndefined();
+  expect(f.counts).toMatchObject({ review: 1, gates: 0, push: 0 });
 }, 60000);

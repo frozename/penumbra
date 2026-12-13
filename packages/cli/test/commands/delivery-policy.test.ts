@@ -517,3 +517,23 @@ test.skipIf(process.platform !== "darwin" || !existsSync("/opt/homebrew/bin/npm"
   },
   30000,
 );
+
+test.skipIf(process.platform !== "darwin")(
+  "capacity is checked between individual repository commands",
+  () => {
+    const f = fixture();
+    f.prepare();
+    writeFileSync(join(f.cwd, "check.ts"), 'await Bun.write("first", "ok");');
+    writeFileSync(join(f.cwd, "second.ts"), 'await Bun.write("last", "oops");');
+    f.policy.commands[1] = process.execPath + " second.ts";
+    let checks = 0;
+    expect(() => {
+      runGates(f.policy, f.cwd, () => {
+        if (++checks > 1) throw new Error("pressure");
+      });
+    }).toThrow("pressure");
+    expect(existsSync(join(f.cwd, "first"))).toBe(true);
+    expect(existsSync(join(f.cwd, "last"))).toBe(false);
+  },
+  30000,
+);
