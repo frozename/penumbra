@@ -1524,6 +1524,17 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
       "SQLite database the penumbra-agent-gc-guard hook queries for dispatch branches (default ~/.penumbra/db.sqlite). The Codex safety hook derives it from the storage root when unset.",
   },
 
+  PENUMBRA_TEST_PI_ACP: {
+    schema: OptStr,
+    description:
+      "Absolute path to the built Pi ACP bridge used by the offline included inference tests.",
+  },
+  PENUMBRA_TEST_PI_PACKAGE: {
+    schema: OptStr,
+    description:
+      "Optional absolute Pi SDK directory for offline tests with a separately installed bridge.",
+  },
+
   // ── codex safety hook test fixtures ───────────────────────────────
   PENUMBRA_TEST_CAPTURE_PATH: {
     schema: OptStr,

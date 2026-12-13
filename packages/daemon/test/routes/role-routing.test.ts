@@ -880,3 +880,48 @@ describe("resolveSingleRoute — model task router modes", () => {
     }
   });
 });
+
+test("role routing respects project eligibility before ranking", () => {
+  const db = freshDb();
+  try {
+    writePerf(db, "alpha");
+    writePerf(db, "beta");
+    const cfg = routing();
+    cfg.agents = cfg.agents.map((agent) => ({
+      ...agent,
+      allowed_project_ids: agent.name === "alpha" ? ["cell"] : [],
+    }));
+    const svc = services(db, cfg);
+    const pick = (projectId?: string): ReturnType<typeof resolveSingleRoute> =>
+      resolveSingleRoute(svc, "reviewer", "review", "review_adversarial", { projectId });
+    expect(pick()).toBeNull();
+    expect(pick("other")).toBeNull();
+    expect(pick("cell")?.agent).toBe("alpha");
+    svc.taskRouterConfig = routerConfig("auto");
+    expect(pick("other")).toBeNull();
+    expect(pick("cell")?.agent).toBe("alpha");
+  } finally {
+    db.close();
+  }
+});
+
+test("auto exploration cannot substitute outsiders for an exclusively project-scoped role", () => {
+  const db = freshDb();
+  try {
+    writePerf(db, "beta");
+    const cfg = routing();
+    cfg.agents = cfg.agents.map((agent) =>
+      agent.name === "alpha"
+        ? { ...agent, roles: ["limited-review"], allowed_project_ids: ["cell"] }
+        : agent,
+    );
+    const svc = services(db, cfg);
+    svc.taskRouterConfig = routerConfig("auto");
+    const pick = (projectId: string) =>
+      resolveSingleRoute(svc, "limited-review", "review", "review_adversarial", { projectId });
+    expect(pick("not-allowed")).toBeNull();
+    expect(pick("cell")?.agent).toBe("alpha");
+  } finally {
+    db.close();
+  }
+});

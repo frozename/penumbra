@@ -2624,12 +2624,15 @@ function registerHandoffInjector(
   });
 }
 
+class IncompleteTurnError extends Error {}
+
 function shouldRetryColdDispatch(
   err: unknown,
   warmPoolEnabled: boolean,
   pooledEntry: AcpWarmPoolEntry | null,
 ): boolean {
   return (
+    !(err instanceof IncompleteTurnError) &&
     warmPoolEnabled &&
     pooledEntry !== null &&
     (err instanceof AcpSessionEvictedError || isTransportClosedError(err, pooledEntry))
@@ -2933,6 +2936,15 @@ function buildDispatchDoneEvent(
   promptResponse: AcpPromptResponse | null,
   input: DispatchInput,
 ): DispatchEvent {
+  const stop = promptResponse?.stopReason;
+  if (
+    stop === "max_tokens" ||
+    ((stop === "cancelled" || input.signal.aborted) && state.accumulatedText.length > 0)
+  ) {
+    throw new IncompleteTurnError(
+      `ACP turn incomplete (${stop === "max_tokens" ? stop : "cancelled"})`,
+    );
+  }
   const resolved = resolveFinalResponseText(state);
   if (resolved.drift) {
     const handoffId = input.handoff_id ?? input.eventContext?.handoffId ?? "unknown";

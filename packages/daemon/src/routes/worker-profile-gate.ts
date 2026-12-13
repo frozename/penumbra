@@ -1,4 +1,4 @@
-import type { PermissionProfile, Services } from "@penumbra/core";
+import { type PermissionProfile, seatAllowsProject, type Services } from "@penumbra/core";
 
 import type { ExtraWorkerConfig } from "../workers/config.js";
 
@@ -162,3 +162,19 @@ export function scratchLiveWorkerGateResponse(
 }
 
 export type { WorkerGateServices };
+
+export function scopedSeatGate(
+  services: Services,
+  name: string,
+  projectId: string | null | undefined,
+): Response | null {
+  const seat = services.agentchatConfig?.agents?.find((a) => a.name === name);
+  if (seat?.allowed_project_ids === undefined) return null;
+  if (!seatAllowsProject(seat.allowed_project_ids, projectId))
+    return json({ error: { code: "seat_project_denied" } }, 403);
+  if (!seat.health) return null;
+  const health = services.localSeatHealth;
+  if (health?.getSeatHealth?.(name)?.state !== "healthy" || health.getUnhealthyAgents().has(name))
+    return json({ error: { code: "seat_capacity_unavailable" } }, 503);
+  return null;
+}

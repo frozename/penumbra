@@ -447,6 +447,7 @@ type RetryLoopStep =
   | { kind: "retry"; nextPrompt: string };
 
 interface RetryLoopContext {
+  explicitOnly: boolean;
   opts: DispatchHandoffOpts;
   targetAgent: string;
   promptText: string | undefined;
@@ -487,6 +488,8 @@ async function runRetryAttempt(
   if (ctx.opts.signal?.aborted) {
     return { kind: "done", outcome: cancelledRetryOutcome(ctx.targetAgent, ctx.state.lastErrMeta) };
   }
+  // A scoped handoff authorizes one submission. Replaying it also masks the first error.
+  if (ctx.explicitOnly) return { kind: "break" };
   const backoff = nextBackoffMs(attempt, result, ctx.state.stallFailures);
   if (backoff === undefined) return { kind: "break" };
   emitTurnRetry(ctx.opts, attempt, backoff, result.errMsg ?? "");
@@ -523,6 +526,7 @@ async function runTurnWithRetry(
     targetConfig ?? {},
   );
   const ctx: RetryLoopContext = {
+    explicitOnly: targetConfig?.allowed_project_ids !== undefined,
     opts,
     targetAgent,
     promptText,

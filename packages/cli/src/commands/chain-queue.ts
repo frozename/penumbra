@@ -1,0 +1,345 @@
+import { loadProjectRegistry } from "@penumbra/core";
+import { loadAgentChatConfig } from "@penumbra/daemon/agentchat-config";
+import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import { lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { join } from "node:path";
+
+import { observe, policies } from "./chain-watch.js";
+import { parseWork, readWork, runWorkValue } from "./chain-work.js";
+import { resolveDaemon } from "./chain.js";
+import { workAlerts } from "./work-alerts.js";
+
+type Job = ReturnType<typeof parseWork>;
+type Lane = (job: Job) => string;
+type Row = {
+  id: string;
+  agent: string;
+  lane: string;
+  project_id: string;
+  state: string;
+  handoff_id: string | null;
+  created: number;
+  updated: number;
+};
+const failures = new Map([
+  ["Unapproved action", "action"],
+  ["Invalid action JSON", "format"],
+  ["Invalid action", "format"],
+  ["Turn budget exhausted", "turn_limit"],
+  ["Invalid line offset", "offset"],
+  ["Line outside file", "offset"],
+  ["Incomplete edit target", "withheld"],
+  ["Source excluded", "withheld"],
+  ["Unexpected dispatch identity", "identity"],
+  ["Invalid chain response", "response"],
+  ["Changed project base", "base_changed"],
+  ["Missing session outcome", "incomplete"],
+  ["Work deadline reached", "deadline"],
+  ["Implementation worktree operation failed", "worktree"],
+  ["Candidate did not pass isolated acceptance", "acceptance"],
+]);
+const columns = "id,agent,lane,project_id,state,created,updated,handoff_id";
+export function openWorkQueue(storageRoot: string, clock = Date.now) {
+  const dir = join(realpathSync(storageRoot), "scoped-work");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const st = lstatSync(dir);
+  if (!st.isDirectory() || st.uid !== process.getuid?.() || st.mode & 0o077)
+    throw new Error("Private work directory required");
+  const db = new Database(join(dir, "jobs.sqlite"), { create: true, strict: true });
+  db.run(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+ CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,agent TEXT NOT NULL,lane TEXT NOT NULL,project_id TEXT NOT NULL,state TEXT NOT NULL,created INTEGER NOT NULL,updated INTEGER NOT NULL,request TEXT NOT NULL,receipt TEXT,handoff_id TEXT);
+ CREATE TABLE IF NOT EXISTS pickups(rule TEXT NOT NULL,revision TEXT NOT NULL,fingerprint TEXT NOT NULL,job TEXT NOT NULL UNIQUE,PRIMARY KEY(rule,fingerprint));
+ CREATE UNIQUE INDEX IF NOT EXISTS active_lane ON jobs(lane) WHERE state='running';
+ CREATE INDEX IF NOT EXISTS intake ON jobs(state,created);`);
+  const list = () =>
+    db.query<Row, []>(`SELECT ${columns} FROM jobs ORDER BY rowid DESC LIMIT 100`).all();
+  function detail(id: string) {
+    const row = db
+      .query<
+        Row & { receipt: string | null },
+        [string]
+      >(`SELECT ${columns},receipt FROM jobs WHERE id=?`)
+      .get(id);
+    if (!row) throw new Error("Unknown work");
+    return { ...row, receipt: row.receipt ? (JSON.parse(row.receipt) as unknown) : null };
+  }
+  function submit(value: unknown, lane: Lane) {
+    const job = parseWork(value);
+    const group = lane(job);
+    const request = JSON.stringify(value, Object.keys(value as object).sort());
+    const id = createHash("sha256").update(request).digest("hex");
+    const now = clock();
+    db.run(
+      "INSERT INTO jobs VALUES(?,?,?,?,'pending',?,?,?,NULL,NULL) ON CONFLICT(id) DO NOTHING",
+      [id, job.agent, group, job.project_id, now, now, request],
+    );
+    return id;
+  }
+  function pickup(
+    item: { rule: string; revision: string; fingerprint: string; value: unknown },
+    lane: Lane,
+  ) {
+    return db
+      .transaction(() => {
+        const { rule, revision, fingerprint, value } = item;
+        if (db.query("SELECT 1 FROM pickups WHERE rule=? AND fingerprint=?").get(rule, fingerprint))
+          return "known";
+        const active = db
+          .query<
+            { state: string },
+            [string]
+          >("SELECT state FROM jobs JOIN pickups ON jobs.id=pickups.job WHERE rule=? AND state IN ('running','pending','blocked','unconfirmed') LIMIT 1")
+          .get(rule);
+        if (active)
+          return active.state === "blocked" || active.state === "unconfirmed"
+            ? "attention"
+            : "busy";
+        const job = parseWork(value);
+        if (
+          db
+            .query(
+              "SELECT 1 FROM jobs JOIN pickups ON jobs.id=pickups.job WHERE jobs.project_id=? AND jobs.created>=? LIMIT 1 OFFSET 2",
+            )
+            .get(job.project_id, clock() - 86400000)
+        )
+          return "limited";
+        const id = submit(value, lane);
+        if (db.query("SELECT 1 FROM pickups WHERE job=?").get(id)) return "known";
+        db.run("INSERT INTO pickups VALUES(?,?,?,?)", [rule, revision, fingerprint, id]);
+        return "queued";
+      })
+      .immediate();
+  }
+  const cancel = (id: string) =>
+    db.run("UPDATE jobs SET state='cancelled',updated=? WHERE id=? AND state='pending'", [
+      clock(),
+      id,
+    ]).changes === 1;
+  async function drain(
+    lane: Lane,
+    discover: () => Promise<Set<string>>,
+    run: (job: Job, linked: (handoff: string) => void) => Promise<unknown>,
+    group?: string,
+    valid?: (rule: string, revision: string, job: Job) => boolean,
+  ) {
+    const expire = () =>
+      db.run(
+        "UPDATE jobs SET state='expired',updated=? WHERE state='pending' AND (created<=? OR created>?)",
+        [clock(), clock() - 43200000, clock()],
+      );
+    expire();
+    if (
+      !db
+        .query("SELECT 1 FROM jobs WHERE state='pending' AND (? IS NULL OR lane=?) LIMIT 1")
+        .get(group ?? null, group ?? null)
+    )
+      return [];
+    const ready = await discover();
+    const claim = db.transaction(() => {
+      expire();
+      const rows = db
+        .query<
+          Row & { request: string },
+          []
+        >(`SELECT ${columns},request FROM jobs WHERE state='pending' AND lane NOT IN(SELECT lane FROM jobs WHERE state='running') ORDER BY created,rowid`)
+        .all();
+      const selected = new Map<string, { id: string; job: Job }>();
+      for (const row of rows) {
+        if ((group !== undefined && row.lane !== group) || selected.has(row.lane)) continue;
+        let job: Job;
+        try {
+          if (createHash("sha256").update(row.request).digest("hex") !== row.id)
+            throw new Error("Changed work");
+          job = parseWork(JSON.parse(row.request));
+          const source = db
+            .query<
+              { rule: string; revision: string },
+              [string]
+            >("SELECT rule,revision FROM pickups WHERE job=?")
+            .get(row.id);
+          if (source && !valid?.(source.rule, source.revision, job))
+            throw new Error("Revoked watch");
+          if (
+            job.agent !== row.agent ||
+            job.project_id !== row.project_id ||
+            lane(job) !== row.lane
+          )
+            throw new Error("Changed scope");
+        } catch {
+          db.run("UPDATE jobs SET state='blocked',updated=? WHERE id=?", [clock(), row.id]);
+          continue;
+        }
+        if (!ready.has(row.agent)) continue;
+        db.run("UPDATE jobs SET state='running',updated=? WHERE id=?", [clock(), row.id]);
+        selected.set(row.lane, { job, id: row.id });
+      }
+      return [...selected.values()];
+    });
+    // Persist the claim before any external action. A crash leaves this group fenced.
+    const results = await Promise.allSettled(
+      claim.immediate().map(async ({ id, job }) => {
+        let receipt: string | null = null;
+        let failure = "unknown";
+        try {
+          receipt = JSON.stringify(
+            await run(job, (handoff) => {
+              if (
+                db.run(
+                  "UPDATE jobs SET handoff_id=?,updated=? WHERE id=? AND state='running' AND handoff_id IS NULL",
+                  [handoff, clock(), id],
+                ).changes !== 1
+              )
+                throw new Error("Lost dispatch identity");
+            }),
+          );
+        } catch (error) {
+          if (error instanceof Error) failure = failures.get(error.message) ?? "unknown";
+        }
+        const state = receipt ? "completed" : "unconfirmed";
+        if (
+          db.run("UPDATE jobs SET state=?,updated=?,receipt=? WHERE id=? AND state='running'", [
+            state,
+            clock(),
+            receipt ?? JSON.stringify({ failure }),
+            id,
+          ]).changes !== 1
+        )
+          throw new Error("Lost work claim");
+        return { id, state };
+      }),
+    );
+    return results.map((r) => {
+      if (r.status === "rejected") throw r.reason;
+      return r.value;
+    });
+  }
+  return {
+    alerts: () =>
+      workAlerts(
+        db
+          .query<
+            Pick<Row, "id" | "state" | "updated">,
+            []
+          >("SELECT id,state,updated FROM jobs WHERE state IN ('unconfirmed','blocked','pending','running') ORDER BY rowid")
+          .all(),
+        clock(),
+      ),
+    refused: (id: string) =>
+      db.run(
+        "UPDATE jobs SET state='refused',updated=? WHERE id=? AND state='unconfirmed' AND handoff_id IS NOT NULL AND EXISTS(SELECT 1 FROM pickups WHERE job=jobs.id)",
+        [clock(), id],
+      ).changes === 1,
+    pickup,
+    submit,
+    drain,
+    cancel,
+    list,
+    detail,
+    close: () => {
+      db.close();
+    },
+  };
+}
+export async function queueCommand(root: string, verb: string, arg?: string) {
+  if (
+    ["work-alerts", "watch-preview", "pickup"].includes(verb)
+      ? arg !== undefined
+      : verb === "drain"
+        ? arg === ""
+        : verb !== "work-status" && !arg
+  )
+    throw new Error(
+      "Expected submit FILE, work-status [ID], work-alerts, withdraw ID or drain [GROUP]",
+    );
+  const queue = openWorkQueue(root);
+  try {
+    if (verb === "work-alerts") return queue.alerts();
+    if (verb === "work-status") return arg ? queue.detail(arg) : queue.list();
+    if (verb === "confirm-refusal") return { refused: queue.refused(arg ?? "") };
+    if (verb === "withdraw") return { cancelled: queue.cancel(arg ?? "") };
+    const agents = loadAgentChatConfig().agents;
+    const lane = (job: Job) => {
+      const seats = agents.filter((a) => a.name === job.agent);
+      const seat = seats[0];
+      if (
+        seats.length !== 1 ||
+        seat?.adapter !== "stdio-acp" ||
+        !seat.roles.includes(job.role) ||
+        !seat.allowed_project_ids?.includes(job.project_id) ||
+        seat.capacity_group?.max_in_flight !== 1
+      )
+        throw new Error("Expected one authorized scoped seat with a shared capacity limit");
+      return seat.capacity_group.id;
+    };
+    if (verb === "submit") return queue.detail(queue.submit(readWork(arg ?? ""), lane));
+    const config = join(realpathSync(root), "scoped-work", "watches.json");
+    const current = (rule: ReturnType<typeof policies>[number]) =>
+      observe(rule, loadProjectRegistry().get(rule.work.project_id)?.root_path ?? "");
+    if (verb === "pickup" || verb === "watch-preview") {
+      return policies(config).map((rule) => {
+        try {
+          const item = current(rule);
+          const group = lane(parseWork(item.value));
+          return {
+            rule: rule.name,
+            group,
+            base: item.value.base,
+            state: verb === "pickup" ? queue.pickup(item, lane) : "eligible",
+          };
+        } catch {
+          return { rule: rule.name, state: "excluded" };
+        }
+      });
+    }
+    if (verb !== "drain") throw new Error("Unknown queue operation");
+    // A submitted job cannot opt itself into a remote-tracking ref.
+    const tracked = new WeakSet<Job>();
+    return await queue.drain(
+      lane,
+      async () => {
+        const { baseUrl, token } = resolveDaemon(root);
+        const response = await fetch(baseUrl + "/chains/agents", {
+          redirect: "error",
+          headers: { authorization: "Bearer " + token },
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!response.ok) throw new Error("Inventory unavailable");
+        const { agents } = (await response.json()) as {
+          agents: {
+            name: string;
+            health?: { state: string; routable?: boolean; checked_at: string };
+          }[];
+        };
+        const ready = new Set<string>();
+        for (const a of agents) {
+          const h = a.health,
+            age = Date.now() - Date.parse(h?.checked_at ?? "");
+          if (
+            h?.state === "healthy" &&
+            (h.routable === true || h.routable === undefined) &&
+            age >= 0 &&
+            age < 30000
+          )
+            ready.add(a.name);
+        }
+        return ready;
+      },
+      (job, linked) => runWorkValue(root, job, linked, tracked.has(job)),
+      arg,
+      (name, revision, job) => {
+        const rule = policies(config).find((r) => r.name === name);
+        if (!rule) return false;
+        const entry = current(rule);
+        if (entry.revision !== revision || entry.value.base !== job.base) return false;
+        const keys = Object.keys(job).sort();
+        if (JSON.stringify(parseWork(entry.value), keys) !== JSON.stringify(job, keys))
+          return false;
+        if (entry.trackedMain) tracked.add(job);
+        return true;
+      },
+    );
+  } finally {
+    queue.close();
+  }
+}

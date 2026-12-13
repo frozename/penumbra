@@ -1,0 +1,34 @@
+{
+  "name": "included-@ALIAS@",
+  "adapter": "stdio-acp",
+  "pricing_mode": "subscription",
+  "subscription_provider": "llamactl",
+  "subscription_model": "@ALIAS@",
+  "roles": [],
+  "max_in_flight": 1,
+  "max_wall_clock_ms": 130000,
+  "options": {
+    "binary": "/usr/bin/env",
+    "args": [
+      "-i",
+      "HOME=@HOME@",
+      "PATH=/usr/bin:/bin",
+      "PI_OFFLINE=1",
+      "PI_SKIP_VERSION_CHECK=1",
+      "/bin/sh",
+      "@HOME@/launch.sh",
+      "@BUN@",
+      "@PI@",
+      "@PI_PACKAGE@",
+      "llamactl/@ALIAS@"
+    ],
+    "cwd": "@HOME@/work",
+    "fsReadTextFile": false,
+    "fsWriteTextFile": false,
+    "terminal": false,
+    "mcpServers": [],
+    "allowed_tools": [],
+    "warm_pool": false,
+    "requestTimeoutMs": 110000
+  }
+}

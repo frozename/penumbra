@@ -1447,7 +1447,7 @@ function registerCronWorkers(services: Services, workers: CronWorkers): void {
   if (localSeatHealth) {
     supervisor.register({
       name: "local-seat-health",
-      intervalMs: 20_000,
+      intervalMs: 10_000,
       tick: (): Promise<void> => localSeatHealth.tick(),
     });
   }

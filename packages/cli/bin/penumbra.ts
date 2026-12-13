@@ -1136,6 +1136,37 @@ switch (cmd) {
     {
       const sub = process.argv[3];
       try {
+        if (
+          sub &&
+          [
+            "submit",
+            "work-status",
+            "work-alerts",
+            "pickup",
+            "watch-preview",
+            "confirm-refusal",
+            "withdraw",
+            "drain",
+          ].includes(sub)
+        ) {
+          if (process.argv.length > 5) throw new Error("Too many arguments");
+          const { queueCommand } = await import("../src/commands/chain-queue.js");
+          const result = await queueCommand(resolveLiveRoot(), sub, process.argv[4]);
+          process.stdout.write(JSON.stringify(result) + "\n");
+          process.exit(0);
+        }
+        if (sub === "work" && process.argv.length === 5 && process.argv[4]) {
+          const { runWork } = await import("../src/commands/chain-work.js");
+          const receipt = await runWork(resolveLiveRoot(), process.argv[4]);
+          process.stdout.write(JSON.stringify(receipt) + "\n");
+          process.exit(0);
+        }
+        if (sub === "implement" && process.argv.length === 5 && process.argv[4]) {
+          const { runChainImplementation } = await import("../src/commands/chain-implement.js");
+          const result = await runChainImplementation(resolveLiveRoot(), process.argv[4]);
+          process.stdout.write(JSON.stringify(result) + "\n");
+          process.exit(0);
+        }
         if (sub === "send-message") {
           const handoff_id = process.argv[4];
           const content = process.argv[5];
@@ -1146,7 +1177,7 @@ switch (cmd) {
           await runChainSendMessage({ handoff_id, content, storageRoot: resolveLiveRoot() });
           process.exit(0);
         }
-        console.error("usage: penumbra chain <send-message>");
+        console.error("usage: penumbra chain <send-message|implement job.json|work job.json>");
         process.exit(1);
       } catch (err) {
         console.error(err instanceof Error ? err.message : String(err));

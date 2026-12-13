@@ -46,6 +46,7 @@ import {
 } from "./role-routing.js";
 import {
   profiledLiveWorkerGateResponse,
+  scopedSeatGate,
   workerCanClaimProject,
   workerTokenMetadataDeclaresProfile,
   workerTokenMetadataDeclaresScratch,
@@ -504,6 +505,7 @@ function enforceClaimCaps(
 
 function resolveCreateRoute(
   input: {
+    project_id?: string | null;
     to_role?: string | null;
     message: string;
     chain_task_type?: Parameters<typeof resolveSingleRoute>[3] | null;
@@ -521,7 +523,10 @@ function resolveCreateRoute(
           // Hints only when the profile applies: passing an object at all
           // engages the model task router (mode !== off), which must stay
           // byte-identical to legacy routing for unprofiled hops.
-          effectiveProfile === null ? undefined : { permission_profile: effectiveProfile },
+          effectiveProfile === null
+            ? undefined
+            : { permission_profile: effectiveProfile, projectId: input.project_id ?? undefined },
+          input.project_id ?? undefined,
         )
       : null;
     return { route, response: null };
@@ -623,6 +628,8 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
   );
   if (routeResponse) return routeResponse;
   const routedAgent = route?.agent ?? parsed.data.to;
+  const scopedResponse = scopedSeatGate(services, routedAgent, parsed.data.project_id);
+  if (scopedResponse) return scopedResponse;
   const routedRole = route?.role ?? parsed.data.to_role ?? null;
   const routingTaskType = route?.taskType ?? parsed.data.chain_task_type ?? null;
 
@@ -1263,10 +1270,19 @@ function buildClaimConflictResponse(
 // unclaimed rather than run unconstrained.
 function claimCapabilityGateResponse(
   services: DaemonServices,
-  cur: { permission_profile?: PermissionProfile | null; cwd_override?: string | null },
+  cur: Pick<
+    HandoffRow,
+    "to_agent" | "redirected_to" | "project_id" | "permission_profile" | "cwd_override"
+  >,
   workerId: string,
   tokenHash: string,
 ): Response | null {
+  const scopedResponse = scopedSeatGate(
+    services,
+    cur.redirected_to ?? cur.to_agent,
+    cur.project_id,
+  );
+  if (scopedResponse) return scopedResponse;
   if (
     cur.permission_profile !== null &&
     cur.permission_profile !== undefined &&

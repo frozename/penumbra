@@ -2,6 +2,7 @@ import {
   agentEnforcesPermissionProfile,
   type PermissionProfile,
   type PermissionProfileSeatLike,
+  seatAllowsProject,
 } from "@penumbra/core";
 
 export class ProfileEnforcementError extends Error {
@@ -23,9 +24,18 @@ export class ProfileEnforcementError extends Error {
 export function assertProfileDispatchSeat(opts: {
   agentName: string;
   permissionProfile: PermissionProfile | null | undefined;
-  seat?: PermissionProfileSeatLike | null;
-}): void {
-  if (opts.permissionProfile === undefined || opts.permissionProfile === null) return;
-  if (agentEnforcesPermissionProfile(opts.seat, opts.permissionProfile)) return;
-  throw new ProfileEnforcementError(opts.agentName, opts.permissionProfile);
+  projectId?: string | null;
+  seat?: (PermissionProfileSeatLike & { allowed_project_ids?: readonly string[] }) | null;
+}): "explicit-only" | "ambient" {
+  if (!seatAllowsProject(opts.seat?.allowed_project_ids, opts.projectId)) {
+    throw new Error("seat is not eligible for this project");
+  }
+  if (
+    opts.permissionProfile !== undefined &&
+    opts.permissionProfile !== null &&
+    !agentEnforcesPermissionProfile(opts.seat, opts.permissionProfile)
+  ) {
+    throw new ProfileEnforcementError(opts.agentName, opts.permissionProfile);
+  }
+  return opts.seat?.allowed_project_ids === undefined ? "ambient" : "explicit-only";
 }

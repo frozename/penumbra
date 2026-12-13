@@ -3,6 +3,7 @@ import { PERMISSION_PROFILES, type PermissionProfile } from "@penumbra/api-contr
 import { classifyShellArgv, classifyShellCommand } from "./shell-classifier.js";
 
 export { renderOpencodeProfileConfig } from "./opencode-profile.js";
+export { seatAllowsProject } from "./project.js";
 export { renderSandboxExecProfile, resolveSandboxDenyRoots } from "./sandbox-profile.js";
 export {
   classifyShellArgv,

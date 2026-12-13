@@ -1,0 +1,136 @@
+# Project-scoped seats
+
+The disabled example in this directory is the offline fixture. For the Mac mini production profile each of the six independent Pi processes has a private HOME. Use scoped-launch.sh in place of launch.sh and install scoped-preload.ts as loopback.ts next to it. Keep models.json and settings.json in profile. Supply a private projects.json map from canonical repository root to approved Penumbra project ID. Create separate relay credentials for model discovery and execution. The local probe file cannot perform inference. Never install a cloud API key here.
+
+The worker checks project scope at claim and dispatch. The launcher records its physical working directory before switching to the isolated working directory. It accepts a project root or a worktree named in that root's Git inventory. Only the project ID is added to the internal request. The gateway removes the ID and replaces ambient Pi system content before provider execution. A fetch guard is not an OS sandbox. Do not enable extensions, shell, files, terminal, MCP servers, automatic retries, or a warm pool on this profile.
+
+Use chain_start with an exact initial_agent such as agent:included-anthropic-executor-acp, an authorized project_id, task_class STANDARD, trust_mode config, max_hops 1 and use_worktree false for standalone text tasks. A separate registered worktree also works. OpenAI and Anthropic each have planner, executor and reviewer names following that convention. The executor additionally holds implementer. Shared capacity_group.max_in_flight is one per provider. Generic roles can choose other fleet resources. Inspect the resulting to_agent before attributing a result. Reject unavailable scoped routes. Never retry an ambiguous provider execution.
+
+Use the ordinary fleet worker to apply and verify returned changes in isolation. Check the final output for truncation. Verify evidence against the acceptance criteria even when the handoff completed.
+
+Run the transport fixture with Bun in the project root.
+
+```sh
+bun test docs/included-inference/scoped-preload.test.ts
+```
+
+## Apply and test a scoped implementation
+
+On macOS, use `penumbra chain implement job.json` for a standalone TypeScript module. Only a trusted operator or trusted workflow should author the job. Use a registered project, pin its full HEAD, and supply exactly these fields. Replace the example base and choose a target in an existing directory.
+
+```json
+{
+  "project_id": "penumbra",
+  "agent": "included-executor",
+  "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "target": "packages/cli/src/commands/remaining.ts",
+  "source": null,
+  "instruction": "Export function remaining(ceiling: bigint, held: bigint): bigint returning the difference floored at zero.",
+  "acceptance": "import {test,expect} from 'bun:test';import {remaining} from './candidate';test('floor',()=>{expect(remaining(1n,2n)).toBe(0n);expect(remaining(9n,2n)).toBe(7n)})"
+}
+```
+
+Set source to null for creation or supply the exact existing text for replacement. The model receives the target name, instruction and that text. Never include secrets or unapproved data. The acceptance suite stays local. The deployment sets PENUMBRA_IMPLEMENT_DAEMON_COMMIT to check the expected archive ID against the running daemon's health manifest. Update the pin only after verifying an upgrade.
+
+The command uses one scoped handoff, checks its identity and final response, then runs caller-defined Bun tests under a macOS Seatbelt profile in a temporary directory with the candidate. Write access and network access are denied. The profile has no shell or package installation. This is a screening check with a shared test process, not a proof against hostile code. Keep the caller and tests trusted. Run independent repository gates before integration.
+
+The detached Git worktree is under the daemon storage root's implementations directory. The JSON receipt names the candidate, content digest, handoff and base. A newly created file is untracked. Review git status and the exact file. Use git diff for existing tracked files. No auto-commit, push or merge occurs. On unsuccessful acceptance the command removes the clean disposable worktree. If a response is lost inspect the original handoff before considering another attempt. Clean up reviewed worktrees using git worktree remove only after preserving the intended changes.
+
+## Output and retry limits
+
+Use a Pi context window of 81920 on the scoped fast models. Pi estimates context before Sirius discards the system preamble. The profile accommodates both 96000-character blocks at Pi's current text estimate, with the fixed 4096-token margin and output headroom. Keep maxTokens at 4096 for planning and implementation or 8192 for a reviewer with the matching gateway policy. Changing local headroom grants no extra gateway authority.
+
+A seat with allowed_project_ids runs a single explicit turn. The worker returns the first failure without sending the retry preamble. Keep the independent launch guard enabled. Diagnose failures against the original handoff and ledger before submitting any new work.
+
+### Bounded implementation revisions
+
+An operator can add `"revisions": 1` or `"revisions": 2` to an implementation job. Omission keeps the original single submission. Each additional candidate requires a completed answer and a local check that did not pass. Each is a new Penumbra handoff pinned to the same seat, with fresh gateway admission. The count bounds submissions, it does not reserve the whole job in advance. If capacity runs out the job stops. An ambiguous handoff, a refused request or a repeated candidate stops the run. A successful receipt lists handoff_ids in order. Inspect stderr for handoff IDs after an interrupted run.
+
+With revisions enabled an optional checks array can contain up to four objects. Each has a public-to-the-project requirement string and a private acceptance suite in the same format as the final acceptance. List the most useful diagnostic checks first. Every candidate must pass the individual checks and the final suite. The earlier of a failed check or an unsuccessful sandbox run stops that round. An unsuccessful check may reflect an environment problem. The next handoff includes the previous candidate and the first failed requirement or a generic final-suite status. The test programs and output stay local.
+
+This is a Penumbra-controlled loop across cold ACP turns. Pi still has no general shell, filesystem, repository search or provider-native tool access. Use the other authorized coding seats for wider tasks. Keep the same isolation and review requirements as for a single submission.
+
+## Model-directed work in one Pi ACP session
+
+Use `penumbra chain work job.json` on the host running the worker. This is an explicit workflow. Existing chain_start and chain implement calls retain their previous behavior. Only a trusted operator or trusted automation should author a work file. Each invocation creates one cold session with one approved project and an exact scoped seat. The CLI must remain alive to authorize every step. There is no automatic resume or provider fallback.
+
+```json
+{
+  "project_id": "llamactl",
+  "agent": "included-openai-reviewer-acp",
+  "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "files": ["packages/core/src/routing/capabilities.ts"],
+  "instruction": "Inspect the route capability schema and review when the client needs server-side session continuity. Return one counterexample and one test.",
+  "maxTurns": 3
+}
+```
+
+Replace base with the registered checkout's full HEAD. Named files authorize the committed contents at that revision. Review the files for sensitive information before authorizing them. Use up to 16 regular files of at most 96000 bytes each. Untracked files, committed symlinks and uncommitted changes are excluded. The CLI refuses traversal, hidden paths and unlisted extensions. A read returns at most 180 numbered lines or 12000 characters. Search returns up to 20 bounded lines. Providers receive the task, approved file names, previous decisions and requested excerpts through the scoped text route. Pi's native turn boundary and context hooks preserve one ACP session. The gateway stays stateless and provider-hosted tools remain disabled.
+
+Planners and reviewers must inspect source before returning a summary. Executors additionally require target and acceptance fields in the same format as chain implement. For an existing target, include its path in files. Only a standalone TypeScript module is supported. The model chooses when to submit a complete candidate. The CLI runs a sandboxed strict TypeScript check and the local sandbox suite. The model can receive bounded compiler codes and line numbers or a generic test failure before submitting another candidate. Acceptance code and raw logs remain local. A passing candidate is checked again before placement in a detached Git worktree. Review its content independently. There is no automatic commit, push or merge.
+
+Choose maxTurns from 2 to 6. Every read, search, test or finish consumes one model turn. The cap bounds the number of separately admitted calls under the active tariff, without reserving the whole task. A fixed 130-second worker deadline still applies. Budget for a final answer. A provider error, an invalid action, a consumed permit or a lost CLI stops further work. A completed daemon handoff alone does not prove that the workflow passed. Require a successful CLI exit and inspect the returned actions, handoff_id and summary or candidate digest. Capture stdout privately. Never automatically resubmit a failed job.
+
+### Installation and recovery
+
+Install work-session.ts next to the private loopback.ts from scoped-preload.ts. Install work-extension.ts as profile/extensions/work.ts in each scoped HOME. Keep all built-in tools and retries disabled. The seat directory basename must match the agent name. Link jobs under each scoped HOME to the host operator's mode 0700 ~/.local/share/penumbra/scoped-jobs. The CLI creates a private UUID directory there per dispatch. Each turn receives a separate short-lived prompt permit bound to the project and seat. Process-local checks require exactly that prompt. Atomic exclusive claim files prevent replay. The coordinator checks the daemon identity and handoff destination before releasing content. Local channel privacy assumes a trusted account. Keep unrelated processes and untrusted work away from that account.
+
+On failure, inspect the handoff, session, CLI receipt and ledger before deciding whether new work is warranted. The CLI removes its per-job directory on ordinary exit. After forced termination check for abandoned directories containing sensitive data. Verify no owner or handoff is active before removal. Roll back only after the affected sessions drain. Restore the prior CLI and loopback.ts first, then remove the dedicated extension, work-session.ts and jobs link. No provider, credential, grant or daemon migration is required.
+
+## Unattended scoped intake
+
+On the worker host, trusted operators and trusted local automation can submit the same scoped work file used by `chain work`. Review the file list, data classification and acceptance suite before submitting. Anyone able to author a job as the service user can spend authorized capacity. Never point the intake at a repository glob, a raw issue body or an unrestricted task feed.
+
+```sh
+penumbra chain submit /absolute/operator/job.json
+penumbra chain work-status
+penumbra chain work-status "$id"
+penumbra chain work-alerts
+penumbra chain withdraw "$id"
+```
+
+The first command returns an ID. Submitting the same JSON object with reordered keys returns the existing record. The list contains the latest 100 rows with no prompts or result bodies. Use detail on a trusted terminal to read the private receipt. Withdraw only affects pending jobs. The CLI writes project-scoped requests and receipts under the private storage root in scoped-work/jobs.sqlite. Protect this directory and its WAL like the source. The database holds no grant balances. The existing daemon owns handoffs and shared capacity. Sirius admits each inference turn separately.
+
+Schedule `penumbra chain drain GROUP` as the worker user every 20 seconds, once for each configured capacity_group.id. Omit GROUP for a single runner serving all groups in parallel. The runner must have the same project registry, config, storage root, Pi profiles, private scoped-jobs directory and expected daemon build as the operator CLI. Idle drains do no discovery. Each invocation claims at most one eligible job per group with SQLite BEGIN IMMEDIATE. A unique running claim protects each group across processes. An occupied group can delay other roles in that group. Separate group runners avoid waiting on another group's checkout or a long model turn.
+
+Only exact scoped ACP seats with a one-slot group and a current project allowlist qualify. Recheck the pinned commit, project, role, scope and health at dispatch. Unavailable seats wait until a later poll. Pending work expires after 12 hours. A changed lane or revoked scope blocks the job. Gateway refusal or any failure after claim stops the job without replay. The source excerpt filter withholds credential-related lines, rejects private key markers and refuses incomplete edit targets. It cannot classify arbitrary data. The operator still owns source selection. Keep the gateway checks active. Scoped TypeScript candidates also undergo noUncheckedIndexedAccess checking. Run the project's own checks before integration.
+
+The alerts command returns IDs for blocked and unconfirmed work, pending jobs older than 15 minutes and running jobs unchanged for five minutes, including clock anomalies. A completed ACP handoff alone cannot qualify a job. Require a completed local receipt, the expected actions, settled attempts and independent verification. An unconfirmed receipt may have a coarse failure category. Compare its handoff ID, dispatch events and gateway history before doing further work. A worker crash can leave a running claim. It deliberately fences the group. Stop the scoped runner, check the process and permit directory, inspect the daemon and ledger, preserve evidence and reconcile under operator supervision. Never clear a live claim, replay ambiguous work or change billing history.
+
+For rollback, stop submissions, withdraw pending work and wait for running claims and permits to drain. Unload only the scoped launch agents and restore the previous CLI link. Check daemon identity and existing seat health. Preserve the intake database and detached outputs. No worker or gateway restart is required.
+
+## Automatic pickup for approved source
+
+The CLI reads the service user's private scoped-work/watches.json under the storage root. Keep the directory at 0700, the file at 0600 and both outside the checkout. Use one JSON array of rules. Each rule contains a unique stable name, canonical registered root, exact branch, optional trackMain boolean and work. The work fields match chain submit with the base omitted. Pin exact files and a bounded question. For example, replace the illustrative paths and identifiers with the registered values.
+
+```json
+[
+  {
+    "name": "shutdown-drain",
+    "root": "/absolute/registered/penumbra",
+    "branch": "main",
+    "trackMain": true,
+    "work": {
+      "project_id": "penumbra",
+      "agent": "included-anthropic-reviewer-acp",
+      "files": ["packages/agentchat/src/worker/shutdown.ts"],
+      "instruction": "Check drain ordering, cite lines and specify one deterministic regression test.",
+      "maxTurns": 4
+    }
+  }
+]
+```
+
+Run `penumbra chain watch-preview` first. This reports eligibility, including already known work. Schedule `penumbra chain pickup` separately from the drains, for example every 180 seconds as the same service user. The first observation qualifies. A subsequent change to committed file contents can qualify again. Fingerprints are per rule and deduplicate a return to earlier contents. A new detached implementation target with a trusted test and explicit brief qualifies once per rule and target. Do not enable trackMain for implementations. Keep a stable rule name. Renaming a rule changes its deduplication boundary.
+
+TrackMain allows a planner or reviewer on main to inspect the newer of HEAD and the locally stored refs/remotes/origin/main only on a common linear history. Missing refs or divergence exclude the rule. No network fetch, pull or checkout occurs. Other rules use the registered branch HEAD. Treat local ref age and synchronization as operational dependencies. The claim checks the policy, exact request and current base again. Modified source, credentials, fixture paths and untrusted task text must never be adopted as policy. The filters cannot certify data classification.
+
+At most three automatic jobs per project enter the queue in a rolling 24 hours. A busy rule waits. Blocked or unconfirmed jobs fence new fingerprints for that rule. Inspect work-alerts and the receipt before changing a policy. Preview does not predict funding. Each turn still requires independent admission. Stop pickup first for rollback. Drain or withdraw queued work, check both capacity groups idle and restore the previous CLI, rule file and runner definitions together. Preserve receipts and the pickup table.
+
+Each turn includes a stable digest of the approved source after line filtering. An unrelated commit leaves this digest unchanged. Keep content-based duplicate protection enabled. After an operator verifies both a first-turn 409 admission_refused and the absence of any gateway intent for the exact handoff interval, `penumbra chain confirm-refusal ID` can mark that automatic job refused. This command records the operator decision. It cannot independently verify the provider or the gateway. It preserves the original failure receipt, handoff, fingerprint and daily count. It does not resubmit the work. A new fingerprint can then be considered. Never use this for an ambiguous send, timeout, missing usage, partial result or a handoff with a previous inference turn.
+
+## Reusable source prefixes
+
+For scheduled jobs, set `PENUMBRA_SCOPED_SEGMENTS=1` only in the environment of the selected `chain drain` processes after the gateway supports scoped context v1. The switch is off by default. The CLI keeps the snapshot and inspected records stable and moves changing controls to the end. A read-only job can indicate that all source was read even with turns left. Searches, truncated reads and executor revisions do not qualify for that hint. It never forces an early finish.
+
+Verify with ordinary authorized work. Monitor cache writes, reads, settled usage and accepted outcomes by role. Preserve full reservations and never enqueue warming requests. For rollback, drain the workers and remove the flag before restoring an earlier gateway. This does not publish implementation candidates or change project scope.

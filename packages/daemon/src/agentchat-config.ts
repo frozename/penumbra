@@ -58,6 +58,7 @@ export function loadAgentRoutingFromConfig(cfg: AgentChatConfig): AgentRoutingCo
       api_provider: agent.api_provider,
       pricing_mode: agent.pricing_mode,
       adapter: agent.adapter,
+      allowed_project_ids: agent.allowed_project_ids,
       enforces_permission_profiles: agent.enforces_permission_profiles,
     })),
     default_roles: cfg.default_roles,
