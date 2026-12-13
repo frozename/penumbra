@@ -29,6 +29,11 @@ import {
 } from "../src/commands/dispatch.js";
 import { runExport } from "../src/commands/export.js";
 import {
+  parseStrictShadowReportArgs,
+  runStrictShadowReport,
+  STRICT_SHADOW_REPORT_USAGE,
+} from "../src/commands/heavy-jobs-shadow-report-strict.js";
+import {
   parseShadowReportOverrides,
   runHeavyJobsShadowReport,
 } from "../src/commands/heavy-jobs-shadow-report.js";
@@ -1389,6 +1394,19 @@ switch (cmd) {
           "penumbra heavy-jobs",
           `unknown subcommand: ${sub ?? "<missing>"}; expected shadow-report`,
         );
+      }
+      const args = process.argv.slice(4);
+      if (args.some((arg) => /^--(?:strict|repo|until)(?:=|$)/u.test(arg))) {
+        try {
+          const opts = parseStrictShadowReportArgs(args);
+          const status = runStrictShadowReport(join(bootstrapRoot, "db.sqlite"), opts);
+          process.exitCode = status === "pass" ? 0 : 1;
+          break;
+        } catch (err) {
+          console.error(`${command}: ${err instanceof Error ? err.message : String(err)}`);
+          console.error(`usage: ${STRICT_SHADOW_REPORT_USAGE}`);
+          process.exit(2);
+        }
       }
       try {
         const since = readCommandFlagValue(command, "--since");

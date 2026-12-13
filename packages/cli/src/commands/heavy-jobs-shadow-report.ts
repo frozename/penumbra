@@ -123,7 +123,7 @@ function setDifference(left: readonly string[], right: readonly string[]): strin
   return result;
 }
 
-function percentileNearestRank(sorted: readonly number[], quantile: number): number {
+export function percentileNearestRank(sorted: readonly number[], quantile: number): number {
   const index = Math.max(0, Math.ceil(quantile * sorted.length) - 1);
   const value = sorted[index];
   if (value === undefined) {
@@ -144,7 +144,7 @@ interface ScopeAccumulator {
   mismatches: ShadowRcMismatch[];
 }
 
-function mismatchFor(pair: ShadowPairRecord): ShadowRcMismatch {
+export function mismatchFor(pair: ShadowPairRecord): ShadowRcMismatch {
   return {
     pair_id: pair.pairId,
     repo: pair.repo,
@@ -413,7 +413,7 @@ function formatScopeLines(label: string, metrics: ShadowScopeMetrics): string[] 
   ];
 }
 
-function formatMismatchLines(mismatches: readonly ShadowRcMismatch[]): string[] {
+export function formatMismatchLines(mismatches: readonly ShadowRcMismatch[]): string[] {
   const lines = ["  rc mismatches:"];
   for (const mismatch of mismatches) {
     lines.push(
