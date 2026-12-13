@@ -25,6 +25,10 @@ export class DispatchEventBus {
     this.maxQueueLength = opts.maxQueueLength ?? 1000;
   }
 
+  get subscriberCount(): number {
+    return this.subscribers.size;
+  }
+
   publish(event: DispatchEvent): void {
     for (const subscriber of this.subscribers) {
       if (subscriber.closed || !subscriber.predicate(event)) continue;
