@@ -12,6 +12,7 @@
     "./cli/dispatch-handoff": "./src/cli/dispatch-handoff.ts",
     "./penumbra-client": "./src/penumbra-client.ts",
     "./worker/dispatcher": "./src/worker/dispatcher.ts",
+    "./worker/github-pr-helper": "./src/worker/github-pr-helper.ts",
     "./worker/shell-config": "./src/worker/shell-config.ts"
   },
   "bin": {

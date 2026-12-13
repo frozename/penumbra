@@ -1,0 +1,311 @@
+import { afterEach, expect, test } from "bun:test";
+import {
+  chmodSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { stringify } from "yaml";
+
+import {
+  deliveryPolicies,
+  type Policy,
+  runGates,
+  validatePolicy,
+} from "@src/commands/delivery-policy.js";
+
+const dirs: string[] = [];
+const previous = process.env.PENUMBRA_PROJECTS_YAML;
+afterEach(() => {
+  if (previous === undefined) delete process.env.PENUMBRA_PROJECTS_YAML;
+  else process.env.PENUMBRA_PROJECTS_YAML = previous;
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function fixture(): {
+  storage: string;
+  file: string;
+  policy: Policy;
+  root: string;
+  cwd: string;
+  set: (data: unknown) => void;
+  register: (override: object) => void;
+  git: (...args: string[]) => void;
+  prepare: () => void;
+} {
+  const storage = realpathSync(mkdtempSync(join(tmpdir(), "delivery-")));
+  dirs.push(storage);
+  const dir = join(storage, "scoped-work");
+  mkdirSync(dir, { mode: 0o700 });
+  const file = join(dir, "delivery.json");
+  const registry = join(storage, "projects.yaml");
+  process.env.PENUMBRA_PROJECTS_YAML = registry;
+  const root = join(storage, "main");
+  const cwd = join(dir, "trees", "detached");
+  const policy: Policy = {
+    project_id: "demo",
+    root,
+    repo: "example/demo",
+    baseBranch: "main",
+    login: "tester",
+    commands: [process.execPath + " check.ts", "git diff --check"],
+    jobs: ["f".repeat(64)],
+    rules: ["test-watch"],
+  };
+  const set = (data: unknown): void => {
+    writeFileSync(file, JSON.stringify(data), { mode: 0o600 });
+  };
+  const register = (override: object): void => {
+    writeFileSync(
+      registry,
+      stringify({
+        projects: [
+          {
+            project_id: policy.project_id,
+            root_path: root,
+            remote: { kind: "github", repo: policy.repo },
+            ...override,
+          },
+        ],
+      }),
+    );
+  };
+  set([policy]);
+  register({});
+  const git = (...args: string[]): void => {
+    const result = Bun.spawnSync(
+      ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args],
+      {
+        cwd: root,
+        env: { HOME: storage, PATH: "/usr/bin:/bin" },
+      },
+    );
+    if (!result.success) throw new Error(result.stderr.toString());
+  };
+  const prepare = (): void => {
+    mkdirSync(root);
+    git("init", "-q", "-b", "main");
+    git("commit", "--allow-empty", "-qm", "base");
+    git("remote", "add", "origin", "https://github.com/example/demo.git");
+    git("worktree", "add", "--detach", cwd);
+  };
+  return { storage, file, policy, root, cwd, set, register, git, prepare };
+}
+
+test("only explicit private policies authorize queue ids or watches", () => {
+  const f = fixture();
+  expect(deliveryPolicies(f.storage)).toEqual([f.policy]);
+  const extra = { ...f.policy, testPorts: [32123] };
+  f.set([extra]);
+  expect(deliveryPolicies(f.storage)).toEqual([extra]);
+  for (const override of [
+    { testPorts: ["1234"] },
+    { testPorts: [80] },
+    { testPorts: [7947] },
+    { testPorts: [17967] },
+    { testPorts: [3456, 3456] },
+    { testPorts: [99999] },
+    { jobs: ["ab"] },
+    { jobs: ["A".repeat(64)] },
+    { rules: ["*"] },
+    { rules: ["one", "one"] },
+    { commands: [] },
+    { commands: ["bun test && git push"] },
+    { commands: ["./tool verify"] },
+    { commands: ["bun  test"] },
+    { login: "-option" },
+    { baseBranch: "../next" },
+    { root: "relative" },
+    { repo: "../repo" },
+    { extra: true },
+  ]) {
+    f.set([{ ...f.policy, ...override }]);
+    expect(() => deliveryPolicies(f.storage)).toThrow();
+  }
+  f.set([f.policy, f.policy]);
+  expect(() => deliveryPolicies(f.storage)).toThrow();
+  f.set([f.policy]);
+  chmodSync(f.file, 0o644);
+  expect(() => deliveryPolicies(f.storage)).toThrow();
+  chmodSync(f.file, 0o600);
+  linkSync(f.file, f.file + ".copy");
+  expect(() => deliveryPolicies(f.storage)).toThrow();
+  rmSync(f.file);
+  symlinkSync(f.file + ".copy", f.file);
+  expect(() => deliveryPolicies(f.storage)).toThrow();
+});
+
+test("registry identity and every effective fetch and push remote must agree", () => {
+  const f = fixture();
+  f.prepare();
+  expect(() => {
+    validatePolicy(f.policy);
+  }).not.toThrow();
+  f.git("remote", "set-url", "origin", "git@github.com:example/demo.git");
+  expect(() => {
+    validatePolicy(f.policy);
+  }).not.toThrow();
+  for (const override of [
+    { reconcile: "off" },
+    { remote: { kind: "github", repo: "other/demo" } },
+    { root_path: f.cwd },
+  ]) {
+    f.register(override);
+    expect(() => {
+      validatePolicy(f.policy);
+    }).toThrow();
+  }
+  f.register({});
+  f.git("remote", "set-url", "--push", "origin", "https://github.com/other/demo.git");
+  expect(() => {
+    validatePolicy(f.policy);
+  }).toThrow();
+  f.git("remote", "set-url", "--push", "origin", "https://github.com/example/demo.git");
+  f.git("remote", "set-url", "--add", "--push", "origin", "https://github.com/other/demo.git");
+  expect(() => {
+    validatePolicy(f.policy);
+  }).toThrow();
+  f.git("config", "--unset-all", "remote.origin.pushurl");
+  f.git("remote", "set-url", "origin", "https://github.com.example.invalid/example/demo.git");
+  expect(() => {
+    validatePolicy(f.policy);
+  }).toThrow();
+}, 30000);
+
+test("registry gates cannot be omitted or reordered", () => {
+  const f = fixture();
+  f.prepare();
+  f.register({ verify: { typecheck: ["bun run typecheck"], tests: ["bun test"] } });
+  for (const commands of [f.policy.commands, ["bun test", "bun run typecheck"]])
+    expect(() => {
+      validatePolicy({ ...f.policy, commands });
+    }).toThrow();
+  expect(() => {
+    validatePolicy({
+      ...f.policy,
+      commands: ["bun install --frozen-lockfile", "bun run typecheck", "bun test"],
+    });
+  }).not.toThrow();
+}, 30000);
+
+test.skipIf(process.platform !== "darwin")(
+  "verification uses the pinned binary, a private temporary home and no ambient credentials, and stops at the first failure",
+  () => {
+    const f = fixture();
+    f.prepare();
+    writeFileSync(
+      join(f.cwd, "check.ts"),
+      `
+    import { statSync } from "node:fs";
+    if (process.env.DELIVERY_SENTINEL || statSync(process.env.HOME).mode & 0o077) process.exit(1);
+    await Bun.write("proof",JSON.stringify([process.env.HOME,process.execPath,Bun.which("bun")]));
+  `,
+    );
+    const before = process.env.DELIVERY_SENTINEL;
+    try {
+      process.env.DELIVERY_SENTINEL = "fixture";
+      runGates(f.policy, f.cwd);
+    } finally {
+      if (before === undefined) delete process.env.DELIVERY_SENTINEL;
+      else process.env.DELIVERY_SENTINEL = before;
+    }
+    const proof = join(f.cwd, "proof");
+    const [home, exe, found] = JSON.parse(readFileSync(proof, "utf8")) as [string, string, string];
+    expect(existsSync(home)).toBe(false);
+    expect(exe).toBe(process.execPath);
+    expect(found).toBe(process.execPath);
+    rmSync(proof);
+    expect(() => {
+      runGates({ ...f.policy, commands: ["false", ...f.policy.commands] }, f.cwd);
+    }).toThrow();
+    expect(existsSync(proof)).toBe(false);
+  },
+  30000,
+);
+
+test("no gate runs on the primary checkout, a foreign tree, a branch or a shared install", () => {
+  const f = fixture();
+  f.prepare();
+  const other = fixture();
+  other.prepare();
+  const policy = { ...other.policy, commands: ["true"] };
+  for (const cwd of [other.root, f.cwd])
+    expect(() => {
+      runGates(policy, cwd);
+    }).toThrow();
+  other.git("-C", other.cwd, "switch", "-c", "work");
+  expect(() => {
+    runGates(policy, other.cwd);
+  }).toThrow();
+  other.git("-C", other.cwd, "switch", "--detach");
+  symlinkSync(other.root, join(other.cwd, "node_modules"));
+  expect(() => {
+    runGates(policy, other.cwd);
+  }).toThrow();
+}, 30000);
+
+test.skipIf(process.platform !== "darwin")(
+  "gate scripts cannot read the operator policy or write to the registered checkout",
+  () => {
+    const f = fixture();
+    f.prepare();
+    const spill = join(f.root, "spill");
+    writeFileSync(
+      join(f.cwd, "check.ts"),
+      `
+    import { readFileSync, writeFileSync } from "node:fs";
+    let denied=0;
+    try { readFileSync(${JSON.stringify(f.file)}); } catch { denied++; }
+    try { writeFileSync(${JSON.stringify(spill)},"unexpected"); } catch { denied++; }
+    if(denied!==2)process.exit(1);
+  `,
+    );
+    runGates(f.policy, f.cwd);
+    expect(existsSync(spill)).toBe(false);
+  },
+  30000,
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "loopback test fixtures are reachable but protected service ports are not",
+  () => {
+    const f = fixture();
+    f.prepare();
+    const listen = (): Bun.Server<undefined> =>
+      Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("test") });
+    const fixtureServer = listen();
+    const protectedServer = listen();
+    try {
+      const policy = { ...f.policy, commands: [process.execPath + " check.ts test"] };
+      writeFileSync(join(f.storage, "port"), String(protectedServer.port));
+      writeFileSync(
+        join(f.cwd, "check.ts"),
+        `
+      import { connect } from "node:net";
+      const reachable=(port)=>new Promise(resolve=>{
+        const socket=connect(port,"127.0.0.1");
+        socket.on("error",()=>resolve(false));
+        socket.on("connect",()=>{socket.destroy();resolve(true)});
+      });
+      setTimeout(()=>process.exit(2),2000);
+      process.exit(await reachable(${String(fixtureServer.port)}) && !await reachable(${String(protectedServer.port)}) ? 0:1);
+    `,
+      );
+      expect(() => {
+        runGates(policy, f.cwd);
+      }).not.toThrow();
+    } finally {
+      void fixtureServer.stop(true);
+      void protectedServer.stop(true);
+    }
+  },
+  60000,
+);

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { observe, policies } from "./chain-watch.js";
 import { parseWork, readWork, runWorkValue } from "./chain-work.js";
 import { resolveDaemon } from "./chain.js";
+import { validateRevision } from "./delivery-revision.js";
 import { workAlerts } from "./work-alerts.js";
 
 type Job = ReturnType<typeof parseWork>;
@@ -58,6 +59,7 @@ type WorkQueue = {
   ) => Promise<DrainResult>;
   detail: (id: string) => Row & { receipt: unknown };
   list: () => Row[];
+  delivery: (status: boolean) => Promise<unknown>;
   alerts: () => string[];
   refused: (id: string) => boolean;
   cancel: (id: string) => boolean;
@@ -84,7 +86,7 @@ function verifyQueued(
 
   return job;
 }
-function createDrain(db: Database, clock: () => number): WorkQueue["drain"] {
+function createDrain(db: Database, clock: () => number, storage: string): WorkQueue["drain"] {
   return async function drain(
     lane: Lane,
     discover: () => Promise<Set<string>>,
@@ -119,6 +121,7 @@ function createDrain(db: Database, clock: () => number): WorkQueue["drain"] {
         let job: Job;
         try {
           job = verifyQueued(db, row, lane, valid);
+          validateRevision(db, storage, row.id, job);
         } catch {
           db.run("UPDATE jobs SET state='blocked',updated=? WHERE id=?", [clock(), row.id]);
           continue;
@@ -246,6 +249,12 @@ export function openWorkQueue(storageRoot: string, clock: () => number = Date.no
     ]).changes === 1;
 
   return {
+    delivery: async (status): Promise<unknown> => {
+      const { schedule, deliveryStatus } = await import("./chain-delivery.js");
+      return status
+        ? deliveryStatus(db)
+        : await schedule(db, storageRoot, (request, group) => submit(request, () => group));
+    },
     alerts: (): string[] =>
       workAlerts(
         db
@@ -263,7 +272,7 @@ export function openWorkQueue(storageRoot: string, clock: () => number = Date.no
       ).changes === 1,
     pickup,
     submit,
-    drain: createDrain(db, clock),
+    drain: createDrain(db, clock, realpathSync(storageRoot)),
     cancel,
     list,
     detail,
@@ -275,7 +284,7 @@ export function openWorkQueue(storageRoot: string, clock: () => number = Date.no
 
 function validateCommand(verb: string, arg?: string): void {
   if (
-    ["work-alerts", "watch-preview", "pickup"].includes(verb)
+    ["work-alerts", "watch-preview", "pickup", "deliver", "delivery-status"].includes(verb)
       ? arg !== undefined
       : verb === "drain"
         ? arg === ""
@@ -289,6 +298,8 @@ export async function queueCommand(root: string, verb: string, arg?: string): Pr
   validateCommand(verb, arg);
   const queue = openWorkQueue(root);
   try {
+    if (verb === "deliver" || verb === "delivery-status")
+      return await queue.delivery(verb === "delivery-status");
     if (verb === "work-alerts") return queue.alerts();
     if (verb === "work-status") return arg ? queue.detail(arg) : queue.list();
     if (verb === "confirm-refusal") return { refused: queue.refused(arg ?? "") };

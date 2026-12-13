@@ -1,0 +1,430 @@
+import type { Database } from "bun:sqlite";
+
+import { Database as Lock } from "bun:sqlite";
+import { realpathSync } from "node:fs";
+import { join } from "node:path";
+
+import type { DraftInput, publishDraft } from "./delivery-github.js";
+import type { Policy } from "./delivery-policy.js";
+import type { reviewCandidate } from "./delivery-review.js";
+
+import { checkCandidate } from "./chain-implement.js";
+import { preflight, publishDraft as publish } from "./delivery-github.js";
+import { deliveryPolicies, runGates, validatePolicy } from "./delivery-policy.js";
+import { reviewCandidate as review } from "./delivery-review.js";
+import { revise, revisionParent } from "./delivery-revision.js";
+import {
+  candidate,
+  type Candidate,
+  git,
+  hash,
+  intact,
+  prepare,
+  type Queued,
+  requireProof,
+} from "./delivery-tree.js";
+export interface Runtime {
+  submit?: (request: unknown, lane: string) => string;
+  validate: (p: Policy) => void;
+  head: (p: Policy) => string;
+  accept: (code: string, suite: string) => boolean;
+  gates: (p: Policy, cwd: string) => void;
+  review: typeof reviewCandidate;
+  publish: (input: DraftInput) => ReturnType<typeof publishDraft>;
+}
+
+interface RecordState {
+  id: string;
+  project_id: string;
+  repo: string;
+  base: string;
+  branch: string;
+  state: string;
+  updated: number;
+  implementation: string;
+  executor?: string;
+  sourceBase?: string;
+  verification?: string;
+  candidate: string;
+  binding: string;
+  digest: string;
+  reviewer: string;
+  revision?: string;
+  review?: string;
+  verdict?: string;
+  verified?: string;
+  commit?: string;
+  number?: number;
+  url?: string;
+}
+function init(db: Database): void {
+  db.run(
+    "CREATE TABLE IF NOT EXISTS deliveries(job TEXT PRIMARY KEY REFERENCES jobs(id), identity TEXT UNIQUE NOT NULL, evidence TEXT NOT NULL)",
+  );
+}
+export function deliveryStatus(db: Database): RecordState[] {
+  init(db);
+  return db
+    .query<{ evidence: string }, []>("SELECT evidence FROM deliveries ORDER BY rowid DESC")
+    .all()
+    .map((row) => JSON.parse(row.evidence) as RecordState);
+}
+const terminal = new Set([
+  "duplicate",
+  "passed",
+  "failed",
+  "revise",
+  "rejected",
+  "invalid",
+  "reviewing",
+  "uncertain",
+  "blocked",
+]);
+async function advance(
+  db: Database,
+  storage: string,
+  p: Policy,
+  q: Queued,
+  rt: Runtime,
+): Promise<void> {
+  const old = db
+    .query<{ evidence: string }, [string]>("SELECT evidence FROM deliveries WHERE job=?")
+    .get(q.id);
+  let row = old ? (JSON.parse(old.evidence) as RecordState) : undefined;
+  if (row && terminal.has(row.state)) return;
+  const save = (r: RecordState, state: string): void => {
+    r.state = state;
+    r.updated = Date.now();
+    const key =
+      state === "duplicate" ? "duplicate:" + q.id : hash(JSON.stringify([r.repo, r.digest]));
+    db.run(
+      "INSERT INTO deliveries VALUES(?,?,?) ON CONFLICT(job) DO UPDATE SET evidence=excluded.evidence,identity=excluded.identity",
+      [q.id, key, JSON.stringify(r)],
+    );
+  };
+  let failure = "blocked";
+  try {
+    rt.validate(p);
+    const c = candidate(storage, q, p);
+    const stillBound = (): void => {
+      rt.validate(p);
+      const current = db
+        .query<
+          Queued,
+          [string]
+        >("SELECT j.*,p.rule FROM jobs j LEFT JOIN pickups p ON j.id=p.job WHERE j.id=? AND j.state='completed'")
+        .get(q.id);
+      requireProof(current && candidate(storage, current, p).binding === c.binding);
+    };
+    if (row?.state === "awaiting-access") row = undefined;
+    if (!row) {
+      failure = "awaiting-access";
+      const base = rt.head(p);
+      failure = "blocked";
+      requireProof(rt.accept(c.code, c.acceptance));
+      const { patch, context } = prepare(storage, p, q.id, c, base);
+      const digest = hash(patch);
+      const identity = hash(JSON.stringify([p.repo, digest]));
+      const r = start(q, p, c, base, identity, digest);
+      if (db.query("SELECT 1 FROM deliveries WHERE identity=?").get(identity)) {
+        save(r, "duplicate");
+        return;
+      }
+      row = r;
+      failure = "uncertain";
+      save(r, "reviewing");
+      await obtainReview(r, c, q, storage, patch, context, rt, save, db, p);
+      if (r.verdict !== "approve") return;
+    }
+    failure = "invalid";
+    requireProof(
+      row.binding === c.binding &&
+        row.verdict === "approve" &&
+        row.reviewer === c.reviewer &&
+        row.review &&
+        row.review !== row.implementation,
+    );
+    const cwd = join(storage, "scoped-work", "trees", q.id);
+    const { base, digest } = row;
+    if (row.state === "approved") {
+      stillBound();
+      intact(cwd, base, digest);
+      failure = "approved";
+      const remote = rt.head(p);
+      failure = "invalid";
+      requireProof(remote === base);
+      failure = "rejected";
+      requireProof(rt.accept(c.code, c.acceptance));
+      rt.gates(p, cwd);
+      failure = "invalid";
+      stillBound();
+      intact(cwd, base, digest);
+      rt.validate(p);
+      failure = "approved";
+      const final = rt.head(p);
+      failure = "invalid";
+      requireProof(final === base);
+      row.verified = digest;
+      row.verification = hash(JSON.stringify([digest, base, c.acceptance, p.commands]));
+      save(row, "verified");
+    }
+    requireProof(row.verified === digest);
+    commitVerified(
+      row,
+      cwd,
+      stillBound,
+      () => rt.head(p),
+      (state) => {
+        failure = state;
+      },
+      save,
+      c.b.title,
+    );
+    requireProof(row.commit);
+    intact(cwd, base, digest, row.commit);
+    stillBound();
+    rt.validate(p);
+    failure = row.state;
+    publishVerified(row, p, c, rt, cwd, save);
+  } catch {
+    save(row ?? unstarted(q, p, failure), failure);
+  }
+}
+export async function deliver(
+  db: Database,
+  storage: string,
+  policies: Policy[],
+  rt: Runtime,
+): Promise<void> {
+  init(db);
+  // The separate SQLite lock spans external operations without stalling queue writers.
+  const lock = new Lock(join(storage, "scoped-work/delivery-lock.sqlite"), { create: true });
+  try {
+    try {
+      lock.run("BEGIN IMMEDIATE");
+    } catch {
+      return;
+    }
+    const jobs = db
+      .query<
+        Queued,
+        []
+      >("SELECT j.*,p.rule FROM jobs j LEFT JOIN pickups p ON p.job=j.id WHERE j.state='completed' AND j.agent LIKE '%-executor-acp' ORDER BY j.rowid")
+      .all();
+    for (const p of policies) {
+      for (const q of jobs) {
+        if (!authorized(db, p, q, jobs)) continue;
+        await advance(db, storage, p, q, rt);
+      }
+    }
+  } finally {
+    lock.close();
+  }
+}
+export async function schedule(
+  db: Database,
+  root: string,
+  submit: NonNullable<Runtime["submit"]>,
+): Promise<RecordState[]> {
+  const storage = realpathSync(root);
+  await deliver(db, storage, deliveryPolicies(storage), {
+    submit,
+    validate: (p): void => {
+      validatePolicy(p);
+      requireProof(
+        deliveryPolicies(storage).some((current) => JSON.stringify(current) === JSON.stringify(p)),
+      );
+    },
+    head: (p) => preflight({ ...p, cwd: p.root }),
+    accept: (code, suite) => checkCandidate(code, suite, []),
+    gates: runGates,
+    review,
+    publish,
+  });
+  return deliveryStatus(db);
+}
+
+async function obtainReview(
+  r: RecordState,
+  c: Candidate,
+  q: Queued,
+  storage: string,
+  patch: string,
+  context: string,
+  rt: Runtime,
+  save: (r: RecordState, state: string) => void,
+  db: Database,
+  p: Policy,
+): Promise<void> {
+  const { base, digest } = r;
+  const result = await rt.review(
+    storage,
+    {
+      project_id: q.project_id,
+      agent: c.reviewer,
+      base,
+      diff: patch,
+      context,
+      digest,
+      instruction: c.job.instruction,
+    },
+    (handoff) => {
+      requireProof(!r.review && handoff && handoff !== r.implementation);
+      r.review = handoff;
+      save(r, "reviewing");
+    },
+  );
+  requireProof(
+    r.review &&
+      result.handoff_id === r.review &&
+      result.agent === c.reviewer &&
+      result.digest === digest,
+  );
+  r.verdict = result.verdict;
+  if (result.verdict === "revise") {
+    rt.validate(p);
+    db.transaction(() => {
+      const submit = rt.submit;
+      if (
+        submit &&
+        !c.b.files.length &&
+        git(p.root, "rev-parse", "HEAD").trim() === c.job.base &&
+        candidate(storage, q, p).binding === c.binding
+      ) {
+        r.revision = revise(db, q.id, JSON.parse(q.request), c.code, result.reason, (next) =>
+          submit(next, q.lane),
+        );
+      }
+      save(r, "revise");
+    }).immediate();
+    return;
+  }
+  requireProof(r.verdict === "approve");
+  save(r, "approved");
+}
+
+function publishVerified(
+  row: RecordState,
+  p: Policy,
+  c: Candidate,
+  rt: Runtime,
+  cwd: string,
+  save: (r: RecordState, state: string) => void,
+): void {
+  const { base, digest, branch } = row;
+  requireProof(row.commit);
+  const draft = rt.publish({
+    expected: row.number && row.url ? { number: row.number, url: row.url } : undefined,
+    cwd,
+    repo: p.repo,
+    baseBranch: p.baseBranch,
+    base,
+    branch,
+    commit: row.commit,
+    title: c.b.title,
+    login: p.login,
+    body: [
+      "Implements the scoped change in `" + c.target + "`.",
+      "Verified commit `" + row.commit + "` against `" + base + "`.",
+      "Isolated acceptance, independent diff review and repository checks passed.",
+      "Reviewed diff SHA-256 `" + digest + "`.",
+      "Pending human review. No automatic merge.",
+    ].join("\n\n"),
+  });
+  requireProof(!row.number || (row.number === draft.number && row.url === draft.url));
+  row.number = draft.number;
+  row.url = draft.url;
+  save(row, draft.ci);
+}
+
+function unstarted(q: Queued, p: Policy, failure: string): RecordState {
+  const blocked: RecordState = {
+    id: q.id,
+    project_id: q.project_id,
+    repo: p.repo,
+    base: "",
+    branch: "",
+    state: failure,
+    updated: Date.now(),
+    implementation: q.handoff_id,
+    candidate: "",
+    binding: "",
+    digest: q.id,
+    reviewer: "",
+  };
+  return blocked;
+}
+
+function authorized(db: Database, p: Policy, q: Queued, jobs: Queued[]): boolean {
+  if (q.project_id !== p.project_id) return false;
+  const parent = revisionParent(db, q.id);
+  if (
+    parent &&
+    !db
+      .query(
+        "SELECT 1 FROM deliveries WHERE job=? AND json_extract(evidence,'$.state')='revise' AND json_extract(evidence,'$.verdict')='revise' AND json_extract(evidence,'$.revision')=?",
+      )
+      .get(parent, q.id)
+  )
+    return false;
+  const source = parent ? jobs.find((j) => j.id === parent && j.project_id === q.project_id) : q;
+  return (
+    !!source && (p.jobs.includes(source.id) || !!(source.rule && p.rules.includes(source.rule)))
+  );
+}
+
+function start(
+  q: Queued,
+  p: Policy,
+  c: Candidate,
+  base: string,
+  identity: string,
+  digest: string,
+): RecordState {
+  const r: RecordState = {
+    id: q.id,
+    project_id: q.project_id,
+    repo: p.repo,
+    base,
+    branch: "feat/scoped-" + identity.slice(0, 32),
+    state: "reviewing",
+    updated: Date.now(),
+    implementation: q.handoff_id,
+    executor: q.agent,
+    sourceBase: c.job.base,
+    candidate: c.sha,
+    binding: c.binding,
+    digest,
+    reviewer: c.reviewer,
+  };
+  return r;
+}
+
+function commitVerified(
+  row: RecordState,
+  cwd: string,
+  stillBound: () => void,
+  head: () => string,
+  failure: (state: string) => void,
+  save: (row: RecordState, state: string) => void,
+  title: string,
+): void {
+  const { base, digest } = row;
+  if (row.state === "verified") {
+    stillBound();
+    if (git(cwd, "rev-parse", "HEAD").trim() === base) {
+      intact(cwd, base, digest);
+      failure("verified");
+      const current = head();
+      failure("invalid");
+      requireProof(current === base);
+      failure("rejected");
+      git(cwd, "commit", "-m", title);
+    }
+    failure("invalid");
+    const commit = git(cwd, "rev-parse", "HEAD").trim();
+    intact(cwd, base, digest, commit);
+    row.commit = commit;
+    save(row, "committed");
+  }
+}

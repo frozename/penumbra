@@ -1144,6 +1144,8 @@ switch (cmd) {
             "work-alerts",
             "pickup",
             "watch-preview",
+            "deliver",
+            "delivery-status",
             "confirm-refusal",
             "withdraw",
             "drain",

@@ -134,3 +134,44 @@ Each turn includes a stable digest of the approved source after line filtering. 
 For scheduled jobs, set `PENUMBRA_SCOPED_SEGMENTS=1` only in the environment of the selected `chain drain` processes after the gateway supports scoped context v1. The switch is off by default. The CLI keeps the snapshot and inspected records stable and moves changing controls to the end. A read-only job can indicate that all source was read even with turns left. Searches, truncated reads and executor revisions do not qualify for that hint. It never forces an early finish.
 
 Verify with ordinary authorized work. Monitor cache writes, reads, settled usage and accepted outcomes by role. Preserve full reservations and never enqueue warming requests. For rollback, drain the workers and remove the flag before restoring an earlier gateway. This does not publish implementation candidates or change project scope.
+
+## Opt-in delivery of completed queue jobs
+
+Standalone work still stops at a receipt. On the worker host, schedule `penumbra chain deliver` separately from pickup and drain. Inspect `penumbra chain delivery-status` for IDs, digests, verdicts, commit, branch, draft and CI state. Treat output as private operational metadata. It omits prompts, code, review text and test logs. A passing draft awaits human action. The command never marks it ready or merges it.
+
+Place an operator-owned `delivery.json` (0600) in the existing private `scoped-work` directory (0700). Start with empty job and rule lists. One example for a disposable registration follows.
+
+```json
+[
+  {
+    "project_id": "sample",
+    "root": "/absolute/path/to/sample",
+    "repo": "example/sample",
+    "baseBranch": "main",
+    "login": "example-maintainer",
+    "commands": [
+      "/absolute/path/to/bun install --frozen-lockfile",
+      "/absolute/path/to/bun run typecheck",
+      "/absolute/path/to/bun test"
+    ],
+    "jobs": [],
+    "rules": []
+  }
+]
+```
+
+Authorize only reviewed briefs by full queue ID or trusted watch name. A rule grants delivery for completed implementations associated with that watch, including earlier receipts. Prefer exact IDs for recovery. The policy admits at most seven explicit registrations. A registry entry alone cannot activate delivery. Require matching root, GitHub owner/name, fetch and push destinations, default branch and service login. Keep projects with special branch naming, required templates or integrator-only governance inactive until those requirements are met. An explicit reconcile-off registration is ineligible. Existing reconciliation modes remain unchanged.
+
+Specify the complete ordered gates for the project, including every registered verification command in order. Commands use argv without a shell. The macOS gate profile uses a private temporary home and a detached checkout. It allows dependency downloads on HTTPS during recognized frozen installs and local fixtures during recognized test commands. Optional `testPorts` lists up to 16 fixed fixture ports below the ephemeral range. Qualify the full gate on the target host before activation. A missing dependency, blocked sandbox operation, hook rejection or failed gate stops delivery. Keep provider credentials outside repositories, Git metadata and all gate environments.
+
+For a trusted integration or regression test, an operator can add `<full-job-id>.json` beside the policy (0600). Supply a conventional `title` and a `files` array of up to three same-directory TypeScript files, each with a repo-relative `path`, exact `original` SHA-256 (null for a new file), and complete `content`. These files cannot overwrite the candidate. All enter the same staged diff, independent review and final gates. Never construct the companion from untrusted tool output. Commit hooks must preserve that diff.
+
+The worker requires a completed job and matching on-disk receipt. It rechecks source blobs against the current remote base, screens the candidate, stages the exact change in a separate detached worktree, and asks the opposite provider to read the complete diff and relevant context. A review needs a digest-bound verdict and a citation to a changed line. Test claims have no authority. After approval the worker repeats acceptance, runs project gates and verifies the staged patch, parent and commit. The existing scoped dispatcher retains per-turn admission and provider capacity. Use the daemon identity pin and the qualified segmented prompt setting on the delivery runner. Keep both drain processes on a revision-aware build before enabling automatic revisions. A revision is limited to one child for a standalone brief that still fits the instruction budget. Changes with companion files require operator triage on disagreement.
+
+### Recovery and rollback
+
+The queue stores evidence in `deliveries` and revision links in `delivery_revisions`. A separate SQLite writer lock serializes delivery without holding the queue writer during external calls. Repeated ticks skip terminal outcomes and identical patches. An interrupted review remains fenced. Reconcile `reviewing` or `uncertain` with the original daemon handoff and grant ledger before considering new work. Never clear a reservation on a local timeout. Provider and handoff identity support accounting correlation when available. A delivery does not establish provider-side paid attribution.
+
+A transient access failure before review is retried on a later tick. Approved or committed work can resume without replaying the reviewer. A crash after commit is recoverable only for an exact single-parent commit with the reviewed patch. Push uses a creation-only lease on a deterministic feature ref. The publisher rediscovers the open draft after a lost response and refuses collisions or closed PRs. Once the PR number is recorded, polls only observe that same PR. Failed CI leaves the draft for triage. No untrusted CI text is fed to an executor. Use a new explicitly authorized corrective brief when appropriate.
+
+For rollback, stop new delivery scheduling at an idle boundary, restore the previous watch policy and previous runner definitions, and verify the active CLI, queue, daemon health and reservation status. Retain the SQLite files, worktrees, companions and release manifests. A delivery-only rollback needs no gateway swap. Do not downgrade drains while a revision is pending. To rehearse, bootstrap a runner with empty allowlists in a private test root, verify a second tick produces no deliveries, unload it, and compare the existing services and policy with the baseline.

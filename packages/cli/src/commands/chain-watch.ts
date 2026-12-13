@@ -97,7 +97,7 @@ export function observe(
   };
 }
 
-function checkSources(files: [string, string][]): void {
+export function checkSources(files: [string, string][]): void {
   for (const [name, source] of files) {
     if (
       /(?:^|[/_.-])(?:creds?|keys?|tokens?|secrets?|credentials?|fixtures?|dumps?|logs?|env|vendor|generated|profiles?|node_modules)(?:[/_.-]|$)/i.test(
