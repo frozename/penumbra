@@ -1,3 +1,4 @@
+import { getScopedWorkEnv } from "@penumbra/config";
 import { loadProjectRegistry } from "@penumbra/core";
 import { loadAgentChatConfig } from "@penumbra/daemon/agentchat-config";
 import {
@@ -417,7 +418,7 @@ export async function createScopedDispatcher(
       );
     return (await r.json()) as Record<string, unknown>;
   }
-  const expected = process.env.PENUMBRA_IMPLEMENT_DAEMON_COMMIT;
+  const expected = getScopedWorkEnv().expected;
   if (expected !== undefined) {
     const archive = readFileSync(join(import.meta.dir, "../../../../BUILD_COMMIT"), "utf8");
     const health = await call("/health");

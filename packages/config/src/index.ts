@@ -8,6 +8,7 @@ export {
   getJobResourceEnv,
   getMcpResponseBudgetTokens,
   getRoleMemoryBudgetEnv,
+  getScopedWorkEnv,
   getSessionExtractMaxCharsPerChunk,
   getSessionExtractMaxChunks,
   getUpdateEnv,

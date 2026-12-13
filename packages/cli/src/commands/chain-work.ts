@@ -1,3 +1,4 @@
+import { getScopedWorkEnv } from "@penumbra/config";
 import { loadProjectRegistry } from "@penumbra/core";
 import { createHash } from "node:crypto";
 import {
@@ -362,7 +363,7 @@ export async function conduct(
     tick: (state: string) => void,
   ) => Promise<{ agent: string; handoff_id: string }>,
 ): Promise<Session> {
-  const loop = createLoop(job, files, checkCandidate, process.env.PENUMBRA_SCOPED_SEGMENTS === "1");
+  const loop = createLoop(job, files, checkCandidate, getScopedWorkEnv().segments);
   const id = crypto.randomUUID(),
     dir = join(parent, id);
   mkdirSync(dir, { mode: 0o700 });

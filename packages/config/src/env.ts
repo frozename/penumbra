@@ -72,6 +72,14 @@ const SystemdSliceUnit = z
     "must be a systemd slice unit name (e.g. penumbra-jobs.slice)",
   );
 const LaunchdLabel = z.string().regex(/^[\w.-]+$/, "must be a launchd label (e.g. dev.foo.daemon)");
+const ScopedWork = z.object({
+  PENUMBRA_IMPLEMENT_DAEMON_COMMIT: z
+    .string()
+    .length(40)
+    .regex(/^[a-f0-9]{40}$/)
+    .optional(),
+  PENUMBRA_SCOPED_SEGMENTS: z.enum(["0", "1"]).optional(),
+});
 const OptStr = z.string().optional();
 const ReqStr = z.string().min(1);
 const OptNonNegInt = NonNegInt.optional();
@@ -94,6 +102,14 @@ const AlibabaSynthMaxPlausiblePct = z.preprocess((v: unknown): unknown => {
 
 export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
   // ── daemon ──────────────────────────────────────────────────────────
+  PENUMBRA_IMPLEMENT_DAEMON_COMMIT: {
+    schema: ScopedWork.shape.PENUMBRA_IMPLEMENT_DAEMON_COMMIT,
+    description: "Expected archive and daemon commit for scoped dispatch.",
+  },
+  PENUMBRA_SCOPED_SEGMENTS: {
+    schema: ScopedWork.shape.PENUMBRA_SCOPED_SEGMENTS,
+    description: "Use segmented context for scoped ACP turns when set to 1.",
+  },
   PENUMBRA_DAEMON_HOST: {
     schema: z.string(),
     default: "127.0.0.1",
@@ -1793,4 +1809,15 @@ export function getDispatchCapsuleMode(env: NodeJS.ProcessEnv = process.env): Di
     >,
   ).parse(subset);
   return parsed.PENUMBRA_DISPATCH_CAPSULE_MODE as DispatchCapsuleMode;
+}
+
+export function getScopedWorkEnv(env: NodeJS.ProcessEnv = process.env): {
+  segments: boolean;
+  expected: string | undefined;
+} {
+  const parsed = ScopedWork.parse(env);
+  return {
+    segments: parsed.PENUMBRA_SCOPED_SEGMENTS === "1",
+    expected: parsed.PENUMBRA_IMPLEMENT_DAEMON_COMMIT,
+  };
 }
