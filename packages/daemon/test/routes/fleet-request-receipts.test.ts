@@ -2,7 +2,7 @@ import { buildServices, loadSqliteVec, migrate, WorkerTokenStore } from "@penumb
 import { TestEmbedder } from "@penumbra/core/testing";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 
 import { createDaemonFetchHandler } from "@src/serve.js";
 import {
@@ -80,7 +80,21 @@ test("only a registered trusted producer can bind a live dispatched claim throug
           ? route
           : undefined,
     });
-    const enabled = createDaemonFetchHandler({ services, token, fleetReceiptAuthority: authority });
+    const reader = "pfr_" + "a".repeat(43);
+    const readerTokenHash = createHash("sha256").update(reader).digest("hex");
+    const enabled = createDaemonFetchHandler({
+      services,
+      token,
+      fleetReceiptAuthority: authority,
+      fleetReceiptReadback: { readerTokenHash },
+    });
+    const remote = createDaemonFetchHandler({
+      services,
+      token,
+      hostname: "0.0.0.0",
+      fleetReceiptAuthority: authority,
+      fleetReceiptReadback: { readerTokenHash },
+    });
     const disabled = createDaemonFetchHandler({ services, token });
     const raw = JSON.stringify({ model, messages: [] });
     const requestId = "logical-1";
@@ -129,9 +143,29 @@ test("only a registered trusted producer can bind a live dispatched claim throug
         request: { method: "POST", url: route.url, requestId, body: new TextEncoder().encode(raw) },
         isClaimCurrent: authority.isClaimCurrent,
       });
-    expect(verify()).toMatchObject({ ordering: "serialized", requestId });
+    const proof = verify();
+    expect(proof).toMatchObject({ ordering: "serialized", requestId });
+    if (!proof) throw new Error("fixture receipt unavailable");
+    const readback = (bearer: string, request?: Partial<RequestInit>): Request =>
+      new Request("http://127.0.0.1/fleet/request-receipt/current", {
+        method: "POST",
+        headers: { authorization: "Bearer " + bearer, "content-type": "application/json" },
+        body: JSON.stringify({ handoff: proof.handoff, claim: proof.claim }),
+        ...request,
+      });
+    expect((await disabled(readback(reader))).status).toBe(404);
+    expect((await remote(readback(reader))).status).toBe(404);
+    expect((await enabled(readback(token))).status).toBe(401);
+    expect((await enabled(readback(primary.token))).status).toBe(401);
+    expect((await enabled(requestReceipt(reader))).status).toBe(401);
+    expect((await enabled(readback(reader, { body: "x".repeat(1025) }))).status).toBe(413);
+    const current = await enabled(readback(reader));
+    expect(current.status).toBe(200);
+    expect(current.headers.get("cache-control")).toBe("no-store");
+    expect(await current.json()).toEqual({ current: true });
     expect(services.handoffWriter.requestCancellation("conversation-a", ts)).toBe(true);
     expect(verify()).toBeNull();
+    expect(await (await enabled(readback(reader))).json()).toEqual({ current: false });
     expect((await enabled(requestReceipt(primary.token))).status).toBe(403);
   } finally {
     db.close();
