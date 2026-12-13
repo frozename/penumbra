@@ -86,6 +86,28 @@ Native TS workflow that dispatches an implementation task to the penumbra fleet,
    - On PASS with no rubric → return green.
 3. **Return** the result with bounded round records (no response body leaks), candidate/verifier/grader handoff references, and the final branch.
 
+## Commit-pinned retries
+
+Set `repair_checkpoints: true` with a full commit ID in `base`,
+`progress_stops: true` and `verify_check: true` to pin each repair to the
+preceding attempt. The default continues to use branch names. Each
+completed candidate must have a clean, complete inspection for the
+requested project, handoff and task base. A fallback or different base
+stops the run with `checkpoint_base_mismatch`.
+
+Each round with a validated candidate records a version 1 `checkpoint`
+with the project, digest of the parsed workflow inputs and project, initial
+base, round base, inspected commit and remaining round count. The enclosing
+round identifies its agent, handoff, autocommit and independent check.
+The next attempt receives the original task and check commands plus a
+bounded, redacted failure excerpt from the capsule formatter. It starts
+from the recorded commit and must earn a fresh verification result.
+Grading after CHECK requires that same verified commit even if the
+candidate branch moves between stages.
+
+These checkpoints apply within a single run. They do not authorize replay
+after an interrupted external operation or land a branch.
+
 ## Repair checkpoints and typed stops
 
 With the default `progress_stops: false`, every FAIL — worker check report, verifier-measured failure, or rubric grade — simply feeds the next round, and `escalate_to` applies only on the final round. With `progress_stops: true`, every FAIL goes through an evidence-bound decision before another round is dispatched:

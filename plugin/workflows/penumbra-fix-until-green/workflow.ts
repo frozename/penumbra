@@ -6,13 +6,13 @@ import { type FanoutTaskResult, runFanout } from "../_shared/fanout.js";
 import { resolveOutDir, sanitizeFileStem } from "../_shared/io.js";
 import { type CandidateRef } from "./candidate.js";
 import { detectBlockedContract, parseCheck, validateCheckCommand } from "./check-parse.js";
+import { compactRepairFailure, inspectDispatch } from "./checkpoint.js";
 import { type FixUntilGreenInput as Input, inputSchema } from "./input.js";
 import {
   agentForRound,
   applyFailureDecision,
   buildFanoutDefaults,
   buildFanoutTask,
-  classifyDispatch,
   failureTail,
   firstNonemptyLine,
   type ProgressState,
@@ -75,6 +75,7 @@ async function runVerification(
     check: input.check,
     candidateBranch: candidate.branch,
     candidateHandoffId: candidate.handoffId,
+    checkpointSha: candidate.checkpoint?.head_sha,
     verifierAgent,
     timeoutMs: input.timeout_ms,
     projectId,
@@ -463,14 +464,28 @@ async function dispatchAndCheck(
     max_rounds: input.max_rounds,
   });
 
-  const fanoutTask = buildFanoutTask(input, roundIndex, agent, state.prevBranch, state.prevOutput);
+  const previous = rounds.at(-1)?.checkpoint;
+  const fanoutTask = buildFanoutTask(
+    input,
+    roundIndex,
+    agent,
+    previous?.head_sha ?? state.prevBranch,
+    previous ? compactRepairFailure(state.prevOutput) : state.prevOutput,
+  );
   const fan = await runFanout(ctx, {
     tasks: [fanoutTask],
     defaults: buildFanoutDefaults(input, projectId),
   });
   const r = fan.results[0] ?? null;
 
-  const dispatch = classifyDispatch(r);
+  const dispatch = await inspectDispatch(
+    ctx,
+    r,
+    input,
+    roundIndex === 0 ? input.base : previous?.head_sha,
+    projectId,
+    roundNumber,
+  );
   if (!dispatch.ok) {
     return dispatchFailureOutcome(ctx, roundNumber, agent, r, dispatch.reason, state, rounds);
   }

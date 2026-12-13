@@ -2368,3 +2368,86 @@ test("rubric cannot approve a different commit after CHECK verified the original
   expect(result.last_output).toContain("HEAD changed");
   expect(ctx.capturedChainStarts).toHaveLength(2);
 });
+
+const checkpointArgs = {
+  base: "d".repeat(40),
+  repair_checkpoints: true,
+  progress_stops: true,
+};
+
+async function checkpointRun(
+  mode: "valid" | "wrong-base" | "fallback" | "moved",
+): Promise<{ result: FixUntilGreenResult; starts: ChainStartRequest[] }> {
+  const ctx = makeTestCtx({
+    fanoutResponses: [
+      { response: "CHECK_RESULT: FAIL\nerror TS2304 in /home/example/repo/src/app.ts" },
+      { response: "CHECK_RESULT: PASS" },
+    ],
+    verifierResponses: [{ ran: true, check_exit: 0 }],
+  });
+  const inspect = ctx.worktreeInspect;
+  if (!inspect) throw new Error("fixture needs inspection");
+  let second = 0;
+  ctx.worktreeInspect = async (id) => {
+    const snapshot = await inspect(id);
+    if (!snapshot) return null;
+    const first = id === "handoff-1";
+    const base = first ? checkpointArgs.base : "b".repeat(40);
+    if (id === "handoff-2") second++;
+    return {
+      ...snapshot,
+      head_sha: first
+        ? "b".repeat(40)
+        : mode === "moved" && second === 1
+          ? "c".repeat(40)
+          : DEFAULT_INSPECT_SHA,
+      base_ref: !first && mode === "wrong-base" ? checkpointArgs.base : base,
+      base_attempted_ref: base,
+      base_fallback: mode === "fallback",
+    };
+  };
+  const result = (await fn(
+    { ...ctx, args: baseArgs(checkpointArgs) },
+    emptyRecall(),
+  )) as FixUntilGreenResult;
+  return { result, starts: ctx.capturedChainStarts ?? [] };
+}
+
+test("checkpoint repairs use the inspected commit and require new evidence after a compiler error", async () => {
+  const { result, starts } = await checkpointRun("valid");
+  expect(result.green).toBe(true);
+  expect(starts[1]?.branch_base).toBe("b".repeat(40));
+  expect(starts[1]?.message).toContain("TS2304");
+  expect(starts[1]?.message).not.toContain("/home/example");
+  expect(starts[2]?.branch_base).toBe(DEFAULT_INSPECT_SHA);
+  expect(result.rounds[0]).toMatchObject({
+    checkpoint: {
+      schema_version: 1,
+      base_sha: checkpointArgs.base,
+      head_sha: "b".repeat(40),
+      remaining_rounds: 2,
+    },
+    verified: false,
+  });
+  expect(result.rounds[1]).toMatchObject({
+    checkpoint: { base_sha: "b".repeat(40), head_sha: DEFAULT_INSPECT_SHA, remaining_rounds: 1 },
+    verified: true,
+  });
+});
+
+for (const mode of ["wrong-base", "fallback", "moved"] as const) {
+  test(`checkpoint repair stops on ${mode} before dispatching the verifier`, async () => {
+    const { result, starts } = await checkpointRun(mode);
+    expect(result.green).toBe(false);
+    expect(result.stop_reason).toBe(
+      mode === "moved" ? "verifier_unavailable" : "checkpoint_base_mismatch",
+    );
+    expect(starts).toHaveLength(mode === "fallback" ? 1 : 2);
+  });
+}
+
+test("checkpoint mode requires a full base commit, progress stops and an independent check", () => {
+  for (const override of [{ base: "main" }, { progress_stops: false }, { verify_check: false }]) {
+    expect(inputSchema.safeParse(baseArgs({ ...checkpointArgs, ...override })).success).toBe(false);
+  }
+});

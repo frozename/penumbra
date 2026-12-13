@@ -286,6 +286,7 @@ export async function runVerifyCheck(
     check: string;
     candidateBranch: string;
     candidateHandoffId: string;
+    checkpointSha?: string | undefined;
     verifierAgent: string;
     timeoutMs: number;
     projectId?: string;
@@ -296,6 +297,7 @@ export async function runVerifyCheck(
   const preInspect = await inspectBoundWorktree(ctx, {
     handoffId: opts.candidateHandoffId,
     branchName: opts.candidateBranch,
+    headSha: opts.checkpointSha,
     projectId,
   });
   if (!preInspect.ok) {
