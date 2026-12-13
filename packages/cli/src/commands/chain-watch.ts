@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 
+import type { ImplementationPin } from "./chain-implement.js";
+import type { Policy } from "./delivery-policy.js";
+
 import { parseWork, snapshot } from "./chain-work.js";
 
 type Rule = {
@@ -8,6 +11,7 @@ type Rule = {
   root: string;
   branch: string;
   trackMain?: boolean;
+  pinnedBase?: string;
   work: Omit<ReturnType<typeof parseWork>, "base" | "role">;
 };
 const digest = (data: unknown): string =>
@@ -46,10 +50,37 @@ export function policies(file: string): Rule[] {
   return rules;
 }
 
+type Destination = Pick<Policy, "project_id" | "root" | "baseBranch">;
+
+function implementationPin(r: Rule, destination?: Destination): ImplementationPin | undefined {
+  if (r.pinnedBase === undefined) return;
+  if (
+    typeof r.pinnedBase !== "string" ||
+    r.trackMain ||
+    !r.work.target ||
+    destination?.project_id !== r.work.project_id ||
+    destination.root !== r.root ||
+    destination.baseBranch !== r.branch
+  )
+    throw new Error("Invalid implementation pin");
+  return { branch: r.branch, commit: r.pinnedBase };
+}
+
+function trackedBase(r: Rule, head: string, git: (...args: string[]) => string): string {
+  if (r.branch !== "main" || r.work.target) throw new Error("Read-only main required");
+  const upstream = git("rev-parse", "--verify", "refs/remotes/origin/main");
+  const common = git("merge-base", head, upstream);
+  if (common === head) return upstream;
+  if (common !== upstream) throw new Error("Diverged branch");
+  return head;
+}
+
 export function observe(
   r: Rule,
   registered: string,
+  destination?: Destination,
 ): {
+  pin?: ImplementationPin;
   trackedMain: boolean;
   rule: string;
   revision: string;
@@ -72,24 +103,20 @@ export function observe(
     git("rev-parse", "--verify", "refs/heads/" + r.branch) !== head
   )
     throw new Error("Branch unavailable");
-  let base = head;
-  if (r.trackMain) {
-    if (r.branch !== "main" || r.work.target) throw new Error("Read-only main required");
-    const upstream = git("rev-parse", "--verify", "refs/remotes/origin/main");
-    const common = git("merge-base", head, upstream);
-    if (common === head) base = upstream;
-    else if (common !== upstream) throw new Error("Diverged branch");
-  }
+  const pin = implementationPin(r, destination);
+  const base = pin?.commit ?? (r.trackMain ? trackedBase(r, head, git) : head);
   const value = { ...r.work, base };
   const job = parseWork(value);
-  const files = [...snapshot(r.root, job, base !== head)];
+  const trackedMain = !pin && base !== head;
+  const files = [...snapshot(r.root, job, pin ?? trackedMain)];
   checkSources(files);
   // An implementation brief already authorizes one detached candidate. A new
   // upstream commit alone must never commission another copy of that edit.
   if (job.target && git("ls-tree", base, "--", job.target))
     throw new Error("Target already exists");
   return {
-    trackedMain: base !== head,
+    ...(pin ? { pin } : {}),
+    trackedMain,
     rule: r.name,
     revision: digest(r),
     fingerprint: job.target ? digest(job.target) : digest(files),

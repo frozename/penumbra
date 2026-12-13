@@ -95,6 +95,24 @@ function git(root: string, args: string[]): string {
     throw new Error("Implementation worktree operation failed");
   return result.stdout.toString().trim();
 }
+export interface ImplementationPin {
+  branch: string;
+  commit: string;
+}
+
+export function checkPinnedBase(root: string, base: string, pin: ImplementationPin): void {
+  const { branch, commit } = pin;
+  if (
+    commit !== base ||
+    !/^[a-f0-9]{40}$/.test(commit) ||
+    !/^[a-z0-9][a-z0-9._/-]*$/i.test(branch) ||
+    git(root, ["symbolic-ref", "HEAD"]) !== "refs/heads/" + branch ||
+    git(root, ["rev-parse", "--verify", "refs/remotes/origin/" + branch]) !== commit ||
+    git(root, ["merge-base", "HEAD", commit]) !== git(root, ["rev-parse", "HEAD"])
+  )
+    throw new Error("Changed project base");
+}
+
 // Large checkouts must not starve permit polling for a concurrent session.
 async function changeWorktree(root: string, args: string[]): Promise<void> {
   const child = Bun.spawn(["/usr/bin/git", "-C", root, "worktree", ...args], {
@@ -295,10 +313,12 @@ export async function executeImplementation(
   out: string,
   propose: Propose,
   verify = checkCandidate,
+  pin?: ImplementationPin,
 ): Promise<Receipt> {
   const j = parseImplementation(job);
+  if (pin) checkPinnedBase(root, j.base, pin);
   if (
-    git(root, ["rev-parse", "HEAD"]) !== j.base ||
+    (!pin && git(root, ["rev-parse", "HEAD"]) !== j.base) ||
     git(root, ["rev-parse", "--show-toplevel"]) !== realpathSync(root)
   )
     throw new Error("Changed project base");
@@ -314,6 +334,7 @@ export async function executeImplementation(
       throw new Error("Unsafe target directory");
     verifyTarget(j, target);
 
+    if (pin) checkPinnedBase(root, j.base, pin);
     const { code, answer, ids } = await proposeCandidate(j, propose, verify);
     if (
       git(tree, ["rev-parse", "HEAD"]) !== j.base ||

@@ -5,9 +5,12 @@ import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 
+import type { ImplementationPin } from "./chain-implement.js";
+
 import { observe, policies } from "./chain-watch.js";
 import { parseWork, readWork, runWorkValue } from "./chain-work.js";
 import { resolveDaemon } from "./chain.js";
+import { deliveryPolicies, validatePolicy } from "./delivery-policy.js";
 import { validateRevision } from "./delivery-revision.js";
 import { workAlerts } from "./work-alerts.js";
 
@@ -320,8 +323,15 @@ export async function queueCommand(root: string, verb: string, arg?: string): Pr
     };
     if (verb === "submit") return queue.detail(queue.submit(readWork(arg ?? ""), lane));
     const config = join(realpathSync(root), "scoped-work", "watches.json");
-    const current = (rule: ReturnType<typeof policies>[number]): ReturnType<typeof observe> =>
-      observe(rule, loadProjectRegistry().get(rule.work.project_id)?.root_path ?? "");
+    const current = (rule: ReturnType<typeof policies>[number]): ReturnType<typeof observe> => {
+      const project = rule.work.project_id;
+      const registered = loadProjectRegistry().get(project)?.root_path ?? "";
+      if (rule.pinnedBase === undefined) return observe(rule, registered);
+      const destination = deliveryPolicies(root).find((p) => p.project_id === project);
+      if (!destination) throw new Error("Missing implementation destination");
+      validatePolicy(destination);
+      return observe(rule, registered, destination);
+    };
     if (verb === "pickup" || verb === "watch-preview") {
       return policies(config).map((rule) => {
         try {
@@ -340,7 +350,7 @@ export async function queueCommand(root: string, verb: string, arg?: string): Pr
     }
     if (verb !== "drain") throw new Error("Unknown queue operation");
     // A submitted job cannot opt itself into a remote-tracking ref.
-    const tracked = new WeakSet<Job>();
+    const tracked = new WeakMap<Job, true | ImplementationPin>();
     return await queue.drain(
       lane,
       async () => {
@@ -371,7 +381,7 @@ export async function queueCommand(root: string, verb: string, arg?: string): Pr
         }
         return ready;
       },
-      (job, linked) => runWorkValue(root, job, linked, tracked.has(job)),
+      (job, linked) => runWorkValue(root, job, linked, tracked.get(job)),
       arg,
       (name, revision, job) => {
         const rule = policies(config).find((r) => r.name === name);
@@ -381,7 +391,8 @@ export async function queueCommand(root: string, verb: string, arg?: string): Pr
         const keys = Object.keys(job).sort();
         if (JSON.stringify(parseWork(entry.value), keys) !== JSON.stringify(job, keys))
           return false;
-        if (entry.trackedMain) tracked.add(job);
+        if (entry.pin) tracked.set(job, entry.pin);
+        else if (entry.trackedMain) tracked.set(job, true);
         return true;
       },
     );

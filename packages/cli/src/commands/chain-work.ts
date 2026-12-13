@@ -16,8 +16,10 @@ import { join } from "node:path";
 
 import {
   checkCandidate,
+  checkPinnedBase,
   createScopedDispatcher,
   executeImplementation,
+  type ImplementationPin,
 } from "./chain-implement.js";
 
 interface Work {
@@ -83,7 +85,11 @@ export function parseWork(value: unknown): Job {
 }
 type Job = Work & { role: Role };
 
-export function snapshot(root: string, j: Job, trackedMain = false): Map<string, string> {
+export function snapshot(
+  root: string,
+  j: Job,
+  sourceRef: boolean | ImplementationPin = false,
+): Map<string, string> {
   function git(...args: string[]): string {
     const r = Bun.spawnSync(["/usr/bin/git", "-C", root, ...args], {
       env: { PATH: "/usr/bin:/bin", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
@@ -93,10 +99,13 @@ export function snapshot(root: string, j: Job, trackedMain = false): Map<string,
     if (!r.success) throw new Error("Snapshot unavailable");
     return r.stdout.toString();
   }
-  if (
-    (trackedMain && j.role === "executor") ||
-    git("rev-parse", trackedMain ? "refs/remotes/origin/main" : "HEAD").trim() !== j.base ||
-    git("rev-parse", "--show-toplevel").trim() !== root
+  if (git("rev-parse", "--show-toplevel").trim() !== root) throw new Error("Changed project base");
+  if (typeof sourceRef === "object") {
+    if (j.role !== "executor") throw new Error("Invalid implementation pin");
+    checkPinnedBase(root, j.base, sourceRef);
+  } else if (
+    (sourceRef && j.role === "executor") ||
+    git("rev-parse", sourceRef ? "refs/remotes/origin/main" : "HEAD").trim() !== j.base
   )
     throw new Error("Changed project base");
   const files = new Map<string, string>();
@@ -481,12 +490,12 @@ export async function runWorkValue(
   storageRoot: string,
   job: Job,
   linked?: (handoff: string) => void,
-  trackedMain = false,
+  sourceRef: boolean | ImplementationPin = false,
 ): Promise<WorkResult> {
   const project = loadProjectRegistry().get(job.project_id);
   if (!project) throw new Error("Unknown project");
   const root = realpathSync(project.root_path);
-  const files = snapshot(root, job, trackedMain);
+  const files = snapshot(root, job, sourceRef);
   const parent = sessionDirectory();
   const run = (): Promise<Session> =>
     conduct(job, files, parent, async (message, tick) => {
@@ -518,6 +527,8 @@ export async function runWorkValue(
       actions = result.actions;
       return { agent: result.agent, handoff_id: result.handoff_id, text: result.code };
     },
+    checkCandidate,
+    typeof sourceRef === "object" ? sourceRef : undefined,
   );
   return { ...receipt, actions };
 }
