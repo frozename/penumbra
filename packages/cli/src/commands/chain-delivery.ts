@@ -64,6 +64,7 @@ interface RecordState {
   commit?: string;
   number?: number;
   url?: string;
+  ciFailure?: { at: number; latest: "pending" | "passed" | "failed" | "unavailable" };
 }
 function init(db: Database): void {
   db.run(
@@ -79,6 +80,7 @@ export function deliveryStatus(db: Database): RecordState[] {
 }
 const terminal = new Set([
   "duplicate",
+  "pending",
   "passed",
   "closed",
   "merged",
@@ -92,6 +94,24 @@ const terminal = new Set([
   "uncertain",
   "blocked",
 ]);
+type Observation = ReturnType<typeof observeDraft> | "unavailable";
+
+function observeHeld(
+  row: RecordState,
+  state: Observation,
+  save: (row: RecordState, state: string) => void,
+): void {
+  const prior = row.ciFailure;
+  const at = prior?.at ?? row.updated;
+  if (state === "closed" || state === "merged" || state === "changed") {
+    row.ciFailure ??= { at, latest: "failed" };
+    save(row, state);
+  } else if (state !== prior?.latest) {
+    row.ciFailure = { at, latest: state };
+    save(row, "failed");
+  }
+}
+
 function observeOrSkip(
   row: RecordState | undefined,
   p: Policy,
@@ -103,9 +123,9 @@ function observeOrSkip(
     row.url &&
     row.commit &&
     rt.observe &&
-    ["passed", "pending", "unavailable"].includes(row.state)
+    ["passed", "pending", "unavailable", "failed"].includes(row.state)
   ) {
-    let state: string;
+    let state: Observation;
     try {
       rt.validate(p);
       requireProof(
@@ -128,7 +148,8 @@ function observeOrSkip(
     } catch {
       state = "unavailable";
     }
-    if (state !== row.state) save(row, state);
+    if (row.state === "failed") observeHeld(row, state, save);
+    else if (state !== row.state) save(row, state);
     return true;
   }
   return row !== undefined && terminal.has(row.state);
@@ -148,6 +169,7 @@ async function advance(
   const save = (r: RecordState, state: string): void => {
     r.state = state;
     r.updated = Date.now();
+    if (state === "failed") r.ciFailure ??= { at: r.updated, latest: "failed" };
     const key =
       state === "duplicate" ? "duplicate:" + q.id : hash(JSON.stringify([r.repo, r.digest]));
     db.run(

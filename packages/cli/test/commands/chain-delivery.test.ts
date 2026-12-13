@@ -347,10 +347,11 @@ for (const ci of ["passed", "failed"] as const) {
       f.rt.publish = (input): Published => ({ ...publish(input), ci: "pending" });
       const initial = await f.tick();
       expect(initial).toMatchObject({ number: 21, state: "pending" });
-      f.rt.publish = (input): Published => ({ ...publish(input), ci });
+      expect(await f.tick()).toEqual(initial);
+      f.rt.observe = (): typeof ci => ci;
       expect(await f.tick()).toMatchObject({ number: 21, commit: initial?.commit, state: ci });
       expect(await f.tick()).toMatchObject({ number: 21, commit: initial?.commit, state: ci });
-      expect(f.counts).toMatchObject({ review: 1, gates: 1, push: 2 });
+      expect(f.counts).toMatchObject({ review: 1, gates: 1, push: 1 });
     },
     60000,
   );
@@ -612,5 +613,67 @@ test("late CI changes and lost reads on a confirmed draft never return to public
   expect((await f.tick())?.state).toBe("passed");
   f.rt.observe = (): "failed" => "failed";
   expect((await f.tick())?.state).toBe("failed");
+  expect(f.counts).toMatchObject({ review: 1, gates: 1, push: 1 });
+}, 60000);
+
+for (const end of ["closed", "merged", "changed"] as const) {
+  test(
+    "failed CI holds publication through reruns until the draft is " + end,
+    async () => {
+      const f = await fixture();
+      const publish = f.rt.publish;
+      f.rt.publish = (input): Published => ({ ...publish(input), ci: "failed" });
+      const failed = await f.tick();
+      expect(failed?.state).toBe("failed");
+      const counts = { ...f.counts };
+      const observed: string[] = [];
+      for (const latest of ["unavailable", "pending", "passed", "failed", "passed"] as const) {
+        f.rt.observe = (pr): "pending" | "failed" | "passed" => {
+          observed.push([pr.number, pr.commit, pr.branch, pr.url].join("/"));
+          if (latest === "unavailable") throw new Error("lost read");
+          return latest;
+        };
+        const held = await f.tick();
+        expect(held).toMatchObject({
+          state: "failed",
+          ciFailure: { at: failed?.updated, latest },
+        });
+        expect(await f.tick()).toEqual(held);
+      }
+      expect(observed).toEqual(
+        Array<string>(10).fill([21, failed?.commit, failed?.branch, failed?.url].join("/")),
+      );
+      f.rt.observe = (): typeof end => end;
+      const final = await f.tick();
+      expect(final).toMatchObject({
+        state: end,
+        ciFailure: { at: failed?.updated, latest: "passed" },
+      });
+      f.rt.observe = (): "passed" => {
+        observed.push("unexpected read");
+        return "passed";
+      };
+      expect(await f.tick()).toEqual(final);
+      expect(observed).toHaveLength(10);
+      expect(f.counts).toEqual(counts);
+    },
+    60000,
+  );
+}
+
+test("a failed draft from an older release retains the original failure time", async () => {
+  const f = await fixture();
+  await f.tick();
+  const db = f.db();
+  try {
+    db.run("UPDATE deliveries SET evidence=json_set(evidence,'$.state','failed','$.updated',123)");
+  } finally {
+    db.close();
+  }
+  f.rt.observe = (): "passed" => "passed";
+  expect(await f.tick()).toMatchObject({
+    state: "failed",
+    ciFailure: { at: 123, latest: "passed" },
+  });
   expect(f.counts).toMatchObject({ review: 1, gates: 1, push: 1 });
 }, 60000);
