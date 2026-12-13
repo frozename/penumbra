@@ -135,7 +135,7 @@ test("local check failures guide bounded edits on the original seat only", async
   const bad = code.replace("a+b", "a-b");
   const job = {
     ...example,
-    revisions: 2,
+    revisions: 2 as const,
     checks: [{ requirement: "positive inputs must add", acceptance: "private-check" }],
   };
   try {
