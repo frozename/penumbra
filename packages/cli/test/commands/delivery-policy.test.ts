@@ -275,6 +275,39 @@ test.skipIf(process.platform !== "darwin")(
 );
 
 test.skipIf(process.platform !== "darwin")(
+  "only the exact registered script gets loopback fixtures without a test subcommand",
+  () => {
+    const f = fixture();
+    f.prepare();
+    const check = process.execPath + " check.ts";
+    const suite = process.execPath + " scripts/test-each.ts";
+    f.register({ verify: { typecheck: [check], tests: [suite] } });
+    mkdirSync(join(f.cwd, "scripts"));
+    const script = `
+      let allowed = false;
+      try {
+        const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
+        try {
+          const reply = await fetch("http://127.0.0.1:" + server.port);
+          allowed = (await reply.text()) === "ok";
+        } finally {
+          server.stop(true);
+        }
+      } catch {}
+      const expected = process.argv[1].endsWith("/scripts/test-each.ts") && process.argv.length === 2;
+      if (allowed !== expected) process.exit(1);
+    `;
+    writeFileSync(join(f.cwd, "check.ts"), script);
+    writeFileSync(join(f.cwd, "scripts/test-each.ts"), script);
+    const commands = [check, suite + " unrelated", suite];
+    expect(() => {
+      runGates({ ...f.policy, commands }, f.cwd);
+    }).not.toThrow();
+  },
+  60000,
+);
+
+test.skipIf(process.platform !== "darwin")(
   "loopback test fixtures are reachable but protected service ports are not",
   () => {
     const f = fixture();

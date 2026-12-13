@@ -148,6 +148,10 @@ function checkOrigin(p: Policy, cwd: string): void {
 }
 
 export function validatePolicy(p: Policy): void {
+  validatedTests(p);
+}
+
+function validatedTests(p: Policy): readonly string[] {
   if (!valid(p)) throw new Error("Invalid delivery policy");
   const entry = loadProjectRegistry().get(p.project_id);
   if (
@@ -168,6 +172,7 @@ export function validatePolicy(p: Policy): void {
     }
   }
   checkOrigin(p, p.root);
+  return entry.verify?.tests ?? [];
 }
 
 function isolated(p: Policy, cwd: string): string {
@@ -286,6 +291,7 @@ function gateCommand(
   search: string,
   extra: number[],
   file: string,
+  registeredTest: boolean,
 ): string[] {
   if (process.platform !== "darwin") throw new Error("Delivery sandbox unavailable");
   const executable = isAbsolute(tool) ? tool : Bun.which(tool, { PATH: search });
@@ -315,14 +321,17 @@ function gateCommand(
   if (install(executable, args))
     profile +=
       '(allow network-outbound (literal "/private/var/run/mDNSResponder") (remote tcp "*:443"))';
-  else if (args.some((arg) => /^(?:test|test:.*|check(?::ci)?|teste:.*)$/.test(arg)))
+  else if (
+    registeredTest ||
+    args.some((arg) => /^(?:test|test:.*|check(?::ci)?|teste:.*)$/.test(arg))
+  )
     profile += localTests(cwd, extra);
   writeFileSync(file, profile, { mode: 0o600, flag: "wx" });
   return ["/usr/bin/sandbox-exec", ...parameters, "-f", file, executable, ...args];
 }
 
 export function runGates(p: Policy, cwd: string): void {
-  validatePolicy(p);
+  const registeredTests = validatedTests(p);
   const gitDir = isolated(p, cwd);
   const scratch = realpathSync(mkdtempSync(join(tmpdir(), "penumbra-gates-")));
   try {
@@ -345,6 +354,7 @@ export function runGates(p: Policy, cwd: string): void {
           search,
           p.testPorts ?? [],
           join(scratch, String(index) + ".sb"),
+          registeredTests.includes(command),
         ),
         {
           cwd,
