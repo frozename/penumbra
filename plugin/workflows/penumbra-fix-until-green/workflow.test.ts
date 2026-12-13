@@ -2335,3 +2335,36 @@ test("#393: a reconciler summary can follow an unfenced FAIL marker", () => {
     ),
   ).toBe("environment_unavailable");
 });
+
+test("rubric cannot approve a different commit after CHECK verified the original candidate", async () => {
+  const ctx = makeTestCtx({
+    fanoutResponses: [{ response: "CHECK_RESULT: PASS" }],
+    verifierResponses: [{ ran: true, check_exit: 0, parity_exit: 0 }],
+    graderResponses: [
+      {
+        overall_pass: true,
+        criteria: [{ index: 1, criterion: "fix", pass: true, evidence: "ok" }],
+      },
+    ],
+  });
+  const inspect = ctx.worktreeInspect;
+  if (!inspect) throw new Error("fixture needs worktree inspection");
+  let inspections = 0;
+  ctx.worktreeInspect = async (handoffId) => {
+    const snapshot = await inspect(handoffId);
+    if (handoffId === "handoff-1") inspections++;
+    if (snapshot && (inspections > 2 || handoffId.startsWith("grader-"))) {
+      return { ...snapshot, head_sha: "c".repeat(40) };
+    }
+    return snapshot;
+  };
+  const result = (await fn(
+    { ...ctx, args: baseArgs({ rubric: ["fix"], parity_check: "bun run check:ci" }) },
+    emptyRecall(),
+  )) as FixUntilGreenResult;
+  expect(result.green).toBe(false);
+  expect(result.ci_parity).toBe(false);
+  expect(result.stop_reason).toBe("grader_unavailable");
+  expect(result.last_output).toContain("HEAD changed");
+  expect(ctx.capturedChainStarts).toHaveLength(2);
+});

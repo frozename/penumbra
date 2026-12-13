@@ -28,7 +28,7 @@ import {
   type RoundRecord,
 } from "./result.js";
 import { runRubricGrade } from "./rubric.js";
-import { runVerifyCheck } from "./verification.js";
+import { runVerifyCheck, verificationEvidence, type VerifyOutcome } from "./verification.js";
 
 export type { RepairStopReason } from "./progress.js";
 export type { FixUntilGreenResult, RoundRecord } from "./result.js";
@@ -64,14 +64,6 @@ type RoundState = ProgressState & {
   consecutiveVerifyNotRun: number;
 };
 
-type VerifyOutcome = {
-  status: "passed" | "failed" | "unavailable" | "not_run";
-  verifierHandoffId: string | null;
-  verifierBranch: string | null;
-  checkExit: number | null;
-  failOutput: string;
-};
-
 async function runVerification(
   ctx: WorkflowCtx,
   input: Input,
@@ -89,28 +81,7 @@ async function runVerification(
     parityCheck: input.parity_check,
   });
 
-  const base = {
-    verifierHandoffId: outcome.verifier_handoff_id,
-    verifierBranch: outcome.verifier_branch,
-  };
-  if (outcome.status === "unavailable") {
-    return { ...base, status: "unavailable", checkExit: null, failOutput: outcome.fail_output };
-  }
-  if (outcome.status === "failed") {
-    const verifierRan = outcome.result?.ran === true;
-    return {
-      ...base,
-      status: verifierRan ? "failed" : "not_run",
-      checkExit: outcome.result?.check_exit ?? null,
-      failOutput: outcome.fail_output,
-    };
-  }
-  return {
-    ...base,
-    status: "passed",
-    checkExit: outcome.result?.check_exit ?? null,
-    failOutput: "",
-  };
+  return verificationEvidence(outcome);
 }
 
 type RubricOutcome = {
@@ -127,6 +98,7 @@ async function runRubric(
   candidate: CandidateRef,
   graderAgent: string,
   projectId: string,
+  verifiedSha: string | undefined,
 ): Promise<RubricOutcome> {
   const outcome = await runRubricGrade(ctx, {
     taskMessage: input.task.message,
@@ -136,6 +108,7 @@ async function runRubric(
     candidateBranch: candidate.branch,
     candidateHandoffId: candidate.handoffId,
     graderAgent,
+    verifiedSha,
     timeoutMs: input.timeout_ms,
     projectId,
   });
@@ -299,7 +272,7 @@ async function handleRubricOutcome(
   r: FanoutTaskResult,
   candidate: CandidateRef,
   input: Input,
-  verify: VerifyOutcome | null,
+  verify: Extract<VerifyOutcome, { status: "passed" }> | null,
   state: RoundState,
   projectId: string,
 ): Promise<RoundResult> {
@@ -315,6 +288,7 @@ async function handleRubricOutcome(
     candidate,
     input.grader_agent ?? "grader",
     projectId,
+    verify?.verifiedSha,
   );
 
   ctx.progress?.("penumbra-fix-until-green: rubric grade", {
