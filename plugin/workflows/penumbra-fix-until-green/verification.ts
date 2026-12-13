@@ -286,6 +286,7 @@ export async function runVerifyCheck(
     check: string;
     candidateBranch: string;
     candidateHandoffId: string;
+    checkpointSha?: string | undefined;
     verifierAgent: string;
     timeoutMs: number;
     projectId?: string;
@@ -296,6 +297,7 @@ export async function runVerifyCheck(
   const preInspect = await inspectBoundWorktree(ctx, {
     handoffId: opts.candidateHandoffId,
     branchName: opts.candidateBranch,
+    headSha: opts.checkpointSha,
     projectId,
   });
   if (!preInspect.ok) {
@@ -376,4 +378,50 @@ export async function runVerifyCheck(
   }
 
   return outcome;
+}
+
+export type VerifyOutcome = {
+  verifierHandoffId: string | null;
+  verifierBranch: string | null;
+  checkExit: number | null;
+  failOutput: string;
+} & (
+  | { status: "passed"; verifiedSha: string }
+  | { status: "failed" }
+  | { status: "unavailable" }
+  | { status: "not_run" }
+);
+
+export function verificationEvidence(outcome: VerifyCheckOutcome): VerifyOutcome {
+  const base = {
+    verifierHandoffId: outcome.verifier_handoff_id,
+    verifierBranch: outcome.verifier_branch,
+  };
+  if (outcome.status === "unavailable") {
+    return { ...base, status: "unavailable", checkExit: null, failOutput: outcome.fail_output };
+  }
+  if (outcome.status === "failed") {
+    const verifierRan = outcome.result?.ran === true;
+    return {
+      ...base,
+      status: verifierRan ? "failed" : "not_run",
+      checkExit: outcome.result?.check_exit ?? null,
+      failOutput: outcome.fail_output,
+    };
+  }
+  if (outcome.status !== "passed" || !outcome.result?.candidate_commit) {
+    return {
+      ...base,
+      status: "unavailable",
+      checkExit: null,
+      failOutput: "Missing verified candidate commit",
+    };
+  }
+  return {
+    ...base,
+    status: "passed",
+    verifiedSha: outcome.result.candidate_commit,
+    checkExit: outcome.result.check_exit,
+    failOutput: "",
+  };
 }

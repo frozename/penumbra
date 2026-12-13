@@ -10,7 +10,7 @@ export type WorktreeBindingExpectation = {
   handoffId: string;
   branchName: string;
   projectId: string;
-  headSha?: string;
+  headSha?: string | undefined;
 };
 
 export type WorktreeBindingResult =

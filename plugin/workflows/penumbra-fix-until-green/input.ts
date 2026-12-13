@@ -64,12 +64,25 @@ export const inputSchema = z
     verify_check: z.boolean().default(true),
     verifier_agent: z.string().min(1).optional(),
     progress_stops: z.boolean().default(false),
+    repair_checkpoints: z.boolean().optional(),
     parity_check: z.string().trim().min(1).optional(),
     rubric: RubricSchema.optional(),
     grader_agent: z.string().min(1).optional(),
   })
   .strict()
   .superRefine((value, refinement) => {
+    if (
+      value.repair_checkpoints &&
+      (!value.progress_stops ||
+        !value.verify_check ||
+        !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value.base))
+    ) {
+      refinement.addIssue({
+        code: "custom",
+        path: ["repair_checkpoints"],
+        message: "repair_checkpoints requires a full base commit, progress_stops and verify_check",
+      });
+    }
     if (!value.verify_check && value.parity_check !== undefined) {
       refinement.addIssue({
         code: "custom",
