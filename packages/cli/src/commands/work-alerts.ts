@@ -12,20 +12,16 @@ export function workAlerts(
     const id = row.id;
     const state = row.state;
     const updated = row.updated;
-    if (state === "unconfirmed" || state === "blocked") {
+    if (["unconfirmed", "blocked"].includes(state)) {
       out.push(id);
       continue;
     }
-    if (state !== "running" && state !== "pending") {
+    if (!["running", "pending"].includes(state)) {
       continue;
     }
     const valid = Number.isSafeInteger(updated) && updated >= 0 && updated <= now;
-    if (!valid) {
-      out.push(id);
-      continue;
-    }
     const idleLimit = state === "running" ? RUNNING_IDLE_MS : PENDING_IDLE_MS;
-    if (now - updated >= idleLimit) {
+    if (!valid || now - updated >= idleLimit) {
       out.push(id);
     }
   }

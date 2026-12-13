@@ -10,7 +10,8 @@ type Rule = {
   trackMain?: boolean;
   work: Omit<ReturnType<typeof parseWork>, "base" | "role">;
 };
-const digest = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex");
+const digest = (data: unknown): string =>
+  createHash("sha256").update(JSON.stringify(data)).digest("hex");
 
 export function policies(file: string): Rule[] {
   const info = lstatSync(file);
@@ -45,9 +46,18 @@ export function policies(file: string): Rule[] {
   return rules;
 }
 
-export function observe(r: Rule, registered: string) {
+export function observe(
+  r: Rule,
+  registered: string,
+): {
+  trackedMain: boolean;
+  rule: string;
+  revision: string;
+  fingerprint: string;
+  value: Rule["work"] & { base: string };
+} {
   if (!registered || realpathSync(registered) !== r.root) throw new Error("Changed registration");
-  const git = (...args: string[]) => {
+  const git = (...args: string[]): string => {
     const p = Bun.spawnSync(["/usr/bin/git", "-C", r.root, ...args], {
       env: { PATH: "/usr/bin:/bin", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
       timeout: 5000,
@@ -64,26 +74,16 @@ export function observe(r: Rule, registered: string) {
     throw new Error("Branch unavailable");
   let base = head;
   if (r.trackMain) {
-    if (r.branch !== "main" || r.work.target) throw Error("Read-only main required");
+    if (r.branch !== "main" || r.work.target) throw new Error("Read-only main required");
     const upstream = git("rev-parse", "--verify", "refs/remotes/origin/main");
     const common = git("merge-base", head, upstream);
     if (common === head) base = upstream;
-    else if (common !== upstream) throw Error("Diverged branch");
+    else if (common !== upstream) throw new Error("Diverged branch");
   }
   const value = { ...r.work, base };
   const job = parseWork(value);
   const files = [...snapshot(r.root, job, base !== head)];
-  for (const [name, source] of files) {
-    if (
-      /(?:^|[/_.-])(?:creds?|keys?|tokens?|secrets?|credentials?|fixtures?|dumps?|logs?|env|vendor|generated|profiles?|node_modules)(?:[/_.-]|$)/i.test(
-        name,
-      ) ||
-      /-----BEGIN [^\n]*PRIVATE KEY|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]{12,}|\b(?:authorization|bearer|password|api[_-]?key|access[_-]?token|client[_-]?secret)\b|[\w.+-]+@[\w.-]+\.[a-z]{2,}/i.test(
-        source,
-      )
-    )
-      throw new Error("Source excluded");
-  }
+  checkSources(files);
   // An implementation brief already authorizes one detached candidate. A new
   // upstream commit alone must never commission another copy of that edit.
   if (job.target && git("ls-tree", base, "--", job.target))
@@ -95,4 +95,18 @@ export function observe(r: Rule, registered: string) {
     fingerprint: job.target ? digest(job.target) : digest(files),
     value,
   };
+}
+
+function checkSources(files: [string, string][]): void {
+  for (const [name, source] of files) {
+    if (
+      /(?:^|[/_.-])(?:creds?|keys?|tokens?|secrets?|credentials?|fixtures?|dumps?|logs?|env|vendor|generated|profiles?|node_modules)(?:[/_.-]|$)/i.test(
+        name,
+      ) ||
+      /-----BEGIN [^\n]*PRIVATE KEY|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]{12,}|\b(?:authorization|bearer|password|api[_-]?key|access[_-]?token|client[_-]?secret)\b|[\w.+-]+@[\w.-]+\.[a-z]{2,}/i.test(
+        source,
+      )
+    )
+      throw new Error("Source excluded");
+  }
 }

@@ -1,5 +1,19 @@
 import { expect, test } from "bun:test";
-import { parseWork, createLoop } from "@src/commands/chain-work.js";
+import { rejects } from "node:assert/strict";
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { checkCandidate, waitForSeat } from "@src/commands/chain-implement.js";
+import { conduct, createLoop, parseWork, snapshot } from "@src/commands/chain-work.js";
 const spec = {
   agent: "included-openai-reviewer-acp",
   project_id: "demo",
@@ -9,9 +23,9 @@ const spec = {
   maxTurns: 3,
 };
 const files = new Map([["foo.ts", "export const x=2"]]);
-const make = () =>
+const make = (): ReturnType<typeof createLoop> =>
   createLoop(parseWork(spec), files, () => {
-    throw Error("read only");
+    throw new Error("read only");
   });
 test("reject arbitrary workspace paths, unscoped seats, inconsistent permissions and excessive turns", () => {
   for (const bad of [
@@ -70,25 +84,12 @@ test("executor revises after a failed sandbox check and only a passing module ca
   expect(loop.step('{"op":"test","code":"export const x=3"}')).toBe(true);
   expect(loop.result().code?.trim()).toBe("export const x=3");
 });
-
-import { conduct, snapshot } from "@src/commands/chain-work.js";
-import { join } from "node:path";
-import {
-  mkdtempSync,
-  rmSync,
-  writeFileSync,
-  symlinkSync,
-  realpathSync,
-  readdirSync,
-  readFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
 test("reads pinned regular blobs only and never follows working checkout or committed links", () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "work-source-")));
   try {
-    const git = (...args: string[]) => {
+    const git = (...args: string[]): string => {
       const r = Bun.spawnSync(["git", ...args], { cwd: dir });
-      if (!r.success) throw Error("fixture");
+      if (!r.success) throw new Error("fixture");
       return r.stdout.toString().trim();
     };
     git("init", "-q");
@@ -118,7 +119,7 @@ test("one handoff earns a follow-up only after its acknowledged read and clears 
   const dir = mkdtempSync(join(tmpdir(), "work-loop-"));
   try {
     const job = parseWork(spec);
-    const r = await conduct(job, files, dir, async (marker, tick) => {
+    const r = await conduct(job, files, dir, (marker, tick) => {
       const path = join(dir, marker.slice("PENUMBRA_WORK_".length));
       tick("dispatched");
       expect(readdirSync(path)).toEqual(["permit-0"]);
@@ -129,16 +130,17 @@ test("one handoff earns a follow-up only after its acknowledged read and clears 
       writeFileSync(join(path, "claim-1"), "");
       writeFileSync(join(path, "answer-1"), '{"op":"finish","summary":"ok"}');
       tick("completed");
-      return { agent: spec.agent, handoff_id: "h" };
+      return Promise.resolve({ agent: spec.agent, handoff_id: "h" });
     });
     expect(r.actions).toEqual(["read", "finish"]);
     expect(readdirSync(dir)).toEqual([]);
-    await expect(
-      conduct(job, files, dir, async (_, tick) => {
+    await rejects(
+      conduct(job, files, dir, (_, tick) => {
         tick("dispatched");
-        throw Error("unknown");
+        return Promise.reject(new Error("unknown"));
       }),
-    ).rejects.toThrow("unknown");
+      /unknown/,
+    );
     expect(readdirSync(dir)).toEqual([]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -159,8 +161,6 @@ test("accepts an exact decision envelope while rejecting extra instructions or f
   expect(() => loop.step(JSON.stringify({ decision: { op: "shell", command: "ls" } }))).toThrow();
   expect(loop.step(JSON.stringify(finish))).toBe(true);
 });
-
-import { checkCandidate } from "@src/commands/chain-implement.js";
 test.skipIf(process.platform !== "darwin")(
   "work requires strict types before runtime acceptance and returns bounded codes",
   () => {
@@ -190,8 +190,6 @@ test.skipIf(process.platform !== "darwin")(
     expect(loop.step(JSON.stringify({ op: "test", code: good }))).toBe(true);
   },
 );
-
-import { waitForSeat } from "@src/commands/chain-implement.js";
 test("waits for healthy scoped routing using read operations before admission", async () => {
   const entry = {
     name: spec.agent,
@@ -200,14 +198,14 @@ test("waits for healthy scoped routing using read operations before admission", 
   let reads = 0;
   await waitForSeat(
     spec.agent,
-    async (path) => {
+    (path) => {
       expect(path).toBe("/chains/agents");
       reads++;
-      return {
+      return Promise.resolve({
         agents: [reads === 1 ? { ...entry, health: { ...entry.health, routable: false } } : entry],
-      };
+      });
     },
-    async () => {},
+    () => Promise.resolve(),
   );
   expect(reads).toBe(2);
   for (const bad of [
@@ -217,13 +215,13 @@ test("waits for healthy scoped routing using read operations before admission", 
     [{ ...entry, health: { state: "unknown" } }],
     [{ ...entry, health: { ...entry.health, checked_at: "2001-01-01" } }],
   ]) {
-    await expect(
+    await rejects(
       waitForSeat(
         spec.agent,
-        async () => ({ agents: bad }),
-        async () => {},
+        () => Promise.resolve({ agents: bad }),
+        () => Promise.resolve(),
       ),
-    ).rejects.toThrow();
+    );
   }
 });
 

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { rejects } from "node:assert/strict";
-import { realpathSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, resolve } from "node:path";
 
@@ -10,6 +10,55 @@ import { AgentConfigSchema } from "@src/config/types.js";
 const pi = process.env.PENUMBRA_TEST_PI_ACP;
 const sample = (file: string): Promise<string> =>
   Bun.file(resolve(import.meta.dir, "../../../../docs/included-inference", file)).text();
+
+async function setupWork(home: string, id: string, port: string): Promise<void> {
+  const dir = resolve(home, "jobs", id);
+  mkdirSync(dir, { recursive: true });
+  mkdirSync(resolve(home, "profile/extensions"));
+  await Bun.write(resolve(home, "profile/extensions/work.ts"), await sample("work-extension.ts"));
+  await Bun.write(resolve(home, "work-session.ts"), await sample("work-session.ts"));
+  await Bun.write(
+    resolve(home, "projects.json"),
+    JSON.stringify({ [realpathSync(resolve(home, "work"))]: "demo" }),
+  );
+  await Bun.write(
+    resolve(home, "loopback.ts"),
+    (await sample("scoped-preload.ts")).replace("7947", port),
+  );
+  const until = Date.now() + 20000;
+  for (let n = 0; n < 2; n++)
+    writeFileSync(
+      resolve(dir, "permit-" + String(n)),
+      JSON.stringify({
+        limit: 2,
+        until,
+        project: "demo",
+        seat: home.split("/").at(-1),
+        prompt: "Respond APPROVED " + String(n),
+      }),
+    );
+}
+async function checkDispatch(
+  mode: string,
+  dispatch: Promise<{ text: string }>,
+  controller: AbortController,
+  disconnected: () => boolean,
+  answerPath: string,
+): Promise<void> {
+  if (mode === "cancels") {
+    expect((await dispatch).text).toBe("");
+    expect(controller.signal.aborted).toBe(true);
+    for (let i = 0; !disconnected() && i < 100; i++) await Bun.sleep(10);
+    expect(disconnected()).toBe(true);
+  } else if (mode === "truncates") {
+    await rejects(dispatch, /max_tokens/);
+  } else {
+    const answer = await dispatch;
+    expect(answer.text).toContain("APPROVED");
+    if (mode === "continues") expect(existsSync(answerPath)).toBe(true);
+    else expect(answer.text).toBe("APPROVED");
+  }
+}
 
 function stream(model: string, messages: boolean, truncated: boolean): Response {
   const events = messages
@@ -166,36 +215,7 @@ globalThis.fetch = Object.assign((input, init) => {
           const work = mode === "continues";
           const id = crypto.randomUUID();
           const launcher = await sample(work ? "scoped-launch.sh" : "launch.sh");
-          if (work) {
-            const dir = resolve(home, "jobs", id);
-            mkdirSync(dir, { recursive: true });
-            mkdirSync(resolve(home, "profile/extensions"));
-            await Bun.write(
-              resolve(home, "profile/extensions/work.ts"),
-              await sample("work-extension.ts"),
-            );
-            await Bun.write(resolve(home, "work-session.ts"), await sample("work-session.ts"));
-            await Bun.write(
-              resolve(home, "projects.json"),
-              JSON.stringify({ [realpathSync(resolve(home, "work"))]: "demo" }),
-            );
-            await Bun.write(
-              resolve(home, "loopback.ts"),
-              (await sample("scoped-preload.ts")).replace("7947", String(server.port)),
-            );
-            const until = Date.now() + 20000;
-            for (let n = 0; n < 2; n++)
-              writeFileSync(
-                resolve(dir, "permit-" + n),
-                JSON.stringify({
-                  limit: 2,
-                  until,
-                  project: "demo",
-                  seat: home.split("/").at(-1),
-                  prompt: "Respond APPROVED " + n,
-                }),
-              );
-          }
+          if (work) await setupWork(home, id, String(server.port));
           expect(launcher).toContain("--no-env-file");
           expect(launcher).toContain("--no-install");
           await Bun.write(
@@ -228,19 +248,13 @@ globalThis.fetch = Object.assign((input, init) => {
             signal: AbortSignal.any([controller.signal, AbortSignal.timeout(16000)]),
             handoff_id: "fixture",
           });
-          if (mode === "cancels") {
-            expect((await dispatch).text).toBe("");
-            expect(controller.signal.aborted).toBe(true);
-            for (let i = 0; !disconnected() && i < 100; i++) await Bun.sleep(10);
-            expect(disconnected()).toBe(true);
-          } else if (mode === "truncates") {
-            await rejects(dispatch, /max_tokens/);
-          } else {
-            const answer = await dispatch;
-            expect(answer.text).toContain("APPROVED");
-            if (work) expect(existsSync(resolve(home, "jobs", id, "answer-1"))).toBe(true);
-            else expect(answer.text).toBe("APPROVED");
-          }
+          await checkDispatch(
+            mode,
+            dispatch,
+            controller,
+            () => disconnected(),
+            resolve(home, "jobs", id, "answer-1"),
+          );
           expect(requests).toEqual(
             Array.from({ length: work ? 2 : 1 }, () => ({
               path: "/included/v1/" + route,

@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { openWorkQueue } from "@src/commands/chain-queue.js";
 const roots: string[] = [];
-const root = () => {
+const root = (): string => {
   const dir = mkdtempSync(join(tmpdir(), "work-queue-"));
   roots.push(dir);
   return dir;
@@ -21,8 +21,8 @@ const job = {
   instruction: "review",
   maxTurns: 3,
 };
-const lane = (j: typeof job) => j.agent.split("-")[1]!;
-const ready = () =>
+const lane = (j: typeof job): string => j.agent.split("-")[1]!;
+const ready = (): Promise<Set<string>> =>
   Promise.resolve(
     new Set([job.agent, "included-second-planner-acp", "included-first-planner-acp"]),
   );
@@ -56,7 +56,7 @@ test("parallel drains overlap independent groups, never duplicate or overlap the
   const calls: string[] = [];
   let release!: () => void;
   const block = new Promise<void>((r) => (release = r));
-  const run = async (j: typeof job) => {
+  const run = async (j: typeof job): Promise<{ summary: string }> => {
     calls.push(lane(j));
     await block;
     return { summary: "ok" };
@@ -86,12 +86,12 @@ test("expired, withdrawn, interrupted and uncertain requests cannot auto-replay"
     a = openWorkQueue(dir, () => now);
   let probes = 0,
     calls = 0;
-  const run = (_job: typeof job, linked: (id: string) => void) => {
+  const run = (_job: typeof job, linked: (id: string) => void): Promise<never> => {
     calls++;
     linked("h01");
     return Promise.reject(new Error("secret"));
   };
-  const offline = () => {
+  const offline = (): Promise<Set<string>> => {
     probes++;
     return Promise.resolve(new Set<string>());
   };
@@ -203,7 +203,7 @@ test("uncertainty pauses the same rule even with fresh commits", async () => {
 test("automatic work shares a rolling project ceiling across roles", async () => {
   let now = 1;
   const q = openWorkQueue(root(), () => now);
-  const submit = (i: number) =>
+  const submit = (i: number): string =>
     q.pickup(
       {
         rule: "rule" + String(i),
@@ -237,7 +237,7 @@ test("operator disposition unblocks future changes only, preserving the refused 
     ready,
     (_j, link) => {
       link("test-handoff");
-      return Promise.reject(Error("failure"));
+      return Promise.reject(new Error("failure"));
     },
     undefined,
     () => true,

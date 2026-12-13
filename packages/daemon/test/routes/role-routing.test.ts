@@ -917,7 +917,7 @@ test("auto exploration cannot substitute outsiders for an exclusively project-sc
     );
     const svc = services(db, cfg);
     svc.taskRouterConfig = routerConfig("auto");
-    const pick = (projectId: string) =>
+    const pick = (projectId: string): ReturnType<typeof resolveSingleRoute> =>
       resolveSingleRoute(svc, "limited-review", "review", "review_adversarial", { projectId });
     expect(pick("not-allowed")).toBeNull();
     expect(pick("cell")?.agent).toBe("alpha");

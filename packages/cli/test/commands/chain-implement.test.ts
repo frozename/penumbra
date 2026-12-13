@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { rejects } from "node:assert/strict";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -139,9 +140,9 @@ test("local check failures guide bounded edits on the original seat only", async
     checks: [{ requirement: "positive inputs must add", acceptance: "private-check" }],
   };
   try {
-    const git = (...args: string[]) => {
+    const git = (...args: string[]): string => {
       const r = Bun.spawnSync(["git", ...args], { cwd: dir });
-      if (r.exitCode) throw Error("fixture");
+      if (r.exitCode) throw new Error("fixture");
       return r.stdout.toString().trim();
     };
     git("init", "-q");
@@ -157,7 +158,9 @@ test("local check failures guide bounded edits on the original seat only", async
     );
     job.base = git("rev-parse", "HEAD");
     const turns: string[] = [];
-    const run = (propose: Parameters<typeof executeImplementation>[3]) =>
+    const run = (
+      propose: Parameters<typeof executeImplementation>[3],
+    ): ReturnType<typeof executeImplementation> =>
       executeImplementation(
         job,
         dir,
@@ -165,7 +168,7 @@ test("local check failures guide bounded edits on the original seat only", async
         propose,
         (source, suite) => suite !== "private-check" || source.trim() === code,
       );
-    const r = await run(async (message, pin) => {
+    const r = await run((message, pin) => {
       turns.push(message);
       expect(message).not.toContain("private-check");
       expect(message).not.toContain("bun:test");
@@ -174,38 +177,50 @@ test("local check failures guide bounded edits on the original seat only", async
         expect(message).toContain(bad);
         expect(message).toContain("positive inputs must add");
       }
-      return { agent, handoff_id: String(turns.length), text: turns.length === 1 ? bad : code };
+      return Promise.resolve({
+        agent,
+        handoff_id: String(turns.length),
+        text: turns.length === 1 ? bad : code,
+      });
     });
     expect(turns).toHaveLength(2);
     expect(r.handoff_ids).toEqual(["1", "2"]);
     expect(r.handoff_id).toBe("2");
     expect(readFileSync(join(r.worktree, job.target), "utf8").trim()).toBe(code);
     let n = 0;
-    await expect(
-      run(async () => ({ agent, handoff_id: String(++n), text: bad + " // " + String(n) })),
-    ).rejects.toThrow("isolated acceptance");
+    await rejects(
+      run(() =>
+        Promise.resolve({ agent, handoff_id: String(++n), text: bad + " // " + String(n) }),
+      ),
+      /isolated acceptance/,
+    );
     expect(n).toBe(3);
     n = 0;
-    await expect(
-      run(async () => ({
-        agent: n++ === 0 ? agent : "included-anthropic-executor-acp",
-        handoff_id: String(n),
-        text: bad,
-      })),
-    ).rejects.toThrow("Unexpected");
+    await rejects(
+      run(() =>
+        Promise.resolve({
+          agent: n++ === 0 ? agent : "included-anthropic-executor-acp",
+          handoff_id: String(n),
+          text: bad,
+        }),
+      ),
+      /Unexpected/,
+    );
     expect(n).toBe(2);
     n = 0;
-    await expect(
-      run(async () => {
+    await rejects(
+      run(() => {
         n++;
-        throw Error("unknown outcome");
+        return Promise.reject(new Error("unknown outcome"));
       }),
-    ).rejects.toThrow("unknown outcome");
+      /unknown outcome/,
+    );
     expect(n).toBe(1);
     n = 0;
-    await expect(
-      run(async () => ({ agent, handoff_id: "duplicate", text: ++n === 1 ? bad : code })),
-    ).rejects.toThrow("Unexpected");
+    await rejects(
+      run(() => Promise.resolve({ agent, handoff_id: "duplicate", text: ++n === 1 ? bad : code })),
+      /Unexpected/,
+    );
     expect(n).toBe(2);
     expect(git("status", "--porcelain")).toBe("");
   } finally {

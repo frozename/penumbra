@@ -3,11 +3,11 @@ import { chmodSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { createLoop, parseWork, snapshot } from "@src/commands/chain-work.js";
 import { observe, policies } from "@src/commands/chain-watch.js";
+import { createLoop, parseWork, snapshot } from "@src/commands/chain-work.js";
 test("only committed approved files on the registered branch can trigger work", () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "watch-")));
-  const git = (...args: string[]) => {
+  const git = (...args: string[]): void => {
     const r = Bun.spawnSync([
       "git",
       "-C",
@@ -30,14 +30,14 @@ test("only committed approved files on the registered branch can trigger work", 
   const rule = { name: "test", root: dir, branch: "main", work };
   try {
     git("init", "-q", "-b", "main");
-    const put = (v: string) => {
+    const put = (v: string): void => {
       writeFileSync(join(dir, "hello.ts"), v);
     };
     put("export const a=1");
     git("add", ".");
     git("commit", "-qm", "first");
     const entry = observe(rule, dir);
-    const prompt = () => {
+    const prompt = (): string => {
       const job = parseWork(observe(rule, dir).value);
       return createLoop(job, snapshot(dir, job), () => false).prompt();
     };

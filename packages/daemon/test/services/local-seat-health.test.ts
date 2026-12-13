@@ -661,7 +661,7 @@ test("scheduled checks refresh project-scoped capacity before the strict expiry"
     agents: () => [localSeat, scoped],
     now: () => time,
     ttlMs: 20_000,
-    fetch: async () => Response.json({ data: [{ id: "fast" }, { id: "bge-m3" }] }),
+    fetch: () => Promise.resolve(Response.json({ data: [{ id: "fast" }, { id: "bge-m3" }] })),
   });
   await service.refresh();
   time += 10_000;
