@@ -315,6 +315,7 @@ export async function runRubricGrade(
     rubric: string[];
     candidateBranch: string;
     candidateHandoffId: string;
+    verifiedSha?: string | undefined;
     graderAgent: string;
     timeoutMs: number;
     projectId?: string;
@@ -325,6 +326,7 @@ export async function runRubricGrade(
     handoffId: opts.candidateHandoffId,
     branchName: opts.candidateBranch,
     projectId,
+    headSha: opts.verifiedSha,
   });
   if (!preInspect.ok) {
     return unavailable(worktreeBindingFailure("Independent rubric candidate pre", preInspect));

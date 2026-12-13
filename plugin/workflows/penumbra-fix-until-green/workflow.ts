@@ -6,13 +6,13 @@ import { type FanoutTaskResult, runFanout } from "../_shared/fanout.js";
 import { resolveOutDir, sanitizeFileStem } from "../_shared/io.js";
 import { type CandidateRef } from "./candidate.js";
 import { detectBlockedContract, parseCheck, validateCheckCommand } from "./check-parse.js";
+import { compactRepairFailure, inspectDispatch } from "./checkpoint.js";
 import { type FixUntilGreenInput as Input, inputSchema } from "./input.js";
 import {
   agentForRound,
   applyFailureDecision,
   buildFanoutDefaults,
   buildFanoutTask,
-  classifyDispatch,
   failureTail,
   firstNonemptyLine,
   type ProgressState,
@@ -28,7 +28,7 @@ import {
   type RoundRecord,
 } from "./result.js";
 import { runRubricGrade } from "./rubric.js";
-import { runVerifyCheck } from "./verification.js";
+import { runVerifyCheck, verificationEvidence, type VerifyOutcome } from "./verification.js";
 
 export type { RepairStopReason } from "./progress.js";
 export type { FixUntilGreenResult, RoundRecord } from "./result.js";
@@ -64,14 +64,6 @@ type RoundState = ProgressState & {
   consecutiveVerifyNotRun: number;
 };
 
-type VerifyOutcome = {
-  status: "passed" | "failed" | "unavailable" | "not_run";
-  verifierHandoffId: string | null;
-  verifierBranch: string | null;
-  checkExit: number | null;
-  failOutput: string;
-};
-
 async function runVerification(
   ctx: WorkflowCtx,
   input: Input,
@@ -83,34 +75,14 @@ async function runVerification(
     check: input.check,
     candidateBranch: candidate.branch,
     candidateHandoffId: candidate.handoffId,
+    checkpointSha: candidate.checkpoint?.head_sha,
     verifierAgent,
     timeoutMs: input.timeout_ms,
     projectId,
     parityCheck: input.parity_check,
   });
 
-  const base = {
-    verifierHandoffId: outcome.verifier_handoff_id,
-    verifierBranch: outcome.verifier_branch,
-  };
-  if (outcome.status === "unavailable") {
-    return { ...base, status: "unavailable", checkExit: null, failOutput: outcome.fail_output };
-  }
-  if (outcome.status === "failed") {
-    const verifierRan = outcome.result?.ran === true;
-    return {
-      ...base,
-      status: verifierRan ? "failed" : "not_run",
-      checkExit: outcome.result?.check_exit ?? null,
-      failOutput: outcome.fail_output,
-    };
-  }
-  return {
-    ...base,
-    status: "passed",
-    checkExit: outcome.result?.check_exit ?? null,
-    failOutput: "",
-  };
+  return verificationEvidence(outcome);
 }
 
 type RubricOutcome = {
@@ -127,6 +99,7 @@ async function runRubric(
   candidate: CandidateRef,
   graderAgent: string,
   projectId: string,
+  verifiedSha: string | undefined,
 ): Promise<RubricOutcome> {
   const outcome = await runRubricGrade(ctx, {
     taskMessage: input.task.message,
@@ -136,6 +109,7 @@ async function runRubric(
     candidateBranch: candidate.branch,
     candidateHandoffId: candidate.handoffId,
     graderAgent,
+    verifiedSha,
     timeoutMs: input.timeout_ms,
     projectId,
   });
@@ -299,7 +273,7 @@ async function handleRubricOutcome(
   r: FanoutTaskResult,
   candidate: CandidateRef,
   input: Input,
-  verify: VerifyOutcome | null,
+  verify: Extract<VerifyOutcome, { status: "passed" }> | null,
   state: RoundState,
   projectId: string,
 ): Promise<RoundResult> {
@@ -315,6 +289,7 @@ async function handleRubricOutcome(
     candidate,
     input.grader_agent ?? "grader",
     projectId,
+    verify?.verifiedSha,
   );
 
   ctx.progress?.("penumbra-fix-until-green: rubric grade", {
@@ -489,14 +464,28 @@ async function dispatchAndCheck(
     max_rounds: input.max_rounds,
   });
 
-  const fanoutTask = buildFanoutTask(input, roundIndex, agent, state.prevBranch, state.prevOutput);
+  const previous = rounds.at(-1)?.checkpoint;
+  const fanoutTask = buildFanoutTask(
+    input,
+    roundIndex,
+    agent,
+    previous?.head_sha ?? state.prevBranch,
+    previous ? compactRepairFailure(state.prevOutput) : state.prevOutput,
+  );
   const fan = await runFanout(ctx, {
     tasks: [fanoutTask],
     defaults: buildFanoutDefaults(input, projectId),
   });
   const r = fan.results[0] ?? null;
 
-  const dispatch = classifyDispatch(r);
+  const dispatch = await inspectDispatch(
+    ctx,
+    r,
+    input,
+    roundIndex === 0 ? input.base : previous?.head_sha,
+    projectId,
+    roundNumber,
+  );
   if (!dispatch.ok) {
     return dispatchFailureOutcome(ctx, roundNumber, agent, r, dispatch.reason, state, rounds);
   }
