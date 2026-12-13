@@ -13,6 +13,7 @@ import type { Policy } from "./delivery-policy.js";
 
 import { checkSources } from "./chain-watch.js";
 import { parseWork } from "./chain-work.js";
+import { withHookPath } from "./delivery-github.js";
 
 export const hash = (s: string): string => Bun.SHA256.hash(s, "hex");
 export function requireProof(condition: unknown): asserts condition {
@@ -29,11 +30,19 @@ export interface Queued {
   rule: string | null;
 }
 export function git(cwd: string, ...args: string[]): string {
+  return runGit(cwd, process.env.PATH, args);
+}
+
+export function commitWithHooks(cwd: string, bin: string, title: string): void {
+  withHookPath(bin, (path) => runGit(cwd, path, ["commit", "-m", title]));
+}
+
+function runGit(cwd: string, path: string | undefined, args: string[]): string {
   const r = Bun.spawnSync(["git", ...args], {
     cwd,
-    env: { HOME: homedir(), PATH: process.env.PATH, GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" },
+    env: { HOME: homedir(), PATH: path, GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" },
     stdin: "ignore",
-    timeout: 120000,
+    timeout: args[0] === "commit" ? 3600000 : 120000,
     maxBuffer: 1024 * 1024,
   });
   if (!r.success) throw new Error("Delivery Git operation failed");
@@ -46,6 +55,7 @@ interface Attachment {
 }
 interface Bundle {
   title: string;
+  prBody?: string;
   files: Attachment[];
 }
 function regular(path: string, max = 64000): string {
@@ -55,28 +65,52 @@ function regular(path: string, max = 64000): string {
   requireProof(!data.includes("\uFFFD") && !data.includes("\0"));
   return data;
 }
-function bundle(storage: string, id: string, target: string): Bundle {
+function validateBody(text: string): void {
+  requireProof(
+    typeof text === "string" &&
+      text.trim().length > 0 &&
+      Buffer.byteLength(text) <= 8192 &&
+      !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(text.replaceAll("\n", "").replaceAll("\t", "")) &&
+      !/<[!?a-z/]|(?:^|\n)[ \t]*(?:```|~~~)|file:\/\/|\/(?:Users|Volumes|home|private|tmp)\//i.test(
+        text,
+      ),
+  );
+  checkSources([["description.md", text]]);
+}
+
+function allowedAttachment(target: string, path: string): boolean {
+  if (dirname(path) === dirname(target)) return true;
+  const workspace = /^(packages\/[a-zA-Z0-9_-]+)\/src\//.exec(target)?.[1];
+  return !!workspace && path.startsWith(workspace + "/test/") && path.endsWith(".test.ts");
+}
+
+function bundle(storage: string, id: string, target: string): Bundle | undefined {
   const path = join(storage, "scoped-work", id + ".json");
-  if (!existsSync(path))
-    return { title: "feat: add " + String(target.split("/").pop()), files: [] };
+  if (!existsSync(path)) return;
   const st = lstatSync(path);
   requireProof(st.uid === process.getuid?.() && !(st.mode & 0o077));
   const b = JSON.parse(regular(path)) as Bundle;
   requireProof(
-    /^[a-z][a-z()/-]*: [a-zA-Z0-9 .,()-]{5,85}$/.test(b.title) &&
+    Object.keys(b).every((key) => ["title", "prBody", "files"].includes(key)) &&
+      typeof b.title === "string" &&
+      /^[a-z][a-z()/-]*: [a-zA-Z0-9 .,()-]{5,85}$/.test(b.title) &&
       Array.isArray(b.files) &&
       b.files.length <= 3,
   );
+  if (b.prBody !== undefined) validateBody(b.prBody);
   const paths = new Set([target]);
   for (const f of b.files) {
     requireProof(
-      !paths.has(f.path) &&
+      Object.keys(f).sort().join(",") === "content,original,path" &&
+        typeof f.path === "string" &&
+        !paths.has(f.path) &&
         /^(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*\.ts$/.test(f.path) &&
-        dirname(f.path) === dirname(target) &&
+        allowedAttachment(target, f.path) &&
         typeof f.content === "string" &&
         f.content.length > 0 &&
         !f.content.includes("\0") &&
-        (f.original === null || /^[a-f0-9]{64}$/.test(f.original)),
+        (f.original === null ||
+          (typeof f.original === "string" && /^[a-f0-9]{64}$/.test(f.original))),
     );
     paths.add(f.path);
   }
@@ -88,6 +122,7 @@ export interface Candidate {
   acceptance: string;
   target: string;
   b: Bundle;
+  hasCompanion: boolean;
   reviewer: string;
   sha: string;
   binding: string;
@@ -147,7 +182,8 @@ export function candidate(storage: string, q: Queued, p: Policy): Candidate {
   );
   const code = regular(join(r.worktree, target), 20000);
   requireProof(hash(code) === r.sha256);
-  const b = bundle(storage, q.id, target);
+  const companion = bundle(storage, q.id, target);
+  const b = companion ?? { title: "feat: add " + String(target.split("/").pop()), files: [] };
   checkSources([
     [target, code],
     ["instruction.ts", j.instruction],
@@ -161,6 +197,7 @@ export function candidate(storage: string, q: Queued, p: Policy): Candidate {
     acceptance,
     target,
     b,
+    hasCompanion: companion !== undefined,
     reviewer,
     sha: r.sha256,
     binding: hash(
@@ -236,6 +273,10 @@ export function prepare(
         "worktree " + cwd + "\nHEAD " + base + "\ndetached\n",
       ),
   );
+  for (const file of b.files) {
+    if (file.original === null && dirname(file.path) !== dirname(target))
+      ensureTestDirectory(cwd, file.path);
+  }
   stageFiles(files, cwd, base, read);
   git(cwd, "add", "--", ...files.map((f) => f.path));
   const patch = diff(cwd, base);
@@ -280,6 +321,16 @@ export function intact(cwd: string, base: string, digest: string, commit?: strin
       git(cwd, "show", "-s", "--format=%P", commit).trim() === base &&
         hash(diff(cwd, base, commit)) === digest,
     );
+}
+
+function ensureTestDirectory(cwd: string, path: string): void {
+  // Walk each component before creating children. Recursive mkdir can follow a symlink.
+  let parent = cwd;
+  for (const name of dirname(path).split("/")) {
+    parent = join(parent, name);
+    if (!existsSync(parent)) mkdirSync(parent, { mode: 0o700 });
+    requireProof(lstatSync(parent).isDirectory() && realpathSync(parent) === parent);
+  }
 }
 
 function stageFiles(

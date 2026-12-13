@@ -1,5 +1,7 @@
 import { type CreatePRResult, normalizePRBase } from "@penumbra/agentchat/worker/github-pr-helper";
-import { homedir } from "node:os";
+import { existsSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
 
 export interface DraftInput {
   cwd: string;
@@ -11,29 +13,50 @@ export interface DraftInput {
   login: string;
   title: string;
   body: string;
+  requiredChecks?: string[];
+  hookBin?: string;
   expected?: CreatePRResult;
 }
 
 type Run = (file: "git" | "gh", args: string[]) => string;
 type Draft = CreatePRResult & { ci: "pending" | "passed" | "failed" };
 
-function commands(cwd: string): Run {
+export function withHookPath<T>(bin: string, run: (path: string) => T): T {
+  const path = ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+  const bun = join(bin, "bun");
+  if (!existsSync(bun)) return run(bin + path);
+  const dir = mkdtempSync(join(tmpdir(), "delivery-hook-"));
+  try {
+    symlinkSync(realpathSync(bun), join(dir, "bunx"));
+    return run(dir + ":" + bin + path);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function commands(cwd: string, bin?: string): Run {
   const home = homedir();
   return (file, args) => {
-    const result = Bun.spawnSync([file, ...args], {
-      cwd,
-      env: {
-        HOME: home,
-        PATH: home + "/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-        GIT_TERMINAL_PROMPT: "0",
-        GH_PROMPT_DISABLED: "1",
-        GH_HOST: "github.com",
-      },
-      timeout: 120000,
-      maxBuffer: 1024 * 1024,
-    });
-    if (!result.success) throw new Error("Delivery " + file + " operation failed");
-    return result.stdout.toString().replace(/\n$/, "");
+    const pushing = file === "git" && args.includes("push");
+    const execute = (path: string): string => {
+      const result = Bun.spawnSync([file, ...args], {
+        cwd,
+        env: {
+          HOME: home,
+          PATH: path,
+          GIT_TERMINAL_PROMPT: "0",
+          GH_PROMPT_DISABLED: "1",
+          GH_HOST: "github.com",
+        },
+        timeout: pushing ? 3600000 : 120000,
+        maxBuffer: pushing ? 16 * 1024 * 1024 : 1024 * 1024,
+      });
+      if (!result.success) throw new Error("Delivery " + file + " operation failed");
+      return result.stdout.toString().replace(/\n$/, "");
+    };
+    return pushing
+      ? withHookPath(bin ?? home + "/.bun/bin", execute)
+      : execute("/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
   };
 }
 
@@ -163,17 +186,28 @@ function remoteRefs(lines: string, base: string, branch: string): Map<string, st
   return refs;
 }
 
-type Check = { status?: string; conclusion?: string; state?: string };
-function checks(rows: Check[]): Draft["ci"] {
+type Check = {
+  name?: string;
+  context?: string;
+  status?: string;
+  conclusion?: string;
+  state?: string;
+};
+function checks(rows: Check[], required: string[] = []): Draft["ci"] {
   if (!Array.isArray(rows) || !rows.length) return "pending";
+  const missing = new Set(required);
   let pending = false;
   for (const row of rows) {
-    if (row.state === "SUCCESS") continue;
+    if (row.state === "SUCCESS") {
+      missing.delete(row.context ?? "");
+      continue;
+    }
     if (row.state === "ERROR" || row.state === "FAILURE") return "failed";
     if (row.status !== "COMPLETED") pending = true;
     else if (row.conclusion !== "SUCCESS") return "failed";
+    else missing.delete(row.name ?? "");
   }
-  return pending ? "pending" : "passed";
+  return pending || missing.size > 0 ? "pending" : "passed";
 }
 
 function lookup(input: DraftInput, run: Run): Draft | undefined {
@@ -218,10 +252,13 @@ function lookup(input: DraftInput, run: Run): Draft | undefined {
     pr.baseRefName !== input.baseBranch
   )
     throw new Error("Pull request collision");
-  return { number: pr.number, url: pr.url, ci: checks(pr.statusCheckRollup) };
+  return { number: pr.number, url: pr.url, ci: checks(pr.statusCheckRollup, input.requiredChecks) };
 }
 
-export function publishDraft(input: DraftInput, run: Run = commands(input.cwd)): Draft {
+export function publishDraft(
+  input: DraftInput,
+  run: Run = commands(input.cwd, input.hookBin),
+): Draft {
   validate(input, run);
   const existing = lookup(input, run);
   if (
@@ -268,4 +305,50 @@ export function publishDraft(input: DraftInput, run: Run = commands(input.cwd)):
   const created = lookup(input, run);
   if (created?.url !== url) throw new Error("Unconfirmed pull request");
   return created;
+}
+
+export type Observation = Pick<
+  DraftInput,
+  "cwd" | "repo" | "baseBranch" | "branch" | "commit" | "login" | "requiredChecks"
+> &
+  CreatePRResult;
+export function observeDraft(
+  input: Observation,
+  run: Run = commands(input.cwd),
+): Draft["ci"] | "merged" | "closed" | "changed" {
+  if (run("gh", ["api", "--hostname", "github.com", "user", "--jq", ".login"]) !== input.login)
+    throw new Error("Unexpected observation identity");
+  const pr = JSON.parse(
+    run("gh", [
+      "pr",
+      "view",
+      String(input.number),
+      "--repo",
+      "github.com/" + input.repo,
+      "--json",
+      "number,url,state,headRefName,headRefOid,baseRefName,isCrossRepository,author,statusCheckRollup",
+    ]),
+  ) as CreatePRResult & {
+    state: string;
+    headRefName: string;
+    headRefOid: string;
+    baseRefName: string;
+    isCrossRepository?: boolean;
+    author?: { login: string };
+    statusCheckRollup: Check[];
+  };
+  if (
+    pr.number !== input.number ||
+    pr.url !== input.url ||
+    pr.isCrossRepository !== false ||
+    pr.author?.login !== input.login ||
+    pr.headRefName !== input.branch ||
+    pr.headRefOid !== input.commit ||
+    pr.baseRefName !== input.baseBranch
+  )
+    return "changed";
+  if (pr.state === "MERGED") return "merged";
+  if (pr.state === "CLOSED") return "closed";
+  if (pr.state !== "OPEN") throw new Error("Unknown draft state");
+  return checks(pr.statusCheckRollup, input.requiredChecks);
 }

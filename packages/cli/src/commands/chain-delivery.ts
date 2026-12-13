@@ -9,13 +9,20 @@ import type { Policy } from "./delivery-policy.js";
 import type { reviewCandidate } from "./delivery-review.js";
 
 import { checkCandidate } from "./chain-implement.js";
-import { preflight, publishDraft as publish } from "./delivery-github.js";
-import { deliveryPolicies, runGates, validatePolicy } from "./delivery-policy.js";
+import { observeDraft, preflight, publishDraft as publish } from "./delivery-github.js";
+import {
+  deliveryPolicies,
+  hookBin,
+  runGates,
+  validatePolicy,
+  verifyHooks,
+} from "./delivery-policy.js";
 import { reviewCandidate as review } from "./delivery-review.js";
 import { revise, revisionParent } from "./delivery-revision.js";
 import {
   candidate,
   type Candidate,
+  commitWithHooks,
   git,
   hash,
   intact,
@@ -30,6 +37,7 @@ export interface Runtime {
   accept: (code: string, suite: string) => boolean;
   gates: (p: Policy, cwd: string) => void;
   review: typeof reviewCandidate;
+  observe?: typeof observeDraft;
   publish: (input: DraftInput) => ReturnType<typeof publishDraft>;
 }
 
@@ -72,6 +80,10 @@ export function deliveryStatus(db: Database): RecordState[] {
 const terminal = new Set([
   "duplicate",
   "passed",
+  "closed",
+  "merged",
+  "changed",
+  "unavailable",
   "failed",
   "revise",
   "rejected",
@@ -80,6 +92,48 @@ const terminal = new Set([
   "uncertain",
   "blocked",
 ]);
+function observeOrSkip(
+  row: RecordState | undefined,
+  p: Policy,
+  rt: Runtime,
+  save: (row: RecordState, state: string) => void,
+): boolean {
+  if (
+    row?.number &&
+    row.url &&
+    row.commit &&
+    rt.observe &&
+    ["passed", "pending", "unavailable"].includes(row.state)
+  ) {
+    let state: string;
+    try {
+      rt.validate(p);
+      requireProof(
+        row.repo === p.repo &&
+          row.project_id === p.project_id &&
+          row.verified === row.digest &&
+          row.verdict === "approve",
+      );
+      state = rt.observe({
+        cwd: p.root,
+        repo: p.repo,
+        baseBranch: p.baseBranch,
+        branch: row.branch,
+        commit: row.commit,
+        login: p.login,
+        number: row.number,
+        url: row.url,
+        requiredChecks: p.requiredChecks,
+      });
+    } catch {
+      state = "unavailable";
+    }
+    if (state !== row.state) save(row, state);
+    return true;
+  }
+  return row !== undefined && terminal.has(row.state);
+}
+
 async function advance(
   db: Database,
   storage: string,
@@ -91,7 +145,6 @@ async function advance(
     .query<{ evidence: string }, [string]>("SELECT evidence FROM deliveries WHERE job=?")
     .get(q.id);
   let row = old ? (JSON.parse(old.evidence) as RecordState) : undefined;
-  if (row && terminal.has(row.state)) return;
   const save = (r: RecordState, state: string): void => {
     r.state = state;
     r.updated = Date.now();
@@ -102,6 +155,7 @@ async function advance(
       [q.id, key, JSON.stringify(r)],
     );
   };
+  if (observeOrSkip(row, p, rt, save)) return;
   let failure = "blocked";
   try {
     rt.validate(p);
@@ -179,6 +233,7 @@ async function advance(
       },
       save,
       c.b.title,
+      hookBin(p),
     );
     requireProof(row.commit);
     intact(cwd, base, digest, row.commit);
@@ -240,6 +295,7 @@ export async function schedule(
     gates: runGates,
     review,
     publish,
+    observe: observeDraft,
   });
   return deliveryStatus(db);
 }
@@ -287,7 +343,7 @@ async function obtainReview(
       const submit = rt.submit;
       if (
         submit &&
-        !c.b.files.length &&
+        !c.hasCompanion &&
         git(p.root, "rev-parse", "HEAD").trim() === c.job.base &&
         candidate(storage, q, p).binding === c.binding
       ) {
@@ -313,7 +369,10 @@ function publishVerified(
 ): void {
   const { base, digest, branch } = row;
   requireProof(row.commit);
+  verifyHooks(cwd);
   const draft = rt.publish({
+    requiredChecks: p.requiredChecks,
+    hookBin: hookBin(p),
     expected: row.number && row.url ? { number: row.number, url: row.url } : undefined,
     cwd,
     repo: p.repo,
@@ -324,6 +383,7 @@ function publishVerified(
     title: c.b.title,
     login: p.login,
     body: [
+      ...(c.b.prBody ? [c.b.prBody] : []),
       "Implements the scoped change in `" + c.target + "`.",
       "Verified commit `" + row.commit + "` against `" + base + "`.",
       "Isolated acceptance, independent diff review and repository checks passed.",
@@ -408,6 +468,7 @@ function commitVerified(
   failure: (state: string) => void,
   save: (row: RecordState, state: string) => void,
   title: string,
+  bin: string,
 ): void {
   const { base, digest } = row;
   if (row.state === "verified") {
@@ -419,7 +480,8 @@ function commitVerified(
       failure("invalid");
       requireProof(current === base);
       failure("rejected");
-      git(cwd, "commit", "-m", title);
+      verifyHooks(cwd);
+      commitWithHooks(cwd, bin, title);
     }
     failure("invalid");
     const commit = git(cwd, "rev-parse", "HEAD").trim();

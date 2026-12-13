@@ -3,7 +3,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { type DraftInput, preflight, publishDraft } from "@src/commands/delivery-github.js";
+import {
+  type DraftInput,
+  observeDraft,
+  preflight,
+  publishDraft,
+} from "@src/commands/delivery-github.js";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -304,4 +309,47 @@ test("confirmed CI observation requires the original number and URL on the pinne
   expect(f.publish()).toEqual({ ...first, ci: "passed" });
   expect(f.state.pushes).toBe(1);
   expect(f.state.creates).toBe(1);
+}, 60000);
+
+test("delivery waits for every required check on the pinned head, including late failures", () => {
+  const f = fixture();
+  f.input.requiredChecks = ["check", "smoke"];
+  f.pr.statusCheckRollup = [{ name: "check", status: "COMPLETED", conclusion: "SUCCESS" }];
+  expect(f.publish().ci).toBe("pending");
+  f.pr.statusCheckRollup.push({ context: "smoke", state: "FAILURE" });
+  expect(f.publish().ci).toBe("failed");
+  f.pr.statusCheckRollup[1] = { context: "smoke", state: "SUCCESS" };
+  expect(f.publish().ci).toBe("passed");
+  f.pr.statusCheckRollup.push({ name: "late", status: "COMPLETED", conclusion: "FAILURE" });
+  expect(f.publish().ci).toBe("failed");
+  expect(f.state.creates).toBe(1);
+  expect(f.state.pushes).toBe(1);
+}, 60000);
+
+test("confirmed drafts only use read-only GitHub operations and stop when identity changes", () => {
+  const f = fixture();
+  const read = (): ReturnType<typeof observeDraft> =>
+    observeDraft(
+      { ...f.input, requiredChecks: ["check"], number: f.pr.number, url: f.pr.url },
+      (file, args) => {
+        expect(file).toBe("gh");
+        if (args[0] === "api") return f.state.login;
+        expect(args.slice(0, 3)).toEqual(["pr", "view", "11"]);
+        expect(args).toContain("github.com/fixture/demo");
+        return JSON.stringify(f.pr);
+      },
+    );
+  expect(read()).toBe("pending");
+  f.pr.statusCheckRollup = [{ name: "check", status: "COMPLETED", conclusion: "SUCCESS" }];
+  expect(read()).toBe("passed");
+  f.pr.statusCheckRollup = [{ name: "check", status: "COMPLETED", conclusion: "FAILURE" }];
+  expect(read()).toBe("failed");
+  f.pr.state = "CLOSED";
+  expect(read()).toBe("closed");
+  f.pr.state = "MERGED";
+  expect(read()).toBe("merged");
+  f.pr.headRefOid = "1".repeat(40);
+  expect(read()).toBe("changed");
+  f.state.login = "other";
+  expect(read).toThrow();
 }, 60000);

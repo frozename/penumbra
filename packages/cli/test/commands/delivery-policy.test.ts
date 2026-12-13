@@ -309,3 +309,84 @@ test.skipIf(process.platform !== "darwin")(
   },
   60000,
 );
+
+test.skipIf(process.platform !== "darwin")(
+  "repository gates keep private scratch after removing TMPDIR and can stop their child fixture",
+  () => {
+    const f = fixture();
+    f.prepare();
+    writeFileSync(
+      join(f.cwd, "check.ts"),
+      `
+      import { realpathSync } from "node:fs";
+      import { tmpdir } from "node:os";
+      delete process.env.TMPDIR;
+      const fallback = tmpdir() === process.env.HOME;
+      let resolved = false;
+      try { resolved = realpathSync("/etc/hosts") === "/private/etc/hosts"; } catch {}
+      const child = Bun.spawn(["/bin/sleep", "2"]);
+      let stopped = false;
+      try { child.kill(); await child.exited; stopped = child.signalCode === "SIGTERM"; } catch {}
+      await Bun.write("result", JSON.stringify({fallback, resolved, stopped}));
+    `,
+    );
+    runGates(f.policy, f.cwd);
+    expect(JSON.parse(readFileSync(join(f.cwd, "result"), "utf8"))).toEqual({
+      fallback: true,
+      resolved: true,
+      stopped: true,
+    });
+  },
+  30000,
+);
+
+test("named CI requirements must be nonempty, unique and readable", () => {
+  const f = fixture();
+  const valid = { ...f.policy, requiredChecks: ["check (linux)", "build / tests"] };
+  f.set([valid]);
+  expect(deliveryPolicies(f.storage)).toEqual([valid]);
+  for (const requiredChecks of [[], ["x", "x"], [""], ["*"], ["test\nrun"], [23]]) {
+    f.set([{ ...f.policy, requiredChecks }]);
+    expect(() => deliveryPolicies(f.storage)).toThrow();
+  }
+});
+
+test.skipIf(process.platform !== "darwin")(
+  "frozen installs can set up worktree hooks without changing the shared Git config",
+  () => {
+    const f = fixture();
+    f.prepare();
+    f.git("config", "core.hooksPath", ".husky/_");
+    const config = join(f.root, ".git/config");
+    const before = readFileSync(config, "utf8");
+    mkdirSync(join(f.cwd, ".husky"));
+    writeFileSync(join(f.cwd, ".husky/pre-commit"), "exit 0\n");
+    f.git("-C", f.cwd, "add", ".husky/pre-commit");
+    const policy = { ...f.policy, commands: [process.execPath + " install --frozen-lockfile"] };
+    writeFileSync(join(f.cwd, "package.json"), JSON.stringify({ name: "demo", version: "1.0.0" }));
+    expect(() => {
+      runGates(policy, f.cwd);
+    }).toThrow();
+    writeFileSync(
+      join(f.cwd, "package.json"),
+      JSON.stringify({
+        name: "demo",
+        version: "1.0.0",
+        scripts: {
+          prepare:
+            "git config core.hooksPath .husky/_ && mkdir -p .husky/_ && cp .husky/pre-commit .husky/_/pre-commit && chmod +x .husky/_/pre-commit",
+        },
+      }),
+    );
+    runGates(policy, f.cwd);
+    expect(readFileSync(config, "utf8")).toBe(before);
+  },
+  30000,
+);
+
+test("required checks allow localized names and matrix separators", () => {
+  const f = fixture();
+  const p = { ...f.policy, requiredChecks: ["Validação (Ubuntu, x64)"] };
+  f.set([p]);
+  expect(deliveryPolicies(f.storage)).toEqual([p]);
+});

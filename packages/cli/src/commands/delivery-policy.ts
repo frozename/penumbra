@@ -27,6 +27,7 @@ export interface Policy {
   jobs: string[];
   rules: string[];
   testPorts?: number[];
+  requiredChecks?: string[];
 }
 
 const plainWord = /^(?:[A-Za-z0-9_-]+|\/[A-Za-z0-9_@%+:,./-]+)(?: [A-Za-z0-9_@%+:,./=-]+)*$/;
@@ -62,10 +63,15 @@ function valid(value: unknown): value is Policy {
   const p = value as Policy;
   return (
     Object.keys(p)
-      .filter((key) => key !== "testPorts")
+      .filter((key) => key !== "testPorts" && key !== "requiredChecks")
       .sort()
       .join(",") === "baseBranch,commands,jobs,login,project_id,repo,root,rules" &&
     (!Object.hasOwn(p, "testPorts") || (p.testPorts !== undefined && validPorts(p.testPorts))) &&
+    (!Object.hasOwn(p, "requiredChecks") ||
+      (strings(p.requiredChecks, /^[\p{L}\p{N}][\p{L}\p{M}\p{N} ._+(),:/-]{0,119}$/u) &&
+        p.requiredChecks.length > 0 &&
+        p.requiredChecks.length <= 32 &&
+        p.requiredChecks.every((name) => name.trim() === name))) &&
     typeof p.project_id === "string" &&
     /^[a-z][a-z0-9_-]*$/.test(p.project_id) &&
     typeof p.root === "string" &&
@@ -187,7 +193,7 @@ function isolated(p: Policy, cwd: string): string {
 const gateProfile = `(version 1)
 (deny default)
 (allow process-exec process-fork sysctl-read file-read-metadata system-socket)
-(allow signal (target self))
+(allow signal (target self) (target children))
 (allow file-read* (subpath (param "TREE")) (subpath (param "HOME"))
   (subpath (param "COMMON")) (literal (param "TOOL"))
   (literal "/") (subpath "/bin") (subpath "/sbin") (subpath "/usr/bin") (subpath "/usr/share")
@@ -238,6 +244,39 @@ function localTests(cwd: string, extra: number[]): string {
   return rules;
 }
 
+function install(executable: string, args: string[]): boolean {
+  return (
+    (executable.endsWith("/bun") && args[0] === "install" && args.includes("--frozen-lockfile")) ||
+    (executable.endsWith("/npm") && args[0] === "ci")
+  );
+}
+
+export function hookBin(p: Policy): string {
+  const tool = p.commands[0]?.split(" ")[0] ?? "";
+  if (isAbsolute(tool) && /\/(?:bun|npm|node)$/.test(tool)) return dirname(tool);
+  return tool === "npm" || tool === "node" ? "/opt/homebrew/bin" : dirname(process.execPath);
+}
+
+export function verifyHooks(cwd: string): void {
+  const paths = new Set(git(cwd, "ls-files", "--", ".husky").split("\n"));
+  const hooks = [
+    "pre-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-commit",
+    "pre-push",
+  ].filter((name) => paths.has(".husky/" + name));
+  if (!hooks.length) return;
+  const dir = git(cwd, "config", "--get", "core.hooksPath");
+  if (dir !== ".husky/_" && dir !== ".husky") throw new Error("Unexpected Git hooks directory");
+  for (const hook of hooks) {
+    const file = join(cwd, dir, hook);
+    const st = lstatSync(file);
+    if (!st.isFile() || realpathSync(file) !== file || !(st.mode & 0o100))
+      throw new Error("Missing executable Git hook");
+  }
+}
+
 function gateCommand(
   cwd: string,
   home: string,
@@ -273,10 +312,7 @@ function gateCommand(
     parameters.push("-D", name + "=" + parent);
     profile += '(allow file-read* (literal (param "' + name + '")))';
   }
-  if (
-    (executable.endsWith("/bun") && args[0] === "install" && args.includes("--frozen-lockfile")) ||
-    (executable.endsWith("/npm") && args[0] === "ci")
-  )
+  if (install(executable, args))
     profile +=
       '(allow network-outbound (literal "/private/var/run/mDNSResponder") (remote tcp "*:443"))';
   else if (args.some((arg) => /^(?:test|test:.*|check(?::ci)?|teste:.*)$/.test(arg)))
@@ -316,6 +352,11 @@ export function runGates(p: Policy, cwd: string): void {
             PATH: search,
             HOME: home,
             TMPDIR: home,
+            TMP: home,
+            TEMP: home,
+            // Let prepare scripts create worktree-local hook shims without ever
+            // changing the shared checkout's Git configuration.
+            ...(install(resolve(bin, tool), args) ? { GIT_CONFIG: join(home, ".gitconfig") } : {}),
             CI: "1",
             GIT_TERMINAL_PROMPT: "0",
             GIT_OPTIONAL_LOCKS: "0",
@@ -330,6 +371,7 @@ export function runGates(p: Policy, cwd: string): void {
       if (!result.success || result.signalCode || Date.now() > deadline)
         throw new Error("Delivery verification failed at step " + String(index + 1));
     }
+    verifyHooks(cwd);
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

@@ -1,11 +1,20 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { deliver, deliveryStatus, type Runtime } from "@src/commands/chain-delivery.js";
 import { openWorkQueue } from "@src/commands/chain-queue.js";
+import { candidate, type Queued } from "@src/commands/delivery-tree.js";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -52,6 +61,10 @@ async function fixture(
   git("config", "user.name", "Tester");
   git("config", "user.email", "test@example.invalid");
   writeFileSync(join(root, "src/input.ts"), "export const input = 1;\n");
+  if (target.startsWith("packages/")) {
+    mkdirSync(dirname(join(root, target)), { recursive: true });
+    writeFileSync(join(root, dirname(target), "input.ts"), "export const input = 1;\n");
+  }
   git("add", ".");
   git("commit", "-m", "base");
   const base = git("rev-parse", "HEAD");
@@ -396,4 +409,208 @@ test("identical submissions are recorded once without repeated review or accepta
   } finally {
     db.close();
   }
+}, 60000);
+
+const title = "fix(parser): reject unsupported values";
+function companion(f: Fixture, data: unknown): void {
+  writeFileSync(join(f.storage, "scoped-work", f.id + ".json"), JSON.stringify(data), {
+    mode: 0o600,
+  });
+}
+
+function queued(f: Fixture): Queued {
+  const db = f.db();
+  try {
+    return db.query<Queued, [string]>("SELECT *, NULL AS rule FROM jobs WHERE id=?").get(f.id)!;
+  } finally {
+    db.close();
+  }
+}
+
+test("operator Markdown precedes mandatory draft evidence without entering model prompts or status", async () => {
+  const f = await fixture();
+  const prBody = "## Summary\n\nReject unsupported input.\n\n- [x] Add parser coverage";
+  companion(f, { title, files: [], prBody });
+  const { review, publish } = f.rt;
+  f.rt.review = async (...args): Review => {
+    expect(JSON.stringify(args[1])).not.toContain("Add parser coverage");
+    return await review(...args);
+  };
+  f.rt.publish = (input): Published => {
+    expect(input.title).toBe(title);
+    expect(input.body).toStartWith(prBody + "\n\nImplements");
+    expect(input.body).toContain(input.commit);
+    expect(input.body).toEndWith("Pending human review. No automatic merge.");
+    expect(f.git("show", "-s", "--format=%s", input.commit)).toBe(title);
+    return publish(input);
+  };
+  const row = await f.tick();
+  expect(row?.state).toBe("passed");
+  expect(JSON.stringify(row)).not.toContain("Add parser coverage");
+}, 60000);
+
+test("operator metadata and attachment formats reject unknown keys, sensitive and hidden text", async () => {
+  const f = await fixture(),
+    q = queued(f);
+  const fields = { title, files: [] };
+  for (const extra of [
+    { branch: "other" },
+    { files: [{ path: "src/value.test.ts", content: "export {};", original: null, extra: true }] },
+    { title: [title] },
+    { prBody: false },
+    { prBody: "   " },
+    { prBody: "x".repeat(8193) },
+    { prBody: "credentials: password" },
+    { prBody: "Private contact person@example.test" },
+    { prBody: "summary\u001b[2K" },
+    { prBody: "summary\u202e" },
+    { prBody: "<!-- hide review evidence" },
+    { prBody: "See /Users/tester/private.txt" },
+  ]) {
+    companion(f, { ...fields, ...extra });
+    expect(() => candidate(f.storage, q, f.p)).toThrow();
+  }
+}, 60000);
+
+test("legacy companion hashes are unchanged and a changed template invalidates the review", async () => {
+  const f = await fixture(),
+    q = queued(f);
+  const b = { title, files: [] };
+  companion(f, b);
+  const p = f.p;
+  expect(candidate(f.storage, q, p).binding).toBe(
+    Bun.SHA256.hash(
+      JSON.stringify([
+        q.id,
+        q.receipt,
+        q.handoff_id,
+        q.rule,
+        p.root,
+        p.repo,
+        p.baseBranch,
+        p.login,
+        p.commands,
+        p.testPorts ?? [],
+        b,
+      ]),
+      "hex",
+    ),
+  );
+  companion(f, { ...b, prBody: "Original summary." });
+  const review = f.rt.review;
+  f.rt.review = async (...args): Review => {
+    const result = await review(...args);
+    companion(f, { ...b, prBody: "Changed summary." });
+    return result;
+  };
+  expect((await f.tick())?.state).toBe("invalid");
+  expect(f.counts.push).toBe(0);
+}, 60000);
+
+test("workspace implementation includes its own reviewed package regression test in the commit", async () => {
+  const f = await fixture(undefined, "packages/parser/src/lib/value.ts");
+  const path = "packages/parser/test/lib/value.test.ts";
+  const content = "export const regression = true;\n";
+  companion(f, { title, files: [{ path, original: null, content }] });
+  const review = f.rt.review;
+  f.rt.review = async (...args): Review => {
+    expect(args[1].diff).toContain(path);
+    expect(args[1].diff).toContain("+" + content.trim());
+    return await review(...args);
+  };
+  const row = await f.tick();
+  expect(row?.state).toBe("passed");
+  expect(f.git("show", String(row?.commit) + ":" + path)).toBe(content.trim());
+}, 60000);
+
+test("workspace test permission excludes other packages, non-tests, traversal and non-src targets", async () => {
+  const f = await fixture(undefined, "packages/parser/src/lib/value.ts"),
+    q = queued(f);
+  for (const path of [
+    "packages/another/test/value.test.ts",
+    "packages/parser/src/value.test.ts",
+    "packages/parser/tests/value.test.ts",
+    "packages/parser/test/value.ts",
+    "packages/parser/test/../value.test.ts",
+    "packages/parser/test/value.test.tsx",
+    "packages/parser/test/fixtures/value.test.ts",
+  ]) {
+    companion(f, { title, files: [{ path, original: null, content: "export {};" }] });
+    expect(() => candidate(f.storage, q, f.p)).toThrow();
+  }
+  const nonSrc = await fixture(undefined, "packages/parser/tools/value.ts");
+  companion(nonSrc, {
+    title,
+    files: [{ path: "packages/parser/test/value.test.ts", original: null, content: "export {};" }],
+  });
+  expect(() => candidate(nonSrc.storage, queued(nonSrc), nonSrc.p)).toThrow();
+}, 60000);
+
+test("workspace test staging refuses symlink parents before creating any nested directory", async () => {
+  const f = await fixture(undefined, "packages/parser/src/lib/value.ts");
+  const tree = join(f.storage, "scoped-work", "trees", f.id);
+  f.git("worktree", "add", "--detach", tree, f.base);
+  symlinkSync(f.root, join(tree, "packages/parser/test"));
+  companion(f, {
+    title,
+    files: [
+      { path: "packages/parser/test/escaped/value.test.ts", original: null, content: "export {};" },
+    ],
+  });
+  await f.tick();
+  expect(f.counts.review).toBe(0);
+  expect(existsSync(join(f.root, "escaped"))).toBe(false);
+}, 60000);
+
+test("a revision must not silently drop explicit per-job metadata", async () => {
+  const f = await fixture();
+  const review = f.rt.review;
+  f.rt.review = async (...args): Review => ({ ...(await review(...args)), verdict: "revise" });
+  let submissions = 0;
+  f.rt.submit = (): string => {
+    submissions++;
+    return "a".repeat(64);
+  };
+  companion(f, { title, files: [], prBody: "Operator summary." });
+  expect((await f.tick())?.state).toBe("revise");
+  expect(submissions).toBe(0);
+  expect(f.counts.push).toBe(0);
+}, 60000);
+
+test("commit and publication hooks use the same pinned runtime as verification", async () => {
+  const f = await fixture();
+  const bin = join(f.storage, "pinned");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "bun"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  f.p.commands = [join(bin, "bun") + " test"];
+  writeFileSync(
+    join(f.root, ".git/hooks/pre-commit"),
+    '#!/bin/sh\ntest "$(command -v bun)" = "' + bin + '/bun" && bunx --version\n',
+    { mode: 0o700 },
+  );
+  const publish = f.rt.publish;
+  f.rt.publish = (input): Published => {
+    expect(input.hookBin).toBe(bin);
+    return publish(input);
+  };
+  expect((await f.tick())?.state).toBe("passed");
+}, 60000);
+
+test("late CI changes and lost reads on a confirmed draft never return to publication", async () => {
+  const f = await fixture();
+  const first = await f.tick();
+  expect(first?.state).toBe("passed");
+  f.rt.observe = (): never => {
+    throw new Error("no access");
+  };
+  expect((await f.tick())?.state).toBe("unavailable");
+  f.rt.observe = (p): "passed" => {
+    expect(p.commit).toBe(first?.commit ?? "missing");
+    expect(p.number).toBe(21);
+    return "passed";
+  };
+  expect((await f.tick())?.state).toBe("passed");
+  f.rt.observe = (): "failed" => "failed";
+  expect((await f.tick())?.state).toBe("failed");
+  expect(f.counts).toMatchObject({ review: 1, gates: 1, push: 1 });
 }, 60000);
