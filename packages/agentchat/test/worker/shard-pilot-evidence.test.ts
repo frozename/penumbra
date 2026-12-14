@@ -268,7 +268,8 @@ describe("aggregateJob", () => {
   });
 
   test("without an authoritative summary duplicates fall back to the cross-shard basis", () => {
-    const tasks = [task(bunOutput({ pass: ADOPT_NAMES })), task(bunOutput({ pass: ADOPT_NAMES }))];
+    const adopt = `t/engine-adopt.test.ts:\n${bunOutput({ pass: ADOPT_NAMES })}`;
+    const tasks = [task(adopt), task(adopt)];
     const job = aggregateJob({
       tasks,
       authoritative: auth(bunOutput({ pass: ADOPT_NAMES, summary: false })),
