@@ -193,7 +193,9 @@ export type Check = {
   conclusion?: string;
   state?: string;
 };
-export type CheckState = { key?: string; kind: "success" | "failed" | "pending" };
+export type CheckState = { key?: string; kind: "success" | "failed" | "pending" | "neutral" };
+
+const neutral = new Set(["SKIPPED", "NEUTRAL"]);
 
 export function checkStates(rows: Check[]): CheckState[] {
   return rows.map((row) => {
@@ -202,17 +204,26 @@ export function checkStates(rows: Check[]): CheckState[] {
       return { key: row.context, kind: "failed" };
     if (row.status !== "COMPLETED")
       return { key: row.state === undefined ? row.name : row.context, kind: "pending" };
+    if (neutral.has(row.conclusion ?? "")) return { key: row.name, kind: "neutral" };
     return { key: row.name, kind: row.conclusion === "SUCCESS" ? "success" : "failed" };
   });
 }
 
 export function checks(rows: Check[], required: string[] = []): Draft["ci"] {
   if (!Array.isArray(rows) || !rows.length) return "pending";
-  const states = checkStates(rows);
+  const all = checkStates(rows);
+  const states = required.length
+    ? all.filter((s) => s.key !== undefined && required.includes(s.key))
+    : all;
   if (states.some((s) => s.kind === "failed")) return "failed";
   const missing = new Set(required);
   for (const s of states) if (s.kind === "success") missing.delete(s.key ?? "");
-  return states.some((s) => s.kind === "pending") || missing.size > 0 ? "pending" : "passed";
+  // A rollup of only skipped or neutral checks has proven nothing, so it never passes.
+  return states.some((s) => s.kind === "pending") ||
+    missing.size > 0 ||
+    !states.some((s) => s.kind === "success")
+    ? "pending"
+    : "passed";
 }
 
 function lookup(input: DraftInput, run: Run): Draft | undefined {

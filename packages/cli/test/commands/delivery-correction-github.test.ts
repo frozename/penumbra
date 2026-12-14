@@ -17,6 +17,7 @@ afterEach(() => {
 
 const failure = (name: string): object => ({ name, status: "COMPLETED", conclusion: "FAILURE" });
 const success = (name: string): object => ({ name, status: "COMPLETED", conclusion: "SUCCESS" });
+const skipped = (name: string): object => ({ name, status: "COMPLETED", conclusion: "SKIPPED" });
 
 interface Fixture {
   git: (...args: string[]) => string;
@@ -169,10 +170,14 @@ test("inspect classification", () => {
   expect(inspection.baseHead).toBe(f.input.base);
   expect(inspection.pr.number).toBe(11);
   expect(verdict([failure("unit"), failure("lint")])).toBe("unrelated");
-  expect(verdict([failure("unit"), success("lint"), failure("docs")])).toBe("unrelated");
+  expect(verdict([failure("unit"), success("lint"), failure("docs")])).toBe("eligible");
   expect(verdict([failure("unit"), success("lint"), { name: "docs", status: "COMPLETED" }])).toBe(
-    "unrelated",
+    "eligible",
   );
+  expect(verdict([failure("unit"), { context: "lint", state: "ERROR" }])).toBe("unrelated");
+  expect(verdict([failure("unit"), success("lint"), skipped("deploy")])).toBe("eligible");
+  expect(verdict([failure("unit"), skipped("lint")])).toBe("wait");
+  expect(verdict([skipped("unit"), success("lint")])).toBe("unrelated");
   expect(verdict([success("unit"), failure("lint")])).toBe("unrelated");
   expect(verdict([failure("unit"), { context: "unit", state: "FAILURE" }, success("lint")])).toBe(
     "ambiguous",
@@ -182,6 +187,9 @@ test("inspect classification", () => {
   expect(verdict([failure("unit"), { name: "lint", status: "IN_PROGRESS" }])).toBe("wait");
   expect(verdict([failure("unit")])).toBe("wait");
   expect(verdict([failure("unit"), success("lint"), { context: "ci/x", state: "PENDING" }])).toBe(
+    "eligible",
+  );
+  expect(verdict([failure("unit"), success("lint"), { context: "lint", state: "PENDING" }])).toBe(
     "wait",
   );
   f.pr.statusCheckRollup = [failure("unit"), success("lint")];

@@ -324,6 +324,8 @@ test("delivery waits for every required check on the pinned head, including late
   f.pr.statusCheckRollup[1] = { context: "smoke", state: "SUCCESS" };
   expect(f.publish().ci).toBe("passed");
   f.pr.statusCheckRollup.push({ name: "late", status: "COMPLETED", conclusion: "FAILURE" });
+  expect(f.publish().ci).toBe("passed");
+  f.pr.statusCheckRollup.push({ name: "check", status: "COMPLETED", conclusion: "FAILURE" });
   expect(f.publish().ci).toBe("failed");
   expect(f.state.creates).toBe(1);
   expect(f.state.pushes).toBe(1);
@@ -357,6 +359,65 @@ test("confirmed drafts only use read-only GitHub operations and stop when identi
   expect(read).toThrow();
 }, 60000);
 
+const fiscalSyncRollup: Check[] = [
+  { name: "Validação (Ubuntu, x64)", status: "COMPLETED", conclusion: "SUCCESS" },
+  { name: "Validação (Windows, x64)", status: "COMPLETED", conclusion: "SUCCESS" },
+  { name: "lint", status: "COMPLETED", conclusion: "SUCCESS" },
+  { context: "codecov/patch", state: "SUCCESS" },
+  { name: "implantar", status: "COMPLETED", conclusion: "SKIPPED" },
+];
+
+test("the fiscal-sync rollup with a skipped deploy passes with and without requiredChecks", () => {
+  expect(checks(fiscalSyncRollup)).toBe("passed");
+  expect(checks(fiscalSyncRollup, ["Validação (Ubuntu, x64)", "Validação (Windows, x64)"])).toBe(
+    "passed",
+  );
+  const neutral = fiscalSyncRollup.map((row) =>
+    row.name === "implantar" ? { ...row, conclusion: "NEUTRAL" } : row,
+  );
+  expect(checks(neutral)).toBe("passed");
+});
+
+test("requiredChecks judges only the required checks", () => {
+  const required = ["Validação (Ubuntu, x64)"];
+  const broken = [
+    ...fiscalSyncRollup,
+    { name: "docs", status: "COMPLETED", conclusion: "FAILURE" },
+    { context: "ci/x", state: "ERROR" },
+    { name: "slow", status: "IN_PROGRESS" },
+  ];
+  expect(checks(broken, required)).toBe("passed");
+  expect(checks(broken)).toBe("failed");
+  expect(checks(broken.slice(1), required)).toBe("pending");
+  expect(checks([{ name: "lint", status: "COMPLETED", conclusion: "SUCCESS" }], required)).toBe(
+    "pending",
+  );
+  expect(
+    checks(
+      [...broken, { name: required[0], status: "COMPLETED", conclusion: "CANCELLED" }],
+      required,
+    ),
+  ).toBe("failed");
+  expect(checks([...broken, { name: required[0], status: "QUEUED" }], required)).toBe("pending");
+  expect(
+    checks([{ name: required[0], status: "COMPLETED", conclusion: "SKIPPED" }], required),
+  ).toBe("pending");
+});
+
+test("skipped or neutral checks never pass a rollup on their own", () => {
+  for (const conclusion of ["SKIPPED", "NEUTRAL"]) {
+    expect(checks([{ name: "x", status: "COMPLETED", conclusion }])).toBe("pending");
+    expect(
+      checks([
+        { name: "x", status: "COMPLETED", conclusion },
+        { name: "y", status: "COMPLETED", conclusion: "FAILURE" },
+      ]),
+    ).toBe("failed");
+  }
+  for (const conclusion of ["CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STALE", undefined])
+    expect(checks([{ name: "x", status: "COMPLETED", conclusion }])).toBe("failed");
+});
+
 function legacyChecks(rows: Check[], required: string[] = []): string {
   if (!Array.isArray(rows) || !rows.length) return "pending";
   const missing = new Set(required);
@@ -374,7 +435,40 @@ function legacyChecks(rows: Check[], required: string[] = []): string {
   return pending || missing.size > 0 ? "pending" : "passed";
 }
 
-test("checks() is unchanged on top of checkStates", () => {
+function neutral(row: Check): boolean {
+  return (
+    row.state !== "SUCCESS" &&
+    row.state !== "ERROR" &&
+    row.state !== "FAILURE" &&
+    row.status === "COMPLETED" &&
+    (row.conclusion === "SKIPPED" || row.conclusion === "NEUTRAL")
+  );
+}
+
+function rowKey(row: Check): string | undefined {
+  const context =
+    row.state === "SUCCESS" ||
+    row.state === "ERROR" ||
+    row.state === "FAILURE" ||
+    (row.status !== "COMPLETED" && row.state !== undefined);
+  return context ? row.context : row.name;
+}
+
+function scopedChecks(rows: Check[], required: string[]): string {
+  const judged = rows.filter(
+    (row) => !neutral(row) && (!required.length || required.includes(rowKey(row) ?? "")),
+  );
+  const results = judged.map((row) => legacyChecks([row]));
+  if (results.includes("failed")) return "failed";
+  const missing = new Set(required);
+  for (const [i, row] of judged.entries())
+    if (results[i] === "passed") missing.delete(rowKey(row) ?? "");
+  return results.includes("pending") || missing.size > 0 || !results.includes("passed")
+    ? "pending"
+    : "passed";
+}
+
+test("checks() matches the legacy rollup except for skipped, neutral and required scoping", () => {
   const pool: Check[] = [
     { state: "SUCCESS" },
     { context: "check", state: "SUCCESS" },
@@ -402,11 +496,14 @@ test("checks() is unchanged on top of checkStates", () => {
   const sets: Check[][] = [[], ...pool.map((row) => [row])];
   for (const a of pool) for (const b of pool) sets.push([a, b], [b, a]);
   for (const a of pool.slice(0, 6)) for (const b of pool.slice(6)) sets.push([a, b, pool[1]!]);
-  for (const rows of sets)
+  for (const rows of sets) {
     for (const required of requirements)
       expect(checks(rows, required)).toBe(
-        legacyChecks(rows, required) as ReturnType<typeof checks>,
+        scopedChecks(rows, required) as ReturnType<typeof checks>,
       );
+    if (!rows.some(neutral))
+      expect(checks(rows)).toBe(legacyChecks(rows) as ReturnType<typeof checks>);
+  }
   expect(checks(undefined as unknown as Check[])).toBe("pending");
   expect(checkStates([{ context: "smoke", name: "x", state: "FAILURE" }])).toEqual([
     { key: "smoke", kind: "failed" },
@@ -423,7 +520,15 @@ test("checks() is unchanged on top of checkStates", () => {
     { key: "c", kind: "pending" },
     { key: "n", kind: "pending" },
   ]);
-  expect(checkStates([{ name: "n", status: "COMPLETED", conclusion: "NEUTRAL" }])).toEqual([
-    { key: "n", kind: "failed" },
+  expect(
+    checkStates([
+      { name: "n", status: "COMPLETED", conclusion: "NEUTRAL" },
+      { name: "s", status: "COMPLETED", conclusion: "SKIPPED" },
+      { context: "s", state: "SKIPPED" },
+    ]),
+  ).toEqual([
+    { key: "n", kind: "neutral" },
+    { key: "s", kind: "neutral" },
+    { key: "s", kind: "pending" },
   ]);
 });

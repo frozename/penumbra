@@ -137,7 +137,9 @@ function classify(rows: Check[], check: string, required: string[]): Verdict {
   const states = Array.isArray(rows) ? checkStates(rows) : [];
   const named = states.filter((state) => state.key === check);
   if (named.length !== 1 || states.some((state) => state.key === undefined)) return "ambiguous";
-  const others = states.filter((state) => state.key !== check);
+  const others = states.filter(
+    (state) => state.key !== check && (!required.length || required.includes(state.key ?? "")),
+  );
   if (named[0]?.kind !== "failed" || others.some((state) => state.kind === "failed"))
     return "unrelated";
   const passed = new Set(others.filter((state) => state.kind === "success").map((s) => s.key));
