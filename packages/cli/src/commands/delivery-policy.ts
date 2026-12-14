@@ -93,13 +93,14 @@ function valid(value: unknown): value is Policy {
   );
 }
 
-export function deliveryPolicies(storageRoot: string): Policy[] {
-  const dir = join(realpathSync(storageRoot), "scoped-work");
+export function readPrivateJson(dir: string, name: string, max: number, optional = false): unknown {
   const owner = process.getuid?.();
   const info = lstatSync(dir);
-  const file = join(dir, "delivery.json");
-  if (!info.isDirectory() || info.uid !== owner || info.mode & 0o077 || realpathSync(file) !== file)
+  const file = join(dir, name);
+  if (!info.isDirectory() || info.uid !== owner || info.mode & 0o077)
     throw new Error("Private delivery directory required");
+  if (optional && !lstatSync(file, { throwIfNoEntry: false })) return undefined;
+  if (realpathSync(file) !== file) throw new Error("Private delivery directory required");
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd);
@@ -108,25 +109,30 @@ export function deliveryPolicies(storageRoot: string): Policy[] {
       stat.nlink !== 1 ||
       stat.uid !== owner ||
       stat.mode & 0o077 ||
-      stat.size > 262144
+      stat.size > max
     )
       throw new Error("Private delivery policy required");
-    const entries = JSON.parse(readFileSync(fd, "utf8")) as Policy[];
-    if (
-      !Array.isArray(entries) ||
-      entries.length > 7 ||
-      !entries.every(valid) ||
-      !unique(entries.map((p) => p.project_id)) ||
-      !unique(entries.map((p) => p.root)) ||
-      !unique(entries.map((p) => p.repo.toLowerCase())) ||
-      !unique(entries.flatMap((p) => p.jobs)) ||
-      !unique(entries.flatMap((p) => p.rules))
-    )
-      throw new Error("Invalid delivery policies");
-    return entries;
+    return JSON.parse(readFileSync(fd, "utf8")) as unknown;
   } finally {
     closeSync(fd);
   }
+}
+
+export function deliveryPolicies(storageRoot: string): Policy[] {
+  const dir = join(realpathSync(storageRoot), "scoped-work");
+  const entries = readPrivateJson(dir, "delivery.json", 262144) as Policy[];
+  if (
+    !Array.isArray(entries) ||
+    entries.length > 7 ||
+    !entries.every(valid) ||
+    !unique(entries.map((p) => p.project_id)) ||
+    !unique(entries.map((p) => p.root)) ||
+    !unique(entries.map((p) => p.repo.toLowerCase())) ||
+    !unique(entries.flatMap((p) => p.jobs)) ||
+    !unique(entries.flatMap((p) => p.rules))
+  )
+    throw new Error("Invalid delivery policies");
+  return entries;
 }
 
 function git(cwd: string, ...args: string[]): string {

@@ -18,6 +18,7 @@ import { stringify } from "yaml";
 import {
   deliveryPolicies,
   type Policy,
+  readPrivateJson,
   runGates,
   validatePolicy,
   verifyHooks,
@@ -537,3 +538,47 @@ test.skipIf(process.platform !== "darwin")(
   },
   30000,
 );
+
+test("readPrivateJson keeps deliveryPolicies semantics", () => {
+  const f = fixture();
+  const dir = dirname(f.file);
+  const policyError = "Private delivery policy required";
+  const dirError = "Private delivery directory required";
+  expect(readPrivateJson(dir, "delivery.json", 262144)).toEqual([f.policy]);
+  expect(readPrivateJson(dir, "absent.json", 10, true)).toBeUndefined();
+  expect(() => readPrivateJson(dir, "absent.json", 10)).toThrow("ENOENT");
+  expect(() => readPrivateJson(dir, "delivery.json", 10, true)).toThrow(policyError);
+  rmSync(f.file);
+  expect(() => deliveryPolicies(f.storage)).toThrow("ENOENT");
+  f.set([f.policy]);
+  chmodSync(f.file, 0o644);
+  expect(() => deliveryPolicies(f.storage)).toThrow(policyError);
+  expect(() => readPrivateJson(dir, "delivery.json", 262144, true)).toThrow(policyError);
+  chmodSync(f.file, 0o600);
+  linkSync(f.file, f.file + ".copy");
+  expect(() => deliveryPolicies(f.storage)).toThrow(policyError);
+  expect(() => readPrivateJson(dir, "delivery.json", 262144, true)).toThrow(policyError);
+  rmSync(f.file);
+  symlinkSync(f.file + ".copy", f.file);
+  expect(() => deliveryPolicies(f.storage)).toThrow(dirError);
+  expect(() => readPrivateJson(dir, "delivery.json", 262144, true)).toThrow(dirError);
+  rmSync(f.file);
+  rmSync(f.file + ".copy");
+  writeFileSync(
+    f.file,
+    JSON.stringify([{ ...f.policy, rules: ["x".repeat(64)] }]).padEnd(262145, " "),
+    {
+      mode: 0o600,
+    },
+  );
+  expect(() => deliveryPolicies(f.storage)).toThrow(policyError);
+  writeFileSync(f.file, "{", { mode: 0o600 });
+  expect(() => deliveryPolicies(f.storage)).toThrow(SyntaxError);
+  expect(() => readPrivateJson(dir, "delivery.json", 262144, true)).toThrow(SyntaxError);
+  f.set([f.policy]);
+  chmodSync(dir, 0o755);
+  expect(() => deliveryPolicies(f.storage)).toThrow(dirError);
+  expect(() => readPrivateJson(dir, "absent.json", 10, true)).toThrow(dirError);
+  chmodSync(dir, 0o700);
+  expect(deliveryPolicies(f.storage)).toEqual([f.policy]);
+});
