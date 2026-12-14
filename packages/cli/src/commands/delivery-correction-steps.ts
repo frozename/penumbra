@@ -1,5 +1,7 @@
 import type { Database } from "bun:sqlite";
 
+import { join } from "node:path";
+
 import type {
   CorrectionPush,
   CorrectionTarget,
@@ -17,11 +19,16 @@ import {
   originalRow,
   requestId,
 } from "./delivery-correction-policy.js";
+import { hookBin, verifyHooks } from "./delivery-policy.js";
 import { reviewFiles } from "./delivery-review.js";
 import {
   candidate,
   type Candidate,
+  commitWithHooks,
+  diff,
+  git,
   hash,
+  intact,
   type Queued,
   requireProof,
   stageCorrection,
@@ -230,6 +237,10 @@ function fourWay(s: Step, b: Bound): void {
     throw new CorrectionStop("regression-invalid");
 }
 
+function tree(s: Step): string {
+  return join(s.storage, "scoped-work", "trees", s.child);
+}
+
 async function review(s: Step, b: Bound): Promise<void> {
   const { e, row } = s;
   const staged = stageCorrection(
@@ -284,6 +295,78 @@ async function review(s: Step, b: Bound): Promise<void> {
   persist(s, "approved", "review:" + e.review);
 }
 
+function admission(lease: Lease | null): () => void {
+  return (): void => {
+    try {
+      if (lease?.ready()) return;
+    } catch {
+      // A missing sample defers; it never invalidates completed work.
+    }
+    throw new Deferred("capacity");
+  };
+}
+
+function verify(s: Step, admit: () => void): void {
+  const { e, row } = s;
+  const cwd = tree(s);
+  const digest = String(e.digest);
+  const failed = String(e.failedCommit);
+  const check = (): Bound => {
+    const b = bound(s);
+    intact(cwd, row.base, digest, undefined, failed);
+    remote(s, false);
+    return b;
+  };
+  const b = check();
+  fourWay(s, b);
+  try {
+    s.host.gates(s.p, cwd, admit);
+  } catch (error) {
+    if (error instanceof Deferred) throw error;
+    throw new CorrectionStop("rejected");
+  }
+  check();
+  e.verified = digest;
+  e.verification = hash(
+    JSON.stringify([
+      digest,
+      row.base,
+      failed,
+      hash(b.original.acceptance),
+      hash(b.entry.regression),
+      s.p.commands,
+    ]),
+  );
+  persist(s, "verified", "gates:" + digest);
+}
+
+function commit(s: Step, admit: () => void): void {
+  const { e, row } = s;
+  const cwd = tree(s);
+  const digest = String(e.digest);
+  const failed = String(e.failedCommit);
+  const b = bound(s);
+  if (git(cwd, "rev-parse", "HEAD").trim() === failed) {
+    intact(cwd, row.base, digest, undefined, failed);
+    remote(s, false);
+    if (s.host.accept(b.original.code, b.entry.regression))
+      throw new CorrectionStop("regression-invalid");
+    verifyHooks(cwd);
+    admit();
+    try {
+      commitWithHooks(cwd, hookBin(s.p), "fix: correct scoped change for failing required check");
+    } catch {
+      throw new CorrectionStop("rejected");
+    }
+  }
+  const head = git(cwd, "rev-parse", "HEAD").trim();
+  intact(cwd, row.base, digest, head, failed);
+  requireProof(git(cwd, "diff", "--name-only", failed, head).trim() === b.child.target);
+  e.incrementalDigest = hash(diff(cwd, failed, head));
+  e.commit = head;
+  persist(s, "committed", "commit:" + head);
+}
+
 async function steps(s: Step): Promise<void> {
   const { e } = s;
   if (e.state === "executing") {
@@ -295,6 +378,16 @@ async function steps(s: Step): Promise<void> {
     persist(s, "staged", "child:" + s.child);
   }
   if (e.state === "staged") await review(s, bound(s));
+  if (e.state !== "approved" && e.state !== "verified") return;
+  const lease = await s.host.acquire().catch(() => null);
+  try {
+    const admit = admission(lease);
+    admit();
+    if (e.state === "approved") verify(s, admit);
+    commit(s, admit);
+  } finally {
+    await lease?.release();
+  }
 }
 
 export async function proceed(s: Step): Promise<boolean> {
