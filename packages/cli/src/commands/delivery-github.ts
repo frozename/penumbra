@@ -357,3 +357,26 @@ export function observeDraft(
   if (pr.state !== "OPEN") throw new Error("Unknown draft state");
   return checks(pr.statusCheckRollup, input.requiredChecks);
 }
+
+export type HeldObservation = ReturnType<typeof observeDraft> | "unavailable";
+
+export interface Held {
+  updated: number;
+  ciFailure?: { at: number; latest: "pending" | "passed" | "failed" | "unavailable" };
+}
+
+export function observeHeld<T extends Held>(
+  row: T,
+  state: HeldObservation,
+  save: (row: T, state: string) => void,
+): void {
+  const prior = row.ciFailure;
+  const at = prior?.at ?? row.updated;
+  if (state === "closed" || state === "merged" || state === "changed") {
+    row.ciFailure ??= { at, latest: "failed" };
+    save(row, state);
+  } else if (state !== prior?.latest) {
+    row.ciFailure = { at, latest: state };
+    save(row, "failed");
+  }
+}

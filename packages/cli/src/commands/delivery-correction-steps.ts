@@ -9,6 +9,7 @@ import type {
   Publication,
 } from "./delivery-correction-github.js";
 import type { CorrectionEntry, Original } from "./delivery-correction-policy.js";
+import type { Held, observeDraft } from "./delivery-github.js";
 import type { Policy } from "./delivery-policy.js";
 import type { reviewCandidate } from "./delivery-review.js";
 
@@ -53,6 +54,7 @@ export interface CorrectionHost {
   review: typeof reviewCandidate;
   gates: (p: Policy, cwd: string, admit: () => void) => void;
   acquire: () => Promise<Lease | null>;
+  observe?: typeof observeDraft;
   correction?: CorrectionRuntime;
 }
 
@@ -62,6 +64,7 @@ export type CorrectionEvidence = Record<string, unknown> & {
   pushAttempt?: true;
   deferred?: string;
   lastError?: string;
+  ciFailure?: Held["ciFailure"];
 };
 
 export interface Step {
@@ -78,20 +81,20 @@ export interface Step {
   e: CorrectionEvidence;
 }
 
-interface Bound {
+export interface Bound {
   entry: CorrectionEntry;
   original: Candidate;
   child: Candidate;
   handoff: string;
 }
 
-class CorrectionStop extends Error {
+export class CorrectionStop extends Error {
   constructor(readonly code: string) {
     super("Correction " + code);
   }
 }
 
-class Deferred extends Error {
+export class Deferred extends Error {
   constructor(readonly reason: "capacity" | "unavailable") {
     super("Correction deferred");
   }
@@ -156,7 +159,7 @@ export function correctionTarget(
   };
 }
 
-function keep(s: Step): void {
+export function keep(s: Step): void {
   s.e.updated = Date.now();
   s.db.run("UPDATE delivery_corrections SET evidence=? WHERE authorization=?", [
     JSON.stringify(s.e),
@@ -164,7 +167,7 @@ function keep(s: Step): void {
   ]);
 }
 
-function persist(s: Step, state: string, reason: string): void {
+export function persist(s: Step, state: string, reason: string): void {
   const from = s.e.state;
   s.e.state = state;
   s.db
@@ -175,7 +178,7 @@ function persist(s: Step, state: string, reason: string): void {
     .immediate();
 }
 
-function bound(s: Step): Bound {
+export function bound(s: Step): Bound {
   s.host.validate(s.p);
   const live = liveEntry(s.rt, s.storage, s.q.id, s.now);
   if (live?.[1] !== s.authorization) throw new CorrectionStop("revoked");
@@ -206,15 +209,22 @@ function bound(s: Step): Bound {
   return { entry: live[0], original, child, handoff: childQ.handoff_id };
 }
 
-function remote(s: Step, strict: boolean): void {
+export function identity(s: Step): Inspection {
   let inspection: Inspection;
   try {
     inspection = s.rt.inspect(correctionTarget(s.p, s.row, String(s.e.check), s.row.commit ?? ""));
   } catch {
     throw new Deferred("unavailable");
   }
-  const { verdict, branchHead } = inspection;
-  if (verdict === "edited") throw new CorrectionStop("edited");
+  const { state } = inspection.pr;
+  if (state === "CLOSED") throw new CorrectionStop("closed");
+  if (state === "MERGED") throw new CorrectionStop("merged");
+  if (inspection.verdict === "edited") throw new CorrectionStop("edited");
+  return inspection;
+}
+
+export function remote(s: Step, strict: boolean): void {
+  const { verdict, branchHead } = identity(s);
   if (verdict === "stale" || branchHead !== s.e.failedCommit) throw new CorrectionStop("stale");
   if (strict && verdict !== "eligible" && verdict !== "wait") throw new CorrectionStop(verdict);
 }
@@ -237,7 +247,7 @@ function fourWay(s: Step, b: Bound): void {
     throw new CorrectionStop("regression-invalid");
 }
 
-function tree(s: Step): string {
+export function tree(s: Step): string {
   return join(s.storage, "scoped-work", "trees", s.child);
 }
 
@@ -295,7 +305,7 @@ async function review(s: Step, b: Bound): Promise<void> {
   persist(s, "approved", "review:" + e.review);
 }
 
-function admission(lease: Lease | null): () => void {
+export function admission(lease: Lease | null): () => void {
   return (): void => {
     try {
       if (lease?.ready()) return;

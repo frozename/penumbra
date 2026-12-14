@@ -13,6 +13,7 @@ import {
   requestId,
   validEntry,
 } from "./delivery-correction-policy.js";
+import { publication, published, watch } from "./delivery-correction-publish.js";
 import {
   appendEvent,
   type CorrectionEvidence,
@@ -308,20 +309,46 @@ function childOutcome(
   return "ended";
 }
 
+const posted = new Set(["committed", "pushing", "syncing", ...published]);
+
 async function held(db: Database, storage: string, hold: CorrectionRow, x: Held): Promise<boolean> {
   const e = JSON.parse(hold.evidence) as CorrectionEvidence;
   if (!hold.child) return true;
+  const s = { ...x, db, storage, authorization: hold.authorization, child: hold.child, e };
   if (e.state === "reviewing") {
     transition(db, hold, "uncertain", "review:replay");
     return false;
   }
   if (e.state === "executing") {
     const outcome = childOutcome(db, storage, hold, x, String(e.job));
-    if (outcome !== "completed") return outcome === "running";
+    if (outcome === "running") return watch(s);
+    if (outcome === "ended") return false;
+  }
+  if (posted.has(e.state)) {
+    await publication(s);
+    return e.pushAttempt === true || active.has(e.state);
   }
   if (!["executing", "staged", "approved", "verified"].includes(e.state)) return true;
-  const { authorization, child } = hold;
-  return await proceed({ ...x, db, storage, authorization, child, e });
+  return await proceed(s);
+}
+
+function consider(db: Database, storage: string, x: Held): boolean {
+  const entry = x.rt.load(storage, x.now).find((e) => e.job === x.q.id);
+  return entry !== undefined && intake(db, storage, { ...x, entry });
+}
+
+async function settled(
+  db: Database,
+  storage: string,
+  hold: CorrectionRow,
+  x: Held,
+): Promise<boolean> {
+  const pushed = (JSON.parse(hold.evidence) as CorrectionEvidence).pushAttempt === true;
+  const frozen = await held(db, storage, hold, x);
+  // A pushed correction can never be followed by another child, but a new entry
+  // still earns its truthful refusal rather than silence.
+  if (frozen && pushed && x.row.state === "failed") consider(db, storage, x);
+  return frozen;
 }
 
 export async function correct(
@@ -339,11 +366,11 @@ export async function correct(
     hold = correctionsTable(db) ? frozen(db, q.id) : undefined;
     known = true;
     if (hold)
-      return !rt || !row || (await held(db, storage, hold, { p, q, row, host, rt, now: rt.now() }));
+      return (
+        !rt || !row || (await settled(db, storage, hold, { p, q, row, host, rt, now: rt.now() }))
+      );
     if (!rt || row?.state !== "failed") return false;
-    const now = rt.now();
-    const entry = rt.load(storage, now).find((e) => e.job === q.id);
-    return entry !== undefined && intake(db, storage, { p, q, row, entry, host, rt, now });
+    return consider(db, storage, { p, q, row, host, rt, now: rt.now() });
   } catch (error) {
     if (known && !hold) return false;
     // Unknown or frozen: observing the original could see a moved head and record it as changed.

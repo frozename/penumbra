@@ -6,7 +6,13 @@ import { join } from "node:path";
 
 import { deliver, deliveryStatus, type Runtime } from "@src/commands/chain-delivery.js";
 import { parseWork } from "@src/commands/chain-work.js";
-import type { Inspection, PullView, Verdict } from "@src/commands/delivery-correction-github.js";
+import type {
+  CorrectionPush,
+  Inspection,
+  Publication,
+  PullView,
+  Verdict,
+} from "@src/commands/delivery-correction-github.js";
 import { type CorrectionEntry, loadCorrections } from "@src/commands/delivery-correction-policy.js";
 
 import { type Evidence, type Fixture, fixture, type Published } from "./delivery-fixture.js";
@@ -17,6 +23,7 @@ export const regression = "import { test } from 'bun:test';\ntest('milliseconds'
 export const corrected = "export const value = 2;\n";
 
 type ReviewInput = Parameters<Runtime["review"]>[1];
+type Observation = ReturnType<NonNullable<Runtime["observe"]>>;
 
 export interface Outcomes {
   acceptanceOld: boolean;
@@ -28,9 +35,20 @@ export interface Outcomes {
 export interface CorrectionHarness {
   f: Fixture;
   code: string;
-  calls: { submit: number; inspect: number; observe: number; review: number; gates: number };
+  calls: {
+    submit: number;
+    inspect: number;
+    observe: number;
+    review: number;
+    gates: number;
+    publish: number;
+  };
   verdict: Verdict;
   branchHead?: string;
+  prState?: string;
+  inspectError?: Error;
+  observation: Observation | Error;
+  publish: (input: CorrectionPush, stillAuthorized: () => boolean) => Publication;
   outcomes: Outcomes;
   reviews: ReviewInput[];
   review: (input: ReviewInput, link: (handoff: string) => void) => Promise<"approve" | "revise">;
@@ -82,10 +100,11 @@ function runtime(h: CorrectionHarness, conn: Database): Runtime {
       h.calls.submit++;
       return queueSubmit(conn, request, lane);
     },
-    observe: (pr): "failed" => {
+    observe: (pr): Observation => {
       h.calls.observe++;
       h.observed.push(pr.commit);
-      return "failed";
+      if (h.observation instanceof Error) throw h.observation;
+      return h.observation;
     },
     review: async (_, input, link): ReturnType<Runtime["review"]> => {
       h.calls.review++;
@@ -109,15 +128,17 @@ function runtime(h: CorrectionHarness, conn: Database): Runtime {
       now: () => Date.now(),
       inspect: (input): Inspection => {
         h.calls.inspect++;
+        if (h.inspectError) throw h.inspectError;
         return {
           verdict: h.verdict,
           baseHead: f.base,
           branchHead: h.branchHead ?? input.failed,
-          pr: {} as PullView,
+          pr: { state: h.prState } as PullView,
         };
       },
-      publish: (): never => {
-        throw new Error("unexpected GitHub write");
+      publish: (input, stillAuthorized): Publication => {
+        h.calls.publish++;
+        return h.publish(input, stillAuthorized);
       },
     },
   };
@@ -139,8 +160,12 @@ export async function correctionHarness(
   const h: CorrectionHarness = {
     f,
     code,
-    calls: { submit: 0, inspect: 0, observe: 0, review: 0, gates: 0 },
+    calls: { submit: 0, inspect: 0, observe: 0, review: 0, gates: 0, publish: 0 },
     verdict: "eligible",
+    observation: "failed",
+    publish: (): never => {
+      throw new Error("unexpected GitHub write");
+    },
     outcomes: {
       acceptanceOld: true,
       regressionOld: false,

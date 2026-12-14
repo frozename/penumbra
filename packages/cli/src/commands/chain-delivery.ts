@@ -6,7 +6,6 @@ import { Database as Lock } from "bun:sqlite";
 import { realpathSync } from "node:fs";
 import { join } from "node:path";
 
-import type { DraftInput, publishDraft } from "./delivery-github.js";
 import type { Policy } from "./delivery-policy.js";
 import type { reviewCandidate } from "./delivery-review.js";
 
@@ -19,7 +18,16 @@ import {
   correctionStatus,
   type WithCorrection,
 } from "./delivery-correction.js";
-import { commands, observeDraft, preflight, publishDraft as publish } from "./delivery-github.js";
+import {
+  commands,
+  type DraftInput,
+  type HeldObservation as Observation,
+  observeDraft,
+  observeHeld,
+  preflight,
+  publishDraft as publish,
+  type publishDraft,
+} from "./delivery-github.js";
 import {
   deliveryPolicies,
   hookBin,
@@ -137,24 +145,6 @@ const terminal = new Set([
   "uncertain",
   "blocked",
 ]);
-type Observation = ReturnType<typeof observeDraft> | "unavailable";
-
-export function observeHeld<T extends Pick<RecordState, "updated" | "ciFailure">>(
-  row: T,
-  state: Observation,
-  save: (row: T, state: string) => void,
-): void {
-  const prior = row.ciFailure;
-  const at = prior?.at ?? row.updated;
-  if (state === "closed" || state === "merged" || state === "changed") {
-    row.ciFailure ??= { at, latest: "failed" };
-    save(row, state);
-  } else if (state !== prior?.latest) {
-    row.ciFailure = { at, latest: state };
-    save(row, "failed");
-  }
-}
-
 function observeOrSkip(
   row: RecordState | undefined,
   p: Policy,
@@ -376,6 +366,7 @@ export async function deliver(
     lock.close();
   }
 }
+export { observeHeld };
 export function scheduledRuntime(storage: string, submit: NonNullable<Runtime["submit"]>): Runtime {
   return {
     submit,
