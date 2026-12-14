@@ -219,7 +219,9 @@ interface PilotProbe {
   requests: RemoteHeavyRunRequest[];
 }
 
-function realPilot(): PilotProbe {
+function realPilot(
+  shardOutput: { stdout: string; exitCode: number } = { stdout: PASS, exitCode: 0 },
+): PilotProbe {
   const records: ShardPilotRecord[] = [];
   const requests: RemoteHeavyRunRequest[] = [];
   const pilot = new ReconcilerShardPilot({
@@ -229,8 +231,7 @@ function realPilot(): PilotProbe {
         requests.push(req);
         return Promise.resolve({
           ran: true,
-          exitCode: 0,
-          stdout: PASS,
+          ...shardOutput,
           stderr: "",
           timedOut: false,
           durationMs: 1,
@@ -255,6 +256,14 @@ function realPilot(): PilotProbe {
   return { pilot, records, requests };
 }
 
+/** Waits for the pilot's one record, so nothing it does can land after a snapshot is taken. */
+async function pilotRecord(probe: PilotProbe): Promise<ShardPilotRecord> {
+  for (let i = 0; i < 400 && probe.records.length === 0; i++) await Bun.sleep(5);
+  const record = probe.records[0];
+  if (record === undefined) throw new Error("the shard pilot emitted no record");
+  return record;
+}
+
 interface RunCapture {
   result: MergeResult;
   progress: string;
@@ -277,6 +286,7 @@ async function reconcileOnce(
   shardPilot: ReconcilerDeps["shardPilot"],
   sha: string,
   extra: Partial<ReconcilerDeps> = {},
+  drain: () => Promise<unknown> = (): Promise<void> => Promise.resolve(),
 ): Promise<RunCapture> {
   mergeBase = sha;
   execHistory = [];
@@ -305,6 +315,7 @@ async function reconcileOnce(
     ...extra,
   };
   const result = await createMergeReconciler(deps)("h-pilot");
+  await drain();
   const normalize = (value: unknown): string =>
     JSON.stringify(value).replaceAll(sha, "<merge-base>");
   return {
@@ -335,9 +346,17 @@ describe("the shard pilot never changes the authoritative reconcile", () => {
       scenario = name;
       const off = await reconcileOnce(undefined, nextSha());
       const probe = realPilot();
-      const on = await reconcileOnce(() => probe.pilot, nextSha());
+      const on = await reconcileOnce(
+        () => probe.pilot,
+        nextSha(),
+        {},
+        () => pilotRecord(probe),
+      );
       await probe.pilot.close();
 
+      // The pilot must really have run, or the comparison below proves nothing.
+      expect(probe.records[0]?.skip_reason).toBeNull();
+      expect(probe.requests.length).toBeGreaterThan(0);
       expect(off.result.status).toBe(status);
       expect(JSON.stringify(on.result)).toBe(JSON.stringify(off.result));
       expect(on.progress).toBe(off.progress);
@@ -383,6 +402,31 @@ describe("the shard pilot never changes the authoritative reconcile", () => {
       expect(on.verdicts).toBe(off.verdicts);
       expect(on.exec).toEqual(off.exec);
     }
+  });
+});
+
+// Kills: a baseline peek that misses the reconcile's cached baseline, which leaves every failing
+// pilot job fail_unbaselined instead of comparing it against the merge-base failures.
+describe("the pilot reuses the reconcile's cached baseline", () => {
+  test.each<[Scenario, string, string]>([
+    ["pre-existing", "daemon suite > already fails", "pass_preexisting"],
+    ["new-fail", "daemon suite > newly fails", "fail"],
+  ])("%s: a failing pilot job is judged against the baseline", async (name, failing, verdict) => {
+    scenario = name;
+    const probe = realPilot({ stdout: failWith(failing), exitCode: 1 });
+    const on = await reconcileOnce(
+      () => probe.pilot,
+      nextSha(),
+      {},
+      () => pilotRecord(probe),
+    );
+    await probe.pilot.close();
+    // The reconcile ran the baseline itself; the pilot only peeked at its cache entry.
+    expect(
+      on.exec.filter((line) => line.startsWith(SCOPED) && line.includes("test-baseline")),
+    ).not.toHaveLength(0);
+    expect(probe.requests.length).toBeGreaterThan(0);
+    expect(probe.records[0]).toMatchObject({ skip_reason: null, shadow_verdict: verdict });
   });
 });
 
