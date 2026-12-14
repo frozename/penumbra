@@ -1015,3 +1015,89 @@ test("kills mutation resolving an invalid shadow without a comparison command", 
     resolveRemoteHeavyConfig({ remote: { enabled: true, backend: "shadow", command: ["runner"] } }),
   ).toBeNull();
 });
+
+describe("pilot placement and timings", () => {
+  const baseReq = {
+    worktreeRoot: "/wt",
+    cwd: "/wt",
+    jobClass: "test" as const,
+    timeoutMs: 1000,
+    tag: "t",
+    argv: ["bun", "test", "./a.test.ts"],
+  };
+
+  test("placement inserts --prefer and --require-os before the tag and the argv", async () => {
+    const { buildTesthostArgv } = await executor();
+    const placed = buildTesthostArgv(resolvedConfig(["runner"]), {
+      ...baseReq,
+      placement: { prefer: "macbook", requireOs: "darwin" },
+    });
+    const plain = buildTesthostArgv(resolvedConfig(["runner"]), baseReq);
+    const tagAt = plain.indexOf("--tag");
+    expect(placed).toEqual([
+      ...plain.slice(0, tagAt),
+      "--prefer",
+      "macbook",
+      "--require-os",
+      "darwin",
+      ...plain.slice(tagAt),
+    ]);
+    expect(placed.indexOf("--prefer")).toBeLessThan(placed.indexOf("--"));
+  });
+
+  test("an absent placement leaves the argv byte-identical", async () => {
+    const { buildTesthostArgv } = await executor();
+    const plain = buildTesthostArgv(resolvedConfig(["runner"]), baseReq);
+    expect(plain).not.toContain("--prefer");
+    expect(plain).not.toContain("--require-os");
+    expect(
+      buildTesthostArgv(resolvedConfig(["runner"]), { ...baseReq, placement: undefined }),
+    ).toEqual(plain);
+  });
+
+  test("recordTimings adds firstOutputAtMs only when requested", async () => {
+    const { createTesthostRunner } = await executor();
+    const dir = tempDir();
+    const record = join(dir, "argv.txt");
+    const client = writeFakeClient(dir, recordingBody(record, { stdout: "out\n", exitCode: 0 }));
+    const runner = createTesthostRunner(() => resolvedConfig([client]), {
+      env: { PATH: "/bin:/usr/bin" },
+      home: dir,
+      log: quietLog,
+    });
+    const req = { ...baseReq, cwd: dir, worktreeRoot: dir };
+    const before = Date.now();
+    const timed = await runner.run({
+      ...req,
+      recordTimings: true,
+      placement: { prefer: "macbook", requireOs: "darwin" },
+    });
+    expect(timed.ran).toBe(true);
+    expect(typeof timed.firstOutputAtMs).toBe("number");
+    expect(timed.firstOutputAtMs ?? 0).toBeGreaterThanOrEqual(before);
+    const recorded = readFileSync(record, "utf8").trim().split("\n");
+    expect(recorded).toContain("--prefer");
+    expect(recorded[recorded.indexOf("--require-os") + 1]).toBe("darwin");
+
+    const untimed = await runner.run(req);
+    expect("firstOutputAtMs" in untimed).toBe(false);
+  });
+
+  test("recordTimings reports a null first output for a silent not-run client", async () => {
+    const { createTesthostRunner } = await executor();
+    const dir = tempDir();
+    const client = writeFakeClient(dir, "exit 75");
+    const runner = createTesthostRunner(() => resolvedConfig([client]), {
+      env: { PATH: "/bin:/usr/bin" },
+      home: dir,
+      log: quietLog,
+    });
+    const result = await runner.run({
+      ...baseReq,
+      cwd: dir,
+      worktreeRoot: dir,
+      recordTimings: true,
+    });
+    expect(result).toMatchObject({ ran: false, firstOutputAtMs: null });
+  });
+});
