@@ -39,7 +39,7 @@ async function tick(pending: boolean): Promise<{ out: string; code: number; load
       "first",
     ],
     {
-      env: { ...process.env, HOME: dir, PENUMBRA_STORAGE_ROOT: dir, PENUMBRA_IMPORT_TRACE: trace },
+      env: { ...process.env, HOME: dir, PENUMBRA_STORAGE_ROOT: dir, CLI_TEST_IMPORT_TRACE: trace },
       stdout: "pipe",
       stderr: "pipe",
     },

@@ -1,6 +1,6 @@
 import { appendFileSync } from "node:fs";
 
-const out = process.env.PENUMBRA_IMPORT_TRACE;
+const out = process.env.CLI_TEST_IMPORT_TRACE;
 if (out)
   Bun.plugin({
     name: "import-trace",
