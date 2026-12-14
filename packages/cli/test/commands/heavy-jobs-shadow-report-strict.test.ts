@@ -648,3 +648,28 @@ test("reconciler shard pilot rows are excluded from the strict report", () => {
   expect(withPilot).toEqual(computeStrictShadowReport(rows, opts));
   expect(repoResult(withPilot)).toMatchObject({ n: 300, comparable_pairs: 300 });
 });
+
+// Kills: dropping the pilot-tag filter on the strict CLI read path, which would count pilot rows
+// (sandbox rc=1) as rc mismatches in the promotion evidence.
+test("strict subprocess excludes reconciler shard pilot rows read from the database", async () => {
+  const rows = pairs(300);
+  const pilot = pairs(10, (i) =>
+    pair(1000 + i, {
+      tag: "reconciler-shard-pilot:h1",
+      sandbox: { ...ran, rc: 1, failureSet: ["fixture"] },
+    }),
+  );
+  seed([...rows, ...pilot]);
+  const withPilot = await invoke();
+  rmSync(join(root, "db.sqlite"), { force: true });
+  seed(rows);
+  const without = await invoke();
+
+  expect(withPilot.code).toBe(0);
+  expect(withPilot.stdout).toBe(without.stdout);
+  expect(repoResult(parseReport(withPilot.stdout))).toMatchObject({
+    n: 300,
+    comparable_pairs: 300,
+    rc_mismatches: [],
+  });
+});
