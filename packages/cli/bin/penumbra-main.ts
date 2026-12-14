@@ -1229,6 +1229,7 @@ switch (cmd) {
       try {
         if (sub === "gc") {
           const apply = process.argv.includes("--apply");
+          const stripNodeModules = process.argv.includes("--strip-node-modules");
           const graceMsRaw = readOptionalFlagValue("--grace-ms");
           const gracePeriodMs = graceMsRaw !== undefined ? Number(graceMsRaw) : undefined;
           if (
@@ -1238,37 +1239,81 @@ switch (cmd) {
             console.error("penumbra worktree gc: --grace-ms must be a non-negative number");
             process.exit(1);
           }
-          const { runWorktreeGc, PendingHandoffsError } =
-            await import("../src/commands/worktree-gc.js");
-          try {
-            const result = await runWorktreeGc({
-              storageRoot: resolveLiveRoot(),
-              apply,
-              gracePeriodMs,
-            });
-            if (result.candidates.length === 0) {
-              emit("penumbra worktree gc: no eligible worktrees found");
-              process.exit(0);
+          if (stripNodeModules) {
+            const idleDaysRaw = readOptionalFlagValue("--idle-days");
+            if (idleDaysRaw === undefined) {
+              console.error("penumbra worktree gc: --strip-node-modules requires --idle-days <N>");
+              process.exit(1);
             }
-            emit(result.dry_run ? "DRY RUN — pass --apply to remove\n" : "APPLYING GC\n");
+            const idleDays = Number(idleDaysRaw);
+            if (!Number.isFinite(idleDays) || idleDays <= 0) {
+              console.error("penumbra worktree gc: --idle-days must be a positive number");
+              process.exit(1);
+            }
+            const { runWorktreeStripNodeModules } =
+              await import("../src/commands/worktree-strip-node-modules.js");
+            const result = await runWorktreeStripNodeModules({
+              apply,
+              idleDays,
+              storageRoot: resolveLiveRoot(),
+            });
+            if (result.targets.length === 0) {
+              emit(
+                `penumbra worktree gc: no idle worktrees with node_modules (idle>${String(idleDays)}d)`,
+              );
+            } else {
+              emit(
+                result.dry_run
+                  ? `DRY RUN — pass --apply to strip node_modules from idle worktrees (>${String(idleDays)}d)\n`
+                  : "STRIPPING NODE_MODULES\n",
+              );
+              emit(["handoff_id", "idle_days", "path"].join("\t"));
+              for (const t of result.targets) {
+                emit([t.handoff_id, String(t.idle_days), t.path].join("\t"));
+              }
+            }
+            for (const s of result.skipped) {
+              emit(`skipped ${s.handoff_id}: ${s.reason} (${s.path})`);
+            }
+            if (!result.dry_run) {
+              emit(
+                `\nstripped=${String(result.n_stripped)} skipped=${String(result.skipped.length)}`,
+              );
+            }
+            process.exit(0);
+          }
+          const { runWorktreeGc } = await import("../src/commands/worktree-gc.js");
+          const result = await runWorktreeGc({
+            storageRoot: resolveLiveRoot(),
+            apply,
+            gracePeriodMs,
+          });
+          if (result.candidates.length === 0 && result.skipped.length === 0) {
+            emit("penumbra worktree gc: no eligible worktrees found");
+            process.exit(0);
+          }
+          emit(result.dry_run ? "DRY RUN — pass --apply to remove\n" : "APPLYING GC\n");
+          if (result.candidates.length > 0) {
             emit(["handoff_id", "branch", "status", "resolved_at", "age_h", "path"].join("\t"));
             for (const c of result.candidates) {
               const age_h = (c.age_ms / 3_600_000).toFixed(1);
               emit([c.handoff_id, c.branch, c.status, c.resolved_at, age_h, c.path].join("\t"));
             }
-            if (!result.dry_run) {
-              emit(`\nremoved=${String(result.n_removed)} failed=${String(result.n_failed)}`);
-            }
-            process.exit(0);
-          } catch (err) {
-            if (err instanceof PendingHandoffsError) {
-              console.error(`penumbra worktree gc: ${err.message}`);
-              process.exit(2);
-            }
-            throw err;
           }
+          if (result.skipped.length > 0) {
+            emit("skipped (not eligible; kept in place):");
+            for (const s of result.skipped) {
+              emit(`skipped ${s.handoff_id ?? "?"}: ${s.reason} (${s.path})`);
+            }
+          }
+          if (!result.dry_run) {
+            emit(`\nremoved=${String(result.n_removed)} failed=${String(result.n_failed)}`);
+          }
+          process.exit(0);
         }
-        console.error("usage: penumbra worktree gc [--apply] [--grace-ms <ms>]");
+        console.error(
+          "usage: penumbra worktree gc [--apply] [--grace-ms <ms>] [--strip-node-modules --idle-days <N>]",
+        );
         process.exit(1);
       } catch (err) {
         console.error(err instanceof Error ? err.message : String(err));
