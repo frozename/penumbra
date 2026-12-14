@@ -47,6 +47,7 @@ import {
   prepare,
   type Queued,
   requireProof,
+  StaleCompanion,
 } from "./delivery-tree.js";
 
 interface Capacity {
@@ -215,11 +216,16 @@ function saveFailure(
   error: unknown,
   failure: string,
   save: (row: RecordState, state: string) => void,
+  fresh = false,
 ): void {
   if (error instanceof Deferred) {
     row.deferred = "capacity";
     save(row, row.state);
-  } else save(row, failure);
+  } else save(row, fresh && error instanceof StaleCompanion ? "companion-stale" : failure);
+}
+
+function restartable(row: RecordState | undefined): RecordState | undefined {
+  return row?.state === "awaiting-access" || row?.state === "companion-stale" ? undefined : row;
 }
 
 async function advance(
@@ -238,6 +244,7 @@ async function advance(
   };
   if ((await correct(db, storage, p, q, row, rt)) || observeOrSkip(row, p, rt, save)) return;
   delete row?.deferred;
+  row = restartable(row);
   let failure = "blocked";
   let lease: Capacity | null = null;
   try {
@@ -253,7 +260,6 @@ async function advance(
         .get(q.id);
       requireProof(current && candidate(storage, current, p).binding === c.binding);
     };
-    if (row?.state === "awaiting-access") row = undefined;
     if (!row) {
       failure = "awaiting-access";
       const base = rt.head(p);
@@ -330,7 +336,7 @@ async function advance(
     admit();
     publishVerified(row, p, c, rt, cwd, save);
   } catch (error) {
-    saveFailure(row ?? unstarted(q, p, failure), error, failure, save);
+    saveFailure(row ?? unstarted(q, p, failure), error, failure, save, !row);
   } finally {
     await lease?.release();
   }

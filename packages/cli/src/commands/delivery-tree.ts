@@ -56,6 +56,7 @@ interface Attachment {
 interface Bundle {
   title: string;
   prBody?: string;
+  target?: string;
   files: Attachment[];
 }
 function regular(path: string, max = 64000): string {
@@ -84,14 +85,42 @@ function allowedAttachment(target: string, path: string): boolean {
   return !!workspace && path.startsWith(workspace + "/test/") && path.endsWith(".test.ts");
 }
 
-function bundle(storage: string, id: string, target: string): Bundle | undefined {
-  const path = join(storage, "scoped-work", id + ".json");
-  if (!existsSync(path)) return;
+export class StaleCompanion extends Error {}
+
+function privateFile(path: string): string {
   const st = lstatSync(path);
   requireProof(st.uid === process.getuid?.() && !(st.mode & 0o077));
-  const b = JSON.parse(regular(path)) as Bundle;
+  return regular(path);
+}
+
+function bundle(storage: string, q: Queued, target: string): Bundle | undefined {
+  const path = join(storage, "scoped-work", q.id + ".json");
+  if (existsSync(path)) return parseBundle(privateFile(path), target);
+  if (!q.rule) return;
+  requireProof(/^[a-z0-9-]{1,64}$/.test(q.rule));
+  const folder = join(storage, "scoped-work", "companions");
+  const file = join(folder, q.rule + ".json");
+  const st = lstatSync(folder, { throwIfNoEntry: false });
+  if (!st) return;
   requireProof(
-    Object.keys(b).every((key) => ["title", "prBody", "files"].includes(key)) &&
+    st.isDirectory() &&
+      st.uid === process.getuid?.() &&
+      !(st.mode & 0o077) &&
+      realpathSync(folder) === folder,
+  );
+  if (!lstatSync(file, { throwIfNoEntry: false })) return;
+  const data = privateFile(file);
+  const { target: bound } = JSON.parse(data) as { target?: unknown };
+  requireProof(typeof bound === "string");
+  if (bound !== target) throw new StaleCompanion();
+  return parseBundle(data, target, true);
+}
+
+function parseBundle(data: string, target: string, watch = false): Bundle {
+  const b = JSON.parse(data) as Bundle;
+  const keys = new Set(["title", "prBody", "files", ...(watch ? ["target"] : [])]);
+  requireProof(
+    Object.keys(b).every((key) => keys.has(key)) &&
       typeof b.title === "string" &&
       /^[a-z][a-z()/-]*: [a-zA-Z0-9 .,()-]{5,85}$/.test(b.title) &&
       Array.isArray(b.files) &&
@@ -123,6 +152,7 @@ export interface Candidate {
   target: string;
   b: Bundle;
   hasCompanion: boolean;
+  watch: boolean;
   reviewer: string;
   sha: string;
   binding: string;
@@ -182,7 +212,7 @@ export function candidate(storage: string, q: Queued, p: Policy): Candidate {
   );
   const code = regular(join(r.worktree, target), 20000);
   requireProof(hash(code) === r.sha256);
-  const companion = bundle(storage, q.id, target);
+  const companion = bundle(storage, q, target);
   const b = companion ?? { title: "feat: add " + String(target.split("/").pop()), files: [] };
   checkSources([
     [target, code],
@@ -198,6 +228,7 @@ export function candidate(storage: string, q: Queued, p: Policy): Candidate {
     target,
     b,
     hasCompanion: companion !== undefined,
+    watch: companion?.target !== undefined,
     reviewer,
     sha: r.sha256,
     binding: hash(
@@ -246,6 +277,7 @@ export function prepare(
     );
     read("cat-file", "-e", base + "^{commit}");
   }
+  if (c.watch) current(b.files, base, read);
   const context = reviewContext(read, job, base);
   const cwd = treePath(storage, id);
   const files = [
@@ -392,6 +424,17 @@ function ensureTestDirectory(cwd: string, path: string): void {
     parent = join(parent, name);
     if (!existsSync(parent)) mkdirSync(parent, { mode: 0o700 });
     requireProof(lstatSync(parent).isDirectory() && realpathSync(parent) === parent);
+  }
+}
+
+function current(files: Attachment[], base: string, read: (...args: string[]) => string): void {
+  for (const f of files) {
+    const tree = read("ls-tree", base, "--", f.path);
+    const fresh =
+      f.original === null
+        ? !tree
+        : tree.startsWith("100644 blob ") && hash(read("show", base + ":" + f.path)) === f.original;
+    if (!fresh) throw new StaleCompanion();
   }
 }
 
