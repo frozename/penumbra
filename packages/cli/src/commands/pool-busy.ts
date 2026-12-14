@@ -1,3 +1,4 @@
+import { getScopedWorkEnv } from "@penumbra/config";
 import { loadAgentChatConfig } from "@penumbra/daemon/agentchat-config";
 
 import { resolveDaemon } from "./chain.js";
@@ -16,7 +17,7 @@ async function liveSeats(get: Get): Promise<Set<string> | null> {
       const { chains } = ((await get("/chains?status=" + status + "&limit=" + String(limit))) ??
         {}) as { chains?: unknown };
       if (!Array.isArray(chains) || chains.length >= limit) return null;
-      for (const c of chains as { to_agent?: unknown }[]) {
+      for (const c of chains as ({ to_agent?: unknown } | null)[]) {
         if (typeof c?.to_agent !== "string") return null;
         live.add(c.to_agent);
       }
@@ -51,10 +52,17 @@ export function daemonReader(storageRoot: string): Get {
       signal: AbortSignal.timeout(5000),
     });
     if (!response.ok) throw new Error("Pool state unavailable");
-    return (await response.json()) as unknown;
+    return await response.json();
   };
 }
 
-export async function poolIdle(storageRoot: string, agent: string): Promise<boolean> {
-  return !(await busyPools([agent], daemonReader(storageRoot))).has(agent);
+export type PoolGuard = (agents: readonly string[]) => Promise<ReadonlySet<string>>;
+
+export function poolGuard(
+  storageRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+): PoolGuard | undefined {
+  if (!getScopedWorkEnv(env).poolDefer) return undefined;
+  return async (agents) =>
+    await busyPools(agents, daemonReader(storageRoot)).catch(() => new Set(agents));
 }

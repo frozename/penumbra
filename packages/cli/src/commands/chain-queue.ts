@@ -13,6 +13,7 @@ import { resolveDaemon } from "./chain.js";
 import { validateCorrection } from "./delivery-correction-policy.js";
 import { deliveryPolicies, validatePolicy } from "./delivery-policy.js";
 import { validateRevision } from "./delivery-revision.js";
+import { poolGuard } from "./pool-busy.js";
 import { workAlerts } from "./work-alerts.js";
 
 type Job = ReturnType<typeof parseWork>;
@@ -47,7 +48,8 @@ const failures = new Map([
 const columns = "id,agent,lane,project_id,state,created,updated,handoff_id";
 
 type WatchValidator = (rule: string, revision: string, job: Job) => boolean;
-type DrainResult = { id: string; state: string }[];
+type DrainResult = { id: string; state: string; deferred?: "capacity" }[];
+type BusyPools = (agents: readonly string[]) => Promise<ReadonlySet<string>>;
 type WorkQueue = {
   submit: (value: unknown, lane: Lane) => string;
   pickup: (
@@ -60,6 +62,7 @@ type WorkQueue = {
     run: (job: Job, linked: (handoff: string) => void) => Promise<unknown>,
     group?: string,
     valid?: WatchValidator,
+    busy?: BusyPools,
   ) => Promise<DrainResult>;
   detail: (id: string) => Row & { receipt: unknown };
   list: () => Row[];
@@ -97,6 +100,7 @@ function createDrain(db: Database, clock: () => number, storage: string): WorkQu
     run: (job: Job, linked: (handoff: string) => void) => Promise<unknown>,
     group?: string,
     valid?: (rule: string, revision: string, job: Job) => boolean,
+    busy?: BusyPools,
   ): Promise<DrainResult> {
     const expire = (): ReturnType<Database["run"]> =>
       db.run(
@@ -111,7 +115,10 @@ function createDrain(db: Database, clock: () => number, storage: string): WorkQu
     )
       return [];
     const ready = await discover();
+    const occupied = await probe(db, group, ready, busy);
+    let deferred: DrainResult = [];
     const claim = db.transaction(() => {
+      deferred = [];
       expire();
       const rows = db
         .query<
@@ -132,6 +139,10 @@ function createDrain(db: Database, clock: () => number, storage: string): WorkQu
           continue;
         }
         if (!ready.has(row.agent)) continue;
+        if (occupied.has(row.agent)) {
+          deferred.push({ id: row.id, state: "pending", deferred: "capacity" });
+          continue;
+        }
         db.run("UPDATE jobs SET state='running',updated=? WHERE id=?", [clock(), row.id]);
         selected.set(row.lane, { job, id: row.id });
       }
@@ -170,11 +181,34 @@ function createDrain(db: Database, clock: () => number, storage: string): WorkQu
         return { id, state };
       }),
     );
-    return results.map((r) => {
-      if (r.status === "rejected") throw r.reason;
-      return r.value;
-    });
+    return [
+      ...results.map((r) => {
+        if (r.status === "rejected") throw r.reason;
+        return r.value;
+      }),
+      ...deferred,
+    ];
   };
+}
+
+// Claiming behind a live handoff in the same provider pool risks a gateway
+// admission refusal, so the job stays pending until the pool is idle.
+async function probe(
+  db: Database,
+  group: string | undefined,
+  ready: Set<string>,
+  busy?: BusyPools,
+): Promise<ReadonlySet<string>> {
+  if (!busy) return new Set();
+  const agents = db
+    .query<{ agent: string }, [string | null, string | null]>(
+      "SELECT DISTINCT agent FROM jobs WHERE state='pending' AND (? IS NULL OR lane=?)",
+    )
+    .all(group ?? null, group ?? null)
+    .map((r) => r.agent)
+    .filter((a) => ready.has(a));
+  if (!agents.length) return new Set();
+  return await busy(agents).catch(() => new Set(agents));
 }
 export function openWorkQueue(storageRoot: string, clock: () => number = Date.now): WorkQueue {
   const dir = join(realpathSync(storageRoot), "scoped-work");
@@ -397,6 +431,7 @@ export async function queueCommand(root: string, verb: string, arg?: string): Pr
         else if (entry.trackedMain) tracked.set(job, true);
         return true;
       },
+      poolGuard(root),
     );
   } finally {
     queue.close();

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { busyPools } from "@src/commands/pool-busy.js";
+import { busyPools, poolGuard } from "@src/commands/pool-busy.js";
 
 const seats = [
   { name: "included-anthropic-executor-acp", capacity_group: { id: "anthropic" } },
@@ -11,7 +11,7 @@ const seats = [
 const executor = "included-anthropic-executor-acp";
 const reviewer = "included-openai-reviewer-acp";
 const daemon =
-  (live: Record<string, { to_agent: unknown }[] | unknown>) =>
+  (live: Record<string, unknown>) =>
   (path: string): Promise<unknown> => {
     const status = new URL(path, "http://x").searchParams.get("status") ?? "";
     return Promise.resolve({ chains: live[status] ?? [] });
@@ -36,11 +36,12 @@ test("an idle pool proceeds and terminal handoffs do not count", async () => {
 });
 
 test("an unreadable, malformed or truncated daemon view fails closed", async () => {
-  const fails = [
-    () => Promise.reject(new Error("offline")),
-    () => Promise.resolve({}),
-    () => Promise.resolve({ chains: [{ to_agent: 3 }] }),
-    () => Promise.resolve({ chains: Array.from({ length: 500 }, () => ({ to_agent: "x" })) }),
+  const fails: (() => Promise<unknown>)[] = [
+    (): Promise<unknown> => Promise.reject(new Error("offline")),
+    (): Promise<unknown> => Promise.resolve({}),
+    (): Promise<unknown> => Promise.resolve({ chains: [{ to_agent: 3 }] }),
+    (): Promise<unknown> =>
+      Promise.resolve({ chains: Array.from({ length: 500 }, () => ({ to_agent: "x" })) }),
   ];
   for (const get of fails)
     expect([...(await busyPools([executor, reviewer], get, seats))].sort()).toEqual([
@@ -55,4 +56,15 @@ test("a seat without a shared capacity group is never treated as idle", async ()
     "ungrouped-acp",
     "missing",
   ]);
+});
+
+test("pool deferral is opt-in so runners without the switch keep their behavior", () => {
+  expect(poolGuard("/nonexistent", {})).toBeUndefined();
+  expect(poolGuard("/nonexistent", { PENUMBRA_SCOPED_POOL_DEFER: "0" })).toBeUndefined();
+  expect(poolGuard("/nonexistent", { PENUMBRA_SCOPED_POOL_DEFER: "1" })).toBeFunction();
+});
+
+test("an enabled guard whose daemon cannot be resolved defers every pool", async () => {
+  const guard = poolGuard("/nonexistent", { PENUMBRA_SCOPED_POOL_DEFER: "1" });
+  expect([...(await guard!([executor]))]).toEqual([executor]);
 });
