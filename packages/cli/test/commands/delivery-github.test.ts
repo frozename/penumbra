@@ -4,6 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  type Check,
+  checks,
+  checkStates,
   type DraftInput,
   observeDraft,
   preflight,
@@ -353,3 +356,74 @@ test("confirmed drafts only use read-only GitHub operations and stop when identi
   f.state.login = "other";
   expect(read).toThrow();
 }, 60000);
+
+function legacyChecks(rows: Check[], required: string[] = []): string {
+  if (!Array.isArray(rows) || !rows.length) return "pending";
+  const missing = new Set(required);
+  let pending = false;
+  for (const row of rows) {
+    if (row.state === "SUCCESS") {
+      missing.delete(row.context ?? "");
+      continue;
+    }
+    if (row.state === "ERROR" || row.state === "FAILURE") return "failed";
+    if (row.status !== "COMPLETED") pending = true;
+    else if (row.conclusion !== "SUCCESS") return "failed";
+    else missing.delete(row.name ?? "");
+  }
+  return pending || missing.size > 0 ? "pending" : "passed";
+}
+
+test("checks() is unchanged on top of checkStates", () => {
+  const pool: Check[] = [
+    { state: "SUCCESS" },
+    { context: "check", state: "SUCCESS" },
+    { context: "smoke", state: "FAILURE" },
+    { context: "smoke", state: "ERROR" },
+    { context: "smoke", state: "PENDING" },
+    { context: "check", state: "EXPECTED" },
+    { status: "IN_PROGRESS" },
+    { name: "check", status: "QUEUED" },
+    { status: "COMPLETED", conclusion: "SUCCESS" },
+    { name: "check", status: "COMPLETED", conclusion: "SUCCESS" },
+    { name: "smoke", status: "COMPLETED", conclusion: "SUCCESS" },
+    { name: "check", status: "COMPLETED", conclusion: "FAILURE" },
+    { name: "late", status: "COMPLETED", conclusion: "NEUTRAL" },
+    { name: "late", status: "COMPLETED", conclusion: "SKIPPED" },
+    {
+      name: "check",
+      context: "smoke",
+      state: "PENDING",
+      status: "COMPLETED",
+      conclusion: "SUCCESS",
+    },
+  ];
+  const requirements = [[], ["check"], ["check", "smoke"], ["missing"]];
+  const sets: Check[][] = [[], ...pool.map((row) => [row])];
+  for (const a of pool) for (const b of pool) sets.push([a, b], [b, a]);
+  for (const a of pool.slice(0, 6)) for (const b of pool.slice(6)) sets.push([a, b, pool[1]!]);
+  for (const rows of sets)
+    for (const required of requirements)
+      expect(checks(rows, required)).toBe(
+        legacyChecks(rows, required) as ReturnType<typeof checks>,
+      );
+  expect(checks(undefined as unknown as Check[])).toBe("pending");
+  expect(checkStates([{ context: "smoke", name: "x", state: "FAILURE" }])).toEqual([
+    { key: "smoke", kind: "failed" },
+  ]);
+  expect(
+    checkStates([{ context: "c", name: "build", status: "COMPLETED", conclusion: "SUCCESS" }]),
+  ).toEqual([{ key: "build", kind: "success" }]);
+  expect(
+    checkStates([
+      { context: "c", state: "PENDING" },
+      { name: "n", status: "QUEUED" },
+    ]),
+  ).toEqual([
+    { key: "c", kind: "pending" },
+    { key: "n", kind: "pending" },
+  ]);
+  expect(checkStates([{ name: "n", status: "COMPLETED", conclusion: "NEUTRAL" }])).toEqual([
+    { key: "n", kind: "failed" },
+  ]);
+});

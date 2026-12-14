@@ -18,7 +18,7 @@ export interface DraftInput {
   expected?: CreatePRResult;
 }
 
-type Run = (file: "git" | "gh", args: string[]) => string;
+export type Run = (file: "git" | "gh", args: string[]) => string;
 type Draft = CreatePRResult & { ci: "pending" | "passed" | "failed" };
 
 export function withHookPath<T>(bin: string, run: (path: string) => T): T {
@@ -34,7 +34,7 @@ export function withHookPath<T>(bin: string, run: (path: string) => T): T {
   }
 }
 
-function commands(cwd: string, bin?: string): Run {
+export function commands(cwd: string, bin?: string): Run {
   const home = homedir();
   return (file, args) => {
     const pushing = file === "git" && args.includes("push");
@@ -68,11 +68,11 @@ export function matchesOrigin(url: string, repo: string): boolean {
 
 type Target = Pick<DraftInput, "cwd" | "repo" | "baseBranch" | "login">;
 
-function transport(input: Target): string {
+export function transport(input: Target): string {
   return "https://github.com/" + input.repo + ".git";
 }
 
-const gitAuth = [
+export const gitAuth = [
   "-c",
   "credential.helper=",
   "-c",
@@ -99,7 +99,7 @@ function validate(input: DraftInput, run: Run): void {
   authorize(input, run);
 }
 
-function authorize(input: Target, run: Run): void {
+export function authorize(input: Target, run: Run): void {
   const { repo, baseBranch, login } = input;
   if (
     !/^[a-z\d][a-z\d-]*\/[a-z\d][a-z\d._-]*$/i.test(repo) ||
@@ -174,7 +174,7 @@ function probe(input: Target, run: Run, draft?: DraftInput): { head?: string; ba
   return { base: revision, head };
 }
 
-function remoteRefs(lines: string, base: string, branch: string): Map<string, string> {
+export function remoteRefs(lines: string, base: string, branch: string): Map<string, string> {
   const refs = new Map<string, string>();
   for (const line of lines.split("\n")) {
     const [sha = "", ref, extra] = line.split("\t");
@@ -186,28 +186,33 @@ function remoteRefs(lines: string, base: string, branch: string): Map<string, st
   return refs;
 }
 
-type Check = {
+export type Check = {
   name?: string;
   context?: string;
   status?: string;
   conclusion?: string;
   state?: string;
 };
-function checks(rows: Check[], required: string[] = []): Draft["ci"] {
+export type CheckState = { key?: string; kind: "success" | "failed" | "pending" };
+
+export function checkStates(rows: Check[]): CheckState[] {
+  return rows.map((row) => {
+    if (row.state === "SUCCESS") return { key: row.context, kind: "success" };
+    if (row.state === "ERROR" || row.state === "FAILURE")
+      return { key: row.context, kind: "failed" };
+    if (row.status !== "COMPLETED")
+      return { key: row.state === undefined ? row.name : row.context, kind: "pending" };
+    return { key: row.name, kind: row.conclusion === "SUCCESS" ? "success" : "failed" };
+  });
+}
+
+export function checks(rows: Check[], required: string[] = []): Draft["ci"] {
   if (!Array.isArray(rows) || !rows.length) return "pending";
+  const states = checkStates(rows);
+  if (states.some((s) => s.kind === "failed")) return "failed";
   const missing = new Set(required);
-  let pending = false;
-  for (const row of rows) {
-    if (row.state === "SUCCESS") {
-      missing.delete(row.context ?? "");
-      continue;
-    }
-    if (row.state === "ERROR" || row.state === "FAILURE") return "failed";
-    if (row.status !== "COMPLETED") pending = true;
-    else if (row.conclusion !== "SUCCESS") return "failed";
-    else missing.delete(row.name ?? "");
-  }
-  return pending || missing.size > 0 ? "pending" : "passed";
+  for (const s of states) if (s.kind === "success") missing.delete(s.key ?? "");
+  return states.some((s) => s.kind === "pending") || missing.size > 0 ? "pending" : "passed";
 }
 
 function lookup(input: DraftInput, run: Run): Draft | undefined {
