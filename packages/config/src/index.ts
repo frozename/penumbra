@@ -54,11 +54,6 @@ export {
   UNIVERSAL_OPTION_KEYS,
 } from "./files/agents.js";
 export {
-  SHARD_PILOT_MAX_SLOTS,
-  type ShardPilotConfig,
-  ShardPilotConfigSchema,
-} from "./files/shard-pilot.js";
-export {
   assertHandBilledSeatsWhitelisted,
   type AssertHandBilledSeatsWhitelistedOptions,
   BILLED_HAND_SEAT_WHITELIST,
@@ -100,6 +95,11 @@ export {
   QuotasConfigSchema,
 } from "./files/quotas.js";
 export { type RoutingConfig, RoutingConfigSchema } from "./files/routing.js";
+export {
+  SHARD_PILOT_MAX_SLOTS,
+  type ShardPilotConfig,
+  ShardPilotConfigSchema,
+} from "./files/shard-pilot.js";
 export {
   CodingSeatTaskTypeSchema,
   loadTaskRouterConfigFromDir,
