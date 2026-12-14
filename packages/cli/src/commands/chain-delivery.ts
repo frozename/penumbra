@@ -49,6 +49,7 @@ import {
   requireProof,
   StaleCompanion,
 } from "./delivery-tree.js";
+import { poolIdle } from "./pool-busy.js";
 
 interface Capacity {
   ready: () => boolean;
@@ -86,6 +87,7 @@ export interface Runtime {
   accept: (code: string, suite: string) => boolean;
   gates: (p: Policy, cwd: string, admit: () => void) => void;
   review: typeof reviewCandidate;
+  idle?: (agent: string) => Promise<boolean>;
   observe?: typeof observeDraft;
   publish: (input: DraftInput) => ReturnType<typeof publishDraft>;
   correction?: CorrectionRuntime;
@@ -224,8 +226,14 @@ function saveFailure(
   } else save(row, fresh && error instanceof StaleCompanion ? "companion-stale" : failure);
 }
 
+const restarts = new Set(["awaiting-access", "awaiting-review", "companion-stale"]);
 function restartable(row: RecordState | undefined): RecordState | undefined {
-  return row?.state === "awaiting-access" || row?.state === "companion-stale" ? undefined : row;
+  return row && restarts.has(row.state) ? undefined : row;
+}
+
+// Checked before any record of a review exists, so deferral never fences the job.
+async function reviewerIdle(rt: Runtime, agent: string): Promise<void> {
+  if (rt.idle && !(await rt.idle(agent).catch(() => false))) throw new Deferred();
 }
 
 async function advance(
@@ -261,6 +269,8 @@ async function advance(
       requireProof(current && candidate(storage, current, p).binding === c.binding);
     };
     if (!row) {
+      failure = "awaiting-review";
+      await reviewerIdle(rt, c.reviewer);
       failure = "awaiting-access";
       const base = rt.head(p);
       failure = "blocked";
@@ -374,7 +384,9 @@ export async function deliver(
 }
 export { observeHeld };
 export function scheduledRuntime(storage: string, submit: NonNullable<Runtime["submit"]>): Runtime {
+  const idle = poolIdle(storage);
   return {
+    ...(idle ? { idle } : {}),
     submit,
     validate: (p): void => {
       validatePolicy(p);

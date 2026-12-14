@@ -66,3 +66,11 @@ export function poolGuard(
   return async (agents) =>
     await busyPools(agents, daemonReader(storageRoot)).catch(() => new Set(agents));
 }
+
+export function poolIdle(
+  storageRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+): ((agent: string) => Promise<boolean>) | undefined {
+  const guard = poolGuard(storageRoot, env);
+  return guard && (async (agent): Promise<boolean> => !(await guard([agent])).has(agent));
+}

@@ -52,6 +52,7 @@ export interface CorrectionHost {
   accept: (code: string, suite: string) => boolean;
   submit?: (request: unknown, lane: string) => string;
   review: typeof reviewCandidate;
+  idle?: (agent: string) => Promise<boolean>;
   gates: (p: Policy, cwd: string, admit: () => void) => void;
   acquire: () => Promise<Lease | null>;
   observe?: typeof observeDraft;
@@ -253,6 +254,8 @@ export function tree(s: Step): string {
 
 async function review(s: Step, b: Bound): Promise<void> {
   const { e, row } = s;
+  const { idle } = s.host;
+  if (idle && !(await idle(String(e.reviewer)).catch(() => false))) throw new Deferred("capacity");
   const staged = stageCorrection(
     s.storage,
     s.p,

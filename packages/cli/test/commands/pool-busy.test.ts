@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { busyPools, poolGuard } from "@src/commands/pool-busy.js";
+import { busyPools, poolGuard, poolIdle } from "@src/commands/pool-busy.js";
 
 const seats = [
   { name: "included-anthropic-executor-acp", capacity_group: { id: "anthropic" } },
@@ -67,4 +67,10 @@ test("pool deferral is opt-in so runners without the switch keep their behavior"
 test("an enabled guard whose daemon cannot be resolved defers every pool", async () => {
   const guard = poolGuard("/nonexistent", { PENUMBRA_SCOPED_POOL_DEFER: "1" });
   expect([...(await guard!([executor]))]).toEqual([executor]);
+});
+
+test("the delivery reviewer probe shares the opt-in and fails closed", async () => {
+  expect(poolIdle("/nonexistent", {})).toBeUndefined();
+  const idle = poolIdle("/nonexistent", { PENUMBRA_SCOPED_POOL_DEFER: "1" });
+  expect(await idle!(executor)).toBe(false);
 });
