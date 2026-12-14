@@ -183,6 +183,38 @@ The queue stores evidence in `deliveries` and revision links in `delivery_revisi
 
 A transient access failure before review is retried on a later tick. Approved or committed work can resume without replaying the reviewer. A crash after commit is recoverable only for an exact single-parent commit with the reviewed patch. Push uses a creation-only lease on a deterministic feature ref. The publisher rediscovers the open draft after a lost response and refuses collisions or closed PRs. Once the PR number is recorded, polls only observe that same PR. Passing drafts remain under observation for late check runs. A lost read yields `unavailable` until access returns. A moved head or changed identity becomes `changed` for triage. Closed and merged drafts stop observation. A missing observer leaves a pending draft untouched.
 
-A failed check holds the draft for triage. The delivery state stays `failed` even if a maintainer reruns the checks and they pass. In `delivery-status`, `ciFailure.at` records the first observed failure in Unix milliseconds. `ciFailure.latest` tracks the latest check result or `unavailable` during a read failure. A closed, merged or changed draft retains the failure record and stops polling. Older failed rows use their saved update time for the first failure. No untrusted CI text is fed to an executor. Use a new explicitly authorized corrective brief when appropriate.
+A failed check holds the draft for triage. The delivery state stays `failed` even if a maintainer reruns the checks and they pass. In `delivery-status`, `ciFailure.at` records the first observed failure in Unix milliseconds. `ciFailure.latest` tracks the latest check result or `unavailable` during a read failure. A closed, merged or changed draft retains the failure record and stops polling. Older failed rows use their saved update time for the first failure. No untrusted CI text is fed to an executor.
 
-For rollback, stop new delivery scheduling at an idle boundary, restore the previous watch policy and previous runner definitions, and verify the active CLI, queue, daemon health and reservation status. Retain the SQLite files, worktrees, companions and release manifests. A delivery-only rollback needs no gateway swap. Do not downgrade drains while a revision is pending. To rehearse, bootstrap a runner with empty allowlists in a private test root, verify a second tick produces no deliveries, unload it, and compare the existing services and policy with the baseline.
+### Authorized CI correction
+
+An operator can authorize at most one correction child for a failed draft. Place `corrections.json` (0600, single link, operator-owned, at most 64 KiB) beside `delivery.json`. Without the file, delivery behaves exactly as before and creates no tables. The file holds an array of up to seven entries. Each entry has exactly these keys:
+
+```json
+[
+  {
+    "branch": "feat/scoped-<32 hex>",
+    "check": "check",
+    "expires": 1765000000000,
+    "failedCommit": "<40 hex>",
+    "finding": "The exported parser rejects an empty header list.",
+    "job": "<full original job id>",
+    "nonce": "<32 hex, unique>",
+    "number": 42,
+    "project_id": "sample",
+    "regression": "<trusted Bun test source>",
+    "repo": "example/sample"
+  }
+]
+```
+
+The entry must match the held delivery's job, repository, project, PR number, branch and failed head. The named check must appear in the registration's `requiredChecks`. `expires` is Unix milliseconds no more than seven days ahead and is checked at every read. The `finding` is trusted operator text, never CI output: one line of 24 to 600 bytes with no markup, paths, URLs, secrets, log markers, or the words `approve` or `revise`. The `regression` suite runs only locally and must differ from the original acceptance. It must fail on the failed target while the original acceptance passes. Neither field is sent to GitHub. The finding reaches only the executor and the reviewer as JSON data.
+
+The entry's SHA-256 digest is its identity. Any missing, edited, expired or unreadable entry counts as revoked at every recheck, including the drain claim and immediately before each push. A refusal records a row with no child and consumes only that entry. To retry, write a new entry with a new nonce. Refusal codes are `mismatch`, `flaky` (the check passed on a rerun), `edited`, `stale`, `ambiguous`, `unrelated`, `oversize` (the instruction exceeds 3,000 bytes), `environment`, `regression-invalid` and `duplicate`. The correction waits, writing no row, while another required check is pending, the checkout is not at the job base, or the project already has three automatic jobs in the rolling 24 hours. Once a child is submitted, the job can never receive another correction, even if the corrected CI fails again.
+
+The child keeps the original request apart from its instruction and passes through the normal drain, lane and admission. After it completes, the worker stages only the target over the failed head, reruns acceptance and the regression suite, and obtains a fresh opposite-provider review of the whole branch diff. It then runs all gates and commits one child of the failed head. A `revise` verdict ends the correction. While a child is live, and permanently after any push attempt, the original delivery row is frozen and observation follows the child commit. A correction that ends before a push releases the original to normal failed-draft observation.
+
+Publication fast-forwards the same branch with `--force-with-lease=refs/heads/<branch>:<failed head>` and a non-forcing refspec. It never creates a PR. The draft must still be open, a draft, unedited and the only PR for the branch. The worker records `pushing` before the push. After a lost response, a remote already at the child is recognized without another push. A remote still at the failed head is pushed again under the same lease only after every recheck passes. Any other head becomes `changed`. A remote at the child whose PR head lags is `syncing` and becomes `triage` after 30 minutes. Inspect evidence under the `correction` key in `chain delivery-status`, which appears only once a correction table exists.
+
+To roll back, delete `corrections.json`. Pending work is then revoked at the next recheck. Retain the `delivery_corrections` and `delivery_correction_events` rows as the audit record. Do not downgrade drains while a correction child is pending, because an older drain would skip the claim check.
+
+For rollback, stop new delivery scheduling at an idle boundary, restore the previous watch policy and previous runner definitions, and verify the active CLI, queue, daemon health and reservation status. Retain the SQLite files, worktrees, companions and release manifests. A delivery-only rollback needs no gateway swap. Do not downgrade drains while a revision or correction child is pending. To rehearse, bootstrap a runner with empty allowlists in a private test root, verify a second tick produces no deliveries, unload it, and compare the existing services and policy with the baseline.
