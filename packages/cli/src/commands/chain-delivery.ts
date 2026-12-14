@@ -129,10 +129,10 @@ const terminal = new Set([
 ]);
 type Observation = ReturnType<typeof observeDraft> | "unavailable";
 
-function observeHeld(
-  row: RecordState,
+export function observeHeld<T extends Pick<RecordState, "updated" | "ciFailure">>(
+  row: T,
   state: Observation,
-  save: (row: RecordState, state: string) => void,
+  save: (row: T, state: string) => void,
 ): void {
   const prior = row.ciFailure;
   const at = prior?.at ?? row.updated;

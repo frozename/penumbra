@@ -21,7 +21,7 @@ interface Decision {
   reason: string;
 }
 
-function excluded(value: string): boolean {
+export function excluded(value: string): boolean {
   return (
     !value.trim() ||
     value.includes("\0") ||

@@ -65,7 +65,7 @@ function regular(path: string, max = 64000): string {
   requireProof(!data.includes("\uFFFD") && !data.includes("\0"));
   return data;
 }
-function validateBody(text: string): void {
+export function validateBody(text: string): void {
   requireProof(
     typeof text === "string" &&
       text.trim().length > 0 &&
@@ -304,12 +304,18 @@ export function diff(cwd: string, base: string, commit?: string): string {
     ...(commit ? [base, commit] : ["--cached", base]),
   );
 }
-export function intact(cwd: string, base: string, digest: string, commit?: string): void {
+export function intact(
+  cwd: string,
+  base: string,
+  digest: string,
+  commit?: string,
+  parent = base,
+): void {
   requireProof(
     realpathSync(cwd) === cwd &&
       git(cwd, "rev-parse", "--show-toplevel").trim() === cwd &&
       git(cwd, "rev-parse", "--abbrev-ref", "HEAD").trim() === "HEAD" &&
-      git(cwd, "rev-parse", "HEAD").trim() === (commit ?? base),
+      git(cwd, "rev-parse", "HEAD").trim() === (commit ?? parent),
   );
   requireProof(
     !git(cwd, "diff", "--name-only") &&
@@ -318,7 +324,7 @@ export function intact(cwd: string, base: string, digest: string, commit?: strin
   );
   if (commit)
     requireProof(
-      git(cwd, "show", "-s", "--format=%P", commit).trim() === base &&
+      git(cwd, "show", "-s", "--format=%P", commit).trim() === parent &&
         hash(diff(cwd, base, commit)) === digest,
     );
 }
