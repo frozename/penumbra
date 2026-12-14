@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { ResolvedShardPilotConfig } from "./shard-pilot-config.js";
 
 import { isBunTestFile, parseShardTimings } from "./shard-pilot-plan.js";
+import { readStream, signalSubprocessGroup } from "./subprocess-io.js";
 import { buildTesthostEnv } from "./testhost-executor.js";
 
 export interface SlotProbeResult {
@@ -32,6 +33,10 @@ interface Captured {
   stdout: string;
 }
 
+/**
+ * Runs a short client command in its own process group. On abort the whole group is killed, so
+ * a child the client started (an ssh leg of the probe) cannot outlive it or hold the pipe open.
+ */
 async function runCapture(
   spawn: typeof Bun.spawn,
   argv: string[],
@@ -41,16 +46,23 @@ async function runCapture(
   const proc = spawn(argv, {
     ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }),
     ...(opts.env === undefined ? {} : { env: opts.env }),
+    detached: true,
     stdin: "ignore",
     stdout: "pipe",
     stderr: "ignore",
   });
+  let stdout = "";
+  const read = readStream(proc.stdout, (chunk) => {
+    stdout += chunk;
+  });
   const onAbort = (): void => {
-    proc.kill("SIGKILL");
+    signalSubprocessGroup(proc, "SIGKILL");
+    read.cancel();
   };
   opts.signal.addEventListener("abort", onAbort, { once: true });
   try {
-    const stdout = await new Response(proc.stdout as ReadableStream<Uint8Array>).text();
+    if (opts.signal.aborted) onAbort();
+    await read.done;
     const exitCode = await proc.exited;
     opts.signal.throwIfAborted();
     return { exitCode, stdout };
