@@ -54,7 +54,7 @@ function append(files: Map<string, string>, label: string, source: string): void
   flush();
 }
 
-function reviewFiles(input: Review): Map<string, string> {
+export function reviewFiles(input: Review): Map<string, string> {
   const { agent, diff, context, digest, instruction } = input;
   if (
     !/^included-(?:openai|anthropic)-reviewer-acp$/.test(agent) ||

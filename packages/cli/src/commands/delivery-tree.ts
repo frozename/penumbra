@@ -246,18 +246,8 @@ export function prepare(
     );
     read("cat-file", "-e", base + "^{commit}");
   }
-  const sources = job.files.map((file): [string, string] => {
-    const ls = (rev: string): string => read("ls-tree", rev, "--", file);
-    const entry = ls(base);
-    requireProof(/^100(?:644|755) blob /.test(entry) && entry === ls(job.base));
-    return [file, read("show", base + ":" + file)];
-  });
-  checkSources(sources);
-  const context = sources.map(([path, text]) => path + "\n" + text).join("\n");
-  const parent = join(storage, "scoped-work", "trees");
-  mkdirSync(parent, { recursive: true, mode: 0o700 });
-  requireProof(realpathSync(parent) === parent);
-  const cwd = join(parent, id);
+  const context = reviewContext(read, job, base);
+  const cwd = treePath(storage, id);
   const files = [
     {
       path: target,
@@ -267,12 +257,7 @@ export function prepare(
     ...b.files,
   ];
   if (!existsSync(cwd)) read("worktree", "add", "--detach", cwd, base);
-  requireProof(
-    realpathSync(cwd) === cwd &&
-      read("worktree", "list", "--porcelain").includes(
-        "worktree " + cwd + "\nHEAD " + base + "\ndetached\n",
-      ),
-  );
+  detached(read, cwd, base);
   for (const file of b.files) {
     if (file.original === null && dirname(file.path) !== dirname(target))
       ensureTestDirectory(cwd, file.path);
@@ -291,6 +276,77 @@ export function prepare(
   for (const f of files) requireProof(git(cwd, "show", ":" + f.path) === f.content);
   return { cwd, patch, context };
 }
+function reviewContext(
+  read: (...args: string[]) => string,
+  job: Candidate["job"],
+  base: string,
+): string {
+  const sources = job.files.map((file): [string, string] => {
+    const ls = (rev: string): string => read("ls-tree", rev, "--", file);
+    const entry = ls(base);
+    requireProof(/^100(?:644|755) blob /.test(entry) && entry === ls(job.base));
+    return [file, read("show", base + ":" + file)];
+  });
+  checkSources(sources);
+  return sources.map(([path, text]) => path + "\n" + text).join("\n");
+}
+
+function treePath(storage: string, id: string): string {
+  const parent = join(storage, "scoped-work", "trees");
+  mkdirSync(parent, { recursive: true, mode: 0o700 });
+  requireProof(realpathSync(parent) === parent);
+  return join(parent, id);
+}
+
+function detached(read: (...args: string[]) => string, cwd: string, head: string): void {
+  requireProof(
+    realpathSync(cwd) === cwd &&
+      read("worktree", "list", "--porcelain").includes(
+        "worktree " + cwd + "\nHEAD " + head + "\ndetached\n",
+      ),
+  );
+}
+
+export interface Held {
+  base: string;
+  commit: string;
+  digest: string;
+  candidate: string;
+}
+
+export function stageCorrection(
+  storage: string,
+  p: Policy,
+  id: string,
+  row: Held,
+  c: Candidate,
+): { cwd: string; patch: string; digest: string; context: string } {
+  const { base, commit } = row;
+  const read = (...args: string[]): string => git(p.root, ...args);
+  read("cat-file", "-e", commit + "^{commit}");
+  requireProof(
+    read("show", "-s", "--format=%P", commit).trim() === base &&
+      hash(diff(p.root, base, commit)) === row.digest,
+  );
+  const files = read("diff", "--name-only", base, commit);
+  const cwd = treePath(storage, id);
+  if (!existsSync(cwd)) read("worktree", "add", "--detach", cwd, commit);
+  detached(read, cwd, commit);
+  requireProof(hash(read("show", commit + ":" + c.target)) === row.candidate);
+  const path = join(cwd, c.target);
+  requireProof(realpathSync(dirname(path)) === dirname(path));
+  regular(path, 20000);
+  writeFileSync(path, c.code, { mode: 0o600 });
+  git(cwd, "add", "--", c.target);
+  requireProof(
+    git(cwd, "diff", "--cached", "--name-only", commit).trim() === c.target &&
+      git(cwd, "diff", "--cached", "--name-only", base) === files &&
+      git(cwd, "show", ":" + c.target) === c.code,
+  );
+  const patch = diff(cwd, base);
+  return { cwd, patch, digest: hash(patch), context: reviewContext(read, c.job, base) };
+}
+
 export function diff(cwd: string, base: string, commit?: string): string {
   return git(
     cwd,

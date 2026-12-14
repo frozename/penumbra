@@ -1,11 +1,5 @@
 import type { Database } from "bun:sqlite";
 
-import type {
-  CorrectionPush,
-  CorrectionTarget,
-  Inspection,
-  Publication,
-} from "./delivery-correction-github.js";
 import type { CorrectionEntry, Original } from "./delivery-correction-policy.js";
 import type { Policy } from "./delivery-policy.js";
 
@@ -19,35 +13,24 @@ import {
   requestId,
   validEntry,
 } from "./delivery-correction-policy.js";
+import {
+  appendEvent,
+  type CorrectionEvidence,
+  type CorrectionHost,
+  type CorrectionRuntime,
+  correctionTarget,
+  liveDigest,
+  proceed,
+} from "./delivery-correction-steps.js";
 import { candidate, git, hash, type Queued, requireProof } from "./delivery-tree.js";
 
-export interface CorrectionRuntime {
-  load: (storage: string, now: number) => CorrectionEntry[];
-  inspect: (input: CorrectionTarget) => Inspection;
-  publish: (input: CorrectionPush, stillAuthorized: () => boolean) => Publication;
-  now: () => number;
-}
-
-export interface CorrectionHost {
-  validate: (p: Policy) => void;
-  accept: (code: string, suite: string) => boolean;
-  submit?: (request: unknown, lane: string) => string;
-  correction?: CorrectionRuntime;
-}
+export type { CorrectionEvidence, CorrectionHost, CorrectionRuntime };
 
 interface CorrectionRow {
   authorization: string;
   child: string | null;
   evidence: string;
 }
-
-export type CorrectionEvidence = Record<string, unknown> & {
-  state: string;
-  updated: number;
-  pushAttempt?: true;
-  deferred?: string;
-  lastError?: string;
-};
 
 const active = new Set([
   "executing",
@@ -88,7 +71,13 @@ function frozen(db: Database, job: string): CorrectionRow | undefined {
 }
 
 function recordError(db: Database, hold: CorrectionRow, error: unknown): void {
-  const e = JSON.parse(hold.evidence) as CorrectionEvidence;
+  const current = db
+    .query<
+      { evidence: string },
+      [string]
+    >("SELECT evidence FROM delivery_corrections WHERE authorization=?")
+    .get(hold.authorization);
+  const e = JSON.parse(current?.evidence ?? hold.evidence) as CorrectionEvidence;
   e.lastError = error instanceof CorrectionRefusal ? error.code : "error";
   e.deferred = "unavailable";
   e.updated = Date.now();
@@ -106,22 +95,6 @@ interface Intake {
   host: CorrectionHost;
   rt: CorrectionRuntime;
   now: number;
-}
-
-function appendEvent(
-  db: Database,
-  authorization: string,
-  from: string | null,
-  to: string,
-  reason: string,
-): void {
-  db.run("INSERT INTO delivery_correction_events VALUES(NULL,?,?,?,?,?)", [
-    authorization,
-    Date.now(),
-    from,
-    to,
-    reason,
-  ]);
 }
 
 function insert(db: Database, e: CorrectionEvidence, child: string | null, reason: string): void {
@@ -184,34 +157,9 @@ function referenced(db: Database, id: string): boolean {
   );
 }
 
-function liveDigest(
-  rt: CorrectionRuntime,
-  storage: string,
-  job: string,
-  now: number,
-): string | undefined {
+function inspectHeld(x: Intake, commit: string): string {
   try {
-    const live = rt.load(storage, now).find((e) => e.job === job);
-    return live && authorizationDigest(live);
-  } catch {
-    return undefined;
-  }
-}
-
-function inspectHeld(x: Intake, commit: string, number: number, url: string): string {
-  try {
-    return x.rt.inspect({
-      cwd: x.p.root,
-      repo: x.p.repo,
-      baseBranch: x.p.baseBranch,
-      branch: x.row.branch,
-      failed: commit,
-      login: x.p.login,
-      check: x.entry.check,
-      requiredChecks: x.p.requiredChecks ?? [],
-      number,
-      url,
-    }).verdict;
+    return x.rt.inspect(correctionTarget(x.p, x.row, x.entry.check, commit)).verdict;
   } catch {
     return "wait";
   }
@@ -269,7 +217,7 @@ function intake(db: Database, storage: string, x: Intake): boolean {
     limited(db, p.project_id, x.now)
   )
     return false;
-  const verdict = inspectHeld(x, row.commit, row.number, row.url);
+  const verdict = inspectHeld(x, row.commit);
   if (verdict === "wait") return false;
   if (verdict !== "eligible") return refuse(verdict);
   const old = git(p.root, "cat-file", "blob", row.commit + ":" + c.target);
@@ -338,42 +286,60 @@ function submitCorrection(
     .immediate();
 }
 
-function held(
+type Held = Omit<Intake, "entry">;
+
+function childOutcome(
   db: Database,
   storage: string,
   hold: CorrectionRow,
-  rt: CorrectionRuntime,
-  now: number,
-): boolean {
-  const e = JSON.parse(hold.evidence) as CorrectionEvidence;
-  if (e.state !== "executing" || !hold.child) return true;
-  const job = db
+  x: Held,
+  job: string,
+): "running" | "completed" | "ended" {
+  const child = db
     .query<{ state: string }, [string]>("SELECT state FROM jobs WHERE id=?")
-    .get(hold.child);
-  if (job && ["pending", "running", "completed"].includes(job.state)) return true;
-  if (job?.state === "unconfirmed") transition(db, hold, "uncertain", "child:unconfirmed");
+    .get(String(hold.child))?.state;
+  if (child === "pending" || child === "running") return "running";
+  if (child === "completed") return child;
+  if (child === "unconfirmed") transition(db, hold, "uncertain", "child:unconfirmed");
   else {
-    const live = liveDigest(rt, storage, String(e.job), now) === hold.authorization;
-    transition(db, hold, live ? "blocked" : "revoked", "child:" + (job?.state ?? "missing"));
+    const live = liveDigest(x.rt, storage, job, x.now) === hold.authorization;
+    transition(db, hold, live ? "blocked" : "revoked", "child:" + (child ?? "missing"));
   }
-  return false;
+  return "ended";
 }
 
-export function correct(
+async function held(db: Database, storage: string, hold: CorrectionRow, x: Held): Promise<boolean> {
+  const e = JSON.parse(hold.evidence) as CorrectionEvidence;
+  if (!hold.child) return true;
+  if (e.state === "reviewing") {
+    transition(db, hold, "uncertain", "review:replay");
+    return false;
+  }
+  if (e.state === "executing") {
+    const outcome = childOutcome(db, storage, hold, x, String(e.job));
+    if (outcome !== "completed") return outcome === "running";
+  }
+  if (!["executing", "staged", "approved", "verified"].includes(e.state)) return true;
+  const { authorization, child } = hold;
+  return await proceed({ ...x, db, storage, authorization, child, e });
+}
+
+export async function correct(
   db: Database,
   storage: string,
   p: Policy,
   q: Queued,
   row: Original | undefined,
   host: CorrectionHost,
-): boolean {
+): Promise<boolean> {
   const rt = host.correction;
   let hold: CorrectionRow | undefined;
   let known = false;
   try {
     hold = correctionsTable(db) ? frozen(db, q.id) : undefined;
     known = true;
-    if (hold) return !rt || held(db, storage, hold, rt, rt.now());
+    if (hold)
+      return !rt || !row || (await held(db, storage, hold, { p, q, row, host, rt, now: rt.now() }));
     if (!rt || row?.state !== "failed") return false;
     const now = rt.now();
     const entry = rt.load(storage, now).find((e) => e.job === q.id);
