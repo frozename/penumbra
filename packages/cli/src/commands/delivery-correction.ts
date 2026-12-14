@@ -6,16 +6,33 @@ import type {
   Inspection,
   Publication,
 } from "./delivery-correction-github.js";
-import type { CorrectionEntry } from "./delivery-correction-policy.js";
+import type { CorrectionEntry, Original } from "./delivery-correction-policy.js";
+import type { Policy } from "./delivery-policy.js";
 
 import { CorrectionRefusal } from "./delivery-correction-github.js";
-import { correctionsTable } from "./delivery-correction-policy.js";
+import {
+  authorizationDigest,
+  correctionRequest,
+  correctionsTable,
+  originalProof,
+  originalRow,
+  requestId,
+  validEntry,
+} from "./delivery-correction-policy.js";
+import { candidate, git, hash, type Queued, requireProof } from "./delivery-tree.js";
 
 export interface CorrectionRuntime {
   load: (storage: string, now: number) => CorrectionEntry[];
   inspect: (input: CorrectionTarget) => Inspection;
   publish: (input: CorrectionPush, stillAuthorized: () => boolean) => Publication;
   now: () => number;
+}
+
+export interface CorrectionHost {
+  validate: (p: Policy) => void;
+  accept: (code: string, suite: string) => boolean;
+  submit?: (request: unknown, lane: string) => string;
+  correction?: CorrectionRuntime;
 }
 
 interface CorrectionRow {
@@ -81,31 +98,286 @@ function recordError(db: Database, hold: CorrectionRow, error: unknown): void {
   ]);
 }
 
-function intake(_entry: CorrectionEntry): boolean {
-  return false;
+interface Intake {
+  p: Policy;
+  q: Queued;
+  row: Original;
+  entry: CorrectionEntry;
+  host: CorrectionHost;
+  rt: CorrectionRuntime;
+  now: number;
 }
 
-function held(_hold: CorrectionRow, _now: number): boolean {
-  return true;
+function appendEvent(
+  db: Database,
+  authorization: string,
+  from: string | null,
+  to: string,
+  reason: string,
+): void {
+  db.run("INSERT INTO delivery_correction_events VALUES(NULL,?,?,?,?,?)", [
+    authorization,
+    Date.now(),
+    from,
+    to,
+    reason,
+  ]);
+}
+
+function insert(db: Database, e: CorrectionEvidence, child: string | null, reason: string): void {
+  initCorrections(db);
+  db.run("INSERT INTO delivery_corrections VALUES(?,?,?,?)", [
+    String(e.authorization),
+    String(e.job),
+    child,
+    JSON.stringify(e),
+  ]);
+  appendEvent(db, String(e.authorization), null, e.state, reason);
+}
+
+function transition(db: Database, hold: CorrectionRow, state: string, reason: string): void {
+  const e = JSON.parse(hold.evidence) as CorrectionEvidence;
+  const from = e.state;
+  e.state = state;
+  e.updated = Date.now();
+  db.transaction(() => {
+    db.run("UPDATE delivery_corrections SET evidence=? WHERE authorization=?", [
+      JSON.stringify(e),
+      hold.authorization,
+    ]);
+    appendEvent(db, hold.authorization, from, state, reason);
+  }).immediate();
+}
+
+function count(db: Database, sql: string, project: string, since: number): number {
+  return db.query<{ n: number }, [string, number]>(sql).get(project, since)?.n ?? 0;
+}
+
+function limited(db: Database, project: string, now: number): boolean {
+  const since = now - 86_400_000;
+  const picked = count(
+    db,
+    "SELECT count(*) AS n FROM jobs JOIN pickups ON jobs.id=pickups.job WHERE jobs.project_id=? AND jobs.created>=?",
+    project,
+    since,
+  );
+  const corrected = correctionsTable(db)
+    ? count(
+        db,
+        "SELECT count(*) AS n FROM delivery_corrections c JOIN jobs ON jobs.id=c.child WHERE jobs.project_id=? AND jobs.created>=?",
+        project,
+        since,
+      )
+    : 0;
+  return picked + corrected >= 3;
+}
+
+function referenced(db: Database, id: string): boolean {
+  const revisions = !!db
+    .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivery_revisions'")
+    .get();
+  return (
+    !!db.query("SELECT 1 FROM deliveries WHERE job=?").get(id) ||
+    (revisions &&
+      !!db.query("SELECT 1 FROM delivery_revisions WHERE parent=?1 OR child=?1").get(id)) ||
+    !!db.query("SELECT 1 FROM delivery_corrections WHERE child=?").get(id)
+  );
+}
+
+function liveDigest(
+  rt: CorrectionRuntime,
+  storage: string,
+  job: string,
+  now: number,
+): string | undefined {
+  try {
+    const live = rt.load(storage, now).find((e) => e.job === job);
+    return live && authorizationDigest(live);
+  } catch {
+    return undefined;
+  }
+}
+
+function inspectHeld(x: Intake, commit: string, number: number, url: string): string {
+  try {
+    return x.rt.inspect({
+      cwd: x.p.root,
+      repo: x.p.repo,
+      baseBranch: x.p.baseBranch,
+      branch: x.row.branch,
+      failed: commit,
+      login: x.p.login,
+      check: x.entry.check,
+      requiredChecks: x.p.requiredChecks ?? [],
+      number,
+      url,
+    }).verdict;
+  } catch {
+    return "wait";
+  }
+}
+
+function intake(db: Database, storage: string, x: Intake): boolean {
+  const { p, q, row, entry, host } = x;
+  const authorization = authorizationDigest(entry);
+  if (
+    correctionsTable(db) &&
+    db.query("SELECT 1 FROM delivery_corrections WHERE authorization=?").get(authorization)
+  )
+    return false;
+  host.validate(p);
+  const c = candidate(storage, q, p);
+  const e: CorrectionEvidence = {
+    authorization,
+    nonce: entry.nonce,
+    job: q.id,
+    project_id: p.project_id,
+    repo: p.repo,
+    number: row.number,
+    url: row.url,
+    branch: row.branch,
+    base: row.base,
+    failedCommit: entry.failedCommit,
+    check: entry.check,
+    originalProof: originalProof(row),
+    originalBinding: row.binding,
+    reviewer: row.reviewer,
+    state: "refused",
+    updated: Date.now(),
+  };
+  const refuse = (code: string): false => {
+    e.refusal = code;
+    db.transaction(() => {
+      insert(db, e, null, "refused:" + code);
+    }).immediate();
+    return false;
+  };
+  if (
+    !row.commit ||
+    !row.number ||
+    !row.url ||
+    row.verdict !== "approve" ||
+    row.verified !== row.digest ||
+    row.binding !== c.binding ||
+    !validEntry(db, entry, { policy: p, row, acceptance: c.acceptance })
+  )
+    return refuse("mismatch");
+  if (row.ciFailure?.latest === "passed") return refuse("flaky");
+  if (
+    row.ciFailure?.latest !== "failed" ||
+    git(p.root, "rev-parse", "HEAD").trim() !== c.job.base ||
+    limited(db, p.project_id, x.now)
+  )
+    return false;
+  const verdict = inspectHeld(x, row.commit, row.number, row.url);
+  if (verdict === "wait") return false;
+  if (verdict !== "eligible") return refuse(verdict);
+  const old = git(p.root, "cat-file", "blob", row.commit + ":" + c.target);
+  if (hash(old) !== row.candidate || old !== c.code) return refuse("mismatch");
+  const request = correctionRequest(q.request, c.code, entry);
+  if (Buffer.byteLength(String(request.instruction)) > 3000) return refuse("oversize");
+  const acceptanceOld = host.accept(old, c.acceptance);
+  if (!acceptanceOld) return refuse("environment");
+  const regressionOld = host.accept(old, entry.regression);
+  if (regressionOld) return refuse("regression-invalid");
+  e.regression = { digest: hash(entry.regression), acceptanceOld, regressionOld, at: Date.now() };
+  return submitCorrection(db, storage, x, e, request);
+}
+
+function submitCorrection(
+  db: Database,
+  storage: string,
+  x: Intake,
+  e: CorrectionEvidence,
+  request: Record<string, unknown>,
+): boolean {
+  const submit = x.host.submit;
+  if (!submit) return false;
+  return db
+    .transaction(() => {
+      const current = originalRow(db, x.q.id);
+      if (
+        liveDigest(x.rt, storage, x.q.id, x.now) !== e.authorization ||
+        current?.state !== "failed" ||
+        current.commit !== e.failedCommit ||
+        originalProof(current) !== e.originalProof ||
+        limited(db, x.p.project_id, x.now)
+      )
+        return false;
+      const expected = requestId(request);
+      const taken =
+        correctionsTable(db) &&
+        db
+          .query("SELECT 1 FROM delivery_corrections WHERE job=? AND child IS NOT NULL")
+          .get(x.q.id);
+      if (taken || db.query("SELECT 1 FROM jobs WHERE id=?").get(expected)) {
+        e.refusal = "duplicate";
+        insert(db, e, null, "refused:duplicate");
+        return false;
+      }
+      const child = submit(request, x.q.lane);
+      const job = db
+        .query<
+          { state: string; receipt: string | null; handoff_id: string | null },
+          [string]
+        >("SELECT state,receipt,handoff_id FROM jobs WHERE id=?")
+        .get(child);
+      initCorrections(db);
+      requireProof(
+        child === expected &&
+          job?.state === "pending" &&
+          job.receipt === null &&
+          job.handoff_id === null &&
+          !referenced(db, child),
+      );
+      e.state = "executing";
+      e.child = child;
+      insert(db, e, child, "submitted:" + child);
+      return true;
+    })
+    .immediate();
+}
+
+function held(
+  db: Database,
+  storage: string,
+  hold: CorrectionRow,
+  rt: CorrectionRuntime,
+  now: number,
+): boolean {
+  const e = JSON.parse(hold.evidence) as CorrectionEvidence;
+  if (e.state !== "executing" || !hold.child) return true;
+  const job = db
+    .query<{ state: string }, [string]>("SELECT state FROM jobs WHERE id=?")
+    .get(hold.child);
+  if (job && ["pending", "running", "completed"].includes(job.state)) return true;
+  if (job?.state === "unconfirmed") transition(db, hold, "uncertain", "child:unconfirmed");
+  else {
+    const live = liveDigest(rt, storage, String(e.job), now) === hold.authorization;
+    transition(db, hold, live ? "blocked" : "revoked", "child:" + (job?.state ?? "missing"));
+  }
+  return false;
 }
 
 export function correct(
   db: Database,
   storage: string,
-  q: { id: string },
-  row: { state: string } | undefined,
-  rt: CorrectionRuntime | undefined,
+  p: Policy,
+  q: Queued,
+  row: Original | undefined,
+  host: CorrectionHost,
 ): boolean {
+  const rt = host.correction;
   let hold: CorrectionRow | undefined;
   let known = false;
   try {
     hold = correctionsTable(db) ? frozen(db, q.id) : undefined;
     known = true;
-    if (hold) return !rt || held(hold, rt.now());
+    if (hold) return !rt || held(db, storage, hold, rt, rt.now());
     if (!rt || row?.state !== "failed") return false;
     const now = rt.now();
     const entry = rt.load(storage, now).find((e) => e.job === q.id);
-    return entry !== undefined && intake(entry);
+    return entry !== undefined && intake(db, storage, { p, q, row, entry, host, rt, now });
   } catch (error) {
     if (known && !hold) return false;
     // Unknown or frozen: observing the original could see a moved head and record it as changed.

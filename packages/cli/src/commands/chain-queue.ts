@@ -126,7 +126,7 @@ function createDrain(db: Database, clock: () => number, storage: string): WorkQu
         try {
           job = verifyQueued(db, row, lane, valid);
           validateRevision(db, storage, row.id, job);
-          validateCorrection(db, row.id);
+          validateCorrection(db, storage, row.id, job);
         } catch {
           db.run("UPDATE jobs SET state='blocked',updated=? WHERE id=?", [clock(), row.id]);
           continue;

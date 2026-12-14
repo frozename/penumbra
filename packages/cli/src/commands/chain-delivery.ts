@@ -246,7 +246,7 @@ async function advance(
   const save = (r: RecordState, state: string): void => {
     saveDelivery(db, q.id, r, state);
   };
-  if (correct(db, storage, q, row, rt.correction) || observeOrSkip(row, p, rt, save)) return;
+  if (correct(db, storage, p, q, row, rt) || observeOrSkip(row, p, rt, save)) return;
   delete row?.deferred;
   let failure = "blocked";
   let lease: Capacity | null = null;
