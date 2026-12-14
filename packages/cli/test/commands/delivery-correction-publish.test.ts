@@ -285,3 +285,19 @@ test("a busy heavy lock still checks the PR, so a closed draft ends the approved
   expect(status).toMatchObject({ state: "closed" });
   expect(h.calls).toMatchObject({ review: 1, gates: 0, publish: 0 });
 }, 60000);
+
+test("a later entry never hides the pushed correction in status", async () => {
+  const c = await committed();
+  const { h } = c;
+  h.observation = "pending";
+  await h.tick();
+  expect(h.correction()).toMatchObject({ state: "pending" });
+  h.write(h.entry({ nonce: "2".repeat(32) }));
+  const status = await h.tick();
+  expect(h.correction()).toMatchObject({ state: "refused" });
+  expect(status).toMatchObject({
+    state: "failed",
+    correction: { state: "pending", child: h.child(), commit: c.commit },
+  });
+  expect(h.original()).toBe(c.before);
+}, 60000);

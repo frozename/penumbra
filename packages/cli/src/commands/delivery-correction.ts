@@ -64,11 +64,13 @@ function corrections(db: Database, job: string): CorrectionRow[] {
 }
 
 // The original stays frozen while its draft head may move: a live child, or any push attempt.
+function holds(r: CorrectionRow): boolean {
+  const e = JSON.parse(r.evidence) as CorrectionEvidence;
+  return e.pushAttempt === true || (r.child !== null && active.has(e.state));
+}
+
 function frozen(db: Database, job: string): CorrectionRow | undefined {
-  return corrections(db, job).find((r) => {
-    const e = JSON.parse(r.evidence) as CorrectionEvidence;
-    return e.pushAttempt === true || (r.child !== null && active.has(e.state));
-  });
+  return corrections(db, job).find(holds);
 }
 
 function recordError(db: Database, hold: CorrectionRow, error: unknown): void {
@@ -391,7 +393,8 @@ export function correctionStatus<T extends { id: string }>(
 ): WithCorrection<T>[] {
   if (!correctionsTable(db)) return rows;
   return rows.map((row) => {
-    const latest = corrections(db, row.id).at(-1);
+    const all = corrections(db, row.id);
+    const latest = all.find(holds) ?? all.at(-1);
     if (!latest) return row;
     const {
       finding: _f,
