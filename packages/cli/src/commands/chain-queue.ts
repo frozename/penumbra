@@ -294,16 +294,18 @@ export function openWorkQueue(storageRoot: string, clock: () => number = Date.no
         ? deliveryStatus(db)
         : await schedule(db, storageRoot, (request, group) => submit(request, () => group));
     },
-    alerts: (): string[] =>
-      workAlerts(
+    alerts: (): string[] => {
+      const now = clock();
+      return workAlerts(
         db
           .query<
-            Pick<Row, "id" | "state" | "updated">,
-            []
-          >("SELECT id,state,updated FROM jobs WHERE state IN ('unconfirmed','blocked','pending','running') ORDER BY rowid")
-          .all(),
-        clock(),
-      ),
+            Pick<Row, "id" | "agent" | "state" | "updated">,
+            [number]
+          >("SELECT id,agent,state,updated FROM jobs WHERE state IN ('unconfirmed','blocked','pending','running') OR (state='refused' AND updated>?) ORDER BY rowid")
+          .all(now - 600000),
+        now,
+      );
+    },
     refused: (id: string): boolean =>
       db.run(
         "UPDATE jobs SET state='refused',updated=? WHERE id=? AND state='unconfirmed' AND handoff_id IS NOT NULL AND EXISTS(SELECT 1 FROM pickups WHERE job=jobs.id)",
