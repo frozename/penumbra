@@ -155,3 +155,47 @@ export async function fixture(
   };
   return { storage, root, id, p, git, rt, counts, tick, db, worktree, target, base };
 }
+
+export async function completedJob(f: Fixture, code: string, instruction: string): Promise<string> {
+  const worktree = join(
+    f.storage,
+    "implementations/job-" + Bun.SHA256.hash(instruction, "hex").slice(0, 12) + "/worktree",
+  );
+  f.git("worktree", "add", "--detach", worktree, f.base);
+  writeFileSync(join(worktree, f.target), code);
+  const job = {
+    project_id: f.p.project_id,
+    agent: "included-openai-executor-acp",
+    base: f.base,
+    target: f.target,
+    files: ["src/input.ts"],
+    instruction,
+    maxTurns: 3,
+    acceptance: "trusted test",
+  };
+  const q = openWorkQueue(f.storage),
+    lane = (): string => "included-openai",
+    id = q.submit(job, lane);
+  const receipt = {
+    project_id: job.project_id,
+    agent: job.agent,
+    base: f.base,
+    target: f.target,
+    sha256: Bun.SHA256.hash(code, "hex"),
+    status: "ready_for_review",
+    worktree,
+    handoff_id: "exec-" + id.slice(0, 8),
+    handoff_ids: ["exec-" + id.slice(0, 8)],
+  };
+  writeFileSync(join(worktree, "..", "receipt.json"), JSON.stringify(receipt));
+  await q.drain(
+    lane,
+    () => Promise.resolve(new Set([job.agent])),
+    (_, link) => {
+      link(receipt.handoff_id);
+      return Promise.resolve({ ...receipt, actions: ["read", "test"] });
+    },
+  );
+  q.close();
+  return id;
+}

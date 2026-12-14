@@ -3,11 +3,13 @@ import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { deliver, deliveryStatus } from "@src/commands/chain-delivery.js";
+import { initCorrections } from "@src/commands/delivery-correction.js";
 import { candidate, type Queued } from "@src/commands/delivery-tree.js";
 
 import {
   type Admission,
   cleanupFixtures,
+  completedJob,
   type Fixture,
   fixture,
   type Published,
@@ -575,4 +577,32 @@ test("an unreadable pressure probe defers and later work still checks the receip
   expect(row?.state).toBe("blocked");
   expect(row?.deferred).toBeUndefined();
   expect(f.counts).toMatchObject({ review: 1, gates: 0, push: 0 });
+}, 60000);
+
+test("a correction child listed in p.jobs is never published through the creation path", async () => {
+  const f = await fixture();
+  expect((await f.tick())?.state).toBe("passed");
+  const child = await completedJob(f, "export const value = 2;\n", "return a corrected value");
+  f.p.jobs.push(child);
+  const db = f.db();
+  try {
+    initCorrections(db);
+    db.run("INSERT INTO delivery_corrections VALUES(?,?,?,?)", [
+      "a".repeat(64),
+      f.id,
+      child,
+      JSON.stringify({ state: "executing", updated: 1 }),
+    ]);
+  } finally {
+    db.close();
+  }
+  await f.tick();
+  await f.tick();
+  const check = f.db();
+  try {
+    expect(check.query("SELECT 1 FROM deliveries WHERE job=?").get(child)).toBeNull();
+  } finally {
+    check.close();
+  }
+  expect(f.counts).toMatchObject({ review: 1, push: 1 });
 }, 60000);

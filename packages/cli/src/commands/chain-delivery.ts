@@ -11,7 +11,15 @@ import type { Policy } from "./delivery-policy.js";
 import type { reviewCandidate } from "./delivery-review.js";
 
 import { checkCandidate } from "./chain-implement.js";
-import { observeDraft, preflight, publishDraft as publish } from "./delivery-github.js";
+import { inspectCorrection, publishCorrection } from "./delivery-correction-github.js";
+import { correctionChild, loadCorrections } from "./delivery-correction-policy.js";
+import {
+  correct,
+  type CorrectionRuntime,
+  correctionStatus,
+  type WithCorrection,
+} from "./delivery-correction.js";
+import { commands, observeDraft, preflight, publishDraft as publish } from "./delivery-github.js";
 import {
   deliveryPolicies,
   hookBin,
@@ -71,6 +79,7 @@ export interface Runtime {
   review: typeof reviewCandidate;
   observe?: typeof observeDraft;
   publish: (input: DraftInput) => ReturnType<typeof publishDraft>;
+  correction?: CorrectionRuntime;
 }
 
 interface RecordState {
@@ -104,12 +113,13 @@ function init(db: Database): void {
     "CREATE TABLE IF NOT EXISTS deliveries(job TEXT PRIMARY KEY REFERENCES jobs(id), identity TEXT UNIQUE NOT NULL, evidence TEXT NOT NULL)",
   );
 }
-export function deliveryStatus(db: Database): RecordState[] {
+export function deliveryStatus(db: Database): WithCorrection<RecordState>[] {
   init(db);
-  return db
+  const rows = db
     .query<{ evidence: string }, []>("SELECT evidence FROM deliveries ORDER BY rowid DESC")
     .all()
     .map((row) => JSON.parse(row.evidence) as RecordState);
+  return correctionStatus(db, rows);
 }
 const terminal = new Set([
   "duplicate",
@@ -236,7 +246,7 @@ async function advance(
   const save = (r: RecordState, state: string): void => {
     saveDelivery(db, q.id, r, state);
   };
-  if (observeOrSkip(row, p, rt, save)) return;
+  if (correct(db, storage, q, row, rt.correction) || observeOrSkip(row, p, rt, save)) return;
   delete row?.deferred;
   let failure = "blocked";
   let lease: Capacity | null = null;
@@ -366,13 +376,8 @@ export async function deliver(
     lock.close();
   }
 }
-export async function schedule(
-  db: Database,
-  root: string,
-  submit: NonNullable<Runtime["submit"]>,
-): Promise<RecordState[]> {
-  const storage = realpathSync(root);
-  await deliver(db, storage, deliveryPolicies(storage), {
+export function scheduledRuntime(storage: string, submit: NonNullable<Runtime["submit"]>): Runtime {
+  return {
     submit,
     validate: (p): void => {
       validatePolicy(p);
@@ -387,7 +392,22 @@ export async function schedule(
     review,
     publish,
     observe: observeDraft,
-  });
+    correction: {
+      load: loadCorrections,
+      now: () => Date.now(),
+      inspect: (input) => inspectCorrection(input),
+      publish: (input, still) =>
+        publishCorrection(input, commands(input.cwd, input.hookBin), still),
+    },
+  };
+}
+export async function schedule(
+  db: Database,
+  root: string,
+  submit: NonNullable<Runtime["submit"]>,
+): Promise<ReturnType<typeof deliveryStatus>> {
+  const storage = realpathSync(root);
+  await deliver(db, storage, deliveryPolicies(storage), scheduledRuntime(storage, submit));
   return deliveryStatus(db);
 }
 
@@ -507,7 +527,7 @@ function unstarted(q: Queued, p: Policy, failure: string): RecordState {
 }
 
 function authorized(db: Database, p: Policy, q: Queued, jobs: Queued[]): boolean {
-  if (q.project_id !== p.project_id) return false;
+  if (q.project_id !== p.project_id || correctionChild(db, q.id)) return false;
   const parent = revisionParent(db, q.id);
   if (
     parent &&

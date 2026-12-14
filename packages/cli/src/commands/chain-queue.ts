@@ -10,6 +10,7 @@ import type { ImplementationPin } from "./chain-implement.js";
 import { observe, policies } from "./chain-watch.js";
 import { parseWork, readWork, runWorkValue } from "./chain-work.js";
 import { resolveDaemon } from "./chain.js";
+import { validateCorrection } from "./delivery-correction-policy.js";
 import { deliveryPolicies, validatePolicy } from "./delivery-policy.js";
 import { validateRevision } from "./delivery-revision.js";
 import { workAlerts } from "./work-alerts.js";
@@ -125,6 +126,7 @@ function createDrain(db: Database, clock: () => number, storage: string): WorkQu
         try {
           job = verifyQueued(db, row, lane, valid);
           validateRevision(db, storage, row.id, job);
+          validateCorrection(db, row.id);
         } catch {
           db.run("UPDATE jobs SET state='blocked',updated=? WHERE id=?", [clock(), row.id]);
           continue;

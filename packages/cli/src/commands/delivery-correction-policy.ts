@@ -180,3 +180,7 @@ export function liveCorrection(
   const e = loadCorrections(storageRoot, now).find((entry) => entry.job === c.row.id);
   return e && validEntry(db, e, c) ? e : undefined;
 }
+
+export function validateCorrection(db: Database, id: string): void {
+  if (correctionChild(db, id)) throw new Error("Unvalidated correction child");
+}
