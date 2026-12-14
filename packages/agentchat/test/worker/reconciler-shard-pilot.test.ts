@@ -1,6 +1,9 @@
 import type { WriteShadowPairInput } from "@penumbra/core/db/shadow-pairs";
 
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
   ReconcilerShardPilot,
@@ -104,6 +107,8 @@ function harness(
     probe?: () => Promise<SlotProbeResult>;
     digests?: string[];
     sources?: Record<string, string>;
+    /** null leaves the dependency unset so the real timings file loader runs. */
+    readTimings?: ReconcilerShardPilotDeps["readTimings"] | null;
   } = {},
 ): Harness {
   const h: Harness = {
@@ -141,7 +146,14 @@ function harness(
       const key = Object.keys(opts.sources ?? {}).find((k) => path.endsWith(`/${k}`));
       return Promise.resolve(key === undefined ? null : (opts.sources?.[key] ?? null));
     },
-    readTimings: () => Promise.resolve({ status: "loaded", timingsMs: {} }),
+    ...(opts.readTimings === null
+      ? {}
+      : {
+          readTimings:
+            opts.readTimings ??
+            ((): ReturnType<NonNullable<ReconcilerShardPilotDeps["readTimings"]>> =>
+              Promise.resolve({ status: "loaded", timingsMs: {} })),
+        }),
     recordPair: (pair) => {
       h.pairs.push(pair);
       return Promise.resolve();
@@ -608,5 +620,70 @@ describe("ReconcilerShardPilot jobs", () => {
     await pilot.close();
     expect(warnings).toContain("shard pilot record emit failed");
     expect(warnings).toContain("shard pilot pair dropped");
+  });
+});
+
+describe("ReconcilerShardPilot timings file", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "penumbra-pilot-timings-"));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  async function runWithTimingsFile(timingsPath: string): Promise<{
+    record: ShardPilotRecord;
+    requests: RemoteHeavyRunRequest[];
+  }> {
+    const h = harness({ cfg: config({ timingsPath }), readTimings: null });
+    h.pilot.begin(beginInput())?.settle(settleInput());
+    const record = await settled(h);
+    return { record, requests: h.requests };
+  }
+
+  function writeTimings(text: string, ageMs = 0): string {
+    const path = join(dir, "timings.json");
+    writeFileSync(path, text);
+    if (ageMs > 0) {
+      const at = new Date(Date.now() - ageMs);
+      utimesSync(path, at, at);
+    }
+    return path;
+  }
+
+  const allFallback = { timed_files: 0, fallback_files: 3, fallback_ms: 1000, files: 3 };
+
+  // Kills: a loader that rejects on a missing file, which would skip every job as client_error.
+  test("a missing timings file still plans and submits on the fallback estimate", async () => {
+    const { record, requests } = await runWithTimingsFile(join(dir, "missing.json"));
+    expect(record).toMatchObject({ skip_reason: null, valid: true, shadow_verdict: "pass" });
+    expect(record.plan).toMatchObject({ ...allFallback, timings_status: "absent" });
+    expect(requests).toHaveLength(3);
+  });
+
+  test("a malformed timings file is recorded as invalid and falls back", async () => {
+    const { record, requests } = await runWithTimingsFile(writeTimings("{not json"));
+    expect(record).toMatchObject({ skip_reason: null, valid: true });
+    expect(record.plan).toMatchObject({ ...allFallback, timings_status: "invalid" });
+    expect(requests).toHaveLength(3);
+  });
+
+  test("a stale timings file is recorded as stale and falls back", async () => {
+    const path = writeTimings('{"t/a.test.ts": 4, "t/b.test.ts": 2}', 2_000_000);
+    const { record } = await runWithTimingsFile(path);
+    expect(record.plan).toMatchObject({ ...allFallback, timings_status: "stale" });
+  });
+
+  test("a fresh timings file times known files and uses their median for the rest", async () => {
+    const { record } = await runWithTimingsFile(
+      writeTimings('{"t/a.test.ts": 4, "./t/b.test.ts": 2}'),
+    );
+    expect(record.plan).toMatchObject({
+      timed_files: 2,
+      fallback_files: 1,
+      fallback_ms: 3000,
+      timings_status: "loaded",
+    });
   });
 });
