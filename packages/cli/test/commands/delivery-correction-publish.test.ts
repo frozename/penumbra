@@ -270,3 +270,18 @@ test("a busy heavy lock defers the approved stage without replaying the reviewer
   expect(h.correction()).toMatchObject({ state: "approved", deferred: "capacity" });
   expect(h.calls).toMatchObject({ review: 1, gates: 0, publish: 0 });
 }, 60000);
+
+test("a busy heavy lock still checks the PR, so a closed draft ends the approved stage", async () => {
+  const h = await correctionHarness();
+  await submitted(h);
+  completeChild(h);
+  h.f.rt.acquire = (): Admission => Promise.resolve(null);
+  await h.tick();
+  expect(h.correction()).toMatchObject({ state: "approved", deferred: "capacity" });
+  h.prState = "CLOSED";
+  h.observation = "closed";
+  const status = await h.tick();
+  expect(h.correction()).toMatchObject({ state: "closed" });
+  expect(status).toMatchObject({ state: "closed" });
+  expect(h.calls).toMatchObject({ review: 1, gates: 0, publish: 0 });
+}, 60000);

@@ -389,6 +389,7 @@ async function steps(s: Step): Promise<void> {
   }
   if (e.state === "staged") await review(s, bound(s));
   if (e.state !== "approved" && e.state !== "verified") return;
+  remote(s, false);
   const lease = await s.host.acquire().catch(() => null);
   try {
     const admit = admission(lease);
