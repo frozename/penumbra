@@ -148,6 +148,11 @@ export function remoteHeavyExecutorFor(backend: RemoteHeavyBackend): RemoteHeavy
   }
 }
 
+export interface RemoteHeavyPlacement {
+  prefer: string;
+  requireOs: string;
+}
+
 function commandForLeg(cfg: ResolvedRemoteHeavyConfig, leg: RemoteHeavyLeg): string[] {
   return leg === "shadow" ? (cfg.sandboxCommand ?? []) : cfg.command;
 }
@@ -161,6 +166,7 @@ export function buildTesthostArgv(
     timeoutMs?: number;
     tag: string;
     argv: string[];
+    placement?: RemoteHeavyPlacement;
   },
   leg: RemoteHeavyLeg = "primary",
 ): string[] {
@@ -179,6 +185,9 @@ export function buildTesthostArgv(
     "--shadow",
     "never",
     ...(req.timeoutMs ? ["--timeout", String(Math.max(1, Math.ceil(req.timeoutMs / 1000)))] : []),
+    ...(req.placement
+      ? ["--prefer", req.placement.prefer, "--require-os", req.placement.requireOs]
+      : []),
     "--tag",
     req.tag,
     "--",
@@ -247,10 +256,19 @@ export interface RemoteHeavyRunRequest {
   repo?: string;
   outputMaxBytes?: number;
   signal?: AbortSignal;
+  placement?: RemoteHeavyPlacement;
+  /** Adds firstOutputAtMs (epoch ms of the first stdout/stderr chunk, null if none) to the result. */
+  recordTimings?: true;
 }
 
 export type RemoteHeavyRunResult =
-  | { ran: false; reason: string; durationMs: number; truncated?: boolean }
+  | {
+      ran: false;
+      reason: string;
+      durationMs: number;
+      truncated?: boolean;
+      firstOutputAtMs?: number | null;
+    }
   | {
       ran: true;
       exitCode: number;
@@ -259,6 +277,7 @@ export type RemoteHeavyRunResult =
       timedOut: boolean;
       durationMs: number;
       truncated?: boolean;
+      firstOutputAtMs?: number | null;
     };
 
 export interface RemoteHeavyRunner {
@@ -331,6 +350,7 @@ interface TesthostCompletion {
   signalCode: NodeJS.Signals | null;
   lifecycle: TesthostLifecycle;
   truncated: boolean;
+  firstOutputAtMs: number | null;
 }
 
 type TesthostSpawnOutcome = { ok: true; proc: Subprocess } | { ok: false };
@@ -356,6 +376,7 @@ function prepareTesthostSpawn(
         timeoutMs: req.timeoutMs,
         tag: req.tag,
         argv: req.argv,
+        placement: req.placement,
       },
       leg,
     ),
@@ -475,7 +496,9 @@ async function captureTesthostRun(
     req.outputMaxBytes ??
     (leg === "shadow" ? DEFAULT_REMOTE_OUTPUT_MAX_BYTES : Number.POSITIVE_INFINITY);
   let truncated = false;
+  let firstOutputAtMs: number | null = null;
   const trim = (chunk: string): string => {
+    firstOutputAtMs ??= Date.now();
     const bytes = Buffer.from(chunk);
     if (bytes.length <= remaining) {
       remaining -= bytes.length;
@@ -517,6 +540,7 @@ async function captureTesthostRun(
     signalCode: proc.signalCode ?? null,
     lifecycle: termination.lifecycle,
     truncated,
+    firstOutputAtMs,
   };
 }
 
@@ -641,7 +665,10 @@ async function executeTesthostRun(
   if (!spawned.ok) return immediateResult("spawn_failed", elapsedMs(start));
 
   const completion = await captureTesthostRun(spawned.proc, req, cfg, leg);
-  const result = resultFromCompletion(completion, req.jobClass, elapsedMs(start));
+  const completed = resultFromCompletion(completion, req.jobClass, elapsedMs(start));
+  const result = req.recordTimings
+    ? { ...completed, firstOutputAtMs: completion.firstOutputAtMs }
+    : completed;
   return { value: result, audit: result, stderr: completion.stderr };
 }
 

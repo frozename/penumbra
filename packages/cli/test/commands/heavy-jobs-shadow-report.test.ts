@@ -537,3 +537,23 @@ describe("formatShadowReport", () => {
     expect(DEFAULT_SHADOW_REPORT_THRESHOLDS.rcAgreementMin).toBe(0.99);
   });
 });
+
+describe("reconciler shard pilot rows", () => {
+  test("are dropped before any metric is computed", () => {
+    const passing = allPassingPairs(300);
+    const pilot = pairsWith(() => ({ sandboxRc: 1, sandboxOutcome: "fail" }), 5).map(
+      (row, index) => ({
+        ...row,
+        pairId: `pilot-${String(index)}`,
+        tag: "reconciler-shard-pilot:h1",
+      }),
+    );
+
+    const withPilot = computeShadowReport([...passing, ...pilot]);
+    const without = computeShadowReport(passing);
+
+    expect(withPilot).toEqual(without);
+    expect(withPilot.n).toBe(300);
+    expect(gate(withPilot, "rc_agreement")).toBe("pass");
+  });
+});

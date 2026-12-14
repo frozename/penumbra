@@ -25,6 +25,11 @@ import { lstat, mkdir, readdir, readFile, realpath, rm, stat } from "node:fs/pro
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
+import type {
+  ShardPilotHandle,
+  ShardPilotPort,
+  ShardPilotScope,
+} from "./reconciler-shard-pilot.js";
 import type { RuntimeThoughtsConfig } from "./thought-config.js";
 
 import { PenumbraHttpError } from "../penumbra-client.js";
@@ -172,6 +177,8 @@ export interface ReconcilerDeps {
   heavyStageGate?: HeavyJobGate;
   /** Remote heavy executor (testhost-run). Getter so config reloads apply; null/undefined = today's behaviour. */
   remoteHeavyRunner?: () => RemoteHeavyRunner | null;
+  /** Shadow-only sharded re-run of the scoped test leg; never changes the reconcile result. */
+  shardPilot?: () => ShardPilotPort | null;
 }
 
 export class HeavyGateAdmissionError extends Error {
@@ -1926,6 +1933,7 @@ async function runDeclaredTestsStage(
   ctx: ReconcileCtx,
   commands: CommandArgs[],
 ): Promise<MergeResult | null> {
+  beginShardPilot(ctx, "declared", [], ctx.deps.settings?.reconcileTestTimeoutSec ?? 300);
   ctx.state.testCommandUsed = commands.map((argv) => argv.join(" ")).join(" && ");
   try {
     await assertOwnedTestNodeModules(ctx.wt.path, "branch");
@@ -2699,6 +2707,7 @@ async function runTestsStage(ctx: ReconcileCtx): Promise<MergeResult | null> {
 
     if (affectedPackages === null) {
       deps.log.debug({ handoffId }, "running full test suite in worktree");
+      beginShardPilot(ctx, "full", [], timeout);
       state.testCommandUsed = "bun test";
       provisionTestLocalCache(ctx, wt.path);
       try {
@@ -2783,6 +2792,55 @@ async function emitTestsStageError(ctx: ReconcileCtx, err: unknown): Promise<Mer
   return result;
 }
 
+function guardShardPilot(ctx: ReconcileCtx, call: () => void): void {
+  try {
+    call();
+  } catch (err) {
+    ctx.deps.log.warn({ handoffId: ctx.handoffId, err: String(err) }, "shard pilot hook failed");
+  }
+}
+
+function beginShardPilot(
+  ctx: ReconcileCtx,
+  scope: ShardPilotScope,
+  testPaths: string[],
+  timeoutSeconds: number,
+): ShardPilotHandle | undefined {
+  let handle: ShardPilotHandle | undefined;
+  guardShardPilot(ctx, () => {
+    handle = ctx.deps.shardPilot?.()?.begin({
+      handoffId: ctx.handoffId,
+      projectId: ctx.projectId,
+      worktreeRoot: ctx.wt.path,
+      testPaths,
+      scope,
+      deadlineMs: timeoutSeconds * 1000,
+      signal: ctx.signal,
+    });
+  });
+  return handle;
+}
+
+// Reads an existing baseline cache entry without computing its key through git or starting a run.
+async function peekBunTestBaseline(
+  ctx: ReconcileCtx,
+  testArgs: string[],
+): Promise<BunTestCommandOutcome | null> {
+  try {
+    const { mergeBaseSha } = requireSnapshot(ctx);
+    const installKey = baselineInstallCacheKey(ctx);
+    for (const [key, pending] of testBaselineCache) {
+      const parts = key.split("\0");
+      if (parts[0] !== ctx.repoDir || parts[1] !== mergeBaseSha || parts[3] !== installKey)
+        continue;
+      if (parts.slice(4).join("\0") === testArgs.join("\0")) return await pending;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 async function runDiffScopedShards(
   ctx: ReconcileCtx,
   scopedTestPaths: string[],
@@ -2793,13 +2851,26 @@ async function runDiffScopedShards(
   if (scopedTestPaths.length > 0) {
     commandsUsed.push(`bun test ${scopedTestPaths.join(" ")}`);
     ctx.state.testCommandUsed = commandsUsed.join(" && ");
-    const scopedResult = await evaluateBunTestOutcome(
-      ctx,
-      scopedTestPaths,
-      timeoutSeconds,
-      await runBunTestCommand(ctx, scopedTestPaths, ctx.wt.path, deadline),
-      { deferRedRejection: ctx.state.runRootTestShard },
-    );
+    const scope = ctx.state.runRootTestShard ? "root_shard" : "scoped";
+    const pilot = beginShardPilot(ctx, scope, scopedTestPaths, timeoutSeconds);
+    let outcome: BunTestCommandOutcome;
+    let scopedResult: MergeResult | null;
+    try {
+      outcome = await runBunTestCommand(ctx, scopedTestPaths, ctx.wt.path, deadline);
+      scopedResult = await evaluateBunTestOutcome(ctx, scopedTestPaths, timeoutSeconds, outcome, {
+        deferRedRejection: ctx.state.runRootTestShard,
+      });
+    } catch (err) {
+      guardShardPilot(ctx, () => pilot?.abandon(err));
+      throw err;
+    }
+    const settled = {
+      outcome,
+      result: scopedResult,
+      baseline: (): Promise<BunTestCommandOutcome | null> =>
+        peekBunTestBaseline(ctx, scopedTestPaths),
+    };
+    guardShardPilot(ctx, () => pilot?.settle(settled));
     if (scopedResult) return scopedResult;
   }
   if (ctx.state.runRootTestShard) {

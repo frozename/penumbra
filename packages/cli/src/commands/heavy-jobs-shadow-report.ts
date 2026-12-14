@@ -1,4 +1,8 @@
-import { readShadowPairs, type ShadowPairRecord } from "@penumbra/core/db/shadow-pairs";
+import {
+  isReconcilerShardPilotTag,
+  readShadowPairs,
+  type ShadowPairRecord,
+} from "@penumbra/core/db/shadow-pairs";
 import { type ShadowCheckClass } from "@penumbra/core/normalize/shadow-check-output";
 import { Database } from "bun:sqlite";
 import { existsSync, readFileSync } from "node:fs";
@@ -123,7 +127,7 @@ function setDifference(left: readonly string[], right: readonly string[]): strin
   return result;
 }
 
-function percentileNearestRank(sorted: readonly number[], quantile: number): number {
+export function percentileNearestRank(sorted: readonly number[], quantile: number): number {
   const index = Math.max(0, Math.ceil(quantile * sorted.length) - 1);
   const value = sorted[index];
   if (value === undefined) {
@@ -144,7 +148,7 @@ interface ScopeAccumulator {
   mismatches: ShadowRcMismatch[];
 }
 
-function mismatchFor(pair: ShadowPairRecord): ShadowRcMismatch {
+export function mismatchFor(pair: ShadowPairRecord): ShadowRcMismatch {
   return {
     pair_id: pair.pairId,
     repo: pair.repo,
@@ -292,9 +296,10 @@ export interface ComputeShadowReportOpts {
 }
 
 export function computeShadowReport(
-  pairs: readonly ShadowPairRecord[],
+  allPairs: readonly ShadowPairRecord[],
   opts: ComputeShadowReportOpts = {},
 ): ShadowReport {
+  const pairs = allPairs.filter((pair) => !isReconcilerShardPilotTag(pair.tag));
   const thresholds = resolveThresholds(opts.thresholds);
   const overall = computeScopeMetrics(pairs);
   const repos = new Map<string, ShadowPairRecord[]>();
@@ -413,7 +418,7 @@ function formatScopeLines(label: string, metrics: ShadowScopeMetrics): string[] 
   ];
 }
 
-function formatMismatchLines(mismatches: readonly ShadowRcMismatch[]): string[] {
+export function formatMismatchLines(mismatches: readonly ShadowRcMismatch[]): string[] {
   const lines = ["  rc mismatches:"];
   for (const mismatch of mismatches) {
     lines.push(

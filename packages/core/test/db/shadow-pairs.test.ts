@@ -3,7 +3,10 @@ import { beforeEach, expect, test } from "bun:test";
 
 import { migrate, migrateSchema49To50 } from "@src/db/migrations.js";
 import {
+  isReconcilerShardPilotTag,
   readShadowPairs,
+  readShadowPairsInWindow,
+  RECONCILER_SHARD_PILOT_TAG,
   writeShadowPair,
   type WriteShadowPairInput,
 } from "@src/db/shadow-pairs.js";
@@ -441,4 +444,88 @@ test("round-trips skipped and truncated evidence independently of a protocol def
       sandbox: { ...input.sandbox, deferReason: "defer:occupied" },
     });
   }).toThrow(/skip reason/);
+});
+
+// Kills: interpolating repo names, truncating fractional seconds, and dropping rows tied at the start.
+test("the window reader binds repo names and compares exact UTC instants", () => {
+  const repo = "fixture' OR 1=1 --";
+  const fixtures = [
+    ["tied-b", "2026-09-14T00:00:00.000100Z", repo],
+    ["tied-a", "2026-09-14T00:00:00.000100Z", repo],
+    ["before", "2026-09-14T00:00:00Z", repo],
+    ["until", "2026-09-14T00:00:00.00020Z", repo],
+    ["inside", "2026-09-14T00:00:00.0001999Z", repo],
+    ["unlisted", "2026-09-14T00:00:00.00015Z", "unlisted"],
+  ] as const;
+  for (const [pairId, createdAt, name] of fixtures) {
+    writeShadowPair(db, { ...baseInput(), pairId, createdAt, repo: name });
+  }
+  const rows = readShadowPairsInWindow(db, [repo], {
+    since: "2026-09-14T00:00:00.0001Z",
+    until: "2026-09-14T00:00:00.0002Z",
+  });
+  expect(rows.map((row) => row.pairId)).toEqual(["inside", "tied-a", "tied-b"]);
+  expect(rows[0]).toMatchObject({ testhost: { rc: 0 }, sandbox: { rc: 1 }, overhead_ms: 500 });
+});
+
+// Kills: sorting by raw timestamps, rounding to milliseconds, or omitting the pair_id tie-breaker.
+test("the window reader orders mixed fractional precision by instant and pair id", () => {
+  const fixtures = [
+    ["1000", "2026-09-14T00:00:00.1000Z"],
+    ["1001", "2026-09-14T00:00:00.1001Z"],
+    ["1", "2026-09-14T00:00:00.1Z"],
+  ] as const;
+  for (const [pairId, createdAt] of fixtures) {
+    writeShadowPair(db, { ...baseInput(), pairId, createdAt });
+  }
+
+  const window = {
+    since: "2026-09-14T00:00:00.1Z",
+    until: "2026-09-14T00:00:00.1002Z",
+  };
+  expect(readShadowPairsInWindow(db, ["penumbra"], window).map((row) => row.pairId)).toEqual([
+    "1001",
+    "1",
+    "1000",
+  ]);
+
+  writeShadowPair(db, { ...baseInput(), pairId: "0", createdAt: "2026-09-14T00:00:00.10000Z" });
+  expect(readShadowPairsInWindow(db, ["penumbra"], window).map((row) => row.pairId)).toEqual([
+    "1001",
+    "0",
+    "1",
+    "1000",
+  ]);
+});
+
+test.each([
+  "insufficient_slots",
+  "slot_probe_failed",
+  "preempted",
+  "unsupported_scope",
+  "duplicate_registration",
+  "partial_results",
+  "count_mismatch",
+] as const)("the writer accepts the shard pilot skip reason %s on a not_run side", (reason) => {
+  writeShadowPair(db, {
+    ...baseInput(),
+    tag: `${RECONCILER_SHARD_PILOT_TAG}:h1`,
+    sandbox: {
+      rc: null,
+      outcome: "not_run",
+      skipReason: reason,
+      failureSet: [],
+      resultCounts: {},
+    },
+  });
+  expect(readShadowPairs(db)[0]?.sandbox.skipReason).toBe(reason);
+});
+
+test("isReconcilerShardPilotTag matches the exact tag or the tag followed by a colon", () => {
+  expect(RECONCILER_SHARD_PILOT_TAG).toBe("reconciler-shard-pilot");
+  expect(isReconcilerShardPilotTag("reconciler-shard-pilot")).toBe(true);
+  expect(isReconcilerShardPilotTag("reconciler-shard-pilot:h1")).toBe(true);
+  expect(isReconcilerShardPilotTag("reconciler-shard-pilot-x")).toBe(false);
+  expect(isReconcilerShardPilotTag("penumbra:reconcile:h1:tests")).toBe(false);
+  expect(isReconcilerShardPilotTag("x:reconciler-shard-pilot")).toBe(false);
 });
