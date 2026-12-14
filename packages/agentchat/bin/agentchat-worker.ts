@@ -1095,7 +1095,7 @@ const workerRemoteHeavy = createAgentchatWorkerRemoteHeavy(() => config.heavy_jo
         ts: new Date().toISOString(),
         source: "agentchat",
         source_detail: "merge-reconciler",
-        project_id: null,
+        project_id: record.project_id,
         user_id: "local-user",
         machine_id: systemUuid(),
         session_id: record.handoff_id,
