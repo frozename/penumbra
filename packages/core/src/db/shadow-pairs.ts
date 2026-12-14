@@ -33,8 +33,22 @@ export const SHADOW_SKIP_REASONS = [
   "snapshot_failed",
   "snapshot_not_ready",
   "tsc_build_local",
+  "insufficient_slots",
+  "slot_probe_failed",
+  "preempted",
+  "unsupported_scope",
+  "duplicate_registration",
+  "partial_results",
+  "count_mismatch",
 ] as const;
 export type ShadowSkipReason = (typeof SHADOW_SKIP_REASONS)[number];
+
+/** Rows written by the reconciler shard pilot; cell-shadow acceptance reports exclude them. */
+export const RECONCILER_SHARD_PILOT_TAG = "reconciler-shard-pilot";
+
+export function isReconcilerShardPilotTag(tag: string): boolean {
+  return tag === RECONCILER_SHARD_PILOT_TAG || tag.startsWith(`${RECONCILER_SHARD_PILOT_TAG}:`);
+}
 
 export const SHADOW_FAILURE_SET_MAX = 64;
 export const SHADOW_FAILURE_KEY_MAX = 512;

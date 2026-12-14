@@ -1,4 +1,5 @@
 import {
+  isReconcilerShardPilotTag,
   readShadowPairsInWindow,
   type ShadowPairRecord,
   type ShadowPairSideRecord,
@@ -274,7 +275,7 @@ export function computeStrictShadowReport(
   const byRepo = new Map<string, ShadowPairRecord[]>(opts.repos.map((repo) => [repo, []]));
   for (const pair of pairs) {
     const bucket = byRepo.get(pair.repo);
-    if (bucket === undefined) continue;
+    if (bucket === undefined || isReconcilerShardPilotTag(pair.tag)) continue;
     const key = shadowPairUtcKey(pair.createdAt);
     if (key >= keys.since && key < keys.until) bucket.push(pair);
   }
@@ -362,7 +363,9 @@ export function runStrictShadowReport(dbPath: string, opts: StrictRunOpts): Verd
     const db = new Database(dbPath, { readonly: true });
     try {
       const rows = readShadowPairsInWindow(db, opts.repos, opts);
-      for (const row of rows) byRepo.get(row.repo)?.push(row);
+      for (const row of rows) {
+        if (!isReconcilerShardPilotTag(row.tag)) byRepo.get(row.repo)?.push(row);
+      }
     } finally {
       db.close();
     }

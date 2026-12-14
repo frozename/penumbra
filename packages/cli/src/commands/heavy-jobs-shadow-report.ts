@@ -1,4 +1,8 @@
-import { readShadowPairs, type ShadowPairRecord } from "@penumbra/core/db/shadow-pairs";
+import {
+  isReconcilerShardPilotTag,
+  readShadowPairs,
+  type ShadowPairRecord,
+} from "@penumbra/core/db/shadow-pairs";
 import { type ShadowCheckClass } from "@penumbra/core/normalize/shadow-check-output";
 import { Database } from "bun:sqlite";
 import { existsSync, readFileSync } from "node:fs";
@@ -292,9 +296,10 @@ export interface ComputeShadowReportOpts {
 }
 
 export function computeShadowReport(
-  pairs: readonly ShadowPairRecord[],
+  allPairs: readonly ShadowPairRecord[],
   opts: ComputeShadowReportOpts = {},
 ): ShadowReport {
+  const pairs = allPairs.filter((pair) => !isReconcilerShardPilotTag(pair.tag));
   const thresholds = resolveThresholds(opts.thresholds);
   const overall = computeScopeMetrics(pairs);
   const repos = new Map<string, ShadowPairRecord[]>();

@@ -96,6 +96,11 @@ export {
 } from "./files/quotas.js";
 export { type RoutingConfig, RoutingConfigSchema } from "./files/routing.js";
 export {
+  SHARD_PILOT_MAX_SLOTS,
+  type ShardPilotConfig,
+  ShardPilotConfigSchema,
+} from "./files/shard-pilot.js";
+export {
   CodingSeatTaskTypeSchema,
   loadTaskRouterConfigFromDir,
   type TaskRouterConfig,

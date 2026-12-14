@@ -436,6 +436,82 @@ describe("AgentsConfigSchema", () => {
   });
 });
 
+describe("heavy_jobs.remote.shard_pilot", () => {
+  const agents = [{ name: "a", adapter: "stdio-acp" }];
+  const remote = { enabled: true, command: ["testhost"] };
+  const parsePilot = (shard_pilot: unknown): ReturnType<typeof AgentsConfigSchema.safeParse> =>
+    AgentsConfigSchema.safeParse({ agents, heavy_jobs: { remote: { ...remote, shard_pilot } } });
+
+  test("is optional and absent by default", () => {
+    const parsed = AgentsConfigSchema.parse({ agents, heavy_jobs: { remote } });
+    expect(parsed.heavy_jobs?.remote?.shard_pilot).toBeUndefined();
+  });
+
+  test("accepts a full opt-in block unchanged", () => {
+    const pilot = {
+      enabled: true,
+      projects: ["alpha"],
+      lanes: 2,
+      reserve_slots: 1,
+      cwd_mode: "package" as const,
+      host: "macbook",
+      require_os: "darwin",
+      slot_lock_dir: "~/.penumbra/locks",
+      timings_path: "~/.config/penumbra/shard-timings.json",
+      timings_max_age_h: 72,
+      fallback_file_ms: 1500,
+      output_max_bytes: 1024,
+      slot_probe_timeout_ms: 20_000,
+    };
+    const parsed = parsePilot(pilot);
+    expect(parsed.success).toBe(true);
+    expect(parsed.data?.heavy_jobs?.remote?.shard_pilot).toEqual(pilot);
+  });
+
+  test("a disabled block needs no projects", () => {
+    expect(parsePilot({ enabled: false }).success).toBe(true);
+    expect(parsePilot({}).success).toBe(true);
+  });
+
+  test("enabled requires a non-empty project list", () => {
+    const missing = parsePilot({ enabled: true });
+    expect(missing.success).toBe(false);
+    expect(JSON.stringify(missing.error?.issues)).toContain("projects");
+    expect(parsePilot({ enabled: true, projects: [] }).success).toBe(false);
+    expect(parsePilot({ enabled: true, projects: [""] }).success).toBe(false);
+  });
+
+  test("lanes plus reserve_slots may not exceed three slots", () => {
+    expect(parsePilot({ enabled: true, projects: ["a"], lanes: 3, reserve_slots: 0 }).success).toBe(
+      true,
+    );
+    expect(parsePilot({ enabled: true, projects: ["a"], lanes: 2, reserve_slots: 1 }).success).toBe(
+      true,
+    );
+    const over = parsePilot({ enabled: true, projects: ["a"], lanes: 3, reserve_slots: 1 });
+    expect(over.success).toBe(false);
+    expect(JSON.stringify(over.error?.issues)).toContain("reserve_slots");
+  });
+
+  test.each([
+    { lanes: 0 },
+    { lanes: 4 },
+    { lanes: 1.5 },
+    { reserve_slots: -1 },
+    { cwd_mode: "workspace" },
+    { fallback_file_ms: 0 },
+    { output_max_bytes: 0 },
+    { slot_probe_timeout_ms: 0 },
+    { slot_probe_timeout_ms: 30_001 },
+    { timings_path: "" },
+    { timings_max_age_h: 0 },
+    { host: "" },
+    { surprise: true },
+  ])("rejects %p", (invalid) => {
+    expect(parsePilot({ enabled: true, projects: ["a"], ...invalid }).success).toBe(false);
+  });
+});
+
 describe("RoutingConfigSchema", () => {
   test("valid fixture parses", () => {
     const parsed = RoutingConfigSchema.parse(parseYaml(loadFixture("routing")));
