@@ -83,6 +83,8 @@ export interface ReconcilerShardPilotDeps {
   runner: RemoteHeavyRunner;
   slotProbe: (cfg: ResolvedShardPilotConfig, signal: AbortSignal) => Promise<SlotProbeResult>;
   listTestFiles: (root: string, paths: readonly string[], signal: AbortSignal) => Promise<string[]>;
+  /** Bounds the test file listing so a hung lister yields a skip instead of holding the job. */
+  listTimeoutMs?: number;
   fingerprint?: (root: string, signal: AbortSignal) => Promise<{ digest: string }>;
   readText?: (path: string) => Promise<string | null>;
   readTimings?: (cfg: ResolvedShardPilotConfig, nowMs: number) => Promise<TimingsLoad>;
@@ -330,18 +332,35 @@ export class ReconcilerShardPilot implements ShardPilotPort {
     return fingerprintShadowInputs(root, bounded, DEFAULT_SNAPSHOT_BUDGET);
   }
 
+  private async listTestFiles(job: PilotJob): Promise<string[] | Preparation> {
+    const timeoutMs = this.deps.listTimeoutMs ?? DEFAULT_SNAPSHOT_BUDGET.timeMs;
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const { worktreeRoot, testPaths } = job.input;
+    try {
+      const signal = AbortSignal.any([job.controller.signal, timeout]);
+      return await this.deps.listTestFiles(worktreeRoot, testPaths, signal);
+    } catch (err) {
+      if (!timeout.aborted || job.currentCause() !== null) throw err;
+      return {
+        skip: "client_error",
+        detail: `test file listing timed out after ${String(timeoutMs)}ms`,
+      };
+    }
+  }
+
   private readTimings(cfg: ResolvedShardPilotConfig): Promise<TimingsLoad> {
     if (this.deps.readTimings) return this.deps.readTimings(cfg, this.now());
     return loadShardTimings(cfg.timingsPath, this.now(), cfg.timingsMaxAgeMs);
   }
 
   private async prepare(job: PilotJob): Promise<Preparation> {
-    const { worktreeRoot, testPaths } = job.input;
+    const { worktreeRoot } = job.input;
     const signal = job.controller.signal;
     const readText = this.deps.readText ?? readTextFile;
     try {
       const before = await this.fingerprint(worktreeRoot, signal);
-      const files = await this.deps.listTestFiles(worktreeRoot, testPaths, signal);
+      const files = await this.listTestFiles(job);
+      if (!Array.isArray(files)) return files;
       if (files.length === 0)
         return { skip: "unsupported_scope", detail: "no test files enumerated" };
       const edges = await testImportEdges(files, (path) => readText(join(worktreeRoot, path)));
@@ -504,11 +523,15 @@ export class ReconcilerShardPilot implements ShardPilotPort {
     const timer = setTimeout(() => {
       job.abortWith("deadline");
     }, job.input.deadlineMs);
+    const lanes = prep.plan.lanes.map((lane) => this.runLane(job, lane, prep, expiresAtMs));
     let tasks: TaskRun[];
     try {
-      tasks = (
-        await Promise.all(prep.plan.lanes.map((lane) => this.runLane(job, lane, prep, expiresAtMs)))
-      ).flat();
+      tasks = (await Promise.all(lanes)).flat();
+    } catch (err) {
+      // Stop every other shard before the job is released; the deadline timer is about to go.
+      job.abortWith(this.shutdown.signal.aborted ? "shutdown" : "deadline");
+      await Promise.allSettled(lanes);
+      throw err;
     } finally {
       clearTimeout(timer);
     }

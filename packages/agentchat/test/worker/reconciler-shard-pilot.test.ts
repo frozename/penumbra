@@ -351,6 +351,40 @@ describe("ReconcilerShardPilot admission", () => {
     });
   });
 
+  // Kills: an unbounded test file listing, where a hung `git ls-files` holds the one pilot job
+  // slot forever and every later reconcile records capacity.
+  test("a test file listing that hangs is bounded and recorded as an explicit skip", async () => {
+    const listSignals: AbortSignal[] = [];
+    const h = harness();
+    const deps = (h.pilot as unknown as { deps: ReconcilerShardPilotDeps }).deps;
+    const pilot = new ReconcilerShardPilot({
+      ...deps,
+      listTimeoutMs: 50,
+      listTestFiles: (_root, _paths, signal): Promise<string[]> => {
+        listSignals.push(signal);
+        return new Promise((_resolve, reject) => {
+          const fail = (): void => {
+            reject(signal.reason as Error);
+          };
+          if (signal.aborted) fail();
+          else signal.addEventListener("abort", fail, { once: true });
+        });
+      },
+    });
+    const started = Date.now();
+    pilot.begin(beginInput())?.settle(settleInput());
+    for (let i = 0; i < 200 && h.records.length === 0; i++) await Bun.sleep(5);
+    expect(h.records[0]).toMatchObject({
+      skip_reason: "client_error",
+      skip_detail: "test file listing timed out after 50ms",
+    });
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(listSignals[0]?.aborted).toBe(true);
+    expect(h.requests).toEqual([]);
+    expect(pilot.begin(beginInput({ handoffId: "h2" }))).toBeDefined();
+    await pilot.close();
+  });
+
   test("inputs that change before launch skip with input_changed and no submissions", async () => {
     const h = harness({ digests: ["before", "after", "after"] });
     h.pilot.begin(beginInput())?.settle(settleInput());
@@ -631,6 +665,32 @@ describe("ReconcilerShardPilot jobs", () => {
     const record = await settled(h);
     expect(record.tasks[0]).toMatchObject({ outcome: "client_error" });
     expect(h.pairs[0]?.sandbox).toMatchObject({ outcome: "not_run", skipReason: "client_error" });
+  });
+
+  // Kills: clearing the deadline timer on a rejected lane without aborting the job, which
+  // leaves every other shard running on the testhost with nothing left to stop it.
+  test("a lane that rejects aborts every other shard and drains to zero", async () => {
+    const aborts: number[] = [];
+    const h = harness({
+      run: (req) => {
+        if (!req.argv.includes("./t/a.test.ts")) return hangUntilAbort(req, aborts);
+        const result = passResult(req);
+        return Promise.resolve(
+          Object.defineProperty(result, "stdout", {
+            get: (): never => {
+              throw new Error("lane boom");
+            },
+          }),
+        );
+      },
+    });
+    h.pilot.begin(beginInput())?.settle(settleInput());
+    for (let i = 0; i < 200 && aborts.length < 2; i++) await Bun.sleep(5);
+    expect(h.requests).toHaveLength(3);
+    expect(aborts).toHaveLength(2);
+    expect(h.requests.every((r) => r.signal?.aborted === true)).toBe(true);
+    await h.pilot.close();
+    expect(h.pilot.inFlight).toBe(0);
   });
 
   test("a failing record sink is logged, not thrown", async () => {
