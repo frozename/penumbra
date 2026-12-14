@@ -63,3 +63,14 @@ test("a pending row takes the full drain path", async () => {
   expect(loaded.some((p) => p.includes("chain-queue"))).toBe(true);
   expect(loaded.some((p) => p.includes("core/src/index"))).toBe(true);
 });
+
+test("the package bin entry is committed executable so its shebang runs", () => {
+  const pkgDir = join(import.meta.dir, "..", "..");
+  const bin = (
+    JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8")) as {
+      bin: Record<string, string>;
+    }
+  ).bin.penumbra!;
+  const ls = Bun.spawnSync(["git", "ls-files", "-s", "--", bin], { cwd: pkgDir });
+  expect(ls.stdout.toString().split(" ")[0]).toBe("100755");
+});
