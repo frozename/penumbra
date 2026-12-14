@@ -18,6 +18,13 @@ import type { ShardCwdMode } from "./shard-pilot-plan.js";
 import type { RemoteHeavyRunResult } from "./testhost-executor.js";
 
 import { isKnownBunTeardownPanicPass, parseBunTestReport } from "./bun-test-output.js";
+import {
+  collectRegistrations,
+  type DuplicateEvidence,
+  duplicateEvidence,
+} from "./shard-pilot-duplicates.js";
+
+export type { DuplicateBasis, DuplicateEvidence } from "./shard-pilot-duplicates.js";
 
 export type AbortCause = "deadline" | "cancelled" | "preempted" | "shutdown" | null;
 export type TaskOutcome =
@@ -54,9 +61,10 @@ export interface TaskOutput {
   failureSet: string[];
   resultCounts: ShadowResultCounts;
   names: Record<string, number>;
+  byFile: Record<string, Record<string, number>>;
+  fileAttributed: boolean;
 }
 
-const STATUS_LINE_RE = /^\((pass|fail|skip|todo)\) (.*)$/;
 const RAN_RE = /Ran\s+(\d+)\s+tests?\s+across\s+(\d+)\s+files?/g;
 const INVALID_PRIORITY: readonly InvalidReason[] = [
   "duplicate_registration",
@@ -64,33 +72,15 @@ const INVALID_PRIORITY: readonly InvalidReason[] = [
   "count_mismatch",
   "input_changed",
 ];
-const MAX_DUPLICATE_SAMPLES = 20;
 const MAX_NEW_FAILURE_KEYS = 64;
-
-function testName(rest: string): string {
-  let name = rest.trim();
-  if (name.endsWith("]")) {
-    const at = name.lastIndexOf(" [");
-    if (at >= 0) name = name.slice(0, at).trimEnd();
-  }
-  return name;
-}
 
 export function parseTaskOutput(text: string): TaskOutput {
   const plain = stripVTControlCharacters(text);
   const report = parseBunTestReport(plain);
   const counts = normalizeResultCounts("test", plain);
-  const names: Record<string, number> = {};
-  const byStatus: Record<string, number> = { pass: 0, fail: 0, skip: 0, todo: 0 };
-  for (const line of plain.split(/\r?\n/)) {
-    const match = STATUS_LINE_RE.exec(line);
-    if (match?.[1] === undefined || match[2] === undefined) continue;
-    const name = testName(match[2]);
-    if (name === "") continue;
-    names[name] = (names[name] ?? 0) + 1;
-    byStatus[match[1]] = (byStatus[match[1]] ?? 0) + 1;
-  }
   const totals = [...plain.matchAll(RAN_RE)].at(-1);
+  const ran = totals?.[1] === undefined ? null : Number(totals[1]);
+  const { names, byFile, byStatus, fileAttributed } = collectRegistrations(plain, ran);
   const count = (key: string): number => counts[key] ?? byStatus[key] ?? 0;
   return {
     pass: count("pass"),
@@ -98,7 +88,7 @@ export function parseTaskOutput(text: string): TaskOutput {
     skip: count("skip"),
     todo: count("todo"),
     errors: report.errors,
-    ran: totals?.[1] === undefined ? null : Number(totals[1]),
+    ran,
     files: totals?.[2] === undefined ? null : Number(totals[2]),
     reachedSummary: report.reachedSummary,
     teardownPanicPass: isKnownBunTeardownPanicPass(report),
@@ -106,6 +96,8 @@ export function parseTaskOutput(text: string): TaskOutput {
     failureSet: normalizeFailureSet("test", plain),
     resultCounts: counts,
     names,
+    byFile,
+    fileAttributed,
   };
 }
 
@@ -189,12 +181,8 @@ export interface JobTaskInput {
   outcome: TaskOutcome;
   reason: string | null;
   output: TaskOutput | null;
-}
-
-export interface DuplicateEvidence {
-  count: number;
-  basis: "authoritative" | "cross_shard";
-  samples: string[];
+  /** Task cwd relative to the worktree root; qualifies the file headers in its output. */
+  cwd?: string | undefined;
 }
 
 export interface CountEvidence {
@@ -217,51 +205,6 @@ export interface JobAggregate {
   new_failure_keys: string[];
   agrees: boolean | null;
   failure_set: string[];
-}
-
-function authoritativeExtras(
-  outputs: TaskOutput[],
-  authoritative: TaskOutput,
-): Map<string, number> {
-  const shardCounts = new Map<string, number>();
-  for (const out of outputs) {
-    for (const [name, n] of Object.entries(out.names)) {
-      shardCounts.set(name, (shardCounts.get(name) ?? 0) + n);
-    }
-  }
-  const extras = new Map<string, number>();
-  for (const [name, n] of shardCounts) {
-    const extra = n - (authoritative.names[name] ?? 0);
-    if (extra > 0) extras.set(name, extra);
-  }
-  return extras;
-}
-
-function crossShardExtras(outputs: TaskOutput[]): Map<string, number> {
-  const seen = new Set<string>();
-  const extras = new Map<string, number>();
-  for (const out of outputs) {
-    for (const [name, n] of Object.entries(out.names)) {
-      if (seen.has(name)) extras.set(name, (extras.get(name) ?? 0) + n);
-      else seen.add(name);
-    }
-  }
-  return extras;
-}
-
-function duplicateEvidence(
-  outputs: TaskOutput[],
-  authoritative: TaskOutput | null,
-): DuplicateEvidence {
-  const byAuthority = authoritative?.reachedSummary === true;
-  const extras = byAuthority
-    ? authoritativeExtras(outputs, authoritative)
-    : crossShardExtras(outputs);
-  return {
-    count: [...extras.values()].reduce((sum, n) => sum + n, 0),
-    basis: byAuthority ? "authoritative" : "cross_shard",
-    samples: [...extras.keys()].sort().slice(0, MAX_DUPLICATE_SAMPLES),
-  };
 }
 
 function countEvidence(
@@ -324,7 +267,10 @@ export function aggregateJob(input: {
     outputs.reduce((total, out) => total + out[key], 0);
   const authOutput = input.authoritative?.output ?? null;
   const partial = input.tasks.some((t) => t.outcome !== "pass" && t.outcome !== "fail");
-  const duplicates = duplicateEvidence(outputs, authOutput);
+  const duplicates = duplicateEvidence(
+    input.tasks.flatMap((t) => (t.output === null ? [] : [{ output: t.output, cwd: t.cwd }])),
+    authOutput,
+  );
   const counts = partial ? null : countEvidence(outputs, authOutput, input.enumeratedFiles);
   const flags: Record<InvalidReason, boolean> = {
     duplicate_registration: duplicates.count > 0,
