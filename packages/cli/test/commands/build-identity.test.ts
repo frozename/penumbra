@@ -19,7 +19,9 @@ test("scoped runners opt in explicitly and validate pinned daemon builds", () =>
   expect(getScopedWorkEnv({ PENUMBRA_SCOPED_SEGMENTS: "0" }).segments).toBe(false);
   expect(
     getScopedWorkEnv({ PENUMBRA_SCOPED_SEGMENTS: "1", PENUMBRA_IMPLEMENT_DAEMON_COMMIT: pin }),
-  ).toEqual({ segments: true, expected: pin });
+  ).toEqual({ segments: true, expected: pin, poolDefer: false });
+  expect(getScopedWorkEnv({ PENUMBRA_SCOPED_POOL_DEFER: "1" }).poolDefer).toBe(true);
+  expect(() => getScopedWorkEnv({ PENUMBRA_SCOPED_POOL_DEFER: "true" })).toThrow();
   expect(() => getScopedWorkEnv({ PENUMBRA_SCOPED_SEGMENTS: "true" })).toThrow();
   expect(() => getScopedWorkEnv({ PENUMBRA_IMPLEMENT_DAEMON_COMMIT: "" })).toThrow();
   expect(() => getScopedWorkEnv({ PENUMBRA_IMPLEMENT_DAEMON_COMMIT: "main" })).toThrow();

@@ -16,6 +16,7 @@
     "./routes/conversations": "./src/routes/conversations.ts",
     "./routes/curator": "./src/routes/curator.ts",
     "./routes/handoffs": "./src/routes/handoffs.ts",
+    "./services/provider-concurrency": "./src/services/provider-concurrency.ts",
     "./services/in-process-permission-service": "./src/services/in-process-permission-service.ts",
     "./services/shell-session-pool": "./src/services/shell-session-pool.ts",
     "./services/workflow-runs-registry": "./src/services/workflow-runs-registry.ts",

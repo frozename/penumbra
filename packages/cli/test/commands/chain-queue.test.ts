@@ -255,3 +255,37 @@ test("operator disposition unblocks future changes only, preserving the refused 
   ).toBe("queued");
   q.close();
 });
+test("refused dispatches on one seat raise a seat alert only inside the ten minute window", async () => {
+  let now = 1000;
+  const q = openWorkQueue(root(), () => now);
+  try {
+    for (const [rule, base] of [
+      ["one", "1"],
+      ["two", "2"],
+      ["three", "3"],
+    ] as const) {
+      const value = { ...job, base: base.repeat(40) };
+      expect(q.pickup({ rule, revision: "rev", fingerprint: rule, value }, lane)).toBe("queued");
+      await q.drain(
+        lane,
+        ready,
+        (_j, link) => {
+          link(`handoff-${rule}`);
+          return Promise.reject(new Error("failure"));
+        },
+        undefined,
+        () => true,
+      );
+    }
+    const ids = q.list().map((row) => row.id);
+    expect(ids).toHaveLength(3);
+    for (const id of ids.slice(0, 2)) expect(q.refused(id)).toBe(true);
+    expect(q.alerts()).toEqual([ids[2] ?? "", `conflicting-dispatch:${job.agent}`]);
+    expect(q.refused(ids[2] ?? "")).toBe(true);
+    expect(q.alerts()).toEqual([`conflicting-dispatch:${job.agent}`]);
+    now += 600000;
+    expect(q.alerts()).toEqual([]);
+  } finally {
+    q.close();
+  }
+});

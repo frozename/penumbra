@@ -79,6 +79,7 @@ const ScopedWork = z.object({
     .regex(/^[a-f0-9]{40}$/)
     .optional(),
   PENUMBRA_SCOPED_SEGMENTS: z.enum(["0", "1"]).optional(),
+  PENUMBRA_SCOPED_POOL_DEFER: z.enum(["0", "1"]).optional(),
 });
 const OptStr = z.string().optional();
 const ReqStr = z.string().min(1);
@@ -109,6 +110,10 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
   PENUMBRA_SCOPED_SEGMENTS: {
     schema: ScopedWork.shape.PENUMBRA_SCOPED_SEGMENTS,
     description: "Use segmented context for scoped ACP turns when set to 1.",
+  },
+  PENUMBRA_SCOPED_POOL_DEFER: {
+    schema: ScopedWork.shape.PENUMBRA_SCOPED_POOL_DEFER,
+    description: "Defer scoped turns while their provider pool has a live handoff when set to 1.",
   },
   PENUMBRA_DAEMON_HOST: {
     schema: z.string(),
@@ -1814,10 +1819,12 @@ export function getDispatchCapsuleMode(env: NodeJS.ProcessEnv = process.env): Di
 export function getScopedWorkEnv(env: NodeJS.ProcessEnv = process.env): {
   segments: boolean;
   expected: string | undefined;
+  poolDefer: boolean;
 } {
   const parsed = ScopedWork.parse(env);
   return {
     segments: parsed.PENUMBRA_SCOPED_SEGMENTS === "1",
     expected: parsed.PENUMBRA_IMPLEMENT_DAEMON_COMMIT,
+    poolDefer: parsed.PENUMBRA_SCOPED_POOL_DEFER === "1",
   };
 }

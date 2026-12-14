@@ -68,7 +68,7 @@ bun packages/cli/bin/penumbra.ts status
 bun packages/cli/bin/penumbra.ts stop
 ```
 
-The `penumbra` CLI dispatches a wide surface of subcommands — `init`, `start`, `stop`, `status`, `repair`, `export`/`import`, `memory`, `recall`, `recall-backfill`, `cost`, `agent`, `dispatch`, `chain`, `workflow`, `plan`, `maestro`, `task`, `long-lived`, `worktree`, `notes`, `console`, `tail`, `recent`, `config`, `hook`/`hooks`, `statusline` (see the `switch` in `packages/cli/bin/penumbra.ts` for the authoritative list). Two cleanup commands worth knowing while developing:
+The `penumbra` CLI dispatches a wide surface of subcommands — `init`, `start`, `stop`, `status`, `repair`, `export`/`import`, `memory`, `recall`, `recall-backfill`, `cost`, `agent`, `dispatch`, `chain`, `workflow`, `plan`, `maestro`, `task`, `long-lived`, `worktree`, `notes`, `console`, `tail`, `recent`, `config`, `hook`/`hooks`, `statusline` (see the `switch` in `packages/cli/bin/penumbra-main.ts` for the authoritative list). Two cleanup commands worth knowing while developing:
 
 ```bash
 bun packages/cli/bin/penumbra.ts worktree gc           # dry-run: list orphaned worktrees
