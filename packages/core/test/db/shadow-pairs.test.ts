@@ -3,6 +3,8 @@ import { beforeEach, expect, test } from "bun:test";
 
 import { migrate, migrateSchema49To50 } from "@src/db/migrations.js";
 import {
+  isReconcilerShardPilotTag,
+  RECONCILER_SHARD_PILOT_TAG,
   readShadowPairs,
   readShadowPairsInWindow,
   writeShadowPair,
@@ -494,4 +496,36 @@ test("the window reader orders mixed fractional precision by instant and pair id
     "1",
     "1000",
   ]);
+});
+
+test.each([
+  "insufficient_slots",
+  "slot_probe_failed",
+  "preempted",
+  "unsupported_scope",
+  "duplicate_registration",
+  "partial_results",
+  "count_mismatch",
+] as const)("the writer accepts the shard pilot skip reason %s on a not_run side", (reason) => {
+  writeShadowPair(db, {
+    ...baseInput(),
+    tag: `${RECONCILER_SHARD_PILOT_TAG}:h1`,
+    sandbox: {
+      rc: null,
+      outcome: "not_run",
+      skipReason: reason,
+      failureSet: [],
+      resultCounts: {},
+    },
+  });
+  expect(readShadowPairs(db)[0]?.sandbox.skipReason).toBe(reason);
+});
+
+test("isReconcilerShardPilotTag matches the exact tag or the tag followed by a colon", () => {
+  expect(RECONCILER_SHARD_PILOT_TAG).toBe("reconciler-shard-pilot");
+  expect(isReconcilerShardPilotTag("reconciler-shard-pilot")).toBe(true);
+  expect(isReconcilerShardPilotTag("reconciler-shard-pilot:h1")).toBe(true);
+  expect(isReconcilerShardPilotTag("reconciler-shard-pilot-x")).toBe(false);
+  expect(isReconcilerShardPilotTag("penumbra:reconcile:h1:tests")).toBe(false);
+  expect(isReconcilerShardPilotTag("x:reconciler-shard-pilot")).toBe(false);
 });

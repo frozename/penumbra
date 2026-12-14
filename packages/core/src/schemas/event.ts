@@ -49,6 +49,7 @@ export const EventTypeSchema = z.enum([
   "terminal.killed",
   "terminal.failed",
   "reconciler.verdict",
+  "reconciler.shard_pilot",
   "reconciler.pr.swept",
   "lane.orphan-swept",
   "dispatch.landed",
