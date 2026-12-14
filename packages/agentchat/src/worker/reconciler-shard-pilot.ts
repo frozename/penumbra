@@ -238,9 +238,14 @@ export class ReconcilerShardPilot implements ShardPilotPort {
     }
   }
 
+  /**
+   * Any authoritative reconciler remote leg preempts the pilot, except the job's own leg, which
+   * starts while the job is still preparing (it is the run being shadowed).
+   */
   notifyAuthoritativeRemoteStart(handoffId: string): void {
     const job = this.job;
-    if (job === null || job.phase === "preparing" || job.phase === "done") return;
+    if (job === null || job.phase === "done") return;
+    if (job.phase === "preparing" && handoffId === job.input.handoffId) return;
     this.deps.log.info(
       { handoffId: job.input.handoffId, preemptedBy: handoffId },
       "shard pilot preempted",

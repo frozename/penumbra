@@ -516,14 +516,44 @@ describe("ReconcilerShardPilot jobs", () => {
   test("an authoritative remote start preempts a running job", async () => {
     const aborts: number[] = [];
     const h = harness({ run: (req) => hangUntilAbort(req, aborts) });
-    const handle = h.pilot.begin(beginInput());
-    h.pilot.notifyAuthoritativeRemoteStart("h2");
-    handle?.settle(settleInput());
+    h.pilot.begin(beginInput())?.settle(settleInput());
     while (h.requests.length < 3) await Bun.sleep(5);
     h.pilot.notifyAuthoritativeRemoteStart("h2");
     const record = await settled(h);
     expect(record.tasks.map((t) => t.outcome)).toEqual(["preempted", "preempted", "preempted"]);
     expect(h.pairs[0]?.sandbox).toMatchObject({ outcome: "not_run", skipReason: "preempted" });
+  });
+
+  test("the job's own authoritative leg starting while it prepares does not preempt it", async () => {
+    const h = harness();
+    const handle = h.pilot.begin(beginInput());
+    h.pilot.notifyAuthoritativeRemoteStart("h1");
+    handle?.settle(settleInput());
+    expect(await settled(h)).toMatchObject({ skip_reason: null, valid: true });
+    expect(h.requests).toHaveLength(3);
+  });
+
+  test("another handoff's authoritative leg starting while the job prepares preempts it", async () => {
+    const h = harness();
+    const handle = h.pilot.begin(beginInput());
+    h.pilot.notifyAuthoritativeRemoteStart("h2");
+    handle?.settle(settleInput());
+    expect(await settled(h)).toMatchObject({ skip_reason: "preempted" });
+    expect(h.pairs[0]?.sandbox).toMatchObject({ outcome: "not_run", skipReason: "preempted" });
+    expect(h.requests).toEqual([]);
+  });
+
+  test("another handoff's authoritative leg starting during admission preempts the job", async () => {
+    const h = harness({
+      probe: () => {
+        h.pilot.notifyAuthoritativeRemoteStart("h2");
+        return Promise.resolve({ admitted: 3, busy: 0, down: false });
+      },
+    });
+    h.pilot.begin(beginInput())?.settle(settleInput());
+    expect(await settled(h)).toMatchObject({ skip_reason: "preempted" });
+    expect(h.probes).toBe(1);
+    expect(h.requests).toEqual([]);
   });
 
   test("close aborts running shards as shutdown and resolves", async () => {
