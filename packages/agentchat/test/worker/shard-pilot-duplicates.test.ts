@@ -139,12 +139,53 @@ describe("aggregateJob duplicate registration by file and name", () => {
       ),
     ];
     const result = job(tasks, TIMED_OUT, 4);
-    expect(result.duplicates).toEqual({ count: 0, basis: "cross_shard", samples: [] });
+    // Without an authoritative run a name shared across shards by two files cannot be told apart
+    // from a side-effect import, so the check is inconclusive rather than clean or invalid.
+    expect(result.duplicates).toMatchObject({ count: 0, basis: "inconclusive" });
+    expect(result.duplicates.samples).toContain(
+      `packages/cli/test/storage-sandbox.test.ts: ${SANDBOX_NAMES[0] ?? ""}`,
+    );
+    expect(result.duplicates.samples).toContain(
+      `packages/remote/test/storage-sandbox.test.ts: ${SANDBOX_NAMES[0] ?? ""}`,
+    );
+    expect(result.duplicates.samples).toHaveLength(6);
     expect(result.valid).toBe(true);
     expect(result.invalid_reasons).toEqual([]);
   });
 
-  test("one file's tests registered in two shards are cross-shard duplicates", () => {
+  test("shards with no test name in common are clean on the cross-shard basis", () => {
+    const tasks = [
+      task(bunFiles([["t/a.test.ts", ["a ok"]]])),
+      task(bunFiles([["t/b.test.ts", ["b ok"]]])),
+    ];
+    const result = job(tasks, TIMED_OUT, 2);
+    expect(result.duplicates).toEqual({ count: 0, basis: "cross_shard", samples: [] });
+    expect(result.valid).toBe(true);
+  });
+
+  test("side-effect import split across shards is not reported clean without an authoritative run", () => {
+    // b.test.ts imports a.test.ts through a specifier the planner's static scan missed, so the
+    // two files land in different shards. Bun lists a's tests under b's header in shard 1, and
+    // the summed file count still matches (1 + 1 == 2). Known limitation: without the
+    // authoritative run this cannot be told apart from two files sharing test names, so the
+    // check is inconclusive (non-invalidating) and names the colliding keys.
+    const tasks = [
+      task(bunFiles([["t/a.test.ts", ["X", "Y"]]])),
+      task(bunFiles([["t/b.test.ts", ["X", "Y", "b ok"]]])),
+    ];
+    const result = job(tasks, TIMED_OUT, 2);
+    expect(result.duplicates).toEqual({
+      count: 0,
+      basis: "inconclusive",
+      samples: ["t/a.test.ts: X", "t/a.test.ts: Y", "t/b.test.ts: X", "t/b.test.ts: Y"],
+    });
+    expect(result.count_mismatch).toMatchObject({ mismatch: false, basis: "enumerated" });
+    expect(result.valid).toBe(true);
+  });
+
+  test("one file run by two shards is a cross-shard duplicate", () => {
+    // Bun prints the same header in both shards only when the plan gives one file to two shards;
+    // a side-effect import is the inconclusive case below.
     const tasks = [
       task(
         bunFiles([
@@ -166,10 +207,10 @@ describe("aggregateJob duplicate registration by file and name", () => {
       task(bunFiles([["test/storage-sandbox.test.ts", SANDBOX_NAMES]]), "packages/cli"),
       task(bunFiles([["test/storage-sandbox.test.ts", SANDBOX_NAMES]]), "packages/remote"),
     ];
-    expect(job(tasks, TIMED_OUT, 2).duplicates).toEqual({
+    // Unqualified, the same relative header would be a definite duplicate (count 2).
+    expect(job(tasks, TIMED_OUT, 2).duplicates).toMatchObject({
       count: 0,
-      basis: "cross_shard",
-      samples: [],
+      basis: "inconclusive",
     });
   });
 
@@ -179,7 +220,11 @@ describe("aggregateJob duplicate registration by file and name", () => {
       task(headerless(bunFiles([["packages/remote/test/storage-sandbox.test.ts", SANDBOX_NAMES]]))),
     ];
     const result = job(tasks, TIMED_OUT, 2);
-    expect(result.duplicates).toEqual({ count: 0, basis: "inconclusive", samples: [] });
+    expect(result.duplicates).toEqual({
+      count: 0,
+      basis: "inconclusive",
+      samples: [...SANDBOX_NAMES].sort(),
+    });
     expect(result.valid).toBe(true);
     expect(result.count_mismatch).toMatchObject({ mismatch: false, basis: "enumerated" });
   });

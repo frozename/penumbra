@@ -3,9 +3,14 @@ import { posix } from "node:path";
 import { isBunTestFile } from "./shard-pilot-plan.js";
 
 /**
- * `inconclusive`: there is no authoritative summary and some shard output lacks per-file headers
- * (bun omits them, and every passing result, when CLAUDECODE is set), so a name seen in two shards
- * cannot be told apart from two files that legitimately share a test name.
+ * `inconclusive` (never invalidating; the count check still applies): there is no authoritative
+ * summary and a test name was registered in two or more shards without a definite (file, name)
+ * repeat. Either some shard output lacks per-file headers (bun omits them, and every passing
+ * result, when CLAUDECODE is set), or the name appears under different file headers. The latter is
+ * either two files that legitimately share test names or a side-effect import the planner's static
+ * scan missed (bun lists the importee's tests under the importer's header, so the summed file
+ * count still matches); without the authoritative run the two cannot be told apart. Samples are
+ * the colliding names, file-qualified when headers are present.
  */
 export type DuplicateBasis = "authoritative" | "cross_shard" | "inconclusive";
 
@@ -88,13 +93,19 @@ function filePath(cwd: string | undefined, file: string): string {
   return posix.isAbsolute(file) ? file : posix.join(cwd ?? ".", file);
 }
 
-function keyedByFile(out: Registrations, cwd: string | undefined): Counts {
+/** `named`, when given, records each key's test name (a name may itself contain ": "). */
+function keyedByFile(
+  out: Registrations,
+  cwd: string | undefined,
+  named?: Map<string, string>,
+): Counts {
   const counts: Counts = new Map();
   for (const [file, names] of Object.entries(out.byFile)) {
     const path = filePath(cwd, file);
     for (const [name, n] of Object.entries(names)) {
       const key = `${path}: ${name}`;
       counts.set(key, (counts.get(key) ?? 0) + n);
+      named?.set(key, name);
     }
   }
   return counts;
@@ -131,6 +142,19 @@ function crossShardExtras(shards: Counts[]): Counts {
   return extras;
 }
 
+/** Keys of names registered in two or more shards, given no key repeats across shards. */
+function sharedNames(shards: Counts[], nameOf: (key: string) => string): string[] {
+  const shardsByName = new Map<string, number>();
+  for (const counts of shards) {
+    for (const name of new Set([...counts.keys()].map(nameOf))) {
+      shardsByName.set(name, (shardsByName.get(name) ?? 0) + 1);
+    }
+  }
+  return shards.flatMap((counts) =>
+    [...counts.keys()].filter((key) => (shardsByName.get(nameOf(key)) ?? 0) > 1),
+  );
+}
+
 /** Shard header paths are comparable when each names a file the authoritative run printed. */
 function pathsComparable(shards: RegistrationShard[], authoritative: Registrations): boolean {
   const known = new Set(Object.keys(authoritative.byFile).map((file) => filePath(".", file)));
@@ -152,6 +176,8 @@ function summarize(extras: Counts, basis: DuplicateBasis): DuplicateEvidence {
  * sharing a test name are not duplicates. Against an authoritative summary, file keys are used
  * only when every output has headers whose paths match; otherwise names alone (a side-effect
  * import registers the importee's tests under the importer's header, once in the single process).
+ * Without one, a (file, name) repeat across shards is a duplicate; failing that, a name shared by
+ * two shards under different files is `inconclusive` (see DuplicateBasis), not clean.
  */
 export function duplicateEvidence(
   shards: RegistrationShard[],
@@ -169,9 +195,22 @@ export function duplicateEvidence(
     );
     return summarize(extras, "authoritative");
   }
-  if (!attributed) return { count: 0, basis: "inconclusive", samples: [] };
-  return summarize(
-    crossShardExtras(shards.map((shard) => keyedByFile(shard.output, shard.cwd))),
-    "cross_shard",
-  );
+  if (!attributed) {
+    const shared = sharedNames(
+      shards.map((shard) => keyedByName(shard.output)),
+      (key) => key,
+    );
+    return inconclusive(shared);
+  }
+  const named = new Map<string, string>();
+  const keyed = shards.map((shard) => keyedByFile(shard.output, shard.cwd, named));
+  const extras = crossShardExtras(keyed);
+  if (extras.size > 0) return summarize(extras, "cross_shard");
+  const shared = sharedNames(keyed, (key) => named.get(key) ?? key);
+  return shared.length > 0 ? inconclusive(shared) : summarize(extras, "cross_shard");
+}
+
+function inconclusive(keys: string[]): DuplicateEvidence {
+  const samples = [...new Set(keys)].sort().slice(0, MAX_DUPLICATE_SAMPLES);
+  return { count: 0, basis: "inconclusive", samples };
 }
