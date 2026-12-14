@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { openWorkQueue } from "@src/commands/chain-queue.js";
 import { busyPools, daemonProbe, poolGuard, poolIdle } from "@src/commands/pool-busy.js";
 
 try {
@@ -135,4 +136,33 @@ test("the delivery reviewer probe shares the opt-in and fails closed", async () 
   handoff(peer, "pending");
   expect(await poolIdle(root, on, loadSeats)!(executor)).toBe(false);
   expect(await poolIdle(join(root, "nonexistent"), on, loadSeats)!(executor)).toBe(false);
+});
+
+function claim(agent: string, state: string): void {
+  const q = openWorkQueue(root);
+  const id = q.submit(
+    {
+      agent,
+      project_id: "cell",
+      base: "a".repeat(40),
+      files: ["lib.ts"],
+      instruction: "go",
+      maxTurns: 3,
+    },
+    (j) => j.agent.split("-")[1]!,
+  );
+  q.close();
+  const jobs = new Database(join(root, "scoped-work", "jobs.sqlite"));
+  jobs.run("UPDATE jobs SET state=? WHERE id=?", [state, id]);
+  jobs.close();
+}
+
+test("a running queue claim holds its pool before the daemon records its handoff", async () => {
+  claim(peer, "pending");
+  claim(reviewer, "completed");
+  const guard = poolGuard(root, on, loadSeats)!;
+  expect([...(await guard([executor, reviewer]))]).toEqual([]);
+  claim(peer, "running");
+  expect([...(await guard([executor, reviewer]))]).toEqual([executor]);
+  expect(await poolIdle(root, on, loadSeats)!(executor)).toBe(false);
 });

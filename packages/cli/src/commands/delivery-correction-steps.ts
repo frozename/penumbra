@@ -255,7 +255,11 @@ export function tree(s: Step): string {
 async function review(s: Step, b: Bound): Promise<void> {
   const { e, row } = s;
   const { idle } = s.host;
-  if (idle && !(await idle(String(e.reviewer)).catch(() => false))) throw new Deferred("capacity");
+  const reviewerIdle = async (): Promise<void> => {
+    if (idle && !(await idle(String(e.reviewer)).catch(() => false)))
+      throw new Deferred("capacity");
+  };
+  await reviewerIdle();
   const staged = stageCorrection(
     s.storage,
     s.p,
@@ -280,6 +284,7 @@ async function review(s: Step, b: Bound): Promise<void> {
     instruction: b.child.job.instruction,
   };
   reviewFiles(input);
+  await reviewerIdle();
   persist(s, "reviewing", "review:" + staged.digest);
   try {
     const result = await s.host.review(s.storage, input, (handoff) => {

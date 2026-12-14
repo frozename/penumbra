@@ -3,6 +3,8 @@ import { resolveStorageDbPath } from "@penumbra/core";
 import { loadAgentChatConfig } from "@penumbra/daemon/agentchat-config";
 import { countProviderInFlight } from "@penumbra/daemon/services/provider-concurrency";
 import { Database } from "bun:sqlite";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 
 type Seat = { name: string; capacity_group?: { id: string } };
 type Probe = (members: readonly string[]) => boolean;
@@ -24,6 +26,18 @@ export function daemonProbe(db: Database): Probe {
       .get(...members, ...members);
     return live !== null || countProviderInFlight({ db, providerQuotas: [] }, [...members]) > 0;
   };
+}
+
+// A drain persists its running claim before the daemon records the handoff.
+function claimProbe(jobs: Database | null): Probe {
+  return (members) =>
+    jobs !== null &&
+    jobs
+      .query<
+        { one: number },
+        string[]
+      >(`SELECT 1 AS one FROM jobs WHERE state='running' AND agent IN (${members.map(() => "?").join(",")}) LIMIT 1`)
+      .get(...members) !== null;
 }
 
 export function busyPools(
@@ -48,9 +62,15 @@ function readBusy(
   seats: () => readonly Seat[],
 ): Set<string> {
   const db = new Database(resolveStorageDbPath(storageRoot), { readonly: true });
+  let jobs: Database | null = null;
   try {
-    return busyPools(agents, daemonProbe(db), seats());
+    const file = join(storageRoot, "scoped-work", "jobs.sqlite");
+    if (existsSync(file)) jobs = new Database(file, { readonly: true });
+    const daemon = daemonProbe(db);
+    const claims = claimProbe(jobs);
+    return busyPools(agents, (members) => daemon(members) || claims(members), seats());
   } finally {
+    jobs?.close();
     db.close();
   }
 }

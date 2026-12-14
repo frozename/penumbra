@@ -69,3 +69,29 @@ test("a correction review waits in staged while the reviewer pool is busy", asyn
   expect(h.calls.review).toBe(1);
   expect(h.correction().deferred).toBeUndefined();
 }, 60000);
+
+test("a pool that turns busy while the review is prepared defers before reviewing", async () => {
+  const f = await fixture();
+  const answers = [true, false];
+  f.rt.idle = (): Promise<boolean> => Promise.resolve(answers.shift() ?? true);
+  expect(await f.tick()).toMatchObject({ state: "awaiting-review", deferred: "capacity" });
+  expect(f.counts.review).toBe(0);
+  expect(answers).toEqual([]);
+  expect(await f.tick()).toMatchObject({ state: "passed", review: "review" });
+  expect(f.counts.review).toBe(1);
+});
+
+test("a correction pool that turns busy during staging defers before reviewing", async () => {
+  const h = await correctionHarness();
+  await submitted(h);
+  completeChild(h);
+  const answers = [true, false];
+  h.f.rt.idle = (): Promise<boolean> => Promise.resolve(answers.shift() ?? true);
+  await h.tick();
+  expect(answers).toEqual([]);
+  expect(h.correction()).toMatchObject({ state: "staged", deferred: "capacity" });
+  expect(h.calls.review).toBe(0);
+  await h.tick();
+  expect(h.calls.review).toBe(1);
+  expect(h.correction().deferred).toBeUndefined();
+}, 60000);

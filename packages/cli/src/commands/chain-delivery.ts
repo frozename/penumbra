@@ -283,6 +283,8 @@ async function advance(
         save(r, "duplicate");
         return;
       }
+      failure = "awaiting-review";
+      await reviewerIdle(rt, c.reviewer);
       row = r;
       failure = "uncertain";
       save(r, "reviewing");
