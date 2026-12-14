@@ -38,6 +38,8 @@ type Counts = Map<string, number>;
 
 const STATUS_LINE_RE = /^\((pass|fail|skip|todo)\) (.*)$/;
 const HEADER_RE = /^(\S.*):\s*$/;
+/** Bun's end-of-run recap (`N tests failed:` etc.) repeats result lines without a file header. */
+const RECAP_RE = /^\d+ tests? (?:failed|skipped|todo):\s*$/;
 const MAX_DUPLICATE_SAMPLES = 20;
 
 function testName(rest: string): string {
@@ -59,7 +61,23 @@ function bump(counts: Record<string, number>, key: string): void {
   counts[key] = (counts[key] ?? 0) + 1;
 }
 
-/** Result lines by status, by name and by the file header they follow. */
+interface Section {
+  file: string | null;
+  /** Inside bun's recap, whose result lines repeat counted results without a file header. */
+  recap: boolean;
+}
+
+/**
+ * The section after a non-result line. A file header ends a recap: a marker seen before one was a
+ * test's own output (authoritative output is stdout, then the reporter's stderr).
+ */
+function nextSection(section: Section, line: string): Section {
+  const header = headerFile(line);
+  if (header !== null) return { file: header, recap: false };
+  return RECAP_RE.test(line) ? { file: null, recap: true } : section;
+}
+
+/** Result lines by status, by name and by the file header they follow, minus bun's recap. */
 export function collectRegistrations(
   plain: string,
   ran: number | null,
@@ -67,23 +85,23 @@ export function collectRegistrations(
   const names: Record<string, number> = {};
   const byFile: Record<string, Record<string, number>> = {};
   const byStatus: Record<string, number> = { pass: 0, fail: 0, skip: 0, todo: 0 };
-  let file: string | null = null;
+  let section: Section = { file: null, recap: false };
   let seen = 0;
   let unattributed = 0;
   for (const line of plain.split(/\r?\n/)) {
     const match = STATUS_LINE_RE.exec(line);
     if (match?.[1] === undefined || match[2] === undefined) {
-      file = headerFile(line) ?? file;
-      if (file !== null) byFile[file] ??= {};
+      section = nextSection(section, line);
+      if (section.file !== null) byFile[section.file] ??= {};
       continue;
     }
     const name = testName(match[2]);
-    if (name === "") continue;
+    if (section.recap || name === "") continue;
     seen += 1;
     bump(names, name);
     bump(byStatus, match[1]);
-    if (file === null) unattributed += 1;
-    else bump(byFile[file] ?? (byFile[file] = {}), name);
+    if (section.file === null) unattributed += 1;
+    else bump(byFile[section.file] ?? (byFile[section.file] = {}), name);
   }
   const fileAttributed = unattributed === 0 && (seen > 0 || (ran ?? 0) === 0);
   return { names, byFile, byStatus, fileAttributed };

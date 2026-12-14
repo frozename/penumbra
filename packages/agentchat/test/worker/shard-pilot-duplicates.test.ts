@@ -47,6 +47,44 @@ function headerless(text: string): string {
     .join("\n");
 }
 
+type RecapFile = [file: string, pass: string[], fail?: string[], skip?: string[]];
+
+/**
+ * Bun 1.4.3 output for a run with failures or skips: after the last file's results it repeats the
+ * skipped, pending and failed tests (`N tests skipped:` / `N tests failed:` and their result
+ * lines) with no file header, so they follow the last file's header. Captured on the MacBook.
+ */
+function bunRecap(files: RecapFile[]): string {
+  const lines = files.flatMap(([file, pass, fail = [], skip = []]) => [
+    "",
+    `${file}:`,
+    ...pass.map((name) => `(pass) ${name} [1.00ms]`),
+    ...fail.map((name) => `(fail) ${name} [1.00ms]`),
+    ...skip.map((name) => `(skip) ${name}`),
+  ]);
+  const all = (pick: (file: RecapFile) => string[] | undefined): string[] =>
+    files.flatMap((file) => pick(file) ?? []);
+  const [pass, fail, skip] = [all((f) => f[1]), all((f) => f[2]), all((f) => f[3])];
+  if (skip.length > 0) {
+    lines.push("", `${String(skip.length)} tests skipped:`, ...skip.map((n) => `(skip) ${n}`), "");
+  }
+  if (fail.length > 0) {
+    lines.push(
+      "",
+      `${String(fail.length)} tests failed:`,
+      ...fail.map((n) => `(fail) ${n} [1.00ms]`),
+    );
+  }
+  lines.push(
+    "",
+    ` ${String(pass.length)} pass`,
+    ...(skip.length > 0 ? [` ${String(skip.length)} skip`] : []),
+    ` ${String(fail.length)} fail`,
+    `Ran ${String(pass.length + fail.length + skip.length)} tests across ${String(files.length)} files. [5.00ms]`,
+  );
+  return `bun test v1.4.3 (c6da4a4d3)\n${lines.join("\n")}\n`;
+}
+
 function task(text: string, cwd?: string): JobTaskInput {
   const output = parseTaskOutput(text);
   const result = {
@@ -284,5 +322,98 @@ describe("aggregateJob duplicate registration by file and name", () => {
       basis: "authoritative",
       samples: ["x"],
     });
+  });
+});
+
+describe("bun's end-of-run recap of failed and skipped tests", () => {
+  test("recap lines are neither attributed to the last file nor counted again", () => {
+    const out = parseTaskOutput(
+      bunRecap([
+        ["t/a.test.ts", ["x"], ["y"], ["s"]],
+        ["t/b.test.ts", ["b"]],
+      ]),
+    );
+    expect(out.fileAttributed).toBe(true);
+    expect(out.byFile).toEqual({ "t/a.test.ts": { x: 1, y: 1, s: 1 }, "t/b.test.ts": { b: 1 } });
+    expect(out.names).toEqual({ x: 1, y: 1, s: 1, b: 1 });
+    expect(out).toMatchObject({ pass: 2, fail: 1, skip: 1, ran: 4 });
+  });
+
+  test("a recap-shaped line in test stdout does not hide the reporter's results", () => {
+    // authoritativeEvidence parses stdout before stderr, so a test's own log comes first.
+    const stdout = "2 tests failed:\n(fail) logged fixture [1.00ms]\n";
+    const out = parseTaskOutput(`${stdout}\n${bunFiles([["t/a.test.ts", ["x"]]])}`);
+    expect(out.fileAttributed).toBe(true);
+    expect(out.byFile).toEqual({ "t/a.test.ts": { x: 1 } });
+    expect(out.names).toEqual({ x: 1 });
+  });
+
+  test("a recap on every run is not a duplicate on the authoritative basis", () => {
+    // Each recap would land under its run's last header: t/b.test.ts in shard 0 but
+    // t/c.test.ts in the authoritative run, so (t/b.test.ts, y) would look like an extra.
+    const tasks = [
+      task(
+        bunRecap([
+          ["t/a.test.ts", ["x"], ["y"], ["s"]],
+          ["t/b.test.ts", ["b"]],
+        ]),
+      ),
+      task(bunRecap([["t/c.test.ts", ["c"], ["z"]]])),
+    ];
+    const authoritative = auth(
+      bunRecap([
+        ["t/a.test.ts", ["x"], ["y"], ["s"]],
+        ["t/b.test.ts", ["b"]],
+        ["t/c.test.ts", ["c"], ["z"]],
+      ]),
+    );
+    const result = job(tasks, authoritative, 3);
+    expect(result.duplicates).toEqual({ count: 0, basis: "authoritative", samples: [] });
+    expect(result.invalid_reasons).not.toContain("duplicate_registration");
+  });
+
+  test("a recap on every shard is clean on the cross-shard basis", () => {
+    const tasks = [
+      task(
+        bunRecap([
+          ["t/a.test.ts", ["x"], ["y"], ["s"]],
+          ["t/b.test.ts", ["b"]],
+        ]),
+      ),
+      task(bunRecap([["t/c.test.ts", ["c"], ["z"]]])),
+    ];
+    const result = job(tasks, TIMED_OUT, 3);
+    expect(result.duplicates).toEqual({ count: 0, basis: "cross_shard", samples: [] });
+    expect(result.invalid_reasons).not.toContain("duplicate_registration");
+  });
+
+  test("a shard-only failure recap is not a duplicate on the name basis", () => {
+    // Absolute authoritative headers force name keys; y failed in the shard only (a flake).
+    const tasks = [
+      task(bunRecap([["test/a.test.ts", ["x"], ["y"]]]), "packages/cli"),
+      task(bunRecap([["test/b.test.ts", ["b"]]]), "packages/cli"),
+    ];
+    const authoritative = auth(
+      bunRecap([
+        ["/abs/packages/cli/test/a.test.ts", ["x", "y"]],
+        ["/abs/packages/cli/test/b.test.ts", ["b"]],
+      ]),
+    );
+    expect(job(tasks, authoritative, 2).duplicates).toEqual({
+      count: 0,
+      basis: "authoritative",
+      samples: [],
+    });
+  });
+
+  test("one file run by two failing shards is still counted once per extra registration", () => {
+    const [first = "", ...rest] = ADOPT_NAMES;
+    const tasks = [
+      task(bunRecap([["t/engine-adopt.test.ts", rest, [first]]])),
+      task(bunRecap([["t/engine-adopt.test.ts", rest, [first]]])),
+    ];
+    const result = job(tasks, TIMED_OUT, 1);
+    expect(result.duplicates).toMatchObject({ count: 18, basis: "cross_shard" });
+    expect(result.invalid_reasons).toContain("duplicate_registration");
   });
 });
