@@ -114,6 +114,7 @@ import {
   type ScratchDispatchResolution,
 } from "../src/worker/scratch-dispatch.js";
 import { cleanStaleShadowSnapshots } from "../src/worker/shadow-snapshot.js";
+import { shardPilotSummary } from "../src/worker/shard-pilot-evidence.js";
 import { createWorkerShutdown } from "../src/worker/shutdown.js";
 import {
   buildRetryPayloadOrNull,
@@ -1088,6 +1089,29 @@ const workerRemoteHeavy = createAgentchatWorkerRemoteHeavy(() => config.heavy_jo
     available: (signal) => client.probeShadowPairs(workerId, signal),
     record: (pair, signal) => client.postShadowPair(workerId, pair, signal),
   },
+  emitShardPilot: (record) =>
+    client
+      .observe({
+        ts: new Date().toISOString(),
+        source: "agentchat",
+        source_detail: "merge-reconciler",
+        project_id: null,
+        user_id: "local-user",
+        machine_id: systemUuid(),
+        session_id: record.handoff_id,
+        event_type: "reconciler.shard_pilot",
+        lane: "local",
+        provider: null,
+        model: null,
+        tokens_in: null,
+        tokens_out: null,
+        cost_usd: null,
+        latency_ms: null,
+        request_id: null,
+        payload_json: record,
+        payload_summary: shardPilotSummary(record),
+      })
+      .then(() => undefined),
 });
 void cleanStaleShadowSnapshots().catch((err: unknown) => {
   log.warn({ err: String(err) }, "shadow snapshot janitor failed");
@@ -1113,6 +1137,7 @@ const reconcileWorktree = createMergeReconciler({
   settings,
   heavyStageGate: jobResources.heavyStageGate,
   remoteHeavyRunner: workerRemoteHeavy.reconcilerRunner,
+  shardPilot: workerRemoteHeavy.shardPilot,
   emitVerdict: (verdict) =>
     client
       .observe({
@@ -1906,7 +1931,9 @@ const shutdown = createWorkerShutdown({
   heartbeatLoop,
   prewarmAbort,
   reconcileAbort,
-  closeShadows: () => workerRemoteHeavy.shadow.close(),
+  closeShadows: async () => {
+    await Promise.all([workerRemoteHeavy.shadow.close(), workerRemoteHeavy.closePilot()]);
+  },
   reconcileIdle: async () => {
     await Promise.allSettled([...reconciles]);
   },
