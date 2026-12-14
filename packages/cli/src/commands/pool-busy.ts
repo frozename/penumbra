@@ -1,76 +1,80 @@
 import { getScopedWorkEnv } from "@penumbra/config";
+import { resolveStorageDbPath } from "@penumbra/core";
 import { loadAgentChatConfig } from "@penumbra/daemon/agentchat-config";
+import { countProviderInFlight } from "@penumbra/daemon/services/provider-concurrency";
+import { Database } from "bun:sqlite";
 
-import { resolveDaemon } from "./chain.js";
-
-type Get = (path: string) => Promise<unknown>;
 type Seat = { name: string; capacity_group?: { id: string } };
-
-const limit = 500;
+type Probe = (members: readonly string[]) => boolean;
 
 // A handoff queued behind the shared cap starts the moment the pool frees, often
 // before the gateway settles the previous attempt, so any live member handoff defers.
-async function liveSeats(get: Get): Promise<Set<string> | null> {
-  const live = new Set<string>();
-  try {
-    for (const status of ["pending", "approved", "dispatched"]) {
-      const { chains } = ((await get("/chains?status=" + status + "&limit=" + String(limit))) ??
-        {}) as { chains?: unknown };
-      if (!Array.isArray(chains) || chains.length >= limit) return null;
-      for (const c of chains as ({ to_agent?: unknown } | null)[]) {
-        if (typeof c?.to_agent !== "string") return null;
-        live.add(c.to_agent);
-      }
-    }
-  } catch {
-    return null;
-  }
-  return live;
+// Redirects run on redirected_to, and the daemon's own in-flight count adds terminal
+// rows whose worker dispatch is still open.
+export function daemonProbe(db: Database): Probe {
+  return (members) => {
+    const marks = members.map(() => "?").join(",");
+    const live = db
+      .query<{ one: number }, string[]>(
+        `SELECT 1 AS one FROM handoffs
+          WHERE status IN ('pending', 'approved', 'redirected', 'dispatched')
+            AND (to_agent IN (${marks}) OR redirected_to IN (${marks}))
+          LIMIT 1`,
+      )
+      .get(...members, ...members);
+    return live !== null || countProviderInFlight({ db, providerQuotas: [] }, [...members]) > 0;
+  };
 }
 
-export async function busyPools(
+export function busyPools(
   agents: readonly string[],
-  get: Get,
-  seats: readonly Seat[] = loadAgentChatConfig().agents,
-): Promise<Set<string>> {
-  const live = await liveSeats(get);
+  probe: Probe,
+  seats: readonly Seat[],
+): Set<string> {
   return new Set(
     agents.filter((agent) => {
       const group = seats.find((s) => s.name === agent)?.capacity_group?.id;
-      if (!live || group === undefined) return true;
-      return seats.some((s) => s.capacity_group?.id === group && live.has(s.name));
+      if (group === undefined) return true;
+      return probe(seats.filter((s) => s.capacity_group?.id === group).map((s) => s.name));
     }),
   );
 }
 
-export function daemonReader(storageRoot: string): Get {
-  return async (path) => {
-    const { baseUrl, token } = resolveDaemon(storageRoot);
-    const response = await fetch(baseUrl + path, {
-      redirect: "error",
-      headers: { authorization: "Bearer " + token },
-      signal: AbortSignal.timeout(5000),
-    });
-    if (!response.ok) throw new Error("Pool state unavailable");
-    return await response.json();
-  };
-}
-
 export type PoolGuard = (agents: readonly string[]) => Promise<ReadonlySet<string>>;
+
+function readBusy(
+  storageRoot: string,
+  agents: readonly string[],
+  seats: () => readonly Seat[],
+): Set<string> {
+  const db = new Database(resolveStorageDbPath(storageRoot), { readonly: true });
+  try {
+    return busyPools(agents, daemonProbe(db), seats());
+  } finally {
+    db.close();
+  }
+}
 
 export function poolGuard(
   storageRoot: string,
   env: NodeJS.ProcessEnv = process.env,
+  seats: () => readonly Seat[] = () => loadAgentChatConfig().agents,
 ): PoolGuard | undefined {
   if (!getScopedWorkEnv(env).poolDefer) return undefined;
-  return async (agents) =>
-    await busyPools(agents, daemonReader(storageRoot)).catch(() => new Set(agents));
+  return (agents) => {
+    try {
+      return Promise.resolve(readBusy(storageRoot, agents, seats));
+    } catch {
+      return Promise.resolve(new Set(agents));
+    }
+  };
 }
 
 export function poolIdle(
   storageRoot: string,
   env: NodeJS.ProcessEnv = process.env,
+  seats?: () => readonly Seat[],
 ): ((agent: string) => Promise<boolean>) | undefined {
-  const guard = poolGuard(storageRoot, env);
+  const guard = poolGuard(storageRoot, env, seats);
   return guard && (async (agent): Promise<boolean> => !(await guard([agent])).has(agent));
 }
