@@ -3,6 +3,7 @@ import { z } from "zod";
 
 import { CANONICAL_PROVIDER_VALUE_RE } from "../provider-format.js";
 import { AgentPoolSchema } from "./agent-pool.js";
+import { ShardPilotConfigSchema } from "./shard-pilot.js";
 
 const CANONICAL_PROVIDER_MESSAGE =
   'provider must be canonical lowercase-hyphen (e.g. "openai", "nvidia-nim") so routing-bias matching resolves it';
@@ -662,6 +663,7 @@ export const HeavyJobsRemoteConfigSchema = z
     terminals: z.boolean().optional(),
     reconciler: z.boolean().optional(),
     deadline_slack_s: z.number().int().min(0).max(3600).optional(),
+    shard_pilot: ShardPilotConfigSchema.optional(),
   })
   .strict()
   .superRefine((data, ctx) => {

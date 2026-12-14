@@ -54,6 +54,11 @@ export {
   UNIVERSAL_OPTION_KEYS,
 } from "./files/agents.js";
 export {
+  SHARD_PILOT_MAX_SLOTS,
+  type ShardPilotConfig,
+  ShardPilotConfigSchema,
+} from "./files/shard-pilot.js";
+export {
   assertHandBilledSeatsWhitelisted,
   type AssertHandBilledSeatsWhitelistedOptions,
   BILLED_HAND_SEAT_WHITELIST,
