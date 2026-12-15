@@ -1,11 +1,19 @@
 import { FsPathError, resolveInsideWorktree } from "@penumbra/core";
 import * as fs from "node:fs/promises";
+import path from "node:path";
+
+import { hasSensitiveReadContent, isSensitiveReadPath } from "./sensitive-reads.js";
 
 const MAX_READ_BYTES = 1024 * 1024;
 
 export class ReadTextFileError extends Error {
   constructor(
-    public readonly code: "outside_worktree" | "not_found" | "worktree_missing" | "io",
+    public readonly code:
+      | "outside_worktree"
+      | "not_found"
+      | "worktree_missing"
+      | "io"
+      | "sensitive",
     message: string,
   ) {
     super(message);
@@ -81,6 +89,7 @@ function readErrorToReadTextFileError(err: unknown, requested: string): ReadText
 export async function executeReadTextFile(
   args: ReadTextFileArgs,
   worktree: string,
+  opts?: { denySensitiveReads?: boolean },
 ): Promise<ReadTextFileResult> {
   let real: string;
   try {
@@ -92,11 +101,23 @@ export async function executeReadTextFile(
     throw err;
   }
 
+  const denySensitive = opts?.denySensitiveReads === true;
+  if (denySensitive && isSensitiveReadPath(path.relative(await fs.realpath(worktree), real))) {
+    throw new ReadTextFileError("sensitive", `path denied by sensitive-file policy: ${args.path}`);
+  }
+
   let buf: Buffer;
   try {
     buf = await fs.readFile(real);
   } catch (err) {
     throw readErrorToReadTextFileError(err, args.path);
+  }
+
+  if (denySensitive && hasSensitiveReadContent(buf.toString("utf8"))) {
+    throw new ReadTextFileError(
+      "sensitive",
+      `content denied by sensitive-file policy: ${args.path}`,
+    );
   }
 
   let content = sliceLines(buf.toString("utf8"), args.line, args.limit);

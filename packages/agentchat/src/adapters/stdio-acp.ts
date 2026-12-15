@@ -1055,6 +1055,7 @@ function registerFsHandlers(ctx: DispatchTurnContext, opts: StdioAcpOptions): vo
           const result = await executeReadTextFile(
             { path: params.path, line: params.line, limit: params.limit },
             ctx.cwd,
+            { denySensitiveReads: ctx.input.deny_sensitive_reads === true },
           );
           succeeded = true;
           return result;

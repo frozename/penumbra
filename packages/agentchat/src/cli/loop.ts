@@ -150,6 +150,7 @@ function buildDispatchInput(
     trust_mode: input.trust_mode,
     permission_profile: input.permission_profile,
     sandbox_deny_roots: input.sandbox_deny_roots,
+    deny_sensitive_reads: cfg.allowed_project_ids === undefined ? undefined : true,
     handoff_id: input.handoff_id,
     executor: input.executor,
     eventContext: input.eventContext,
