@@ -1,0 +1,7 @@
+{
+  "defaultTools": ["read", "edit", "write"],
+  "defaultThinkingLevel": "off",
+  "extensions": ["-builtin:mcp", "-builtin:llama.cpp", "-builtin:codemode", "-builtin:tool-search"],
+  "retry": { "enabled": false },
+  "enableInstallTelemetry": false
+}

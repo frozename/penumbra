@@ -1,0 +1,47 @@
+{
+  "name": "included-@PROVIDER@-agent-acp",
+  "adapter": "stdio-acp",
+  "pricing_mode": "subscription",
+  "subscription_provider": "llamactl",
+  "subscription_model": "@ALIAS@",
+  "roles": ["included-agent"],
+  "max_in_flight": 1,
+  "max_wall_clock_ms": 1500000,
+  "allowed_project_ids": ["cell", "llamactl", "sirius", "penumbra"],
+  "capacity_group": { "id": "included-@PROVIDER@", "max_in_flight": 1 },
+  "options": {
+    "binary": "/usr/bin/env",
+    "args": [
+      "-i",
+      "HOME=@HOME@",
+      "PATH=/usr/bin:/bin",
+      "PI_OFFLINE=1",
+      "PI_SKIP_VERSION_CHECK=1",
+      "PENUMBRA_PI_CANARY=1",
+      "PENUMBRA_PI_FLEET_WRITE=1",
+      "PENUMBRA_PI_FLEET_SHELL=0",
+      "PENUMBRA_PI_FLEET_MCP=0",
+      "PENUMBRA_AGENTIC_POST_CAP=60",
+      "PENUMBRA_AGENTIC_POST_WINDOW_MS=1200000",
+      "/bin/sh",
+      "@HOME@/launch.sh",
+      "@BUN@",
+      "@PI@",
+      "@PI_PACKAGE@",
+      "llamactl/@ALIAS@"
+    ],
+    "cwd": "@HOME@/work",
+    "fsReadTextFile": true,
+    "fsWriteTextFile": true,
+    "terminal": false,
+    "mcpServers": [],
+    "allowed_tools": ["fs.write_text_file"],
+    "warm_pool": false,
+    "requestTimeoutMs": 85000
+  },
+  "health": {
+    "url": "http://127.0.0.1:7947/included/v1",
+    "bearer_file": "@HOME@/probe",
+    "expect_model": "@ALIAS@"
+  }
+}

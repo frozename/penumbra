@@ -1,0 +1,120 @@
+# Proposed agents.yaml entries for the included-agentic seats. NOT APPLIED —
+# this file is documentation only; the operator pastes the entries into
+# ~/.config/penumbra/agents.yaml and runs `penumbra-mcp daemon_reload_config`
+# after staging each seat home.
+#
+# Every key below already exists in AgentConfigSchema — no config schema
+# change is needed and `daemon_reload_config` accepts it.
+#
+# Substitution notes:
+#   <SEAT_HOME>  staged seat directory, e.g.
+#                ~/.local/share/penumbra/included-agentic-<date>/staged/<name>
+#                Contents: launch.sh (scoped-launch.sh), loopback.ts
+#                (agentic-preload.ts), projects.json, token, probe,
+#                profile/{settings.json,SYSTEM.md,models.json}, sessions/, work/
+#   <BUN>        pinned bun binary, e.g. ~/.bun/versions/1.4.3/bun
+#   <BRIDGE>     pi-acp bridge dir, e.g. ~/.local/share/penumbra/pi-fleet.*/bridge
+#   <PI_PACKAGE> ~/.local/share/penumbra/pi-fleet.*/runtime/node_modules/@earendil-works/pi-coding-agent
+#
+# Each seat also needs two relay.json client entries (bearer + discoveryOnly)
+# per the existing included-seat runbook — relay only, no relay code change.
+#
+# Confinement decisions baked in here:
+#   terminal: false      — no read-confining shell mechanism exists today
+#   mcpServers: []       — no MCP children on an external seat
+#   allowed_tools        — only fs.write_text_file is fine-gated
+#   fs tools             — advertised so canary maps read/write/edit onto the
+#                          worker's delegated fs handlers (worktree-confined,
+#                          sensitive-file denial via allowed_project_ids)
+#   PENUMBRA_PI_FLEET_SHELL=0 — canary never advertises a shell tool
+#   allowed_project_ids  — the 4 personal projects only; also flips the seat
+#                          to explicit-only context and denies sensitive reads
+
+agents:
+  - name: included-anthropic-agent-acp
+    adapter: stdio-acp
+    options:
+      binary: /usr/bin/env
+      args:
+        - "-i"
+        - "HOME=<SEAT_HOME>"
+        - "PATH=/usr/bin:/bin"
+        - "PI_OFFLINE=1"
+        - "PI_SKIP_VERSION_CHECK=1"
+        - "PENUMBRA_PI_CANARY=1"
+        - "PENUMBRA_PI_FLEET_WRITE=1"
+        - "PENUMBRA_PI_FLEET_SHELL=0"
+        - "PENUMBRA_PI_FLEET_MCP=0"
+        - "PENUMBRA_AGENTIC_POST_CAP=60"
+        - "PENUMBRA_AGENTIC_POST_WINDOW_MS=1200000"
+        - "/bin/sh"
+        - "<SEAT_HOME>/launch.sh"
+        - "<BUN>"
+        - "<BRIDGE>"
+        - "<PI_PACKAGE>"
+        - "llamactl/anthropic-review"
+      cwd: <SEAT_HOME>/work
+      fsReadTextFile: true
+      fsWriteTextFile: true
+      terminal: false
+      mcpServers: []
+      allowed_tools: ["fs.write_text_file"]
+      warm_pool: false
+      requestTimeoutMs: 85000
+    roles: [included-agent]
+    auto_approve_to: []
+    pricing_mode: subscription
+    subscription_provider: llamactl
+    subscription_model: anthropic-review
+    max_in_flight: 1
+    max_wall_clock_ms: 1500000
+    allowed_project_ids: [cell, llamactl, sirius, penumbra]
+    capacity_group: { id: included-anthropic, max_in_flight: 1 }
+    health:
+      url: http://127.0.0.1:7947/included/v1
+      bearer_file: <SEAT_HOME>/probe
+      expect_model: anthropic-review
+
+  - name: included-openai-agent-acp
+    adapter: stdio-acp
+    options:
+      binary: /usr/bin/env
+      args:
+        - "-i"
+        - "HOME=<SEAT_HOME>"
+        - "PATH=/usr/bin:/bin"
+        - "PI_OFFLINE=1"
+        - "PI_SKIP_VERSION_CHECK=1"
+        - "PENUMBRA_PI_CANARY=1"
+        - "PENUMBRA_PI_FLEET_WRITE=1"
+        - "PENUMBRA_PI_FLEET_SHELL=0"
+        - "PENUMBRA_PI_FLEET_MCP=0"
+        - "PENUMBRA_AGENTIC_POST_CAP=60"
+        - "PENUMBRA_AGENTIC_POST_WINDOW_MS=1200000"
+        - "/bin/sh"
+        - "<SEAT_HOME>/launch.sh"
+        - "<BUN>"
+        - "<BRIDGE>"
+        - "<PI_PACKAGE>"
+        - "llamactl/openai-review"
+      cwd: <SEAT_HOME>/work
+      fsReadTextFile: true
+      fsWriteTextFile: true
+      terminal: false
+      mcpServers: []
+      allowed_tools: ["fs.write_text_file"]
+      warm_pool: false
+      requestTimeoutMs: 85000
+    roles: [included-agent]
+    auto_approve_to: []
+    pricing_mode: subscription
+    subscription_provider: llamactl
+    subscription_model: openai-review
+    max_in_flight: 1
+    max_wall_clock_ms: 1500000
+    allowed_project_ids: [cell, llamactl, sirius, penumbra]
+    capacity_group: { id: included-openai, max_in_flight: 1 }
+    health:
+      url: http://127.0.0.1:7947/included/v1
+      bearer_file: <SEAT_HOME>/probe
+      expect_model: openai-review
