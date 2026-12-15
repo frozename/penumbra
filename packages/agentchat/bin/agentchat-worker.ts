@@ -1644,7 +1644,11 @@ const dispatcher = createWorkerDispatcher({
     if (!wt) {
       return;
     }
-    return await autocommitOnChainEnd(handoff, wt, { log });
+    const seat = config.agents.find((agent) => agent.name === handoff.to_agent);
+    return await autocommitOnChainEnd(handoff, wt, {
+      log,
+      agentic: seat?.read_policy === "deny_sensitive",
+    });
   },
   onChainEnd: (
     handoff,

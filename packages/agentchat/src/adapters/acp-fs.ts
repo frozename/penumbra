@@ -10,8 +10,11 @@ import {
   isSensitiveReadPath,
   SENSITIVE_READ_SCAN_MAX_BYTES,
 } from "@penumbra/core/redaction/secret-shapes";
+import { execFile as execFileCb } from "node:child_process";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 
 import { GitMetadataWriteDeniedError } from "../worker/write-tools-errors.js";
 
@@ -62,6 +65,37 @@ function rememberDenial(key: string): void {
   }
 }
 
+// git treats an empty core.hooksPath as set and then runs no hooks at all, so
+// an empty value fences nothing; read failures (no git, not a repo) mean no
+// fence input either.
+async function readConfiguredHooksPath(worktreeRoot: string): Promise<string | null> {
+  try {
+    const { stdout } = await promisify(execFileCb)(
+      "git",
+      ["-C", worktreeRoot, "config", "--get", "core.hooksPath"],
+      { maxBuffer: 64 * 1024 },
+    );
+    const trimmed = stdout.trim();
+    return trimmed === "" ? null : trimmed;
+  } catch {
+    return null;
+  }
+}
+
+function resolveHooksDir(worktreeReal: string, configured: string): string {
+  if (configured === "~" || configured.startsWith("~/")) {
+    return path.join(os.homedir(), configured.slice(1));
+  }
+  // git runs hooks from the working-tree root, so a relative core.hooksPath
+  // resolves inside the worktree; anything resolving outside it fences nothing.
+  return path.isAbsolute(configured) ? configured : path.resolve(worktreeReal, configured);
+}
+
+function isInsideDir(dir: string, candidate: string): boolean {
+  const rel = path.relative(dir, candidate);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
 /**
  * Fences agent writes away from git metadata and hook/attribute automation:
  * edits there change what git and the repo's own tooling do with the agent's
@@ -85,6 +119,15 @@ export async function assertAgentWritePathAllowed(args: {
     throw new GitMetadataWriteDeniedError(
       `path denied by git-metadata fence: ${args.path} resolves into git metadata or hook automation`,
     );
+  }
+  const hooksPath = await readConfiguredHooksPath(args.worktreeRoot);
+  if (hooksPath !== null) {
+    const hooksDir = resolveHooksDir(resolved.worktreeReal, hooksPath);
+    if (isInsideDir(hooksDir, resolved.resolved)) {
+      throw new GitMetadataWriteDeniedError(
+        `path denied by git-metadata fence: ${args.path} resolves into git metadata or hook automation (configured core.hooksPath)`,
+      );
+    }
   }
 }
 

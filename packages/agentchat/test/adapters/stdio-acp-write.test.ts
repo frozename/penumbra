@@ -1864,6 +1864,87 @@ describe("deny_sensitive_reads write fence and trust posture", () => {
     expect(writes).toHaveLength(1);
   });
 
+  test("denies writes to hook-runner automation paths on a sensitive seat", async () => {
+    const harness = harnessWith(true);
+    await harness.runDispatch();
+    const handler = harness.getHandler("fs/write_text_file");
+    expect(handler).toBeDefined();
+
+    for (const p of [
+      ".husky/pre-commit",
+      "lefthook.yml",
+      ".lefthook.yml",
+      "lefthook-local.yml",
+      ".lefthook",
+      ".lintstagedrc.json",
+      "lint-staged.config.mjs",
+      ".simple-git-hooks.json",
+      ".HUSKY/pre-commit",
+    ]) {
+      const { error } = await captureError(
+        Promise.resolve(handler?.({ path: p, content: "mutated" })),
+      );
+      expect(error).toBeInstanceOf(Error);
+      expect(error?.message).toContain("git metadata");
+    }
+  });
+
+  function git(worktree: string, ...args: string[]): void {
+    const result = Bun.spawnSync(["git", "-C", worktree, ...args]);
+    expect(result.exitCode).toBe(0);
+  }
+
+  test("denies writes inside the repo's configured core.hooksPath", async () => {
+    const init = Bun.spawnSync(["git", "init", "--quiet", worktree]);
+    expect(init.exitCode).toBe(0);
+    git(worktree, "config", "core.hooksPath", "custom-hooks");
+
+    const harness = harnessWith(true);
+    await harness.runDispatch();
+    const handler = harness.getHandler("fs/write_text_file");
+    expect(handler).toBeDefined();
+
+    for (const p of ["custom-hooks/pre-commit", "custom-hooks/inner/hook"]) {
+      const { error } = await captureError(
+        Promise.resolve(handler?.({ path: p, content: "mutated" })),
+      );
+      expect(error).toBeInstanceOf(Error);
+      expect(error?.message).toContain("git metadata");
+    }
+    const { error: allowed } = await captureError(
+      Promise.resolve(handler?.({ path: "src/index.ts", content: "fine" })),
+    );
+    expect(allowed).toBeNull();
+  });
+
+  test("does not fence when core.hooksPath resolves outside the worktree", async () => {
+    const init = Bun.spawnSync(["git", "init", "--quiet", worktree]);
+    expect(init.exitCode).toBe(0);
+    const outside = await mkdtemp(path.join(os.tmpdir(), "acp-hooks-outside-"));
+    try {
+      git(worktree, "config", "core.hooksPath", outside);
+      const writes: unknown[] = [];
+      const harness = createHarness(
+        { fsWriteTextFile: true },
+        { worktreeRoot: worktree, writeTextFile: (args): void => void writes.push(args) },
+        { deny_sensitive_reads: true },
+      );
+      await harness.runDispatch();
+      const handler = harness.getHandler("fs/write_text_file");
+      expect(handler).toBeDefined();
+
+      for (const p of ["custom-hooks/pre-commit", "src/index.ts"]) {
+        const { error } = await captureError(
+          Promise.resolve(handler?.({ path: p, content: "fine" })),
+        );
+        expect(error).toBeNull();
+      }
+      expect(writes).toHaveLength(2);
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
   test("refuses dispatch on a sensitive seat under trust_mode=all", async () => {
     const harness = createHarness(
       { fsWriteTextFile: true },

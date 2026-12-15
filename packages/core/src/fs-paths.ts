@@ -203,14 +203,36 @@ const GIT_AUTOMATION_SEGMENT = new Set([
   ".githooks",
   ".gitattributes",
   ".pre-commit-config.yaml",
+  ".husky",
+  ".lefthook",
+  ".lefthook.yml",
+  "lefthook.yml",
+  "lefthook-local.yml",
 ]);
+
+// Prefix/extension families the exact-name set cannot enumerate: every
+// .lintstagedrc* variant, lint-staged.config.<ext>, and .simple-git-hooks*.
+const GIT_AUTOMATION_SEGMENT_PATTERNS: readonly RegExp[] = [
+  /^\.lintstagedrc.*$/,
+  /^lint-staged\.config\..+$/,
+  /^\.simple-git-hooks.*$/,
+];
+
+function isFencedSegment(segment: string): boolean {
+  return (
+    GIT_AUTOMATION_SEGMENT.has(segment) ||
+    GIT_AUTOMATION_SEGMENT_PATTERNS.some((pattern) => pattern.test(segment))
+  );
+}
 
 /**
  * True when a worktree-relative path is git metadata or hook/attribute
  * automation the agent must not rewrite: edits there change what git and the
  * repo's own tooling do with the agent's other edits, laundering unreviewed
- * changes through trusted automation.
+ * changes through trusted automation. Segments are matched case-insensitively
+ * because macOS and Windows filesystems treat case variants of a fenced name
+ * as the same file.
  */
 export function isGitAutomationPath(relPath: string): boolean {
-  return relPath.split(/[\\/]/).some((segment) => GIT_AUTOMATION_SEGMENT.has(segment));
+  return relPath.split(/[\\/]/).some((segment) => isFencedSegment(segment.toLowerCase()));
 }

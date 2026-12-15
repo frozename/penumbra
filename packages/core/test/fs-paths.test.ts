@@ -335,4 +335,59 @@ describe("isGitAutomationPath", () => {
       expect(isGitAutomationPath(p)).toBe(false);
     }
   });
+
+  it("denies hook-runner automation paths (husky, lefthook, lint-staged, simple-git-hooks)", () => {
+    for (const p of [
+      ".husky",
+      ".husky/pre-commit",
+      "nested/.husky/pre-commit",
+      "lefthook.yml",
+      ".lefthook.yml",
+      "lefthook-local.yml",
+      ".lefthook",
+      ".lintstagedrc",
+      ".lintstagedrc.json",
+      "lint-staged.config.js",
+      "lint-staged.config.mjs",
+      ".simple-git-hooks",
+      ".simple-git-hooks.json",
+      "deep/dir/lefthook-local.yml",
+      "deep/dir/lint-staged.config.ts",
+    ]) {
+      expect(isGitAutomationPath(p)).toBe(true);
+    }
+  });
+
+  it("matches fenced names case-insensitively for every fenced name", () => {
+    for (const p of [
+      ".HUSKY/pre-commit",
+      ".GitAttributes",
+      ".GITATTRIBUTES",
+      ".GitModules",
+      ".Pre-Commit-Config.yaml",
+      "LEFTHOOK.YML",
+      ".LEFTHOOK.YML",
+      "Lefthook-Local.yml",
+      ".LEFTHOOK",
+      ".LintStagedrc.JSON",
+      "Lint-Staged.Config.JS",
+      ".Simple-Git-Hooks.yml",
+    ]) {
+      expect(isGitAutomationPath(p)).toBe(true);
+    }
+  });
+
+  it("allows paths that merely resemble fenced automation names", () => {
+    for (const p of [
+      "src/husky.ts",
+      "husky.config.js",
+      "docs/lefthook-guide.md",
+      "src/lint-staged.ts",
+      "src/simple-git-hooks.ts",
+      "notes/gitattributes.txt",
+      "src/pre-commit.ts",
+    ]) {
+      expect(isGitAutomationPath(p)).toBe(false);
+    }
+  });
 });
