@@ -46,7 +46,9 @@ Moving a seat into executor routing is an explicit operator registry change:
    `allowed_project_ids` listing the target projects, and this must be
    verified before any role change. A missing field is treated as unrestricted,
    so a seat whose allowlist is absent or empty must never be given the
-   executor role.
+   executor role. Nothing in code yet rejects an executor-role seat with a
+   missing allowlist, so the operator must check the seat entry by hand —
+   for example with a grep of the seat entry — before reloading.
 2. If the allowlist itself still needs setting or widening, do that as its own
    separate, deliberate edit, before the role edit and never as a side effect
    of it. The role addition must not touch `allowed_project_ids`, capacity
@@ -68,12 +70,14 @@ explicit registry steps.
 
 Shell access remains off for included seats until a read-confining mechanism —
 the sandbox lease — is qualified. Disabling ACP filesystem and terminal
-capabilities alone leaves Pi's built-in shell and bash tools available, so
-those tools must stay disabled as well. File tools are a different matter: they
-stay available to a qualified executor seat and are governed by the tool output
-filtering gate, not by shell confinement. No included seat receives a shell or
-equivalent execution channel before the lease mechanism passes its own
-qualification.
+capabilities alone leaves Pi's built-in shell and file tools available, so both
+must stay disabled. Pi's built-in file tools stay off for included seats.
+File access goes only through the ACP filesystem methods, which apply the
+worktree path rules, the sensitive-read fence and the write fence. The tool
+output filtering gate redacts tool results only; it does not confine reads.
+Read confinement belongs to the sandbox lease, which is not yet qualified.
+No included seat receives a shell or equivalent execution channel before the
+lease mechanism passes its own qualification.
 
 ## Credit gateway hold property
 
