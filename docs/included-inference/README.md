@@ -57,7 +57,7 @@ capacity_group:
 
 Use the same capacity group on every role consuming the same pool. Role selection filters projects before scoring. Exact dispatch, handoff creation, claim and worker dispatch recheck project eligibility. A missing project cannot use a scoped seat. The daemon omits automatic memory injection at chain start and the worker excludes prior transcript text, project context and recall enrichment. The worker still counts prior hops for loop limits.
 
-These controls govern scheduling. The explicit task can still contain sensitive text. Require a trusted project binding, authorized task content, and a separate admission decision at the gateway. The tool-free example cannot execute repository edits. Leave it out of executor routing until isolated worktrees, tool output filtering, request authorization and cancellation have passed qualification. A seat name or project ID alone proves none of those conditions.
+These controls govern scheduling. The explicit task can still contain sensitive text. Require a trusted project binding, authorized task content, and a separate admission decision at the gateway. The tool-free example cannot execute repository edits. Leave it out of executor routing until isolated worktrees, tool output filtering, request authorization and cancellation have passed qualification. A seat name or project ID alone proves none of those conditions. See the [agentic qualification checklist](agentic-qualification.md) for the named checks, the routing-enablement procedure and the fixed credit-gateway hold property.
 
 For a scoped seat with a health target, enable the existing local seat health gate and configure the model alias on the llamactl agent. Example configuration for a single seat follows.
 
@@ -70,4 +70,4 @@ health:
 
 Use a dedicated discovery-only relay binding with the corresponding consumer scope. The existing health service appends `/models` and caches results for 20 seconds. The daemon rejects explicit chain starts, hops and claims when the probe is absent, stale or unhealthy. An approval can disappear before the next probe. A positive result cannot guarantee that a particular request is eligible. Preserve transaction-level enforcement and prevent automatic paid fallback.
 
-The [scoped profile](production.md) describes the separate seven-project deployment and its single-turn limitations.
+The [scoped profile](production.md) describes the separate seven-project deployment and its single-turn limitations. The [agentic qualification checklist](agentic-qualification.md) maps the executor-routing gates to named checks on this branch.
