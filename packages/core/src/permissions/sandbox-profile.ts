@@ -10,11 +10,28 @@ function sbplLiteral(path: string): string {
  * file-write* under every protected root. Used as the Layer B OS backstop
  * around penumbra-owned process spawns on profile dispatches. Roots MUST be
  * realpath-resolved by the caller (/tmp resolves to /private/tmp on macOS).
+ * Owned terminal compositions can also isolate private roots and block
+ * network and other-process access.
  */
-export function renderSandboxExecProfile(roots: readonly string[]): string {
+export function renderSandboxExecProfile(
+  roots: readonly string[],
+  options?: { privateTerminalRoots: readonly string[] },
+): string {
   const lines = ["(version 1)", "(allow default)"];
   for (const root of roots) {
     lines.push(`(deny file-write* (subpath ${sbplLiteral(root)}))`);
+  }
+  if (options !== undefined) {
+    for (const root of options.privateTerminalRoots) {
+      lines.push(`(deny file-read* (subpath ${sbplLiteral(root)}))`);
+      lines.push(`(deny file-write* (subpath ${sbplLiteral(root)}))`);
+    }
+    // Unscoped process-info denial also prevents the shell from starting.
+    lines.push(
+      "(deny network*)",
+      "(deny process-info* (target others))",
+      "(deny signal (target others))",
+    );
   }
   return `${lines.join("\n")}\n`;
 }
