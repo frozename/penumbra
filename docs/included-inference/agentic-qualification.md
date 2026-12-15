@@ -70,9 +70,9 @@ explicit registry steps.
 
 Shell access remains off for included seats until a read-confining mechanism —
 the sandbox lease — is qualified. Disabling ACP filesystem and terminal
-capabilities alone leaves Pi's built-in shell and file tools available, so both
-must stay disabled. Pi's built-in file tools stay off for included seats.
-File access goes only through the ACP filesystem methods, which apply the
+capabilities alone leaves Pi's built-in shell and file tools available, so
+Pi's built-in shell AND file tools stay disabled for included seats. File
+access goes only through the ACP filesystem methods, which apply the
 worktree path rules, the sensitive-read fence and the write fence. The tool
 output filtering gate redacts tool results only; it does not confine reads.
 Read confinement belongs to the sandbox lease, which is not yet qualified.
