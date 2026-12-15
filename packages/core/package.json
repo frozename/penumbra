@@ -12,6 +12,7 @@
     ".": "./src/index.ts",
     "./branding": "./src/branding.ts",
     "./daemon-discovery": "./src/daemon-discovery.ts",
+    "./worktree/teardown-safety": "./src/worktree/teardown-safety.ts",
     "./db/schema": "./src/db/schema.ts",
     "./db/shadow-pairs": "./src/db/shadow-pairs.ts",
     "./dispatch/capsule": "./src/dispatch/capsule/index.ts",
