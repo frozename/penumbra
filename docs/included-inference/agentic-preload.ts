@@ -36,8 +36,18 @@ function boundedEnvInt(name: string, fallback: number): number {
     throw Error(`${name} must be a positive integer`);
   return value;
 }
-const postCap = boundedEnvInt("PENUMBRA_AGENTIC_POST_CAP", 60);
+const postCap = boundedEnvInt("PENUMBRA_AGENTIC_POST_CAP", 25);
 const postDeadline = Date.now() + boundedEnvInt("PENUMBRA_AGENTIC_POST_WINDOW_MS", 1200000);
+
+// Per-handoff nonce: one dispatch is one cold env -i process on this profile
+// (warm_pool false, max_in_flight 1), so a per-process nonce is the
+// per-handoff nonce. Off unless the seat opts in; the header name is reserved
+// — a caller-supplied value is refused like a caller-supplied project.
+const nonceFlag = process.env.PENUMBRA_AGENTIC_NONCE;
+if (nonceFlag !== undefined && nonceFlag !== "0" && nonceFlag !== "1")
+  throw Error("PENUMBRA_AGENTIC_NONCE must be 0 or 1");
+const dispatchNonce = nonceFlag === "1" ? crypto.randomUUID() : null;
+const NONCE_HEADER = "x-penumbra-dispatch-nonce";
 
 // Penumbra prepends its retry note. Reviewed source may quote the same literal.
 function hasRetryPreamble(value: unknown): boolean {
@@ -76,9 +86,12 @@ globalThis.fetch = Object.assign(async (v: RequestInfo | URL, c?: RequestInit) =
     const body = parsed;
     if ("project" in body || hasRetryPreamble(body))
       throw Error("duplicate or conflicting dispatch");
+    if (req.headers.get(NONCE_HEADER) !== null)
+      throw Error("caller-supplied dispatch nonce");
     sent++;
     const headers = new Headers(req.headers);
     headers.delete("content-length");
+    if (dispatchNonce !== null) headers.set(NONCE_HEADER, dispatchNonce);
     const upstream = await real(req.url, {
       method: "POST",
       headers,

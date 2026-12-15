@@ -8,6 +8,7 @@ type Call = {
   path: string;
   body?: Record<string, unknown>;
   sleep_ms?: number;
+  headers?: Record<string, string>;
 };
 
 type StreamProbe = {
@@ -19,21 +20,48 @@ type StreamProbe = {
   };
 };
 
-const steps = JSON.parse(process.argv[2]) as Array<Call | { parallel: Call[] } | StreamProbe>;
+type AbortProbe = {
+  abort: {
+    probe: Call;
+    after: Call;
+  };
+};
+
+const steps = JSON.parse(process.argv[2]) as Array<Call | { parallel: Call[] } | StreamProbe | AbortProbe>;
+
+// Test-only switch, independent of the preload's own flags: echo the nonce
+// header the preload sent so tests can observe its presence or absence.
+const echoNonce = process.env.PENUMBRA_TEST_ECHO_NONCE === "1";
+
+let upstreamCalls = 0;
 
 // body.stream === "open": one chunk, then the stream stays open (SSE-like).
 // body.stream === "error": one chunk, then the stream errors.
+// Both honor an aborted request signal the way a real fetch does: the body
+// read rejects after the abort lands.
 globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const request = new Request(input, init);
+  if (request.signal?.aborted === true) throw request.signal.reason ?? new Error("aborted");
+  upstreamCalls += 1;
   const parsed =
     request.method === "POST" ? ((await request.json()) as Record<string, unknown>) : {};
   const mode = parsed.stream;
+  const extra: Record<string, unknown> = {};
+  if (echoNonce) extra.nonce_header = request.headers.get("x-penumbra-dispatch-nonce");
   if (mode === "open" || mode === "error") {
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(new Uint8Array([104, 105]));
         if (mode === "error") {
           setTimeout(() => controller.error(new Error("upstream stream broke")), 5);
+        }
+        const signal = request.signal;
+        if (signal !== null) {
+          signal.addEventListener(
+            "abort",
+            () => controller.error(new Error("request aborted")),
+            { once: true },
+          );
         }
       },
     });
@@ -42,7 +70,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       headers: { "content-type": "text/event-stream" },
     });
   }
-  return new Response(JSON.stringify({ ok: true, project: parsed.project ?? null }), {
+  return new Response(JSON.stringify({ ok: true, project: parsed.project ?? null, ...extra }), {
     status: 200,
     headers: { "content-type": "application/json" },
   });
@@ -58,7 +86,7 @@ async function one(call: Call): Promise<Record<string, unknown>> {
   try {
     const response = await fetch(path, {
       method,
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...call.headers },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const text = await response.text();
@@ -100,6 +128,40 @@ for (const step of steps) {
         first_chunk: firstChunk.done === false,
         overlap,
         release: probe.release,
+        after,
+      },
+    });
+  } else if ("abort" in step) {
+    const { probe: probeCall, after: afterCall } = step.abort;
+    const controller = new AbortController();
+    const started = Date.now();
+    const held = await fetch(probeCall.path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(probeCall.body),
+      signal: controller.signal,
+    });
+    const reader = held.body?.getReader();
+    if (reader === undefined) throw new Error("probe response had no body");
+    const firstChunk = await reader.read();
+    const callsBeforeAbort = upstreamCalls;
+    controller.abort();
+    let abortError: string | null = null;
+    try {
+      await reader.read();
+    } catch (error) {
+      abortError = String(error);
+    }
+    const settledMs = Date.now() - started;
+    const callsAfterAbort = upstreamCalls;
+    const after = await one(afterCall);
+    requests.push({
+      abort: {
+        first_chunk: firstChunk.done === false,
+        abort_error: abortError,
+        settled_ms: settledMs,
+        calls_before_abort: callsBeforeAbort,
+        calls_after_abort: callsAfterAbort,
         after,
       },
     });

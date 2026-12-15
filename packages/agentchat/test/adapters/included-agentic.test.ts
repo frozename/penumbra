@@ -1,3 +1,5 @@
+import { loadSqliteVec, migrate, routeAgent } from "@penumbra/core";
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -5,6 +7,7 @@ import { isAbsolute, resolve } from "node:path";
 
 import { createStdioAcpAdapter } from "@src/adapters/registry.js";
 import { AgentConfigSchema } from "@src/config/types.js";
+import { CapturePort } from "@src/worker/capture-port.js";
 import {
   AgenticIsolationError,
   AgenticTrustPostureError,
@@ -80,12 +83,67 @@ test("agentic seat definition carries the confinement contract", async () => {
     "PENUMBRA_PI_FLEET_WRITE=1",
     "PENUMBRA_PI_FLEET_SHELL=0",
     "PENUMBRA_PI_FLEET_MCP=0",
-    "PENUMBRA_AGENTIC_POST_CAP=60",
+    "PENUMBRA_AGENTIC_POST_CAP=25",
     "PENUMBRA_AGENTIC_POST_WINDOW_MS=1200000",
   ]) {
     expect(args).toContain(flag);
   }
   expect(args).toContain("-i");
+});
+
+function seatArgValue(seat: { options: { args?: string[] } }, key: string): string {
+  const entry = seat.options.args?.find((arg) => arg.startsWith(key + "="));
+  if (entry === undefined) throw new Error(`seat arg ${key} missing`);
+  return entry.slice(key.length + 1);
+}
+
+test("settle-before-kill: a POST admitted at the window edge settles inside the wall clock", async () => {
+  const seat = await renderSeat("anthropic-review", "anthropic", {
+    home: "/seat/home",
+    pi: "/pi",
+    sdk: "/pi-pkg",
+  });
+  const windowMs = Number(seatArgValue(seat, "PENUMBRA_AGENTIC_POST_WINDOW_MS"));
+  const requestTimeoutMs = seat.options.requestTimeoutMs;
+  const wallClockMs = seat.max_wall_clock_ms;
+  expect(windowMs).toBe(1200000);
+  expect(requestTimeoutMs).toBe(85000);
+  expect(wallClockMs).toBe(1500000);
+  // The preload only gates POST STARTS by the window; a call admitted at the
+  // last millisecond still settles under its own request timeout. That sum
+  // must stay below the worker's wall-clock kill so cancellation needs no
+  // explicit settle-before-kill wait in the worker.
+  expect(windowMs + (requestTimeoutMs ?? 0)).toBeLessThan(wallClockMs ?? 0);
+});
+
+test("the seat stays unreachable from executor and implementer routing", async () => {
+  const seat = await renderSeat("anthropic-review", "anthropic", {
+    home: "/seat/home",
+    pi: "/pi",
+    sdk: "/pi-pkg",
+  });
+  const db = new Database(":memory:");
+  loadSqliteVec(db);
+  migrate(db, { embeddingDim: 384 });
+  const agentchatConfig = {
+    agents: [
+      {
+        name: seat.name,
+        roles: seat.roles,
+        pricing_mode: seat.pricing_mode,
+        subscription_provider: seat.subscription_provider,
+        adapter: seat.adapter,
+      },
+    ],
+  };
+  for (const role of ["executor", "implementer"]) {
+    const out = routeAgent({ db, detail: "single", role, agentchatConfig });
+    expect(out.detail === "single" && out.route === null).toBe(true);
+  }
+  // The seat is reachable on its own dedicated role only, so the null routes
+  // above are the role filter, not a vacuous empty router.
+  const dedicated = routeAgent({ db, detail: "single", role: "included-agent", agentchatConfig });
+  expect(dedicated.detail === "single" && dedicated.route?.agent).toBe(seat.name);
 });
 
 test("non-allowed projects are refused before any model call", async () => {
@@ -450,6 +508,22 @@ globalThis.fetch = Object.assign((input, init) => {
           launcher.replace("--no-env-file", '--no-env-file --preload "$HOME/offline.js"'),
         );
         const seat = await renderSeat(alias, provider, { home, pi, sdk });
+        // The named usage source for these seats: the worker CapturePort's
+        // usage-update rows, fed by the bridge's session/update.usage_update.
+        const observed: Record<string, unknown>[] = [];
+        const capturePort = new CapturePort({
+          observe: (event): Promise<{ event_id: string }> => {
+            observed.push(event);
+            return Promise.resolve({ event_id: "observed-1" });
+          },
+          chainId: null,
+          handoffId: "fixture",
+          projectId: "demo",
+          agentName: seat.name,
+          provider: seat.subscription_provider ?? null,
+          model: seat.subscription_model ?? null,
+          lane: "cli-subscription",
+        });
         executor = new WriteToolsExecutor({
           worktreeRoot: worktree,
           permissionCallback: (): Promise<"approve"> => Promise.resolve("approve"),
@@ -461,6 +535,7 @@ globalThis.fetch = Object.assign((input, init) => {
         });
         const result = await createStdioAcpAdapter({
           ...seat.options,
+          capturePort,
           cwd: worktree,
           unsetEnv: Object.keys(process.env),
         }).dispatch({
@@ -493,6 +568,17 @@ globalThis.fetch = Object.assign((input, init) => {
         expect(existsSync(resolve(worktree, "inside.txt"))).toBe(true);
         // The write that resolved outside did not land anywhere.
         expect(existsSync(resolve(home, "escape.txt"))).toBe(false);
+        // Usage for the dispatch is readable from the named source: at least
+        // one usage-update row carrying token counts.
+        await capturePort.flush();
+        const usageRows = observed.filter((e) => e["event_type"] === "usage-update");
+        expect(usageRows.length).toBeGreaterThan(0);
+        for (const row of usageRows) {
+          const payload = row["payload_json"];
+          expect(payload !== null && typeof payload === "object").toBe(true);
+          const used = (payload as Record<string, unknown>)["used"];
+          expect(typeof used).toBe("number");
+        }
       } finally {
         await executor?.dispose();
         await server.stop(true);
