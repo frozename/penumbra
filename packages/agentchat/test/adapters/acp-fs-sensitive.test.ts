@@ -23,7 +23,7 @@ afterEach(async () => {
   }
 });
 
-async function makeWorktree(files: Record<string, string>): Promise<string> {
+async function makeWorktree(files: Record<string, string | Buffer>): Promise<string> {
   const dir = await mkdtemp(path.join(os.tmpdir(), "acp-fs-sensitive-"));
   for (const [rel, content] of Object.entries(files)) {
     const target = path.join(dir, rel);
@@ -201,6 +201,40 @@ describe("executeReadTextFile sensitive denial", () => {
     // The same read without the sensitive gate still succeeds (the scan cap
     // is part of the sensitive-read policy, not the read policy).
     const result = await executeReadTextFile({ path: "src/big.ts" }, root);
+    expect(result.content.length).toBeGreaterThan(0);
+  });
+
+  test("denies credential-shaped content in a UTF-16LE file when flagged", async () => {
+    const secret = "aws_secret_access_key=" + "wJalrXUtnFEMI/K7MDENG";
+    const root = await makeWorktree({
+      "notes/manifest.md": Buffer.from(secret, "utf16le"),
+    });
+    const denied = await captureRejection(
+      executeReadTextFile({ path: "notes/manifest.md" }, root, { denySensitiveReads: true }),
+    );
+    expect(denied).toMatchObject({ code: "sensitive" });
+  });
+
+  test("denies credential-shaped content in a BOM-marked UTF-16 file when flagged", async () => {
+    const secret = "GITLAB=" + "glpat-abcdefghijklmnop";
+    const utf16be = Buffer.from(secret, "utf16le");
+    utf16be.swap16();
+    const root = await makeWorktree({
+      "notes/manifest.md": Buffer.concat([Buffer.from([0xfe, 0xff]), utf16be]),
+    });
+    const denied = await captureRejection(
+      executeReadTextFile({ path: "notes/manifest.md" }, root, { denySensitiveReads: true }),
+    );
+    expect(denied).toMatchObject({ code: "sensitive" });
+  });
+
+  test("still serves a UTF-16 file without credential-shaped content", async () => {
+    const root = await makeWorktree({
+      "notes/ok.md": Buffer.from("# Environment setup\nrun the focused test\n", "utf16le"),
+    });
+    const result = await executeReadTextFile({ path: "notes/ok.md" }, root, {
+      denySensitiveReads: true,
+    });
     expect(result.content.length).toBeGreaterThan(0);
   });
 

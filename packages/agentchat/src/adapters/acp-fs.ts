@@ -191,6 +191,43 @@ function truncateToReadBudget(content: string): string {
   return Buffer.from(content, "utf8").subarray(0, MAX_READ_BYTES).toString("utf8");
 }
 
+const UTF16_LE_BOM = Buffer.from([0xff, 0xfe]);
+const UTF16_BE_BOM = Buffer.from([0xfe, 0xff]);
+const UTF16_SCAN_WINDOW_BYTES = 8192;
+// Every ASCII char in UTF-16 carries one NUL byte, so even a short credential
+// literal puts the window well past this floor while plain text does not.
+const UTF16_SCAN_MIN_NUL_BYTES = 8;
+
+function startsWithBytes(buf: Buffer, prefix: Buffer): boolean {
+  return buf.length >= prefix.length && buf.subarray(0, prefix.length).equals(prefix);
+}
+
+function looksLikeUtf16(buf: Buffer): boolean {
+  if (startsWithBytes(buf, UTF16_LE_BOM) || startsWithBytes(buf, UTF16_BE_BOM)) return true;
+  const window = buf.subarray(0, UTF16_SCAN_WINDOW_BYTES);
+  return window.filter((byte): boolean => byte === 0).length >= UTF16_SCAN_MIN_NUL_BYTES;
+}
+
+function decodeAsUtf16(buf: Buffer): string {
+  if (startsWithBytes(buf, UTF16_BE_BOM)) {
+    const even = buf.subarray(0, buf.length - (buf.length % 2));
+    const swapped = Buffer.from(even);
+    swapped.swap16();
+    return swapped.toString("utf16le");
+  }
+  return buf.toString("utf16le");
+}
+
+// A credential literal survives UTF-16 encodings and stray NUL padding only
+// if the scan looks at more than the UTF-8 view: BOM-marked or NUL-dense
+// files get a UTF-16 decode, and every view also gets a NUL-stripped pass.
+function bufferHasSensitiveContent(buf: Buffer): boolean {
+  const text = buf.toString("utf8");
+  if (hasSensitiveReadContent(text)) return true;
+  if (hasSensitiveReadContent(text.replaceAll("\u0000", ""))) return true;
+  return looksLikeUtf16(buf) && hasSensitiveReadContent(decodeAsUtf16(buf));
+}
+
 async function executeSensitiveRead(
   args: ReadTextFileArgs,
   real: string,
@@ -230,8 +267,7 @@ async function executeSensitiveRead(
     );
   }
 
-  const text = buf.toString("utf8");
-  if (hasSensitiveReadContent(text)) {
+  if (bufferHasSensitiveContent(buf)) {
     rememberDenial(verdictKey);
     throw new ReadTextFileError(
       "sensitive",
@@ -239,6 +275,7 @@ async function executeSensitiveRead(
     );
   }
 
+  const text = buf.toString("utf8");
   return { content: truncateToReadBudget(sliceLines(text, args.line, args.limit)) };
 }
 

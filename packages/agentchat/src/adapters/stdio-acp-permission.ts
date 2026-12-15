@@ -99,6 +99,14 @@ export function canonicalToolIdentity(toolName: string): string {
   return PI_TOOL_IDENTITY_ALIASES.get(toolName.trim().toLowerCase()) ?? toolName;
 }
 
+// The alias is only valid on agentic seats (deny_sensitive_reads), where the
+// Pi tool namespace is the expected surface. Applying it to legacy seats
+// would let a canonical-name allowlist entry auto-approve 'write'/'edit'
+// without the operator round-trip, so those keep their raw Pi identity.
+function seatToolIdentity(input: DispatchInput, toolName: string): string {
+  return input.deny_sensitive_reads === true ? canonicalToolIdentity(toolName) : toolName;
+}
+
 function isBypassOptionId(optionId: unknown): boolean {
   // eslint-disable-next-line regexp/no-unused-capturing-group -- Preserve the established trust-all policy expression.
   return typeof optionId === "string" && /^(switch_)?bypass$/i.test(optionId);
@@ -340,7 +348,7 @@ function resolveProfileGate(
   }
   const profileDecision = evaluateProfileToolCall(
     profile,
-    canonicalToolIdentity(permissionContext.toolName),
+    seatToolIdentity(input, permissionContext.toolName),
     permissionContext.rawInput,
   );
   if (profileDecision.decision === "deny") {
@@ -391,7 +399,7 @@ async function resolvePermissionOutcome(
   const permissionContext = resolvedContext ?? context.resolve(request);
   if (permissionContext === null) return cancelledOutcome();
 
-  const canonicalName = canonicalToolIdentity(permissionContext.toolName);
+  const canonicalName = seatToolIdentity(input, permissionContext.toolName);
   let decision: "approve" | "reject" = "approve";
   try {
     decision = await input.requestPermission({

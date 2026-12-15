@@ -40,7 +40,7 @@ export function isShipExcludedContent(source: string): boolean {
 // Recalibrated read-gate path additions: dotfile credential stores, cloud/CI
 // credential locations, key material, and terraform variable files.
 const READ_GATE_EXTRA_PATH =
-  "(?:^|[/_.-])(?:\\.npmrc|\\.yarnrc|\\.envrc|\\.netrc|id_(?:rsa|ed25519)[a-z0-9-]*)(?:[/_.-]||$)" +
+  "(?:^|[/_.-])(?:\\.npmrc|\\.yarnrc|\\.envrc|\\.netrc|id_(?:rsa|ed25519)[a-z0-9-]*)(?:[/_.-]|$)" +
   "|(?:^|/)\\.aws/" +
   "|(?:^|/)\\.docker/config\\.json$" +
   "|\\.(?:tfvars|pem|p12)$";

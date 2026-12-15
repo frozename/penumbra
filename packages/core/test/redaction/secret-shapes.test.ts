@@ -121,6 +121,15 @@ describe("delegated read-gate path policy (recalibrated)", () => {
     }
   });
 
+  test("requires a delimiter or end after the read-gate extra segments", () => {
+    for (const p of [".npmrc", "nested/.npmrc", ".npmrc.local", ".netrc", "id_rsa"]) {
+      expect(isSensitiveReadPath(p)).toBe(true);
+    }
+    for (const p of ["..npmrcx", "x..netrcz", "dir/..yarnrcq"]) {
+      expect(isSensitiveReadPath(p)).toBe(false);
+    }
+  });
+
   test("allows ordinary source paths the bare rules over-denied before", () => {
     for (const p of [
       "src/index.ts",
