@@ -1,11 +1,15 @@
+import {
+  hasSensitiveReadContent,
+  isSensitiveReadPath,
+  SENSITIVE_READ_SCAN_MAX_BYTES,
+} from "@penumbra/core/redaction/secret-shapes";
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 
-import { executeReadTextFile } from "@src/adapters/acp-fs.js";
-import { hasSensitiveReadContent, isSensitiveReadPath } from "@src/adapters/sensitive-reads.js";
+import { assertAgentWritePathAllowed, executeReadTextFile } from "@src/adapters/acp-fs.js";
 import { StdioAcpClient } from "@src/adapters/stdio-acp-client.js";
 import type { StdioAcpHandle } from "@src/adapters/stdio-acp-server.js";
 import { StdioAcpAdapter } from "@src/adapters/stdio-acp.js";
@@ -65,15 +69,19 @@ describe("sensitive-read rules", () => {
     }
   });
 
-  test("flags credential-shaped content the existing rules deny", () => {
+  test("flags credential-shaped content the recalibrated rules deny", () => {
     for (const c of [
       "-----BEGIN RSA PRIVATE KEY-----\nMII…",
       "const k = 'ghp_abcdefghijklmnop';",
       "aws_access_key_id = AKIAIOSFODNN7EXAMPLE",
-      "Authorization: Bearer abc.def",
-      "contact ops@example.com",
-      "api_key: 1234567890",
-      "the bearer of bad news",
+      "GITLAB=glpat-abcdefghijklmnop",
+      "slack: xoxb-" + "123456789012-abcdefghijklmnop",
+      "gcp: AIzaSyAabcdefghijabcdefghij",
+      "STRIPE=sk_" + "live_abcdefghijklmnopqrst",
+      "NPM_TOKEN=npm_abcdefghijklmnopqrst",
+      "token=" + "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+      "aws_secret_access_key=" + "wJalrXUtnFEMI/K7MDENG",
+      "authToken: abcdefghijklmnop",
     ]) {
       expect(hasSensitiveReadContent(c)).toBe(true);
     }
@@ -83,11 +91,68 @@ describe("sensitive-read rules", () => {
     for (const c of [
       "export function tokenize(input: string): string[] { return input.split(' '); }",
       "# Environment setup\nRun `bun install` first.",
+      // Bare keywords and emails over-denied ordinary source before F7.
+      "Authorization: Bearer abc.def",
+      "contact ops@example.com",
+      "api_key: 1234567890",
+      "the bearer of bad news",
+      "password: hunter2 is a weak example",
     ]) {
       expect(hasSensitiveReadContent(c)).toBe(false);
     }
   });
 });
+
+describe("git-metadata write fence", () => {
+  async function freshWorktree(): Promise<string> {
+    const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), "acp-fs-fence-")));
+    worktree = dir;
+    return dir;
+  }
+
+  test("denies automation-consumed paths and allows the rest", async () => {
+    const root = await freshWorktree();
+    for (const p of [
+      ".git/config",
+      ".gitmodules",
+      ".githooks/pre-commit",
+      ".gitattributes",
+      ".pre-commit-config.yaml",
+      "nested/.git/HEAD",
+    ]) {
+      await expectRejection(
+        assertAgentWritePathAllowed({ path: p, worktreeRoot: root }),
+        /git metadata/,
+      );
+    }
+    for (const p of ["src/index.ts", ".gitignore", "docs/hooks.md"]) {
+      await assertAgentWritePathAllowed({ path: p, worktreeRoot: root });
+    }
+  });
+
+  test("denies writes that resolve into .git through a symlink", async () => {
+    const root = await freshWorktree();
+    await mkdir(path.join(root, ".git"));
+    await symlink(path.join(root, ".git"), path.join(root, "gitalias"), "dir");
+
+    await expectRejection(
+      assertAgentWritePathAllowed({ path: "gitalias/config", worktreeRoot: root }),
+      /git metadata/,
+    );
+    // Missing leaf under a symlinked .git parent: the write would CREATE the
+    // file inside .git, so the fence must still deny.
+    await expectRejection(
+      assertAgentWritePathAllowed({ path: "gitalias/brand-new", worktreeRoot: root }),
+      /git metadata/,
+    );
+  });
+});
+
+async function expectRejection(promise: Promise<unknown>, pattern: RegExp): Promise<void> {
+  const err = await captureRejection(promise);
+  expect(err).toBeInstanceOf(Error);
+  expect((err as Error).message).toMatch(pattern);
+}
 
 async function captureRejection(promise: Promise<unknown>): Promise<unknown> {
   let caught: unknown;
@@ -124,6 +189,66 @@ describe("executeReadTextFile sensitive denial", () => {
     const root = await makeWorktree({ ".env": "PLAIN=1\n" });
     const result = await executeReadTextFile({ path: ".env" }, root);
     expect(result.content).toBe("PLAIN=1\n");
+  });
+
+  test("fails closed on content above the scan budget", async () => {
+    const oversized = "x".repeat(SENSITIVE_READ_SCAN_MAX_BYTES + 1);
+    const root = await makeWorktree({ "src/big.ts": oversized });
+    const denied = await captureRejection(
+      executeReadTextFile({ path: "src/big.ts" }, root, { denySensitiveReads: true }),
+    );
+    expect(denied).toMatchObject({ code: "sensitive" });
+    // The same read without the sensitive gate still succeeds (the scan cap
+    // is part of the sensitive-read policy, not the read policy).
+    const result = await executeReadTextFile({ path: "src/big.ts" }, root);
+    expect(result.content.length).toBeGreaterThan(0);
+  });
+
+  test("caches a denied verdict on (path, size, mtime) and re-scans on change", async () => {
+    const secret = `-----BEGIN PRIVATE KEY-----${" ".repeat(64 - 27)}`;
+    expect(secret.length).toBe(64);
+    const root = await makeWorktree({ "notes/ok.md": secret });
+    const target = path.join(root, "notes/ok.md");
+    const before = await stat(target);
+
+    const denied = await captureRejection(
+      executeReadTextFile({ path: "notes/ok.md" }, root, { denySensitiveReads: true }),
+    );
+    expect(denied).toMatchObject({ code: "sensitive" });
+
+    // Same (path, size, mtime): the cached deny verdict wins without a rescan,
+    // even though the file content is now benign.
+    await writeFile(target, "x".repeat(64));
+    await utimes(target, before.atime, before.mtime);
+    const cachedDeny = await captureRejection(
+      executeReadTextFile({ path: "notes/ok.md" }, root, { denySensitiveReads: true }),
+    );
+    expect(cachedDeny).toMatchObject({ code: "sensitive" });
+
+    // Changed mtime: the verdict key misses and the file is re-scanned.
+    const later = new Date(before.mtimeMs + 5_000);
+    await utimes(target, later, later);
+    const rescanned = await executeReadTextFile({ path: "notes/ok.md" }, root, {
+      denySensitiveReads: true,
+    });
+    expect(rescanned.content).toBe("x".repeat(64));
+  });
+
+  test("resolves reads through a symlinked worktree root", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "acp-fs-sym-"));
+    await mkdir(path.join(dir, "src"), { recursive: true });
+    await writeFile(path.join(dir, "src/ok.ts"), "export const x = 1;\n");
+    const linkRoot = path.join(os.tmpdir(), `acp-fs-link-${String(Date.now())}`);
+    await symlink(dir, linkRoot);
+    try {
+      const result = await executeReadTextFile({ path: "src/ok.ts" }, linkRoot, {
+        denySensitiveReads: true,
+      });
+      expect(result.content).toBe("export const x = 1;\n");
+    } finally {
+      await rm(linkRoot, { force: true });
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 

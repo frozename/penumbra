@@ -22,7 +22,7 @@ import {
   TerminalCapExceededError,
   TerminalNotFoundError,
 } from "../worker/write-tools-errors.js";
-import { executeReadTextFile, ReadTextFileError } from "./acp-fs.js";
+import { assertAgentWritePathAllowed, executeReadTextFile, ReadTextFileError } from "./acp-fs.js";
 import { resolveWarmPrewarmCap, totalAcpWarmPoolEntryCount } from "./acp-warm-pool-registry.js";
 import {
   acpSpecHash,
@@ -87,6 +87,7 @@ const ERROR_CODE_MAP: Record<string, number> = {
   edit_miss: -32010,
   edit_ambiguous: -32011,
   sandbox_unavailable: -32012,
+  git_metadata_denied: -32013,
 };
 
 interface ErrorWithCode extends Error {
@@ -101,6 +102,17 @@ class InternalTerminalHandlerError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "InternalTerminalHandlerError";
+  }
+}
+
+// Trust posture for sensitive-read seats: trust_mode=all skips the permission
+// round-trip the delegated read/write gates depend on, so a sensitive seat
+// must never run under it.
+function assertSensitiveSeatTrustPosture(input: DispatchInput): void {
+  if (input.deny_sensitive_reads === true && input.trust_mode === "all") {
+    throw new OperationRejectedError(
+      "deny_sensitive_reads seat cannot dispatch under trust_mode=all",
+    );
   }
 }
 
@@ -1090,6 +1102,15 @@ function registerFsHandlers(ctx: DispatchTurnContext, opts: StdioAcpOptions): vo
           if (!ctx.input.executor)
             throw new Error("fs/write_text_file: no executor in dispatch input");
           if (typeof params.path !== "string") throw new Error("fs/write_text_file: missing path");
+          // Agentic seats fence git metadata / hook automation away from agent
+          // writes: edits there change what trusted automation does with the
+          // agent's other edits. Fenced on the resolved path, so a symlinked
+          // write into .git is caught too.
+          if (ctx.input.deny_sensitive_reads === true)
+            await assertAgentWritePathAllowed({
+              path: params.path,
+              worktreeRoot: ctx.input.executor.worktreeRoot,
+            });
           assertProfileAllowsWriteTool(ctx.input, "fs.write_text_file", {
             path: params.path,
             content_bytes:
@@ -2282,6 +2303,7 @@ export class StdioAcpAdapter implements Adapter {
     let detachAbort: (() => void) | undefined;
     try {
       input.signal.throwIfAborted();
+      assertSensitiveSeatTrustPosture(input);
       const mergedEnv = this.buildMergedEnv(input.conversation.project_id);
       const bootDeadline = this.createBootDeadline();
 

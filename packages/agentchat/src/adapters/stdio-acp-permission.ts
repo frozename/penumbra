@@ -85,6 +85,20 @@ function permissionOptions(value: unknown): PermissionOption[] {
   );
 }
 
+// Pi-side tools carry different identities than the ACP/delegated names the
+// seat allowlist (options.allowed_tools) is written in. Normalize at the
+// boundary so profile evaluation and the permission round-trip run under one
+// identity instead of failing the allowlist match on a cosmetic difference.
+const PI_TOOL_IDENTITY_ALIASES: ReadonlyMap<string, string> = new Map([
+  ["read", "fs.read_text_file"],
+  ["write", "fs.write_text_file"],
+  ["edit", "fs.write_text_file"],
+]);
+
+export function canonicalToolIdentity(toolName: string): string {
+  return PI_TOOL_IDENTITY_ALIASES.get(toolName.trim().toLowerCase()) ?? toolName;
+}
+
 function isBypassOptionId(optionId: unknown): boolean {
   // eslint-disable-next-line regexp/no-unused-capturing-group -- Preserve the established trust-all policy expression.
   return typeof optionId === "string" && /^(switch_)?bypass$/i.test(optionId);
@@ -326,7 +340,7 @@ function resolveProfileGate(
   }
   const profileDecision = evaluateProfileToolCall(
     profile,
-    permissionContext.toolName,
+    canonicalToolIdentity(permissionContext.toolName),
     permissionContext.rawInput,
   );
   if (profileDecision.decision === "deny") {
@@ -377,17 +391,21 @@ async function resolvePermissionOutcome(
   const permissionContext = resolvedContext ?? context.resolve(request);
   if (permissionContext === null) return cancelledOutcome();
 
+  const canonicalName = canonicalToolIdentity(permissionContext.toolName);
   let decision: "approve" | "reject" = "approve";
   try {
     decision = await input.requestPermission({
-      toolName: permissionContext.toolName,
+      toolName: canonicalName,
       rawInput: permissionContext.rawInput,
       dispatchId: input.handoff_id ?? input.conversation.id,
     });
   } catch (err) {
     console.warn("stdio-acp: permission request failed; rejecting", {
-      toolName: permissionContext.toolName,
+      toolName: canonicalName,
       err: String(err),
+      // Original bridge identity kept for triage only; the gate decision runs
+      // on the canonical name.
+      bridgeToolName: permissionContext.toolName,
     });
     decision = "reject";
   }

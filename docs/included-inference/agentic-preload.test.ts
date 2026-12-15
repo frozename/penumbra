@@ -152,6 +152,48 @@ describe("agentic preload", () => {
     expect(entry.parallel[1]?.error).toContain("concurrent");
   });
 
+  test("holds the sequential slot until the response body terminates, not at headers", () => {
+    const h = harness();
+    dirs.push(h.dir);
+    const result = h.run(h.root, [
+      {
+        stream: {
+          probe: post("messages", { stream: "open" }),
+          overlap: post("responses", {}),
+          release: "cancel",
+          after: post("messages", {}),
+        },
+      },
+      {
+        stream: {
+          probe: post("messages", { stream: "error" }),
+          overlap: post("responses", {}),
+          release: "error",
+          after: post("messages", {}),
+        },
+      },
+    ]);
+    expect(result.exitCode).toBe(0);
+    const entries = JSON.parse(result.stdout.toString()) as {
+      stream: {
+        first_chunk: boolean;
+        overlap: { status?: number; error?: string };
+        release: string;
+        after: { status?: number; error?: string };
+      };
+    }[];
+    expect(entries).toHaveLength(2);
+    for (const entry of entries) {
+      // The streamed response delivered headers + a first chunk and stayed open.
+      expect(entry.stream.first_chunk).toBe(true);
+      // A second POST while the body is live must be refused.
+      expect(entry.stream.overlap.error).toContain("concurrent");
+      // After the body cancels or errors, the slot releases.
+      expect(entry.stream.after.status).toBe(200);
+      expect(okBody(entry.stream.after)).toEqual({ ok: true, project: "approved" });
+    }
+  });
+
   test("refuses requests after the post window expires", () => {
     const h = harness();
     dirs.push(h.dir);

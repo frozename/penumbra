@@ -1,10 +1,22 @@
-import { FsPathError, resolveInsideWorktree } from "@penumbra/core";
+import {
+  FsPathError,
+  isGitAutomationPath,
+  type ResolvedInsideWorktree,
+  resolveInsideWorktreePath,
+  resolveWriteTargetPath,
+} from "@penumbra/core/fs-paths";
+import {
+  hasSensitiveReadContent,
+  isSensitiveReadPath,
+  SENSITIVE_READ_SCAN_MAX_BYTES,
+} from "@penumbra/core/redaction/secret-shapes";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 
-import { hasSensitiveReadContent, isSensitiveReadPath } from "./sensitive-reads.js";
+import { GitMetadataWriteDeniedError } from "../worker/write-tools-errors.js";
 
 const MAX_READ_BYTES = 1024 * 1024;
+const MAX_DENIAL_VERDICTS = 512;
 
 export class ReadTextFileError extends Error {
   constructor(
@@ -29,6 +41,51 @@ export interface ReadTextFileArgs {
 
 export interface ReadTextFileResult {
   content: string;
+}
+
+// Deny-only verdict cache keyed on (canonical path, size, mtime): windowed
+// reads of the same secret file re-scan once instead of once per read. Allow
+// verdicts are never cached, so a content change can only ever lose a deny,
+// never earn one.
+const denialVerdicts = new Map<string, true>();
+
+function denialVerdictKey(real: string, size: number, mtimeMs: number): string {
+  return `${real}|${String(size)}|${String(Math.trunc(mtimeMs))}`;
+}
+
+function rememberDenial(key: string): void {
+  denialVerdicts.set(key, true);
+  while (denialVerdicts.size > MAX_DENIAL_VERDICTS) {
+    const oldest = denialVerdicts.keys().next();
+    if (oldest.done === true) break;
+    denialVerdicts.delete(oldest.value);
+  }
+}
+
+/**
+ * Fences agent writes away from git metadata and hook/attribute automation:
+ * edits there change what git and the repo's own tooling do with the agent's
+ * other edits, laundering unreviewed changes through trusted automation.
+ * Resolution-aware: a write through a symlinked directory is fenced on the
+ * real path it would land on, not the spelled path. Resolution failures are
+ * left to the executor, which re-resolves and classifies them itself.
+ */
+export async function assertAgentWritePathAllowed(args: {
+  path: string;
+  worktreeRoot: string;
+}): Promise<void> {
+  let resolved: ResolvedInsideWorktree;
+  try {
+    resolved = await resolveWriteTargetPath(args.path, args.worktreeRoot);
+  } catch {
+    return;
+  }
+  const relPath = path.relative(resolved.worktreeReal, resolved.resolved);
+  if (isGitAutomationPath(relPath)) {
+    throw new GitMetadataWriteDeniedError(
+      `path denied by git-metadata fence: ${args.path} resolves into git metadata or hook automation`,
+    );
+  }
 }
 
 function normaliseLineNumber(value: number | null | undefined): number | null {
@@ -86,14 +143,71 @@ function readErrorToReadTextFileError(err: unknown, requested: string): ReadText
   return new ReadTextFileError("io", `failed to read ${requested}: ${detail}`);
 }
 
+function truncateToReadBudget(content: string): string {
+  if (Buffer.byteLength(content, "utf8") <= MAX_READ_BYTES) return content;
+  return Buffer.from(content, "utf8").subarray(0, MAX_READ_BYTES).toString("utf8");
+}
+
+async function executeSensitiveRead(
+  args: ReadTextFileArgs,
+  real: string,
+  worktreeReal: string,
+  requested: string,
+): Promise<ReadTextFileResult> {
+  if (isSensitiveReadPath(path.relative(worktreeReal, real))) {
+    throw new ReadTextFileError("sensitive", `path denied by sensitive-file policy: ${requested}`);
+  }
+
+  let stat;
+  try {
+    stat = await fs.stat(real);
+  } catch (err) {
+    throw readErrorToReadTextFileError(err, requested);
+  }
+  const verdictKey = denialVerdictKey(real, stat.size, stat.mtimeMs);
+  if (denialVerdicts.has(verdictKey)) {
+    throw new ReadTextFileError(
+      "sensitive",
+      `content denied by sensitive-file policy: ${requested}`,
+    );
+  }
+
+  let buf: Buffer;
+  try {
+    buf = await fs.readFile(real);
+  } catch (err) {
+    throw readErrorToReadTextFileError(err, requested);
+  }
+
+  if (buf.byteLength > SENSITIVE_READ_SCAN_MAX_BYTES) {
+    // Fail closed: content too large to scan cannot be vouched for.
+    throw new ReadTextFileError(
+      "sensitive",
+      `content denied by sensitive-file policy: ${requested} exceeds the scan budget`,
+    );
+  }
+
+  const text = buf.toString("utf8");
+  if (hasSensitiveReadContent(text)) {
+    rememberDenial(verdictKey);
+    throw new ReadTextFileError(
+      "sensitive",
+      `content denied by sensitive-file policy: ${requested}`,
+    );
+  }
+
+  return { content: truncateToReadBudget(sliceLines(text, args.line, args.limit)) };
+}
+
 export async function executeReadTextFile(
   args: ReadTextFileArgs,
   worktree: string,
   opts?: { denySensitiveReads?: boolean },
 ): Promise<ReadTextFileResult> {
-  let real: string;
+  let resolved: string;
+  let worktreeReal: string;
   try {
-    real = await resolveInsideWorktree(args.path, worktree);
+    ({ resolved, worktreeReal } = await resolveInsideWorktreePath(args.path, worktree));
   } catch (err) {
     if (err instanceof FsPathError) {
       throw classifyFsPathError(err);
@@ -101,29 +215,16 @@ export async function executeReadTextFile(
     throw err;
   }
 
-  const denySensitive = opts?.denySensitiveReads === true;
-  if (denySensitive && isSensitiveReadPath(path.relative(await fs.realpath(worktree), real))) {
-    throw new ReadTextFileError("sensitive", `path denied by sensitive-file policy: ${args.path}`);
+  if (opts?.denySensitiveReads === true) {
+    return await executeSensitiveRead(args, resolved, worktreeReal, args.path);
   }
 
   let buf: Buffer;
   try {
-    buf = await fs.readFile(real);
+    buf = await fs.readFile(resolved);
   } catch (err) {
     throw readErrorToReadTextFileError(err, args.path);
   }
 
-  if (denySensitive && hasSensitiveReadContent(buf.toString("utf8"))) {
-    throw new ReadTextFileError(
-      "sensitive",
-      `content denied by sensitive-file policy: ${args.path}`,
-    );
-  }
-
-  let content = sliceLines(buf.toString("utf8"), args.line, args.limit);
-  if (Buffer.byteLength(content, "utf8") > MAX_READ_BYTES) {
-    content = Buffer.from(content, "utf8").subarray(0, MAX_READ_BYTES).toString("utf8");
-  }
-
-  return { content };
+  return { content: truncateToReadBudget(sliceLines(buf.toString("utf8"), args.line, args.limit)) };
 }

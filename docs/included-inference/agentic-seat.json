@@ -8,6 +8,7 @@
   "max_in_flight": 1,
   "max_wall_clock_ms": 1500000,
   "allowed_project_ids": ["cell", "llamactl", "sirius", "penumbra"],
+  "read_policy": "deny_sensitive",
   "capacity_group": { "id": "included-@PROVIDER@", "max_in_flight": 1 },
   "options": {
     "binary": "/usr/bin/env",

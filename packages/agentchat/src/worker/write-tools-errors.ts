@@ -9,6 +9,13 @@ export class OperationRejectedError extends CodedError {
     this.name = "OperationRejectedError";
   }
 }
+export class GitMetadataWriteDeniedError extends CodedError {
+  readonly code = "git_metadata_denied" as const;
+  constructor(message: string) {
+    super(message);
+    this.name = "GitMetadataWriteDeniedError";
+  }
+}
 export class OutsideWorktreeError extends CodedError {
   readonly code = "outside_worktree" as const;
   constructor(message: string) {

@@ -45,9 +45,12 @@ import {
   RoutingBiasExhaustedError,
 } from "./role-routing.js";
 import {
+  agenticSeatLiveWorkerGateResponse,
   profiledLiveWorkerGateResponse,
   scopedSeatGate,
+  seatDeclaresReadPolicy,
   workerCanClaimProject,
+  workerTokenMetadataDeclaresAgentic,
   workerTokenMetadataDeclaresProfile,
   workerTokenMetadataDeclaresScratch,
 } from "./worker-profile-gate.js";
@@ -115,6 +118,10 @@ function workerDeclaresProfileEnforcement(
 // declared scratch support.
 function workerDeclaresScratchSupport(services: Services, token_hash: string): boolean {
   return workerTokenMetadataDeclaresScratch(presentingTokenMetadata(services, token_hash));
+}
+
+function workerDeclaresAgenticEnforcement(services: Services, token_hash: string): boolean {
+  return workerTokenMetadataDeclaresAgentic(presentingTokenMetadata(services, token_hash));
 }
 
 // A chain hop inherits the parent's permission profile unless the hop names
@@ -633,12 +640,16 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
   const routedRole = route?.role ?? parsed.data.to_role ?? null;
   const routingTaskType = route?.taskType ?? parsed.data.chain_task_type ?? null;
 
-  const profileGateResponse = profiledDispatchGateResponse(
-    services,
-    routedAgent,
-    effectiveProfile,
-    parsed.data.project_id ?? null,
-  );
+  // read_policy seats additionally need a live worker that declared agentic
+  // enforcement: the health probe only proves model discovery, and the claim
+  // gate would refuse every candidate later.
+  const profileGateResponse =
+    profiledDispatchGateResponse(
+      services,
+      routedAgent,
+      effectiveProfile,
+      parsed.data.project_id ?? null,
+    ) ?? agenticSeatLiveWorkerGateResponse(services, routedAgent, parsed.data.project_id ?? null);
   if (profileGateResponse) return profileGateResponse;
 
   const cwdOverrideResponse = cwdOverrideGateResponse(parsed.data, services);
@@ -1310,6 +1321,21 @@ function claimCapabilityGateResponse(
         error: {
           code: "scratch_worker_not_capable",
           message: `worker '${workerId}' does not declare scratch-worktree support`,
+          worker_id: workerId,
+        },
+      },
+      403,
+    );
+  }
+  if (
+    seatDeclaresReadPolicy(services, cur.redirected_to ?? cur.to_agent) &&
+    !workerDeclaresAgenticEnforcement(services, tokenHash)
+  ) {
+    return json(
+      {
+        error: {
+          code: "read_policy_unenforceable",
+          message: `worker '${workerId}' does not declare agentic enforcement (read_policy seat)`,
           worker_id: workerId,
         },
       },

@@ -60,6 +60,11 @@ globalThis.fetch = Object.assign(async (v: RequestInfo | URL, c?: RequestInit) =
     throw Error("outside scoped dispatch");
   if (inFlight) throw Error("concurrent scoped dispatch POST");
   inFlight = true;
+  // True once the streaming pump owns the slot: the pump releases it when the
+  // response body terminates, errors, or is cancelled — NOT at headers, since
+  // SSE responses stay open after headers and a header-time release would let
+  // a second POST overlap a live stream.
+  let pumpOwnsSlot = false;
   try {
     if (sent >= postCap) throw Error(`post cap ${postCap} reached`);
     if (Date.now() >= postDeadline) throw Error("post window expired");
@@ -74,14 +79,48 @@ globalThis.fetch = Object.assign(async (v: RequestInfo | URL, c?: RequestInit) =
     sent++;
     const headers = new Headers(req.headers);
     headers.delete("content-length");
-    return await real(req.url, {
+    const upstream = await real(req.url, {
       method: "POST",
       headers,
       body: JSON.stringify({ ...body, project }),
       redirect: "error",
       signal: req.signal,
     });
+    if (upstream.body === null) return upstream;
+    const upstreamReader = upstream.body.getReader();
+    let released = false;
+    const releaseSlot = (): void => {
+      if (released) return;
+      released = true;
+      inFlight = false;
+      void upstreamReader.cancel().catch(() => undefined);
+    };
+    const readable = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          const { done, value } = await upstreamReader.read();
+          if (done === true) {
+            releaseSlot();
+            controller.close();
+            return;
+          }
+          controller.enqueue(value);
+        } catch (err) {
+          releaseSlot();
+          throw err;
+        }
+      },
+      cancel() {
+        releaseSlot();
+      },
+    });
+    pumpOwnsSlot = true;
+    return new Response(readable, {
+      status: upstream.status,
+      statusText: upstream.statusText,
+      headers: upstream.headers,
+    });
   } finally {
-    inFlight = false;
+    if (!pumpOwnsSlot) inFlight = false;
   }
 }, real);

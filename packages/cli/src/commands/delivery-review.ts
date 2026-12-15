@@ -1,3 +1,4 @@
+import { isShipExcludedContent } from "@penumbra/core/redaction/secret-shapes";
 import { createHash } from "node:crypto";
 
 import { createScopedDispatcher } from "./chain-implement.js";
@@ -26,9 +27,7 @@ export function excluded(value: string): boolean {
     !value.trim() ||
     value.includes("\0") ||
     value.includes("\uFFFD") ||
-    /-----BEGIN [^\n]*PRIVATE KEY|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]{12,}|\b(?:authorization|bearer|password|api[_-]?key|access[_-]?token|client[_-]?secret)\b|[\w.+-]+@[\w.-]+\.[a-z]{2,}/i.test(
-      value,
-    )
+    isShipExcludedContent(value)
   );
 }
 

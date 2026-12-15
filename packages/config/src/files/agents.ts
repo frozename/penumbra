@@ -500,6 +500,8 @@ export const AgentConfigSchema = z
     /** Per-seat overrides for the no-progress dispatch breaker. */
     no_progress_loop: NoProgressLoopConfigSchema.optional(),
     allowed_project_ids: z.array(z.string().min(1)).optional(),
+    /** Explicit sensitive-read enforcement for external-provider seats. Only adapters that implement the policy may declare it; dispatch is refused otherwise. */
+    read_policy: z.enum(["deny_sensitive"]).optional(),
     capacity_group: z
       .strictObject({
         id: z.string().min(1),

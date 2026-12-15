@@ -60,6 +60,7 @@ export function loadAgentRoutingFromConfig(cfg: AgentChatConfig): AgentRoutingCo
       adapter: agent.adapter,
       allowed_project_ids: agent.allowed_project_ids,
       enforces_permission_profiles: agent.enforces_permission_profiles,
+      read_policy: agent.read_policy,
     })),
     default_roles: cfg.default_roles,
     role_exploration_policy: cfg.role_routing?.exploration_policy ?? "unsampled-first",

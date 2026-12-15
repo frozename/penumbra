@@ -5,7 +5,15 @@ import { isAbsolute, resolve } from "node:path";
 
 import { createStdioAcpAdapter } from "@src/adapters/registry.js";
 import { AgentConfigSchema } from "@src/config/types.js";
-import { assertProfileDispatchSeat } from "@src/worker/dispatch-profile-gate.js";
+import {
+  AgenticIsolationError,
+  AgenticTrustPostureError,
+  assertAgenticDispatchIsolation,
+  assertAgenticTrustPosture,
+  assertProfileDispatchSeat,
+  assertSeatReadPolicySupported,
+  ReadPolicyUnsupportedError,
+} from "@src/worker/dispatch-profile-gate.js";
 import { DEFAULT_SANDBOX_CONFIG } from "@src/worker/sandbox-config.js";
 import { WriteToolsExecutor } from "@src/worker/write-tools-executor.js";
 
@@ -52,6 +60,7 @@ test("agentic seat definition carries the confinement contract", async () => {
   expect(seat.adapter).toBe("stdio-acp");
   expect(seat.roles).toEqual(["included-agent"]);
   expect(seat.allowed_project_ids).toEqual(ALLOWED_PROJECTS);
+  expect(seat.read_policy).toBe("deny_sensitive");
   expect(seat.max_in_flight).toBe(1);
   expect(seat.options.terminal).toBe(false);
   expect(seat.options.mcpServers).toEqual([]);
@@ -105,6 +114,90 @@ test("non-allowed projects are refused before any model call", async () => {
       }),
     ).toBe("explicit-only");
   }
+});
+
+test("read_policy is refused on adapters that do not implement the gate", async () => {
+  const seat = await renderSeat("anthropic-review", "anthropic", {
+    home: "/seat/home",
+    pi: "/pi",
+    sdk: "/pi-pkg",
+  });
+  expect(() => {
+    assertSeatReadPolicySupported(seat);
+  }).not.toThrow();
+  expect(() => {
+    assertSeatReadPolicySupported({ ...seat, adapter: "openai-compat-http" });
+  }).toThrow(ReadPolicyUnsupportedError);
+});
+
+test("read_policy seats never dispatch under trust_mode=all", async () => {
+  const seat = await renderSeat("anthropic-review", "anthropic", {
+    home: "/seat/home",
+    pi: "/pi",
+    sdk: "/pi-pkg",
+  });
+  expect(() => {
+    assertAgenticTrustPosture(seat, "all");
+  }).toThrow(AgenticTrustPostureError);
+  expect(() => {
+    assertAgenticTrustPosture(seat, "config");
+  }).not.toThrow();
+  expect(() => {
+    assertAgenticTrustPosture(seat, undefined);
+  }).not.toThrow();
+  expect(() => {
+    assertAgenticTrustPosture({ ...seat, read_policy: undefined }, "all");
+  }).not.toThrow();
+});
+
+test("read_policy seats refuse non-worktree dispatch", () => {
+  const base = { agentName: "seat", read_policy: "deny_sensitive" as const };
+  expect(() => {
+    assertAgenticDispatchIsolation({
+      ...base,
+      useWorktree: false,
+      hasWorktreeHandle: false,
+      dispatchRoot: "/iso",
+      projectRoot: "/proj",
+    });
+  }).toThrow(AgenticIsolationError);
+  expect(() => {
+    assertAgenticDispatchIsolation({
+      ...base,
+      useWorktree: true,
+      hasWorktreeHandle: false,
+      dispatchRoot: "/proj",
+      projectRoot: "/proj",
+    });
+  }).toThrow(/no isolated worktree/);
+  expect(() => {
+    assertAgenticDispatchIsolation({
+      ...base,
+      useWorktree: true,
+      hasWorktreeHandle: true,
+      dispatchRoot: "/proj/wt",
+      projectRoot: "/proj",
+    });
+  }).not.toThrow();
+  expect(() => {
+    assertAgenticDispatchIsolation({
+      ...base,
+      useWorktree: true,
+      hasWorktreeHandle: true,
+      dispatchRoot: "/proj",
+      projectRoot: "/proj",
+    });
+  }).toThrow(AgenticIsolationError);
+  // A seat without the policy is untouched by the isolation gate.
+  expect(() => {
+    assertAgenticDispatchIsolation({
+      agentName: "seat",
+      useWorktree: false,
+      hasWorktreeHandle: false,
+      dispatchRoot: "/proj",
+      projectRoot: "/proj",
+    });
+  }).not.toThrow();
 });
 
 type SseEvent = Record<string, unknown>;

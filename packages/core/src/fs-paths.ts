@@ -78,7 +78,22 @@ async function resolveMissingLeafAtAncestor(
   }
 }
 
+export interface ResolvedInsideWorktree {
+  /** realpath-canonical absolute path of the requested entry. */
+  resolved: string;
+  /** realpath-canonical worktree root, so callers never re-canonicalize it. */
+  worktreeReal: string;
+}
+
 export async function resolveInsideWorktree(userPath: string, worktree: string): Promise<string> {
+  const { resolved } = await resolveInsideWorktreePath(userPath, worktree);
+  return resolved;
+}
+
+export async function resolveInsideWorktreePath(
+  userPath: string,
+  worktree: string,
+): Promise<ResolvedInsideWorktree> {
   const worktreeAbs = path.resolve(worktree);
   let worktreeReal: string;
   try {
@@ -115,5 +130,87 @@ export async function resolveInsideWorktree(userPath: string, worktree: string):
     throw outsideWorktreeError();
   }
 
-  return real;
+  return { resolved: real, worktreeReal };
+}
+
+async function resolveMissingWriteTarget(candidate: string): Promise<string> {
+  let ancestor = path.dirname(candidate);
+  let missing = path.basename(candidate);
+  for (;;) {
+    try {
+      return path.resolve(await fs.realpath(ancestor), missing);
+    } catch (err: unknown) {
+      const code = errorCodeOf(err);
+      if (code !== "ENOENT" && code !== "ENOTDIR") throw outsideWorktreeError();
+    }
+    const parent = path.dirname(ancestor);
+    if (parent === ancestor) throw outsideWorktreeError();
+    missing = path.join(path.basename(ancestor), missing);
+    ancestor = parent;
+  }
+}
+
+// Write-path resolution: like resolveInsideWorktreePath, but a missing leaf
+// resolves through its deepest existing ancestor instead of failing, because
+// a write CREATES the file. Symlinked directories are followed, so the
+// returned real path is where the write actually lands.
+export async function resolveWriteTargetPath(
+  userPath: string,
+  worktree: string,
+): Promise<ResolvedInsideWorktree> {
+  const worktreeAbs = path.resolve(worktree);
+  let worktreeReal: string;
+  try {
+    worktreeReal = await fs.realpath(worktreeAbs);
+  } catch (err: unknown) {
+    const code = errorCodeOf(err);
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      throw new FsPathError(
+        "worktree_missing",
+        `worktree_missing: worktree does not exist: ${worktreeAbs}`,
+      );
+    }
+    throw new FsPathError("io", `failed to resolve worktree: ${errorMessageOf(err)}`);
+  }
+  const candidate = path.isAbsolute(userPath)
+    ? path.resolve(userPath)
+    : path.resolve(worktreeAbs, userPath);
+
+  let real: string;
+  try {
+    real = await fs.realpath(candidate);
+  } catch (err: unknown) {
+    const code = errorCodeOf(err);
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      real = await resolveMissingWriteTarget(candidate);
+    } else if (code === "ELOOP") {
+      throw outsideWorktreeError();
+    } else {
+      throw new FsPathError("io", `failed to resolve ${userPath}: ${errorMessageOf(err)}`);
+    }
+  }
+
+  if (!isInside(worktreeReal, real)) {
+    throw outsideWorktreeError();
+  }
+
+  return { resolved: real, worktreeReal };
+}
+
+const GIT_AUTOMATION_SEGMENT = new Set([
+  ".git",
+  ".gitmodules",
+  ".githooks",
+  ".gitattributes",
+  ".pre-commit-config.yaml",
+]);
+
+/**
+ * True when a worktree-relative path is git metadata or hook/attribute
+ * automation the agent must not rewrite: edits there change what git and the
+ * repo's own tooling do with the agent's other edits, laundering unreviewed
+ * changes through trusted automation.
+ */
+export function isGitAutomationPath(relPath: string): boolean {
+  return relPath.split(/[\\/]/).some((segment) => GIT_AUTOMATION_SEGMENT.has(segment));
 }

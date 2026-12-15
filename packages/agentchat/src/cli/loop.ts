@@ -18,6 +18,10 @@ import {
   type DispatchGuardError,
 } from "../worker/dispatch-guard.js";
 import {
+  assertAgenticTrustPosture,
+  assertSeatReadPolicySupported,
+} from "../worker/dispatch-profile-gate.js";
+import {
   buildMaestroRedactorFromEnv,
   type MaestroOutputRedactor,
 } from "../worker/maestro-output-redactor.js";
@@ -150,7 +154,7 @@ function buildDispatchInput(
     trust_mode: input.trust_mode,
     permission_profile: input.permission_profile,
     sandbox_deny_roots: input.sandbox_deny_roots,
-    deny_sensitive_reads: cfg.allowed_project_ids === undefined ? undefined : true,
+    deny_sensitive_reads: cfg.read_policy === "deny_sensitive" ? true : undefined,
     handoff_id: input.handoff_id,
     executor: input.executor,
     eventContext: input.eventContext,
@@ -416,6 +420,10 @@ function resolveNextMention(
 export async function runChatTurn(input: ChatTurnInput): Promise<ChatTurnResult> {
   const cfg = input.config.agents.find((a) => a.name === input.initialAgent);
   if (!cfg) throw new Error(`agent not found in config: ${input.initialAgent}`);
+  // Fail closed before any spawn: a seat declaring read_policy must run on an
+  // adapter that implements it, and never under trust_mode=all.
+  assertSeatReadPolicySupported(cfg);
+  assertAgenticTrustPosture(cfg, input.trust_mode);
 
   const promptText = input.prompt ?? input.userMessage;
   const promptEvent = await observePrompt(input, promptText);

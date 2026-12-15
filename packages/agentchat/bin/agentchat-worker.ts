@@ -78,7 +78,12 @@ import {
 import { postToDiscord } from "../src/worker/discord-notifier.js";
 import { createDiscordRateLimiter } from "../src/worker/discord-rate-limit.js";
 import { buildDispatchHandoffInput } from "../src/worker/dispatch-handoff-input.js";
-import { assertProfileDispatchSeat } from "../src/worker/dispatch-profile-gate.js";
+import {
+  assertAgenticDispatchIsolation,
+  assertAgenticTrustPosture,
+  assertProfileDispatchSeat,
+  assertSeatReadPolicySupported,
+} from "../src/worker/dispatch-profile-gate.js";
 import { createWorkerDispatcher } from "../src/worker/dispatcher.js";
 import { DispatchEventQueue } from "../src/worker/event-queue.js";
 import { startEventSource } from "../src/worker/event-source.js";
@@ -253,6 +258,11 @@ const workerMetadata = {
   // Scratch-worktree dispatches (P6 review lane): the claim gate refuses
   // cwd_override rows to workers that never declared this.
   supports_scratch_worktrees: true,
+  // This build implements the delegated sensitive-read gate (read_policy
+  // seats): worktree isolation, git-metadata write fence, and the calibrated
+  // content scanner. The daemon claim gate keeps read_policy seats away from
+  // workers that never declared it.
+  agentic_enforcement: true,
 };
 const workerBoot = await runWorkerBoot({
   client,
@@ -1405,6 +1415,17 @@ async function setUpDispatchWorktree(
       : {}),
   };
   const dispatchRoot = result.handle?.path ?? dispatchCwd;
+  const seat = scopedConfig.agents.find((a) => a.name === handoff.to_agent);
+  if (seat?.read_policy === "deny_sensitive") {
+    assertAgenticDispatchIsolation({
+      agentName: seat.name,
+      read_policy: seat.read_policy,
+      useWorktree: handoff.use_worktree,
+      hasWorktreeHandle: result.handle !== null,
+      dispatchRoot,
+      projectRoot: worktreeManager.projectRootFor(handoff.project_id ?? undefined),
+    });
+  }
   // Layer B deny set for profiled dispatches: the effective dispatch root
   // (worktree or project root), the caller's original cwd, the project root,
   // the fleet worktree base (sibling dispatches' worktrees), and the worker's
@@ -1453,6 +1474,10 @@ async function runDispatch(
     permissionProfile,
     seat: agentCfg,
   });
+  if (agentCfg !== undefined) {
+    assertSeatReadPolicySupported(agentCfg);
+    assertAgenticTrustPosture(agentCfg, handoff.chain_trust_mode ?? defaultTrust);
+  }
   const dispatchCwd = await resolveDispatchCwdWithReload({
     project_id: handoff.project_id ?? undefined,
     defaultCwd: process.cwd(),

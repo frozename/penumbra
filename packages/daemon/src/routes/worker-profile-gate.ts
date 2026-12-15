@@ -12,11 +12,6 @@ export type WorkerAuthzMap = Map<
 
 type WorkerGateServices = Services & { workerAuthz?: WorkerAuthzMap };
 
-interface WorkerTokenMetadataRow {
-  worker_id: string;
-  metadata_json: string | null;
-}
-
 export function workerCanClaimProject(
   authz: { project_id?: string; isolation: ExtraWorkerConfig["isolation"] } | undefined,
   project_id: string | null,
@@ -52,6 +47,37 @@ export function workerTokenMetadataDeclaresScratch(metadata_json: string | null)
   }
 }
 
+// read_policy seats depend on this build's delegated enforcement stack
+// (worktree isolation, git-metadata write fence, calibrated content scan).
+// The claim gate keeps those seats away from workers that never declared it.
+export function workerTokenMetadataDeclaresAgentic(metadata_json: string | null): boolean {
+  if (!metadata_json) return false;
+  try {
+    const metadata = JSON.parse(metadata_json) as Record<string, unknown>;
+    return metadata.agentic_enforcement === true;
+  } catch {
+    return false;
+  }
+}
+
+interface FreshWorkerRow {
+  worker_id: string;
+  metadata_json: string | null;
+}
+
+function freshWorkerRows(services: WorkerGateServices): FreshWorkerRow[] {
+  const cutoff = Date.now() - workerHeartbeatStaleMs();
+  return services.db
+    .query<FreshWorkerRow, [number]>(
+      `SELECT worker_id, metadata_json
+         FROM worker_tokens
+        WHERE revoked_at IS NULL
+          AND last_seen_at >= ?
+        ORDER BY last_seen_at DESC`,
+    )
+    .all(cutoff);
+}
+
 // A profiled dispatch must never be admitted when zero live workers could
 // claim it under the claim gate — the handoff would sit in `approved`
 // forever (fail-open starvation) instead of failing at creation.
@@ -60,16 +86,7 @@ export function countFreshProfileEnforcingWorkers(
   profile: PermissionProfile,
   project_id: string | null,
 ): number {
-  const cutoff = Date.now() - workerHeartbeatStaleMs();
-  const rows = services.db
-    .query<WorkerTokenMetadataRow, [number]>(
-      `SELECT worker_id, metadata_json
-         FROM worker_tokens
-        WHERE revoked_at IS NULL
-          AND last_seen_at >= ?
-        ORDER BY last_seen_at DESC`,
-    )
-    .all(cutoff);
+  const rows = freshWorkerRows(services);
   let n = 0;
   const seen = new Set<string>();
   for (const row of rows) {
@@ -119,16 +136,7 @@ export function countFreshScratchCapableWorkers(
   services: WorkerGateServices,
   project_id: string | null,
 ): number {
-  const cutoff = Date.now() - workerHeartbeatStaleMs();
-  const rows = services.db
-    .query<WorkerTokenMetadataRow, [number]>(
-      `SELECT worker_id, metadata_json
-         FROM worker_tokens
-        WHERE revoked_at IS NULL
-          AND last_seen_at >= ?
-        ORDER BY last_seen_at DESC`,
-    )
-    .all(cutoff);
+  const rows = freshWorkerRows(services);
   let n = 0;
   const seen = new Set<string>();
   for (const row of rows) {
@@ -163,14 +171,73 @@ export function scratchLiveWorkerGateResponse(
 
 export type { WorkerGateServices };
 
+// read_policy is an explicit declaration that the seat requires this build's
+// delegated enforcement stack; only a worker that declared the capability at
+// registration may run such a seat.
+export function seatDeclaresReadPolicy(services: Services, agentName: string): boolean {
+  const seat = services.agentchatConfig?.agents?.find((a) => a.name === agentName);
+  return seat?.read_policy === "deny_sensitive";
+}
+
+export function countFreshAgenticEnforcingWorkers(
+  services: WorkerGateServices,
+  project_id: string | null,
+): number {
+  const rows = freshWorkerRows(services);
+  let n = 0;
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (seen.has(row.worker_id)) continue;
+    seen.add(row.worker_id);
+    if (!workerCanClaimProject(services.workerAuthz?.get(row.worker_id), project_id)) continue;
+    if (!workerTokenMetadataDeclaresAgentic(row.metadata_json)) continue;
+    n++;
+  }
+  return n;
+}
+
+// The creation-time leg of the read_policy enforcement handshake: the health
+// probe only proves model discovery, so a read_policy seat admitted while
+// zero live workers declare agentic enforcement would be unclaimable by
+// design. Fail closed at creation instead — 503, same machine-legible code
+// as the claim gate uses.
+export function agenticSeatLiveWorkerGateResponse(
+  services: WorkerGateServices,
+  agentName: string,
+  project_id: string | null,
+): Response | null {
+  if (!seatDeclaresReadPolicy(services, agentName)) return null;
+  if (countFreshAgenticEnforcingWorkers(services, project_id) > 0) return null;
+  services.log.warn(
+    {
+      event: "dispatch.read_policy_no_enforcing_worker",
+      agent: agentName,
+      project_id,
+    },
+    "read_policy dispatch rejected: no live worker declares agentic enforcement",
+  );
+  return json(
+    {
+      error: {
+        code: "read_policy_unenforceable",
+        message: `no live worker declares agentic enforcement (read_policy seat '${agentName}')`,
+      },
+    },
+    503,
+  );
+}
+
 export function scopedSeatGate(
   services: Services,
   name: string,
   projectId: string | null | undefined,
 ): Response | null {
   const seat = services.agentchatConfig?.agents?.find((a) => a.name === name);
-  if (seat?.allowed_project_ids === undefined) return null;
-  if (!seatAllowsProject(seat.allowed_project_ids, projectId))
+  if (seat?.allowed_project_ids === undefined && seat?.read_policy === undefined) return null;
+  if (
+    seat.allowed_project_ids !== undefined &&
+    !seatAllowsProject(seat.allowed_project_ids, projectId)
+  )
     return json({ error: { code: "seat_project_denied" } }, 403);
   if (!seat.health) return null;
   const health = services.localSeatHealth;

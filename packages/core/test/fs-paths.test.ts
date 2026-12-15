@@ -4,7 +4,13 @@ import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { FsPathError, resolveInsideWorktree } from "../src/fs-paths.js";
+import {
+  FsPathError,
+  isGitAutomationPath,
+  resolveInsideWorktree,
+  resolveInsideWorktreePath,
+  resolveWriteTargetPath,
+} from "../src/fs-paths.js";
 
 describe("resolveInsideWorktree", () => {
   let tmp: string;
@@ -216,6 +222,117 @@ describe("resolveInsideWorktree", () => {
       expect(missing.message).not.toContain(outsideDir);
     } finally {
       fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("resolveInsideWorktreePath", () => {
+  let tmp: string;
+
+  beforeEach(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fs-paths-ret-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("returns the resolved path alongside the canonical worktree root", async () => {
+    const real = await fsPromises.realpath(tmp);
+    fs.writeFileSync(path.join(tmp, "f.txt"), "x");
+    const result = await resolveInsideWorktreePath("f.txt", tmp);
+    expect(result.resolved).toBe(path.join(real, "f.txt"));
+    expect(result.worktreeReal).toBe(real);
+  });
+
+  it("canonicalizes a symlinked worktree root exactly once for callers", async () => {
+    const real = await fsPromises.realpath(tmp);
+    const linkRoot = path.join(os.tmpdir(), `fs-paths-link-${String(Date.now())}`);
+    await fsPromises.symlink(tmp, linkRoot);
+    try {
+      fs.writeFileSync(path.join(tmp, "f.txt"), "x");
+      const result = await resolveInsideWorktreePath("f.txt", linkRoot);
+      expect(result.worktreeReal).toBe(real);
+      expect(result.resolved).toBe(path.join(real, "f.txt"));
+    } finally {
+      fs.rmSync(linkRoot, { force: true });
+    }
+  });
+});
+
+describe("resolveWriteTargetPath", () => {
+  let tmp: string;
+
+  beforeEach(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fs-paths-wr-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("resolves an existing target through symlinks", async () => {
+    const real = await fsPromises.realpath(tmp);
+    fs.mkdirSync(path.join(tmp, ".git"));
+    await fsPromises.symlink(path.join(tmp, ".git"), path.join(tmp, "gitalias"), "dir");
+    const result = await resolveWriteTargetPath("gitalias/config", tmp);
+    expect(result.resolved).toBe(path.join(real, ".git", "config"));
+    expect(result.worktreeReal).toBe(real);
+  });
+
+  it("resolves a missing leaf through its deepest existing ancestor", async () => {
+    const real = await fsPromises.realpath(tmp);
+    fs.mkdirSync(path.join(tmp, "src"));
+    const result = await resolveWriteTargetPath("src/new-file.ts", tmp);
+    expect(result.resolved).toBe(path.join(real, "src", "new-file.ts"));
+  });
+
+  it("resolves a missing deep leaf through a symlinked directory", async () => {
+    const real = await fsPromises.realpath(tmp);
+    fs.mkdirSync(path.join(tmp, ".git"));
+    await fsPromises.symlink(path.join(tmp, ".git"), path.join(tmp, "gitalias"), "dir");
+    const result = await resolveWriteTargetPath("gitalias/new-hook", tmp);
+    expect(result.resolved).toBe(path.join(real, ".git", "new-hook"));
+  });
+
+  it("denies a target that escapes the worktree through a symlink", async () => {
+    await fsPromises.symlink("/etc", path.join(tmp, "etc-link"), "dir");
+    const outside = await resolveWriteTargetPath("etc-link/hosts", tmp).catch(
+      (err: unknown) => err,
+    );
+    expect(outside).toBeInstanceOf(FsPathError);
+    expect((outside as FsPathError).code).toBe("outside_worktree");
+  });
+});
+
+describe("isGitAutomationPath", () => {
+  it("denies git metadata and automation-consumed paths", () => {
+    for (const p of [
+      ".git/config",
+      ".git",
+      "nested/.git/HEAD",
+      ".githooks/pre-commit",
+      "hooks/.githooks/post-merge",
+      ".gitattributes",
+      "sub/.gitattributes",
+      ".pre-commit-config.yaml",
+      "deep/dir/.pre-commit-config.yaml",
+      ".gitmodules",
+      "sub/.gitmodules",
+    ]) {
+      expect(isGitAutomationPath(p)).toBe(true);
+    }
+  });
+
+  it("allows ordinary paths", () => {
+    for (const p of [
+      "src/index.ts",
+      ".gitignore",
+      "docs/git-attributes-guide.md",
+      "src/git/hooks.ts",
+      "pre-commit-plan.md",
+    ]) {
+      expect(isGitAutomationPath(p)).toBe(false);
     }
   });
 });

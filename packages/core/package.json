@@ -10,6 +10,8 @@
   "main": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts",
+    "./fs-paths": "./src/fs-paths.ts",
+    "./redaction/secret-shapes": "./src/redaction/secret-shapes.ts",
     "./branding": "./src/branding.ts",
     "./daemon-discovery": "./src/daemon-discovery.ts",
     "./worktree/teardown-safety": "./src/worktree/teardown-safety.ts",

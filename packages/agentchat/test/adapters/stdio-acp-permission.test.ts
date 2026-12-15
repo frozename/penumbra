@@ -840,3 +840,49 @@ describe("StdioAcpAdapter permission_profile gate", () => {
     expect(result.permissionResponse.result).toEqual(ALLOW_ONCE_RESULT);
   });
 });
+
+describe("StdioAcpAdapter Pi tool identity normalization", () => {
+  const READ_UPDATE = {
+    sessionUpdate: "tool_call",
+    toolCallId: "tool-1",
+    title: "read",
+    input: { path: "src/x.ts" },
+  };
+  const EDIT_UPDATE = {
+    sessionUpdate: "tool_call",
+    toolCallId: "tool-1",
+    title: "edit",
+    input: { path: "src/x.ts", content: "mutated" },
+  };
+
+  test("pi 'read' reaches requestPermission under the ACP identity", async () => {
+    const result = await runPermissionScenario({
+      trust_mode: "config",
+      updates: [READ_UPDATE],
+      toolCall: { toolCallId: "tool-1" },
+    });
+
+    expect(result.requestPermission).toHaveBeenCalledTimes(1);
+    expect(result.requestPermission).toHaveBeenCalledWith({
+      toolName: "fs.read_text_file",
+      rawInput: { path: "src/x.ts" },
+      dispatchId: "conversation-1",
+    });
+    expect(result.permissionResponse.result).toEqual(ALLOW_ONCE_RESULT);
+  });
+
+  test("pi 'edit' reaches requestPermission under the fs.write_text_file identity", async () => {
+    const result = await runPermissionScenario({
+      trust_mode: "config",
+      updates: [EDIT_UPDATE],
+      toolCall: { toolCallId: "tool-1" },
+      decision: "reject",
+    });
+
+    expect(result.requestPermission).toHaveBeenCalledWith({
+      toolName: "fs.write_text_file",
+      rawInput: { path: "src/x.ts", content: "mutated" },
+      dispatchId: "conversation-1",
+    });
+  });
+});
