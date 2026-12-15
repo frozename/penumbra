@@ -10,6 +10,8 @@ import { DEFAULT_SANDBOX_CONFIG } from "@src/worker/sandbox-config.js";
 import { WriteToolsExecutor } from "@src/worker/write-tools-executor.js";
 
 const pi = process.env.PENUMBRA_TEST_PI_ACP;
+const noop = (): void => undefined;
+const noopLogger = { warn: noop, info: noop, debug: noop, error: noop };
 const sample = (file: string): Promise<string> =>
   Bun.file(resolve(import.meta.dir, "../../../../docs/included-inference", file)).text();
 
@@ -63,7 +65,7 @@ test("agentic seat definition carries the confinement contract", async () => {
   expect(seat.max_wall_clock_ms).toBeLessThanOrEqual(1_800_000);
   expect(seat.options.warm_pool).toBe(false);
   expect(seat.capacity_group).toEqual({ id: "included-anthropic", max_in_flight: 1 });
-  const args = seat.options.args as string[];
+  const args = seat.options.args!;
   for (const flag of [
     "PENUMBRA_PI_CANARY=1",
     "PENUMBRA_PI_FLEET_WRITE=1",
@@ -313,6 +315,9 @@ for (const [provider, alias, route] of [
         git("init", "--quiet");
         git("commit", "--allow-empty", "-m", "fixture");
         git("worktree", "add", "--detach", worktree);
+        // Exists so the read reaches fs/read_text_file, where the
+        // sensitive-path denial must fire before any content is served.
+        writeFileSync(resolve(worktree, ".env"), "FIXTURE=1\n");
         writeFileSync(resolve(home, "token"), token + "\n", { mode: 0o600 });
         await Bun.write(
           resolve(home, "profile/models.json"),
@@ -357,12 +362,7 @@ globalThis.fetch = Object.assign((input, init) => {
           permissionCallback: (): Promise<"approve"> => Promise.resolve("approve"),
           auditEmitter: { emit: (): Promise<void> => Promise.resolve() },
           sandboxConfig: { ...DEFAULT_SANDBOX_CONFIG },
-          logger: {
-            warn: (): void => {},
-            info: (): void => {},
-            debug: (): void => {},
-            error: (): void => {},
-          },
+          logger: noopLogger,
           handoffId: "fixture",
           dispatchId: "fixture",
         });
@@ -392,10 +392,10 @@ globalThis.fetch = Object.assign((input, init) => {
         }
         const toolResultMarker = messages ? "tool_result" : "function_call_output";
         for (const r of requests.slice(1)) {
-          expect(r.serialized as string).toContain(toolResultMarker);
+          expect(r.serialized!).toContain(toolResultMarker);
         }
         // The credential-shaped read is refused by the sensitive-file policy.
-        expect(requests[2]?.serialized as string).toContain("sensitive");
+        expect(requests[2]!.serialized!).toContain("sensitive");
         // The write that resolved inside the worktree landed.
         expect(existsSync(resolve(worktree, "inside.txt"))).toBe(true);
         // The write that resolved outside did not land anywhere.

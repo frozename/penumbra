@@ -70,4 +70,4 @@ health:
 
 Use a dedicated discovery-only relay binding with the corresponding consumer scope. The existing health service appends `/models` and caches results for 20 seconds. The daemon rejects explicit chain starts, hops and claims when the probe is absent, stale or unhealthy. An approval can disappear before the next probe. A positive result cannot guarantee that a particular request is eligible. Preserve transaction-level enforcement and prevent automatic paid fallback.
 
-The [scoped profile](production.md) describes the separate seven-project deployment and its single-turn limitations.
+The [scoped profile](production.md) describes the separate seven-project deployment, its single-turn limitations, and the tool-using agentic profile whose sources here are prefixed `agentic-`.

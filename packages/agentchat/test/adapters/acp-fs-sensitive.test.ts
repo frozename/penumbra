@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -89,29 +89,41 @@ describe("sensitive-read rules", () => {
   });
 });
 
+async function captureRejection(promise: Promise<unknown>): Promise<unknown> {
+  let caught: unknown;
+  try {
+    await promise;
+  } catch (err) {
+    caught = err;
+  }
+  return caught;
+}
+
 describe("executeReadTextFile sensitive denial", () => {
   test("denies a credential-shaped path inside the worktree when flagged", async () => {
     const root = await makeWorktree({ ".env": "PLAIN=1\n", "src/ok.ts": "export const x = 1;\n" });
-    await expect(
+    const denied = await captureRejection(
       executeReadTextFile({ path: ".env" }, root, { denySensitiveReads: true }),
-    ).rejects.toMatchObject({ code: "sensitive" });
-    await expect(
-      executeReadTextFile({ path: "src/ok.ts" }, root, { denySensitiveReads: true }),
-    ).resolves.toMatchObject({ content: "export const x = 1;\n" });
+    );
+    expect(denied).toMatchObject({ code: "sensitive" });
+    const result = await executeReadTextFile({ path: "src/ok.ts" }, root, {
+      denySensitiveReads: true,
+    });
+    expect(result.content).toBe("export const x = 1;\n");
   });
 
   test("denies credential-shaped content on an ordinary-looking path when flagged", async () => {
     const root = await makeWorktree({ "notes/readme.md": "-----BEGIN PRIVATE KEY-----\nx\n" });
-    await expect(
+    const denied = await captureRejection(
       executeReadTextFile({ path: "notes/readme.md" }, root, { denySensitiveReads: true }),
-    ).rejects.toMatchObject({ code: "sensitive" });
+    );
+    expect(denied).toMatchObject({ code: "sensitive" });
   });
 
   test("leaves reads unrestricted when the flag is absent", async () => {
     const root = await makeWorktree({ ".env": "PLAIN=1\n" });
-    await expect(executeReadTextFile({ path: ".env" }, root)).resolves.toMatchObject({
-      content: "PLAIN=1\n",
-    });
+    const result = await executeReadTextFile({ path: ".env" }, root);
+    expect(result.content).toBe("PLAIN=1\n");
   });
 });
 
@@ -176,7 +188,7 @@ async function readHandlerFor(dispatchOverrides: {
 describe("fs/read_text_file deny_sensitive_reads wiring", () => {
   test("denies a credential-shaped path when the dispatch input flags it", async () => {
     const { handler } = await readHandlerFor({ denySensitiveReads: true });
-    const error = await handler({ path: ".env" }).then(
+    const error = await Promise.resolve(handler({ path: ".env" })).then(
       () => null,
       (e: unknown) => (e instanceof Error ? e : new Error(String(e))),
     );
