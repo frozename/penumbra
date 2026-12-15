@@ -93,6 +93,105 @@ test("GET /permissions/events with Last-Event-ID replays missed events from ring
   expect(text).not.toContain("id: p-1:1");
 });
 
+test("GET /permissions/events resumes from the exact id the stream emitted", async () => {
+  const services = makeServices();
+  const a = services.permissionEvents.emit({
+    kind: "permission.created",
+    permission_id: "p-1",
+    ts: "t",
+    payload: {},
+  });
+  const b = services.permissionEvents.emit({
+    kind: "permission.created",
+    permission_id: "p-2",
+    ts: "t",
+    payload: {},
+  });
+  const c = services.permissionEvents.emit({
+    kind: "permission.created",
+    permission_id: "p-3",
+    ts: "t",
+    payload: {},
+  });
+  // A standard EventSource client echoes back the last id it received verbatim.
+  const res = permissionsEventsRoute(
+    new Request("http://x/permissions/events", {
+      headers: { "last-event-id": `${b.permission_id}:${String(b.seq)}` },
+    }),
+    services,
+  );
+  if (!res.body) throw new Error("SSE response missing body");
+  const chunks = await readChunks(res.body, 1);
+  const text = chunks.join("");
+  // Only the event after the resume point replays, exactly once, in order.
+  expect(text).toContain(`id: ${c.permission_id}:${String(c.seq)}`);
+  expect(text).not.toContain(`id: ${a.permission_id}:${String(a.seq)}`);
+  expect(text).not.toContain(`id: ${b.permission_id}:${String(b.seq)}`);
+  const replayed = text.match(/^id: /gm) ?? [];
+  expect(replayed.length).toBe(1);
+});
+
+test("Last-Event-ID older than ring buffer signals resync for the emitted id form too", async () => {
+  const services = makeServices();
+  services.permissionEvents = new PermissionEventBus({ ringSize: 2 });
+  const stale = services.permissionEvents.emit({
+    kind: "permission.created",
+    permission_id: "p-1",
+    ts: "t",
+    payload: {},
+  });
+  for (const id of ["p-2", "p-3", "p-4"]) {
+    services.permissionEvents.emit({
+      kind: "permission.created",
+      permission_id: id,
+      ts: "t",
+      payload: {},
+    });
+  }
+  const res = permissionsEventsRoute(
+    new Request("http://x/permissions/events", {
+      headers: { "last-event-id": `${stale.permission_id}:${String(stale.seq)}` },
+    }),
+    services,
+  );
+  if (!res.body) throw new Error("SSE response missing body");
+  const chunks = await readChunks(res.body, 1);
+  expect(chunks.join("")).toContain(": resync");
+  expect(chunks.join("")).not.toContain("event: permission.created");
+});
+
+test("GET /permissions/events with an unparseable Last-Event-ID gets : ok and live events only", async () => {
+  const services = makeServices();
+  services.permissionEvents.emit({
+    kind: "permission.created",
+    permission_id: "p-1",
+    ts: "t",
+    payload: {},
+  });
+  const res = permissionsEventsRoute(
+    new Request("http://x/permissions/events", {
+      headers: { "last-event-id": "not-an-event-id" },
+    }),
+    services,
+  );
+  if (!res.body) throw new Error("SSE response missing body");
+  const chunkPromise = readChunks(res.body, 2);
+  setTimeout(() => {
+    services.permissionEvents.emit({
+      kind: "permission.created",
+      permission_id: "p-2",
+      ts: "t",
+      payload: {},
+    });
+  }, 5);
+  const chunks = await chunkPromise;
+  const text = chunks.join("");
+  expect(text).toContain(": ok");
+  // The pre-existing event is NOT replayed; only the live one streams.
+  expect(text).not.toContain("id: p-1:");
+  expect(text).toContain("id: p-2:");
+});
+
 test("Last-Event-ID older than ring buffer signals client to resync (no replay)", async () => {
   const services = makeServices();
   // Use a tiny ring to force eviction.
