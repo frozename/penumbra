@@ -1,11 +1,13 @@
-import { type SQLQueryBindings, Database } from "bun:sqlite";
+import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { recoverDeadClaims } from "@src/commands/dead-claims.js";
 import { capacityLimits, openWorkQueue } from "@src/commands/chain-queue.js";
+import { recoverDeadClaims } from "@src/commands/dead-claims.js";
+
+import { expectAsyncThrow } from "./_helpers.js";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -30,10 +32,10 @@ const edit = (dir: string, run: (db: Database) => void): void => {
     db.close();
   }
 };
-const read = <T>(dir: string, sql: string, ...args: SQLQueryBindings[]): T => {
+const read = (dir: string, sql: string, ...args: SQLQueryBindings[]): unknown => {
   const db = new Database(dbFile(dir), { readonly: true });
   try {
-    return db.query<T, SQLQueryBindings[]>(sql).get(...args) as T;
+    return db.query(sql).get(...args);
   } finally {
     db.close();
   }
@@ -59,9 +61,9 @@ const second = { ...job, agent: "included-second-planner-acp" };
 const lane = (j: typeof job): string => j.agent.split("-")[1]!;
 const ready = (): Promise<Set<string>> => Promise.resolve(new Set([job.agent, second.agent]));
 const busy =
-  (...agents: string[]) =>
-  (): Promise<Set<string>> =>
-    Promise.resolve(new Set(agents));
+  (...entries: [string, number][]) =>
+  (): Promise<Map<string, number>> =>
+    Promise.resolve(new Map(entries));
 
 test("an in-flight pool defers its job without a claim or handoff while other pools proceed", async () => {
   const q = open();
@@ -72,7 +74,7 @@ test("an in-flight pool defers its job without a claim or handoff while other po
     runs.push(j.agent);
     return Promise.resolve({ ok: true });
   };
-  const result = await q.drain(lane, ready, run, undefined, undefined, busy(job.agent));
+  const result = await q.drain(lane, ready, run, undefined, undefined, busy(["first", 1]));
   expect(result).toContainEqual({ id, state: "pending", deferred: "capacity" });
   expect(result).toContainEqual({ id: other, state: "completed" });
   expect(runs).toEqual([second.agent]);
@@ -104,14 +106,42 @@ test("an unreadable pool state fails closed by deferring", async () => {
   q.close();
 });
 
+test("pool headroom below the group cap bounds claims to the remaining slots", async () => {
+  const q = open();
+  const cap2 = (): number => 2;
+  const first = q.submit({ ...job, instruction: "one" }, lane);
+  const next = q.submit({ ...job, instruction: "two" }, lane);
+  const runs: string[] = [];
+  const run = (j: typeof job): Promise<object> => {
+    runs.push(j.instruction);
+    return Promise.resolve({ ok: true });
+  };
+  const result = await q.drain(
+    lane,
+    ready,
+    run,
+    undefined,
+    undefined,
+    () => Promise.resolve(new Map([["first", 1]])),
+    cap2,
+  );
+  expect(result).toEqual([
+    { id: first, state: "completed" },
+    { id: next, state: "pending", deferred: "capacity" },
+  ]);
+  expect(runs).toEqual(["one"]);
+  expect(q.detail(next)).toMatchObject({ state: "pending" });
+  q.close();
+});
+
 test("an undefined limit claims one per lane serially and never defers on capacity", async () => {
   const q = open();
   const first = q.submit({ ...job, instruction: "one" }, lane);
   const next = q.submit({ ...job, instruction: "two" }, lane);
   const runs: string[] = [];
-  const run = async (j: typeof job): Promise<object> => {
+  const run = (j: typeof job): Promise<object> => {
     runs.push(j.instruction);
-    return { ok: true };
+    return Promise.resolve({ ok: true });
   };
   expect(await q.drain(lane, ready, run)).toEqual([{ id: first, state: "completed" }]);
   expect(runs).toEqual(["one"]);
@@ -137,7 +167,7 @@ test("a single-slot group keeps its fence on a dead claim", async () => {
   const other = open(dir);
   expect(await other.drain(lane, offline, run)).toEqual([]);
   expect(other.detail(id).state).toBe("running");
-  expect(read<{ one: number }>(dir, "SELECT 1 AS one FROM claims WHERE job=?", id)).not.toBeNull();
+  expect(read(dir, "SELECT 1 AS one FROM claims WHERE job=?", id)).not.toBeNull();
   release();
   await Promise.allSettled([drain]);
   q.close();
@@ -250,16 +280,14 @@ test("a crash after the dispatch marker fences the claim as unconfirmed", async 
   const cap2 = (): number => 2;
   const drain = q.drain(lane, ready, run, undefined, undefined, undefined, cap2);
   await until(() => q.detail(id).state === "running");
-  expect(read<{ dispatching: number }>(dir, "SELECT dispatching FROM jobs WHERE id=?", id)).toEqual(
-    { dispatching: 1 },
-  );
+  expect(read(dir, "SELECT dispatching FROM jobs WHERE id=?", id)).toEqual({ dispatching: 1 });
   edit(dir, (db) => db.run("UPDATE claims SET pid=? WHERE job=?", [deadPid, id]));
   const other = open(dir);
   expect(await other.drain(lane, offline, run, undefined, undefined, undefined, cap2)).toEqual([]);
   expect(other.detail(id)).toMatchObject({ state: "unconfirmed", handoff_id: null });
   expect(other.detail(id).receipt).toEqual({ failure: "crashed" });
   release();
-  await expect(drain).rejects.toThrow("Lost work claim");
+  await expectAsyncThrow(drain, "Lost work claim");
   q.close();
   other.close();
 });
@@ -285,7 +313,7 @@ test("a crash before the dispatch marker returns the claim to pending", async ()
   expect(await other.drain(lane, offline, run, undefined, undefined, undefined, cap2)).toEqual([]);
   expect(other.detail(id)).toMatchObject({ state: "pending", handoff_id: null });
   release();
-  await expect(drain).rejects.toThrow("Lost work claim");
+  await expectAsyncThrow(drain, "Lost work claim");
   q.close();
   other.close();
 });
@@ -331,7 +359,7 @@ test("a stale completion cannot overwrite a released row re-claimed under the sa
   );
   await until(() => other.detail(id).state === "running");
   releaseFirst();
-  await expect(first).rejects.toThrow("Lost work claim");
+  await expectAsyncThrow(first, "Lost work claim");
   expect(other.detail(id).state).toBe("running");
   releaseSecond();
   expect(await second).toEqual([{ id, state: "completed" }]);
@@ -455,7 +483,7 @@ test("an idle pool never retries work that is already unconfirmed", async () => 
   const probed: string[][] = [];
   const result = await q.drain(lane, ready, fail, undefined, undefined, (agents) => {
     probed.push([...agents]);
-    return Promise.resolve(new Set<string>());
+    return Promise.resolve(new Map<string, number>());
   });
   expect(result).toEqual([]);
   expect(probed).toEqual([]);

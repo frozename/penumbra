@@ -14,7 +14,7 @@ import { recoverDeadClaims } from "./dead-claims.js";
 import { validateCorrection } from "./delivery-correction-policy.js";
 import { deliveryPolicies, validatePolicy } from "./delivery-policy.js";
 import { validateRevision } from "./delivery-revision.js";
-import { poolGuard } from "./pool-busy.js";
+import { poolProbe } from "./pool-busy.js";
 import { workAlerts } from "./work-alerts.js";
 
 type Job = ReturnType<typeof parseWork>;
@@ -50,7 +50,7 @@ const columns = "id,agent,lane,project_id,state,created,updated,handoff_id";
 
 type WatchValidator = (rule: string, revision: string, job: Job) => boolean;
 type DrainResult = { id: string; state: string; deferred?: "capacity" }[];
-type BusyPools = (agents: readonly string[]) => Promise<ReadonlySet<string>>;
+type PoolInFlight = (agents: readonly string[]) => Promise<ReadonlyMap<string, number>>;
 export type ClaimLimit = (lane: string) => number;
 type WorkQueue = {
   submit: (value: unknown, lane: Lane) => string;
@@ -64,7 +64,7 @@ type WorkQueue = {
     run: (job: Job, linked: (handoff: string) => void) => Promise<unknown>,
     group?: string,
     valid?: WatchValidator,
-    busy?: BusyPools,
+    busy?: PoolInFlight,
     limit?: ClaimLimit,
   ) => Promise<DrainResult>;
   detail: (id: string) => Row & { receipt: unknown };
@@ -122,7 +122,7 @@ function createDrain(db: Database, clock: () => number, storage: string): WorkQu
     run: (job: Job, linked: (handoff: string) => void) => Promise<unknown>,
     group?: string,
     valid?: (rule: string, revision: string, job: Job) => boolean,
-    busy?: BusyPools,
+    busy?: PoolInFlight,
     limit?: ClaimLimit,
   ): Promise<DrainResult> {
     const limitOf = limit ?? ((): number => 1);
@@ -212,7 +212,8 @@ function createDrain(db: Database, clock: () => number, storage: string): WorkQu
 }
 
 // One claim transaction per drain: BEGIN IMMEDIATE serialises writers, so the
-// per-lane running count below fences concurrent claimers at the group cap.
+// per-lane running count fences concurrent claimers at the group cap when no
+// pool probe runs, and the probe's headroom bounds claims below it otherwise.
 // Each claim carries the group cap and a per-claim token, so recovery reads the
 // slot count without config and a stale completion can never match a re-claim.
 function selectClaims(
@@ -223,7 +224,7 @@ function selectClaims(
   group: string | undefined,
   valid: WatchValidator | undefined,
   ready: ReadonlySet<string>,
-  occupied: ReadonlySet<string>,
+  occupied: ReadonlyMap<string, number> | null | undefined,
   limitOf: ClaimLimit,
   deferred: DrainResult,
 ): { id: string; job: Job; token: string }[] {
@@ -242,17 +243,14 @@ function selectClaims(
     >(`SELECT ${columns},request FROM jobs WHERE state='pending' AND (? IS NULL OR lane=?) ORDER BY created,rowid`)
     .all(group ?? null, group ?? null);
   const selected: { id: string; job: Job; token: string }[] = [];
+  const headroom = new Map<string, number>();
   for (const row of rows) {
-    const used = running.get(row.lane) ?? 0;
     const cap = limitOf(row.lane);
-    if (used >= cap) {
-      if (cap > 1) deferred.push({ id: row.id, state: "pending", deferred: "capacity" });
-      continue;
-    }
+    if (atCap(occupied, running, deferred, row, cap)) continue;
     const job = queuedJob(db, clock, storage, row, lane, valid);
     if (job === null) continue;
     if (!ready.has(row.agent)) continue;
-    if (occupied.has(row.agent)) {
+    if (occupied !== undefined && !takeSlot(occupied, headroom, row.lane, cap)) {
       deferred.push({ id: row.id, state: "pending", deferred: "capacity" });
       continue;
     }
@@ -265,21 +263,55 @@ function selectClaims(
       token,
     ]);
     // Claims made in this loop count toward the group cap immediately.
-    running.set(row.lane, used + 1);
+    running.set(row.lane, (running.get(row.lane) ?? 0) + 1);
     selected.push({ job, id: row.id, token });
   }
   return selected;
 }
 
+// Without a pool probe the fresh per-lane running count is the only cap input;
+// only multi-slot groups report the deferral, matching the historical shape.
+function atCap(
+  occupied: ReadonlyMap<string, number> | null | undefined,
+  running: ReadonlyMap<string, number>,
+  deferred: DrainResult,
+  row: { id: string; lane: string },
+  cap: number,
+): boolean {
+  if (occupied !== undefined || (running.get(row.lane) ?? 0) < cap) return false;
+  if (cap > 1) deferred.push({ id: row.id, state: "pending", deferred: "capacity" });
+  return true;
+}
+
+// Remaining claimable slots for one group: the probe's in-flight count already
+// includes this queue's running claims, and a null probe fails closed with no
+// slots. A returned slot is consumed by the claim that takes it.
+function takeSlot(
+  occupied: ReadonlyMap<string, number> | null,
+  headroom: Map<string, number>,
+  lane: string,
+  cap: number,
+): boolean {
+  let left = headroom.get(lane);
+  if (left === undefined) {
+    left = cap - (occupied === null ? cap : (occupied.get(lane) ?? 0));
+    headroom.set(lane, left);
+  }
+  if (left <= 0) return false;
+  headroom.set(lane, left - 1);
+  return true;
+}
+
 // Claiming behind a live handoff in the same provider pool risks a gateway
-// admission refusal, so the job stays pending until the pool is idle.
+// admission refusal, so a job stays pending until its group has headroom. The
+// probe reports per-group in-flight counts; null fails closed.
 async function probe(
   db: Database,
   group: string | undefined,
   ready: Set<string>,
-  busy?: BusyPools,
-): Promise<ReadonlySet<string>> {
-  if (!busy) return new Set();
+  busy?: PoolInFlight,
+): Promise<ReadonlyMap<string, number> | null | undefined> {
+  if (!busy) return undefined;
   const agents = db
     .query<{ agent: string }, [string | null, string | null]>(
       "SELECT DISTINCT agent FROM jobs WHERE state='pending' AND (? IS NULL OR lane=?)",
@@ -287,8 +319,8 @@ async function probe(
     .all(group ?? null, group ?? null)
     .map((r) => r.agent)
     .filter((a) => ready.has(a));
-  if (!agents.length) return new Set();
-  return await busy(agents).catch(() => new Set(agents));
+  if (!agents.length) return new Map();
+  return await busy(agents).catch(() => null);
 }
 function migrateQueueSchema(db: Database, clock: () => number): void {
   // Groups above one concurrent claim need the per-lane unique index gone;
@@ -560,7 +592,7 @@ export async function queueCommand(root: string, verb: string, arg?: string): Pr
         else if (entry.trackedMain) tracked.set(job, true);
         return true;
       },
-      poolGuard(root),
+      poolProbe(root),
       (group): number => limits.get(group) ?? 1,
     );
   } finally {

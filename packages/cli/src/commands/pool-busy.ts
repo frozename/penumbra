@@ -7,103 +7,109 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 
 type Seat = { name: string; capacity_group?: { id: string; max_in_flight?: number } };
-type Probe = (members: readonly string[], cap: number) => boolean;
 
-// A handoff queued behind the shared cap starts the moment the pool frees, often
-// before the gateway settles the previous attempt, so a group with live work defers
-// once its in-flight count reaches the group's max_in_flight. Redirects run on
-// redirected_to, and the daemon's own in-flight count adds dispatched rows and
-// terminal rows whose worker dispatch is still open.
-export function daemonProbe(db: Database): Probe {
-  return (members, cap) => {
-    const marks = members.map(() => "?").join(",");
-    const queued =
-      db
-        .query<{ n: number }, string[]>(
-          `SELECT COUNT(*) AS n FROM handoffs
-            WHERE status IN ('pending', 'approved', 'redirected')
-              AND (to_agent IN (${marks}) OR redirected_to IN (${marks}))`,
-        )
-        .get(...members, ...members)?.n ?? 0;
-    const rerouted =
-      db
-        .query<{ n: number }, string[]>(
-          `SELECT COUNT(*) AS n FROM handoffs
-            WHERE status='dispatched' AND redirected_to IN (${marks}) AND to_agent NOT IN (${marks})`,
-        )
-        .get(...members, ...members)?.n ?? 0;
-    return (
-      queued + rerouted + countProviderInFlight({ db, providerQuotas: [] }, [...members]) >= cap
-    );
-  };
+// Live handoffs on the group's seats hold capacity: not-yet-dispatched rows,
+// dispatched rows (redirects run on redirected_to) and terminal rows the daemon
+// still counts in flight because their worker dispatch is open. Handoff ids
+// owned by this queue's own running claims are excluded, because those claims
+// are counted separately from jobs.sqlite and must not double-count.
+export function daemonInFlight(
+  db: Database,
+  members: readonly string[],
+  owned: readonly string[],
+): number {
+  const marks = members.map(() => "?").join(",");
+  const skip = owned.length ? `AND handoff_id NOT IN (${owned.map(() => "?").join(",")})` : "";
+  const count = (sql: string, args: readonly string[]): number =>
+    db.query<{ n: number }, string[]>(sql).get(...args)?.n ?? 0;
+  const queued = count(
+    `SELECT COUNT(*) AS n FROM handoffs WHERE status IN ('pending','approved','redirected')
+       AND (to_agent IN (${marks}) OR redirected_to IN (${marks})) ${skip}`,
+    [...members, ...members, ...owned],
+  );
+  const dispatched = count(
+    `SELECT COUNT(*) AS n FROM handoffs WHERE status='dispatched'
+       AND (to_agent IN (${marks}) OR redirected_to IN (${marks})) ${skip}`,
+    [...members, ...members, ...owned],
+  );
+  // countProviderInFlight counts dispatched rows without the owned exclusion,
+  // so subtract its undiscounted dispatched term before adding the excluded one.
+  const all = countProviderInFlight({ db, providerQuotas: [] }, [...members]);
+  const dispatchedAll = count(
+    `SELECT COUNT(*) AS n FROM handoffs WHERE status='dispatched' AND to_agent IN (${marks})`,
+    [...members],
+  );
+  return queued + dispatched + Math.max(0, all - dispatchedAll);
 }
 
 // A drain persists its running claim before the daemon records the handoff.
-function claimProbe(jobs: Database | null): Probe {
-  return (members, cap) =>
-    jobs !== null &&
-    (jobs
+function queueInFlight(jobs: Database | null, members: readonly string[]): number {
+  if (jobs === null) return 0;
+  return (
+    jobs
       .query<
         { n: number },
         string[]
       >(`SELECT COUNT(*) AS n FROM jobs WHERE state='running' AND agent IN (${members.map(() => "?").join(",")})`)
-      .get(...members)?.n ?? 0) >= cap;
-}
-
-export function busyPools(
-  agents: readonly string[],
-  probe: Probe,
-  seats: readonly Seat[],
-): Set<string> {
-  return new Set(
-    agents.filter((agent) => {
-      const group = seats.find((s) => s.name === agent)?.capacity_group;
-      if (group === undefined) return true;
-      const cap = group.max_in_flight ?? 1;
-      return probe(
-        seats.filter((s) => s.capacity_group?.id === group.id).map((s) => s.name),
-        cap,
-      );
-    }),
+      .get(...members)?.n ?? 0
   );
 }
 
-export type PoolGuard = (agents: readonly string[]) => Promise<ReadonlySet<string>>;
+function ownedHandoffs(jobs: Database | null): string[] {
+  if (jobs === null) return [];
+  return jobs
+    .query<{ handoff_id: string }, []>(
+      "SELECT handoff_id FROM jobs WHERE state='running' AND handoff_id IS NOT NULL",
+    )
+    .all()
+    .map((r) => r.handoff_id);
+}
 
-function readBusy(
+export type PoolProbe = (agents: readonly string[]) => Promise<ReadonlyMap<string, number>>;
+
+// Per-group in-flight counts: daemon handoffs for the group's seats, minus any
+// owned by this queue's own claims, plus this queue's running claims. The claim
+// loop decrements the remaining headroom per claim, so a drain never claims
+// more than max_in_flight - in_flight.
+function readInFlight(
   storageRoot: string,
   agents: readonly string[],
   seats: () => readonly Seat[],
-): Set<string> {
+): Map<string, number> {
   const db = new Database(resolveStorageDbPath(storageRoot), { readonly: true });
   let jobs: Database | null = null;
   try {
     const file = join(storageRoot, "scoped-work", "jobs.sqlite");
     if (existsSync(file)) jobs = new Database(file, { readonly: true });
-    const daemon = daemonProbe(db);
-    const claims = claimProbe(jobs);
-    return busyPools(
-      agents,
-      (members, cap) => daemon(members, cap) || claims(members, cap),
-      seats(),
-    );
+    const all = seats();
+    const owned = ownedHandoffs(jobs);
+    const counts = new Map<string, number>();
+    for (const agent of new Set(agents)) {
+      const group = all.find((s) => s.name === agent)?.capacity_group;
+      if (group === undefined) throw new Error("Ungrouped agent " + agent);
+      if (counts.has(group.id)) continue;
+      const members = all.filter((s) => s.capacity_group?.id === group.id).map((s) => s.name);
+      counts.set(group.id, daemonInFlight(db, members, owned) + queueInFlight(jobs, members));
+    }
+    return counts;
   } finally {
     jobs?.close();
     db.close();
   }
 }
 
-export function poolGuard(
+export function poolProbe(
   storageRoot: string,
   env: NodeJS.ProcessEnv = process.env,
   seats: () => readonly Seat[] = () => loadAgentChatConfig().agents,
-): PoolGuard | undefined {
+): PoolProbe | undefined {
   if (!getScopedWorkEnv(env).poolDefer) return undefined;
-  return (agents) => {
+  return (agents): Promise<ReadonlyMap<string, number>> => {
     try {
-      return Promise.resolve(readBusy(storageRoot, agents, seats));
-    } catch {
-      return Promise.resolve(new Set(agents));
+      return Promise.resolve(readInFlight(storageRoot, agents, seats));
+    } catch (error) {
+      // Fail closed: the drain treats a rejected probe as zero headroom.
+      return Promise.reject(error instanceof Error ? error : new Error("Pool probe failed"));
     }
   };
 }
@@ -113,6 +119,16 @@ export function poolIdle(
   env: NodeJS.ProcessEnv = process.env,
   seats?: () => readonly Seat[],
 ): ((agent: string) => Promise<boolean>) | undefined {
-  const guard = poolGuard(storageRoot, env, seats);
-  return guard && (async (agent): Promise<boolean> => !(await guard([agent])).has(agent));
+  const probe = poolProbe(storageRoot, env, seats);
+  if (!probe) return undefined;
+  const load = seats ?? ((): readonly Seat[] => loadAgentChatConfig().agents);
+  return async (agent): Promise<boolean> => {
+    try {
+      const group = load().find((s) => s.name === agent)?.capacity_group;
+      const counts = await probe([agent]);
+      return (counts.get(group?.id ?? "") ?? 0) < (group?.max_in_flight ?? 1);
+    } catch {
+      return false;
+    }
+  };
 }
