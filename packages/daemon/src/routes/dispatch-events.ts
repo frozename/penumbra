@@ -66,9 +66,9 @@ function isolationEventAuthError(
   services: Services,
 ): Response | null {
   const principal = getPrincipal(req);
-  if (principal === null) return null;
   for (const event of events) {
     if (!ISOLATION_EVENT_KINDS.has(event.kind)) continue;
+    if (principal === null) return isolationEventForbidden();
     if (principal.kind === "shared") return null;
     if (services.handoffReader.get(event.handoff_id)?.worker_id === principal.worker_id) continue;
     return isolationEventForbidden();
@@ -112,10 +112,6 @@ export async function dispatchEventsPostRoute(req: Request, services: Services):
   const events = parsed.data.events as DispatchEventInput[];
   if (events.some((event) => DAEMON_ONLY_EVENT_KINDS.has(event.kind))) {
     return daemonOnlyEventForbidden();
-  }
-  if (getPrincipal(req) === null) {
-    const unclaimed = events.some((event) => ISOLATION_EVENT_KINDS.has(event.kind));
-    if (unclaimed) return isolationEventForbidden();
   }
   const denied = isolationEventAuthError(events, req, services);
   if (denied !== null) return denied;
