@@ -11,6 +11,7 @@ import { z } from "zod";
 import { getPrincipal } from "../auth.js";
 import { json } from "./_helpers.js";
 import { sseIteratorStream } from "./_sse.js";
+import { ISOLATION_REQUIREMENT_EVENT_KIND } from "./isolation-requirement.js";
 
 // Every DispatchEventKind the POST route accepts and records. DERIVED from the
 // api-contract schema (the single source of truth), with an explicit heartbeat
@@ -75,6 +76,27 @@ function isolationEventAuthError(
   return null;
 }
 
+// #713: the isolation requirement is dispatcher intent. Only the daemon's
+// chain start/hop/child paths write it, and they record it beside the row
+// directly — never through this route. Refuse the kind from every principal so
+// no client-supplied ts can reorder or dilute the resolved requirement.
+const DAEMON_ONLY_EVENT_KINDS: ReadonlySet<DispatchEventKind> = new Set<DispatchEventKind>([
+  ISOLATION_REQUIREMENT_EVENT_KIND,
+]);
+
+function daemonOnlyEventForbidden(): Response {
+  return json(
+    {
+      error: {
+        code: "isolation_requirement_forbidden",
+        message:
+          "the dispatch.isolation_requirement event is written only by the daemon's chain start/hop/child paths",
+      },
+    },
+    403,
+  );
+}
+
 export async function dispatchEventsPostRoute(req: Request, services: Services): Promise<Response> {
   let body: unknown;
   try {
@@ -88,6 +110,9 @@ export async function dispatchEventsPostRoute(req: Request, services: Services):
   }
 
   const events = parsed.data.events as DispatchEventInput[];
+  if (events.some((event) => DAEMON_ONLY_EVENT_KINDS.has(event.kind))) {
+    return daemonOnlyEventForbidden();
+  }
   if (getPrincipal(req) === null) {
     const unclaimed = events.some((event) => ISOLATION_EVENT_KINDS.has(event.kind));
     if (unclaimed) return isolationEventForbidden();

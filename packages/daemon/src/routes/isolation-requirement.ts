@@ -88,16 +88,17 @@ function* handoffIdChunks(handoff_ids: readonly string[]): Generator<readonly st
 }
 
 /**
- * The newest event of `kind` per handoff, parsed — one batched query per
- * chunk of handoff ids, because the list and SSE surfaces complete many rows
- * at once and a per-row lookup would be an N+1 against dispatch_events.
+ * Every event of `kind` per handoff, parsed and ordered newest-first — one
+ * batched query per chunk of handoff ids, because the list and SSE surfaces
+ * complete many rows at once and a per-row lookup would be an N+1 against
+ * dispatch_events.
  */
-function newestEventMetaByHandoff(
+function eventMetasByHandoff(
   services: Services,
   kind: DispatchEventKind,
   handoff_ids: readonly string[],
-): Map<string, Record<string, unknown> | null> {
-  const out = new Map<string, Record<string, unknown> | null>();
+): Map<string, (Record<string, unknown> | null)[]> {
+  const out = new Map<string, (Record<string, unknown> | null)[]>();
   for (const chunk of handoffIdChunks(handoff_ids)) {
     const placeholders = chunk.map(() => "?").join(", ");
     const rows = services.db
@@ -108,8 +109,12 @@ function newestEventMetaByHandoff(
       )
       .all(...chunk, kind);
     for (const row of rows) {
-      // Rows arrive newest-first per handoff; keep the first seen per id.
-      if (!out.has(row.handoff_id)) out.set(row.handoff_id, eventMeta(row));
+      const metas = out.get(row.handoff_id);
+      if (metas) {
+        metas.push(eventMeta(row));
+      } else {
+        out.set(row.handoff_id, [eventMeta(row)]);
+      }
     }
   }
   return out;
@@ -123,19 +128,35 @@ export function isolationRequirementOf(
   return isolationRequirementsFor(services, [handoff_id]).get(handoff_id) ?? null;
 }
 
-/** Batch form of isolationRequirementOf: the recorded requirement per handoff id. */
+/**
+ * Batch form of isolationRequirementOf: the recorded requirement per handoff
+ * id. #713: the strongest recorded value wins, never the newest-by-client-ts.
+ * The daemon writes the requirement once, at creation, and never lowers it,
+ * and the POST route refuses the kind from every principal — so any second
+ * event can only be a lowering attempt, and a client-supplied ts must not be
+ * able to reorder or dilute the resolved value.
+ */
 export function isolationRequirementsFor(
   services: Services,
   handoff_ids: readonly string[],
 ): Map<string, IsolationRequirement> {
   const out = new Map<string, IsolationRequirement>();
-  for (const [handoff_id, meta] of newestEventMetaByHandoff(
+  for (const [handoff_id, metas] of eventMetasByHandoff(
     services,
     ISOLATION_REQUIREMENT_EVENT_KIND,
     handoff_ids,
   )) {
-    const parsed = IsolationRequirementEventMetaSchema.safeParse(meta);
-    if (parsed.success) out.set(handoff_id, parsed.data.requirement);
+    let strongest: IsolationRequirement | undefined;
+    for (const meta of metas) {
+      const parsed = IsolationRequirementEventMetaSchema.safeParse(meta);
+      if (!parsed.success) continue;
+      if (parsed.data.requirement === "t1_required") {
+        strongest = "t1_required";
+        break;
+      }
+      strongest ??= parsed.data.requirement;
+    }
+    if (strongest !== undefined) out.set(handoff_id, strongest);
   }
   return out;
 }
@@ -238,12 +259,9 @@ export function isolationStatesFor(
   handoff_ids: readonly string[],
 ): Map<string, IsolationState> {
   const out = new Map<string, IsolationState>();
-  for (const [handoff_id, meta] of newestEventMetaByHandoff(
-    services,
-    "sandbox.blocked",
-    handoff_ids,
-  )) {
-    const parsed = SandboxBlockedEventMetaSchema.safeParse(meta);
+  for (const [handoff_id, metas] of eventMetasByHandoff(services, "sandbox.blocked", handoff_ids)) {
+    const [newest] = metas;
+    const parsed = SandboxBlockedEventMetaSchema.safeParse(newest);
     if (!parsed.success) continue;
     const state = IsolationStateSchema.safeParse(parsed.data.state);
     if (state.success) out.set(handoff_id, state.data);

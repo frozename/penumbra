@@ -590,3 +590,158 @@ describe("isolation_state recording from the dispatch event stream", () => {
     expect(isolationOf(body.handoff_id)).toBeNull();
   });
 });
+
+describe("the isolation requirement cannot be lowered through dispatch events", () => {
+  async function seedHeldParent(workerId: string): Promise<string> {
+    const res = await chainStartFromInput(
+      baseStart({ isolation_requirement: "t1_required" }),
+      services,
+    );
+    const body = (await res.json()) as { handoff_id: string };
+    db.query("UPDATE handoffs SET status = 'dispatched', worker_id = ? WHERE handoff_id = ?").run(
+      workerId,
+      body.handoff_id,
+    );
+    return body.handoff_id;
+  }
+
+  function requirementEventRequest(
+    handoffId: string,
+    requirement: string,
+    ts: string,
+    workerId?: string,
+  ): Request {
+    const req = new Request("http://x/dispatch/events", {
+      method: "POST",
+      body: JSON.stringify({
+        events: [
+          {
+            handoff_id: handoffId,
+            source: "worker",
+            kind: "dispatch.isolation_requirement",
+            ts,
+            meta: { requirement },
+          },
+        ],
+      }),
+    });
+    if (workerId !== undefined) {
+      setPrincipalForTest(req, { kind: "worker", worker_id: workerId, token_hash: "h" });
+    }
+    return req;
+  }
+
+  test("the route refuses a worker lowering its own held requirement", async () => {
+    const handoffId = await seedHeldParent("w-lower");
+    const res = await dispatchEventsPostRoute(
+      requirementEventRequest(handoffId, "none", "2099-01-01T00:00:00Z", "w-lower"),
+      services,
+    );
+    expect(res.status).toBe(403);
+    const body = (await res.json()) as { error?: { code?: string } };
+    expect(body.error?.code).toBe("isolation_requirement_forbidden");
+    expect(isolationOf(handoffId)).toBe("t1_required");
+  });
+
+  test("the refusal is not limited to the handoff the caller holds", async () => {
+    const handoffId = await seedHeldParent("w-owner");
+    const res = await dispatchEventsPostRoute(
+      requirementEventRequest(handoffId, "none", "2099-01-01T00:00:00Z", "w-intruder"),
+      services,
+    );
+    expect(res.status).toBe(403);
+    const body = (await res.json()) as { error?: { code?: string } };
+    expect(body.error?.code).toBe("isolation_requirement_forbidden");
+    expect(isolationOf(handoffId)).toBe("t1_required");
+  });
+
+  test("no principal may post the kind over the route", async () => {
+    const handoffId = await seedHeldParent("w-owner");
+    const shared = requirementEventRequest(handoffId, "none", "2099-01-01T00:00:00Z");
+    setPrincipalForTest(shared, { kind: "shared", via: "config" });
+    expect((await dispatchEventsPostRoute(shared, services)).status).toBe(403);
+    const anonymous = requirementEventRequest(handoffId, "none", "2099-01-01T00:00:00Z");
+    expect((await dispatchEventsPostRoute(anonymous, services)).status).toBe(403);
+    expect(isolationOf(handoffId)).toBe("t1_required");
+  });
+
+  test("a follow-on hop cannot ride a refused lowering event", async () => {
+    const handoffId = await seedHeldParent("w-lower");
+    await dispatchEventsPostRoute(
+      requirementEventRequest(handoffId, "none", "2099-01-01T00:00:00Z", "w-lower"),
+      services,
+    );
+    const fetchHandler = createDaemonFetchHandler({ services, token: SHARED_TOKEN });
+    const { worker_token } = await registerWorkerForTest({
+      baseUrl: "http://x",
+      sharedBearer: SHARED_TOKEN,
+      worker_id: "w-lower",
+      fetcher: makeFetcher(fetchHandler),
+    });
+    const res = await fetchHandler(
+      new Request("http://x/handoffs", {
+        method: "POST",
+        headers: { authorization: `Bearer ${worker_token}` },
+        body: JSON.stringify({
+          from: "codex",
+          to: "codex",
+          message: "child hop without isolation",
+          conversation_id: services.handoffReader.get(handoffId)?.conversation_id ?? "",
+          triggered_by_event_id: "e-child-lower",
+          parent_handoff_id: handoffId,
+          isolation_requirement: "none",
+        }),
+      }),
+    );
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error?: { code?: string } };
+    expect(body.error?.code).toBe("isolation_requirement_lowering");
+  });
+
+  test("resolution takes the strongest recorded value, whatever the client ts", async () => {
+    const handoffId = await seedHeldParent("w-owner");
+    // Simulate a row that slipped in beside the route guard (an older writer):
+    // resolution itself must still ignore a later lowering value.
+    services.dispatchEventLog.record({
+      handoff_id: handoffId,
+      source: "worker",
+      kind: "dispatch.isolation_requirement",
+      ts: "2099-01-01T00:00:00Z",
+      meta: { requirement: "none" },
+    });
+    expect(isolationOf(handoffId)).toBe("t1_required");
+    services.dispatchEventLog.record({
+      handoff_id: handoffId,
+      source: "worker",
+      kind: "dispatch.isolation_requirement",
+      ts: "2000-01-01T00:00:00Z",
+      meta: { requirement: "none" },
+    });
+    expect(isolationOf(handoffId)).toBe("t1_required");
+  });
+
+  test("an unparsable requirement event does not mask the daemon's event", async () => {
+    const handoffId = await seedHeldParent("w-owner");
+    services.dispatchEventLog.record({
+      handoff_id: handoffId,
+      source: "worker",
+      kind: "dispatch.isolation_requirement",
+      ts: "2099-01-01T00:00:00Z",
+      meta: { requirement: 42 },
+    });
+    expect(isolationOf(handoffId)).toBe("t1_required");
+  });
+
+  test("a handoff recorded as none stays none", async () => {
+    const res = await chainStartFromInput(baseStart(), services);
+    const body = (await res.json()) as { handoff_id: string };
+    services.dispatchEventLog.record({
+      handoff_id: body.handoff_id,
+      source: "daemon",
+      kind: "dispatch.isolation_requirement",
+      ts: "2026-05-21T10:00:00Z",
+      meta: { requirement: "none" },
+    });
+    expect(isolationOf(body.handoff_id)).toBe("none");
+  });
+});
