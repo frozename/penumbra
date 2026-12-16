@@ -7,7 +7,7 @@ import { join } from "node:path";
 
 import { capacityLimits, openWorkQueue } from "@src/commands/chain-queue.js";
 import { recoverDeadClaims } from "@src/commands/dead-claims.js";
-import { poolProbe } from "@src/commands/pool-busy.js";
+import { daemonInFlight, poolProbe } from "@src/commands/pool-busy.js";
 
 import { expectAsyncThrow } from "./_helpers.js";
 
@@ -60,15 +60,37 @@ const busy =
   (): Promise<Map<string, number>> =>
     Promise.resolve(new Map(entries));
 
+// The daemon tables the pool probe reads: handoffs, their dispatch events and
+// the worker tokens. A stub schema stands in for a full daemon migration.
+const daemonDdl = `CREATE TABLE handoffs(handoff_id TEXT PRIMARY KEY, status TEXT NOT NULL, to_agent TEXT NOT NULL, redirected_to TEXT, worker_id TEXT, last_dispatch_started_at INTEGER, resolved_by TEXT);
+ CREATE TABLE dispatch_events(handoff_id TEXT NOT NULL, worker_id TEXT, source TEXT NOT NULL, kind TEXT NOT NULL, ts TEXT NOT NULL);
+ CREATE TABLE worker_tokens(worker_id TEXT PRIMARY KEY, revoked_at TEXT, last_seen_at TEXT NOT NULL, issued_at TEXT NOT NULL);`;
 // A daemon database holding no handoffs: the real probe reads it, the queue
 // never writes it.
 const stubDaemon = (dir: string): void => {
   const db = new Database(join(dir, "db.sqlite"));
-  db.run(`CREATE TABLE handoffs(handoff_id TEXT PRIMARY KEY, status TEXT NOT NULL, to_agent TEXT NOT NULL, redirected_to TEXT, worker_id TEXT, last_dispatch_started_at INTEGER, resolved_by TEXT);
- CREATE TABLE dispatch_events(handoff_id TEXT NOT NULL, worker_id TEXT, source TEXT NOT NULL, kind TEXT NOT NULL, ts TEXT NOT NULL);
- CREATE TABLE worker_tokens(worker_id TEXT PRIMARY KEY, revoked_at TEXT, last_seen_at TEXT NOT NULL, issued_at TEXT NOT NULL);`);
+  db.run(daemonDdl);
   db.close();
 };
+
+test("the live-terminal term of the probe excludes the handoffs the queue owns", () => {
+  // A terminal handoff with an open worker dispatch holds the pool exactly as
+  // the daemon counts it — unless a running claim owns it, because that claim
+  // is already counted from jobs.sqlite.
+  const db = new Database(":memory:");
+  db.run(daemonDdl);
+  db.run(
+    "INSERT INTO handoffs(handoff_id, status, to_agent, worker_id, last_dispatch_started_at) VALUES('h-owned', 'failed', ?, 'W-A', 1)",
+    [job.agent],
+  );
+  db.run(
+    "INSERT INTO dispatch_events(handoff_id, source, kind, ts) VALUES('h-owned', 'worker', 'dispatch.start', ?)",
+    [new Date().toISOString()],
+  );
+  expect(daemonInFlight(db, [job.agent], [])).toBe(1);
+  expect(daemonInFlight(db, [job.agent], ["h-owned"])).toBe(0);
+  db.close();
+});
 const deferOn = { PENUMBRA_SCOPED_POOL_DEFER: "1" };
 const wideSeats = (): readonly {
   name: string;

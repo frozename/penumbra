@@ -1,7 +1,14 @@
 import { getScopedWorkEnv } from "@penumbra/config";
-import { resolveStorageDbPath } from "@penumbra/core";
+import {
+  resolveStorageDbPath,
+  workerHeartbeatStaleMs,
+  WORKTREE_GC_LIVE_DISPATCH_HARD_BOUND_MS,
+} from "@penumbra/core";
 import { loadAgentChatConfig } from "@penumbra/daemon/agentchat-config";
-import { countProviderInFlight } from "@penumbra/daemon/services/provider-concurrency";
+import {
+  liveTerminalInFlightRowsSql,
+  sweeperDrainCutoffIso,
+} from "@penumbra/daemon/services/provider-concurrency";
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -11,8 +18,9 @@ type Seat = { name: string; capacity_group?: { id: string; max_in_flight?: numbe
 // Live handoffs on the group's seats hold capacity: not-yet-dispatched rows,
 // dispatched rows (redirects run on redirected_to) and terminal rows the daemon
 // still counts in flight because their worker dispatch is open. Handoff ids
-// owned by this queue's own running claims are excluded, because those claims
-// are counted separately from jobs.sqlite and must not double-count.
+// owned by this queue's own running claims are excluded from every term,
+// because those claims are counted separately from jobs.sqlite and must not
+// double-count.
 export function daemonInFlight(
   db: Database,
   members: readonly string[],
@@ -20,8 +28,8 @@ export function daemonInFlight(
 ): number {
   const marks = members.map(() => "?").join(",");
   const skip = owned.length ? `AND handoff_id NOT IN (${owned.map(() => "?").join(",")})` : "";
-  const count = (sql: string, args: readonly string[]): number =>
-    db.query<{ n: number }, string[]>(sql).get(...args)?.n ?? 0;
+  const count = (sql: string, args: readonly (string | number)[]): number =>
+    db.query<{ n: number }, (string | number)[]>(sql).get(...args)?.n ?? 0;
   const queued = count(
     `SELECT COUNT(*) AS n FROM handoffs WHERE status IN ('pending','approved','redirected')
        AND (to_agent IN (${marks}) OR redirected_to IN (${marks})) ${skip}`,
@@ -32,14 +40,30 @@ export function daemonInFlight(
        AND (to_agent IN (${marks}) OR redirected_to IN (${marks})) ${skip}`,
     [...members, ...members, ...owned],
   );
-  // countProviderInFlight counts dispatched rows without the owned exclusion,
-  // so subtract its undiscounted dispatched term before adding the excluded one.
-  const all = countProviderInFlight({ db, providerQuotas: [] }, [...members]);
-  const dispatchedAll = count(
-    `SELECT COUNT(*) AS n FROM handoffs WHERE status='dispatched' AND to_agent IN (${marks})`,
-    [...members],
+  // The live-terminal term runs the daemon's own rows with the owned
+  // exclusion applied: countProviderInFlight has no exclusion, and a terminal
+  // handoff owned by a running claim must never count beside it. The
+  // parameters mirror countProviderInFlight's call, owned ids bound last.
+  const now = new Date();
+  const workerLiveSinceMs = now.getTime() - workerHeartbeatStaleMs();
+  const liveSkip = owned.length
+    ? `WHERE handoff_id NOT IN (${owned.map(() => "?").join(",")})`
+    : "";
+  const live = count(
+    `SELECT COUNT(*) AS n FROM (${liveTerminalInFlightRowsSql(marks)}) ${liveSkip}`,
+    [
+      sweeperDrainCutoffIso(now),
+      ...members,
+      workerLiveSinceMs,
+      workerLiveSinceMs,
+      ...members,
+      new Date(now.getTime() - WORKTREE_GC_LIVE_DISPATCH_HARD_BOUND_MS).toISOString(),
+      new Date(workerLiveSinceMs).toISOString(),
+      ...members,
+      ...owned,
+    ],
   );
-  return queued + dispatched + Math.max(0, all - dispatchedAll);
+  return queued + dispatched + live;
 }
 
 // A drain persists its running claim before the daemon records the handoff.
