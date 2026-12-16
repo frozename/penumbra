@@ -3711,6 +3711,25 @@ describe("agentic land hook fence", () => {
     expect(gitCalls).toContain("-c core.hooksPath=/dev/null commit --no-verify -F -");
   });
 
+  test("a handoff FROM an agentic seat redirected to a plain seat lands hookless", async () => {
+    const svc = servicesWithSeats([{ name: "codex", agentic: true }, { name: "plain-seat" }]);
+    seedSquashVerdict(svc, "h-agentic-redirected-plain", "c-agentic-redirected-plain");
+    svc.db.run("UPDATE handoffs SET redirected_to = ? WHERE handoff_id = ?", [
+      "plain-seat",
+      "h-agentic-redirected-plain",
+    ]);
+    stubTeardownWorktree(svc, () =>
+      Promise.resolve({ worktreeRemoved: true, branchDeleted: true }),
+    );
+    const gitCalls: string[] = [];
+    const body = await runRecordingSquashLand(svc, "h-agentic-redirected-plain", gitCalls);
+    expect(body.status).toBe("done");
+    expect(gitCalls).toContain(
+      "-c core.hooksPath=/dev/null merge --squash --no-verify agent/h-agentic-redirected-plain",
+    );
+    expect(gitCalls).toContain("-c core.hooksPath=/dev/null commit --no-verify -F -");
+  });
+
   test("non-agentic seat squash land keeps the unchanged git invocations", async () => {
     const svc = servicesWithSeats([{ name: "codex" }]);
     seedSquashVerdict(svc, "h-plain-squash", "c-plain-squash");

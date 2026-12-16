@@ -46,9 +46,10 @@ import {
 } from "./role-routing.js";
 import {
   agenticSeatLiveWorkerGateResponse,
+  agenticSeatPredicate,
+  handoffSeatRequiresDenySensitive,
   profiledLiveWorkerGateResponse,
   scopedSeatGate,
-  seatDeclaresReadPolicy,
   workerCanClaimProject,
   workerTokenMetadataDeclaresAgentic,
   workerTokenMetadataDeclaresProfile,
@@ -1276,21 +1277,6 @@ function buildClaimConflictResponse(
   );
 }
 
-// A redirected handoff still runs on to_agent, but the daemon-side seat may
-// be the redirect target: if EITHER seat declares the policy, enforcement is
-// required — the worker fails the dispatch closed unless the seat it actually
-// runs declares it locally.
-function handoffSeatRequiresDenySensitive(
-  services: DaemonServices,
-  toAgent: string,
-  redirectedTo: string | null,
-): boolean {
-  return (
-    seatDeclaresReadPolicy(services, toAgent) ||
-    (redirectedTo !== null && seatDeclaresReadPolicy(services, redirectedTo))
-  );
-}
-
 // Profile enforcement and scratch-worktree support are both
 // registration-declared capabilities; a handoff requiring either stays
 // unclaimed rather than run unconstrained.
@@ -1343,7 +1329,7 @@ function claimCapabilityGateResponse(
     );
   }
   if (
-    handoffSeatRequiresDenySensitive(services, cur.to_agent, cur.redirected_to) &&
+    handoffSeatRequiresDenySensitive(agenticSeatPredicate(services), cur) &&
     !workerDeclaresAgenticEnforcement(services, tokenHash)
   ) {
     return json(
@@ -1518,7 +1504,10 @@ function claimedResponseBody(
   prior_attempt_dead?: boolean;
   seat_read_policy?: "deny_sensitive";
 } {
-  const requiresDenySensitive = handoffSeatRequiresDenySensitive(services, toAgent, redirectedTo);
+  const requiresDenySensitive = handoffSeatRequiresDenySensitive(agenticSeatPredicate(services), {
+    to_agent: toAgent,
+    redirected_to: redirectedTo,
+  });
   if (priorAttempts === 0) {
     return requiresDenySensitive
       ? { handoff_id, status: "dispatched", seat_read_policy: "deny_sensitive" }

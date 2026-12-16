@@ -179,6 +179,25 @@ export function seatDeclaresReadPolicy(services: Services, agentName: string): b
   return seat?.read_policy === "deny_sensitive";
 }
 
+export function agenticSeatPredicate(services: Services): (seat: string) => boolean {
+  return (seat: string): boolean => seatDeclaresReadPolicy(services, seat);
+}
+
+// A redirected handoff still runs on to_agent, but the enforcing seat may be
+// the redirect target: if EITHER seat declares the policy, enforcement is
+// required. The claim gate, dispatch landing and plan-runtime fan-in staging
+// all decide through this one rule so the three cannot drift apart.
+export function handoffSeatRequiresDenySensitive(
+  isAgenticSeat: (seat: string) => boolean,
+  handoff: { to_agent: string | null | undefined; redirected_to: string | null | undefined },
+): boolean {
+  const { to_agent: toAgent, redirected_to: redirectedTo } = handoff;
+  return (
+    (toAgent !== null && toAgent !== undefined && isAgenticSeat(toAgent)) ||
+    (redirectedTo !== null && redirectedTo !== undefined && isAgenticSeat(redirectedTo))
+  );
+}
+
 export function countFreshAgenticEnforcingWorkers(
   services: WorkerGateServices,
   project_id: string | null,

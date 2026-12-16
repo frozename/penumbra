@@ -13,6 +13,8 @@ import { parsePlanMetaFile } from "@penumbra/workflows";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 
+import { handoffSeatRequiresDenySensitive } from "../routes/worker-profile-gate.js";
+
 type StageMergedBaseWorktreeManager = {
   stageMergedBase(
     handoffId: string,
@@ -131,7 +133,10 @@ function resolveHandoff(db: Database, task: PlanTaskRecord | undefined): string 
     : undefined;
 }
 
-function resolveHandoffSeat(db: Database, task: PlanTaskRecord | undefined): string | undefined {
+function resolveHandoffSeats(
+  db: Database,
+  task: PlanTaskRecord | undefined,
+): { to_agent: string | null; redirected_to: string | null } | undefined {
   if (task?.task_id_in_board === null || task?.task_id_in_board === undefined) return undefined;
   const seatRow = db
     .query<{ to_agent: string | null; redirected_to: string | null }, [string]>(
@@ -142,8 +147,7 @@ function resolveHandoffSeat(db: Database, task: PlanTaskRecord | undefined): str
         LIMIT 1`,
     )
     .get(task.task_id_in_board);
-  if (!seatRow) return undefined;
-  return seatRow.redirected_to ?? seatRow.to_agent ?? undefined;
+  return seatRow ?? undefined;
 }
 
 function collectSameProjectAncestors(ctx: BranchBaseCtx): AncestorEntry[] {
@@ -199,10 +203,16 @@ async function maybeStageMergedBase(
   const stageHandoffId = `${ctx.planId}__${ctx.taskMeta.id}`;
   // Agentic branches (deny_sensitive seats) stage-merge hook-less: the merge
   // commit would otherwise execute package.json-embedded hook configs that
-  // the path fence cannot see. Plain-seat staging stays verbatim.
+  // the path fence cannot see. Plain-seat staging stays verbatim. Either seat
+  // of an ancestor handoff decides (the claim gate's rule), so a redirect to a
+  // plain seat cannot launder an agentic branch's hooks.
   const agentic = ancestors.some((ancestor) => {
-    const seat = resolveHandoffSeat(ctx.db, ancestor.task);
-    return seat !== undefined && ctx.isAgenticSeat?.(seat) === true;
+    const seats = resolveHandoffSeats(ctx.db, ancestor.task);
+    if (seats === undefined) return false;
+    return handoffSeatRequiresDenySensitive(
+      (seat: string): boolean => ctx.isAgenticSeat?.(seat) === true,
+      seats,
+    );
   });
   ctx.log?.warn?.(
     `[plan-runtime] leaf ${ctx.taskMeta.id} has multiple same-project ancestors ${[...distinct].join(", ")}; phase 2b will merge-stage.`,
