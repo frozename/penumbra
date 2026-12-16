@@ -631,6 +631,8 @@ const SCHEMA_DDL_BLOCK_07 = `
 `;
 const SCHEMA_DDL_BLOCK_08 = `
       INSERT INTO t1_fts(t1_fts) VALUES('rebuild');
+`;
+const SCHEMA_DDL_T2_FTS_REBUILD = `
       INSERT INTO t2_fts(t2_fts) VALUES('rebuild');
 `;
 const SCHEMA_DDL_BLOCK_09 = `
@@ -1450,6 +1452,7 @@ export function applySchema(db: Database, opts: { embeddingDim?: number } = {}):
     db.run(SCHEMA_DDL_BLOCK_06);
     applyTasksProjectIdColumn(db);
     db.run(SCHEMA_DDL_BLOCK_07);
+    db.run(SCHEMA_DDL_BLOCK_08);
     db.run(`CREATE VIRTUAL TABLE IF NOT EXISTS t1_vec USING vec0(embedding FLOAT[${String(dim)}])`);
     db.run(`CREATE VIRTUAL TABLE IF NOT EXISTS t2_vec USING vec0(embedding FLOAT[${String(dim)}])`);
     applyHandoffsMigration(db);
@@ -1458,13 +1461,17 @@ export function applySchema(db: Database, opts: { embeddingDim?: number } = {}):
     addColumnIfMissing(db, "subsystem_health", "last_skip_ts", "TEXT");
     applyWorkflowsMigration(db);
     applyOriginTaggingMigration(db);
+    // The t1_fts rebuild above must stay ahead of applyT1RollupsMigration: its
+    // promotion_filtered_at backfill UPDATE fires t1_fts_update, whose 'delete'
+    // needs the pre-migration rows already indexed. The t2_fts rebuild cannot run
+    // there — t2_fts declares obs_type/concepts/file_paths, columns that only
+    // applyT2MemoriesMigration adds to the content table, and current SQLite
+    // versions fail a rebuild over missing content columns. No migration between
+    // the two points writes t2_memories rows, so rebuilding t2_fts here preserves
+    // the trigger semantics.
     applyT1RollupsMigration(db);
     applyT2MemoriesMigration(db);
-    // The t2_fts rebuild must run only after applyT2MemoriesMigration: current
-    // SQLite versions fail the rebuild when a column of the FTS definition is
-    // missing from the external content table, and obs_type/concepts/file_paths
-    // are added by that migration, not by the t2_memories CREATE TABLE.
-    db.run(SCHEMA_DDL_BLOCK_08);
+    db.run(SCHEMA_DDL_T2_FTS_REBUILD);
     db.run(SCHEMA_DDL_BLOCK_09);
     applyLongLivedMigration(db);
     db.run(SCHEMA_DDL_BLOCK_10);
