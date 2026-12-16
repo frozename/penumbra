@@ -1,5 +1,3 @@
-import { describe, expect, test } from "bun:test";
-
 import {
   ChainStartRequestSchema,
   DispatchEventKindSchema,
@@ -10,6 +8,7 @@ import {
   SandboxBlockedEventMetaSchema,
   SandboxRefusedEventMetaSchema,
 } from "@penumbra/api-contract";
+import { describe, expect, test } from "bun:test";
 
 describe("#713 isolation contracts", () => {
   test("isolation_requirement accepts exactly none and t1_required", () => {
@@ -116,5 +115,14 @@ describe("#713 event fixtures", () => {
     expect(event.success).toBe(true);
     expect(SandboxBlockedEventMetaSchema.safeParse(blockedFixture.meta).success).toBe(true);
     expect(SandboxBlockedEventMetaSchema.safeParse({ reason: "" }).success).toBe(false);
+    expect(
+      SandboxBlockedEventMetaSchema.safeParse({
+        reason: "remote_disabled",
+        state: "blocked_isolation_timeout",
+      }).success,
+    ).toBe(true);
+    expect(SandboxBlockedEventMetaSchema.safeParse({ reason: "x", state: "failed" }).success).toBe(
+      false,
+    );
   });
 });

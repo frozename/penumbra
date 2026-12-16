@@ -224,7 +224,12 @@ function fakeClock(startMs = 0): FakeClock {
 
 function recordingEmit(): { events: IsolationEvent[]; emit: (event: IsolationEvent) => void } {
   const events: IsolationEvent[] = [];
-  return { events, emit: (event: IsolationEvent): void => events.push(event) };
+  return {
+    events,
+    emit: (event: IsolationEvent): void => {
+      events.push(event);
+    },
+  };
 }
 
 describe("runIsolationRetries", () => {
