@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { IsolationStateSchema } from "./handoffs.js";
+
 export const WorkerAdmissionSchema = z.object({
   floor_gib: z.number().nonnegative(),
   available_gib: z.number().nonnegative().nullable(),
@@ -90,6 +92,10 @@ export const DispatchEventKindSchema = z.enum([
   "acp.model_select_failed",
   // #392: capsule shadow compile recorded beside a chain_start dispatch.
   "dispatch.capsule_shadow",
+  // #713: the sandbox refused a command on an isolation-required dispatch,
+  // and the dispatch ended blocked because the refusal could not be retried.
+  "sandbox.refused",
+  "sandbox.blocked",
 ]);
 export type DispatchEventKind = z.infer<typeof DispatchEventKindSchema>;
 
@@ -97,6 +103,19 @@ export type DispatchEventKind = z.infer<typeof DispatchEventKindSchema>;
 // directly (the wait-timeout cancel marker) and "sweeper" marks stale-handoff
 // sweeper ends; the worker POST route keeps its own ["worker", "daemon"] enum,
 // so neither source can be posted by a worker.
+export const SandboxRefusedEventMetaSchema = z.object({
+  reason: z.string().min(1),
+  retry_after_ms: z.number().int().nonnegative().optional(),
+});
+export type SandboxRefusedEventMeta = z.infer<typeof SandboxRefusedEventMetaSchema>;
+
+export const SandboxBlockedEventMetaSchema = z.object({
+  reason: z.string().min(1),
+  // #713: which block marker the worker recorded; absent on older workers.
+  state: IsolationStateSchema.optional(),
+});
+export type SandboxBlockedEventMeta = z.infer<typeof SandboxBlockedEventMetaSchema>;
+
 export const DispatchEventSourceSchema = z.enum(["worker", "daemon", "workflow", "sweeper"]);
 export type DispatchEventSource = z.infer<typeof DispatchEventSourceSchema>;
 

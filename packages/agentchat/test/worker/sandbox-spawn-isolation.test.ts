@@ -1,0 +1,265 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import type { IsolationEvent } from "@src/worker/isolation-policy.js";
+import { spawnSandboxed, type SpawnSandboxedResult } from "@src/worker/sandbox-spawn.js";
+import type { ResolvedRemoteHeavyConfig } from "@src/worker/testhost-executor.js";
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "penumbra-isolation-spawn-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeFakeClient(dir: string, name: string, body: string): string {
+  const path = join(dir, name);
+  writeFileSync(path, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  return path;
+}
+
+const deferNoRetryClient = (dir: string): string =>
+  writeFakeClient(
+    dir,
+    "defer-no-retry",
+    'echo "testhost-run: DEFER kill switch engaged" >&2\nexit 75',
+  );
+
+const deferThenRunClient = (dir: string): string => {
+  const countFile = join(dir, "client-count");
+  return writeFakeClient(
+    dir,
+    "defer-then-run",
+    `n=$(cat "${countFile}" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "${countFile}"
+if [ "$n" -lt 2 ]; then
+  echo "testhost-run: DEFER warming retry_after_ms=1" >&2
+  exit 75
+fi
+echo "all checks passed"
+exit 0`,
+  );
+};
+
+const successClient = (dir: string): string =>
+  writeFakeClient(dir, "success", 'echo "all checks passed"\nexit 0');
+
+function cfgFor(
+  command: string[],
+  overrides: Partial<ResolvedRemoteHeavyConfig> = {},
+): ResolvedRemoteHeavyConfig {
+  return {
+    backend: "testhost",
+    command,
+    terminals: true,
+    reconciler: true,
+    deadlineSlackMs: 0,
+    ...overrides,
+  };
+}
+
+async function spawnTerminal(
+  dir: string,
+  argv: string[],
+  cfg: ResolvedRemoteHeavyConfig | null,
+  extra: {
+    isolationRequirement?: "none" | "t1_required";
+    events?: IsolationEvent[];
+  } = {},
+): Promise<SpawnSandboxedResult> {
+  const events = extra.events ?? [];
+  return await spawnSandboxed({
+    argv,
+    cwd: dir,
+    timeoutMs: 10_000,
+    outputMaxBytes: 65_536,
+    ...(Bun.env["PATH"] !== undefined ? { path: Bun.env["PATH"] } : {}),
+    worktreeRoot: dir,
+    remoteHeavy: () => cfg,
+    ...(extra.isolationRequirement !== undefined
+      ? { isolationRequirement: extra.isolationRequirement }
+      : {}),
+    isolationEvents: (event: IsolationEvent): void => {
+      events.push(event);
+    },
+  });
+}
+
+const testArgv = ["bun", "test"];
+const buildArgv = ["bun", "run", "build"];
+
+describe("spawnSandboxed isolation enforcement (default off)", () => {
+  test("without an isolation requirement a defer verdict still falls back to local", async () => {
+    const dir = realpathSync(tempDir());
+    const client = deferNoRetryClient(dir);
+    const events: IsolationEvent[] = [];
+    const result = await spawnTerminal(dir, testArgv, cfgFor([client]), { events });
+    expect(result.executor).toBe("local");
+    expect(result.executorFallbackReason).toBe("defer:kill switch engaged");
+    expect(result.isolationState).toBeUndefined();
+    expect(events).toEqual([]);
+  });
+
+  test("a requirement-less handoff with on_refusal local is untouched", async () => {
+    const dir = realpathSync(tempDir());
+    const client = deferNoRetryClient(dir);
+    const result = await spawnTerminal(dir, testArgv, cfgFor([client], { onRefusal: "local" }), {
+      isolationRequirement: "none",
+    });
+    expect(result.executor).toBe("local");
+    expect(result.executorFallbackReason).toBe("defer:kill switch engaged");
+  });
+});
+
+describe("spawnSandboxed isolation enforcement (t1_required)", () => {
+  test("a defer refusal with no retry hint blocks instead of running on the host", async () => {
+    const dir = realpathSync(tempDir());
+    const client = deferNoRetryClient(dir);
+    const cfg = cfgFor([client], { backend: "llamactl", sandboxCommand: [client] });
+    const events: IsolationEvent[] = [];
+    const result = await spawnTerminal(dir, testArgv, cfg, {
+      isolationRequirement: "t1_required",
+      events,
+    });
+    expect(result.exitCode).toBe(75);
+    expect(result.isolationState).toBe("blocked_isolation");
+    expect(result.isolationBlockReason).toBe("defer:kill switch engaged");
+    expect(result.output).toContain("defer:kill switch engaged");
+    expect(result.executor).toBeUndefined();
+    expect(events).toEqual([
+      { kind: "sandbox.refused", meta: { reason: "defer:kill switch engaged" } },
+      {
+        kind: "sandbox.blocked",
+        meta: { reason: "defer:kill switch engaged", state: "blocked_isolation" },
+      },
+    ]);
+  });
+
+  test("the testhost backend cannot satisfy t1_required even before a refusal", async () => {
+    const dir = realpathSync(tempDir());
+    const client = successClient(dir);
+    const events: IsolationEvent[] = [];
+    const result = await spawnTerminal(dir, testArgv, cfgFor([client]), {
+      isolationRequirement: "t1_required",
+      events,
+    });
+    expect(result.isolationState).toBe("blocked_isolation");
+    expect(result.isolationBlockReason).toBe("no_t1_backend");
+    expect(result.output).toContain("no_t1_backend");
+    expect(result.executor).toBeUndefined();
+    expect(events).toEqual([
+      { kind: "sandbox.blocked", meta: { reason: "no_t1_backend", state: "blocked_isolation" } },
+    ]);
+  });
+
+  test("a build-class command blocks naming the missing build class", async () => {
+    const dir = realpathSync(tempDir());
+    const client = successClient(dir);
+    const events: IsolationEvent[] = [];
+    const result = await spawnTerminal(dir, buildArgv, cfgFor([client]), {
+      isolationRequirement: "t1_required",
+      events,
+    });
+    expect(result.isolationState).toBe("blocked_isolation");
+    expect(result.isolationBlockReason).toBe("no_build_class_offered");
+    expect(result.output).toContain("no_build_class_offered");
+    expect(events).toEqual([
+      {
+        kind: "sandbox.blocked",
+        meta: { reason: "no_build_class_offered", state: "blocked_isolation" },
+      },
+    ]);
+  });
+
+  test("remote routing disabled blocks instead of falling back to the host", async () => {
+    const dir = realpathSync(tempDir());
+    const events: IsolationEvent[] = [];
+    const result = await spawnTerminal(dir, testArgv, null, {
+      isolationRequirement: "t1_required",
+      events,
+    });
+    expect(result.isolationState).toBe("blocked_isolation");
+    expect(result.isolationBlockReason).toBe("remote_disabled");
+    expect(events).toEqual([
+      { kind: "sandbox.blocked", meta: { reason: "remote_disabled", state: "blocked_isolation" } },
+    ]);
+  });
+
+  test("a non-heavy command still runs locally under enforcement", async () => {
+    const dir = realpathSync(tempDir());
+    const result = await spawnTerminal(dir, ["echo", "plain"], cfgFor([deferNoRetryClient(dir)]), {
+      isolationRequirement: "t1_required",
+    });
+    expect(result.executor).toBe("local");
+    expect(result.executorFallbackReason).toBe("not_heavy");
+    expect(result.output).toContain("plain");
+    expect(result.isolationState).toBeUndefined();
+  });
+
+  test("the llamactl backend satisfies t1_required and runs the check remotely", async () => {
+    const dir = realpathSync(tempDir());
+    const client = successClient(dir);
+    const cfg = cfgFor([client], {
+      backend: "llamactl",
+      sandboxCommand: [client],
+    });
+    const result = await spawnTerminal(dir, testArgv, cfg, {
+      isolationRequirement: "t1_required",
+    });
+    expect(result.isolationState).toBeUndefined();
+    expect(result.executor).toBe("cell");
+    expect(result.exitCode).toBe(0);
+  });
+
+  test("on_refusal block enforces even a requirement-none handoff", async () => {
+    const dir = realpathSync(tempDir());
+    const client = deferNoRetryClient(dir);
+    const result = await spawnTerminal(dir, testArgv, cfgFor([client], { onRefusal: "block" }), {
+      isolationRequirement: "none",
+    });
+    expect(result.isolationState).toBe("blocked_isolation");
+    expect(result.isolationBlockReason).toBe("defer:kill switch engaged");
+  });
+
+  test("a defer with a retry hint retries and reports the attempt that ran", async () => {
+    const dir = realpathSync(tempDir());
+    const client = deferThenRunClient(dir);
+    const cfg = cfgFor([client], { backend: "llamactl", sandboxCommand: [client] });
+    const events: IsolationEvent[] = [];
+    const result = await spawnTerminal(dir, testArgv, cfg, {
+      isolationRequirement: "t1_required",
+      events,
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.executor).toBe("cell");
+    expect(result.isolationState).toBeUndefined();
+    expect(events.every((event) => event.kind === "sandbox.refused")).toBe(true);
+    expect(events.length).toBeGreaterThanOrEqual(1);
+    expect(events.at(-1)).toEqual({
+      kind: "sandbox.refused",
+      meta: { reason: "defer:warming retry_after_ms=1", retry_after_ms: 1 },
+    });
+  });
+});
+
+test("a blocked spawn leaves no host-side side effects", async () => {
+  const dir = realpathSync(tempDir());
+  const marker = join(dir, "host-ran");
+  const client = writeFakeClient(
+    dir,
+    "touch-marker",
+    `echo "testhost-run: DEFER engaged" >&2\nexit 75`,
+  );
+  const result = await spawnTerminal(dir, ["bun", "test"], cfgFor([client]), {
+    isolationRequirement: "t1_required",
+  });
+  expect(result.isolationState).toBe("blocked_isolation");
+  expect(existsSync(marker)).toBe(false);
+});

@@ -20,6 +20,16 @@ export type HandoffStatus = z.infer<typeof HandoffStatusSchema>;
 
 const NumericBoolean = z.preprocess((v) => (v === 1 ? true : v === 0 ? false : v), z.boolean());
 
+// #713: the dispatcher's isolation intent for a handoff. "t1_required" means a
+// sandbox refusal must never fall back to running the command on the host.
+export const IsolationRequirementSchema = z.enum(["none", "t1_required"]);
+export type IsolationRequirement = z.infer<typeof IsolationRequirementSchema>;
+
+// Additive terminal marker beside `status`: the dispatch ended because a
+// required isolation could not be met, not because the check itself failed.
+export const IsolationStateSchema = z.enum(["blocked_isolation", "blocked_isolation_timeout"]);
+export type IsolationState = z.infer<typeof IsolationStateSchema>;
+
 export const HandoffRowSchema = z
   .object({
     handoff_id: z.string(),
@@ -53,6 +63,8 @@ export const HandoffRowSchema = z
     permission_profile: PermissionProfileSchema.nullable().optional(),
     caller_cwd: z.string().nullable().optional(),
     cwd_override: z.string().nullable().optional(),
+    isolation_requirement: IsolationRequirementSchema.nullable().optional(),
+    isolation_state: IsolationStateSchema.nullable().optional(),
   })
   .loose();
 export type HandoffRow = z.infer<typeof HandoffRowSchema>;
@@ -134,6 +146,9 @@ export const HandoffStatusResponseSchema = z
     started_at: z.string(),
     resolved_at: z.string().nullable(),
     latency_seconds: z.number().nullable(),
+    // #713: additive sub-state beside `status`; set when the dispatch ended
+    // because a required isolation could not be met.
+    isolation_state: IsolationStateSchema.nullable().optional(),
     reliability: HandoffStatusReliabilitySchema,
   })
   .loose();

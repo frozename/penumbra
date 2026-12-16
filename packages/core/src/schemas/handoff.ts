@@ -1,4 +1,8 @@
-import { PermissionProfileSchema } from "@penumbra/api-contract";
+import {
+  IsolationRequirementSchema,
+  IsolationStateSchema,
+  PermissionProfileSchema,
+} from "@penumbra/api-contract";
 import { z } from "zod";
 
 import { AgentTaskTypeSchema } from "./agent-performance.js";
@@ -66,6 +70,8 @@ export const HandoffRowSchema = z.object({
   permission_profile: PermissionProfileSchema.nullable().optional(),
   caller_cwd: z.string().nullable().optional(),
   cwd_override: z.string().nullable().optional(),
+  isolation_requirement: IsolationRequirementSchema.nullable().optional(),
+  isolation_state: IsolationStateSchema.nullable().optional(),
 });
 export type HandoffRow = z.infer<typeof HandoffRowSchema>;
 
