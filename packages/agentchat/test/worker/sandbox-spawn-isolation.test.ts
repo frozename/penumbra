@@ -51,6 +51,24 @@ exit 0`,
 const successClient = (dir: string): string =>
   writeFakeClient(dir, "success", 'echo "all checks passed"\nexit 0');
 
+const deferWithHintClient = (dir: string, hintMs: number): string =>
+  writeFakeClient(
+    dir,
+    `defer-hint-${String(hintMs)}`,
+    `echo "testhost-run: DEFER engaged retry_after_ms=${String(hintMs)}" >&2\nexit 75`,
+  );
+
+function fakeClock(): { nowMs: () => number; sleepMs: (ms: number) => Promise<void> } {
+  let now = 0;
+  return {
+    nowMs: (): number => now,
+    sleepMs: (ms: number): Promise<void> => {
+      now += ms;
+      return Promise.resolve();
+    },
+  };
+}
+
 function cfgFor(
   command: string[],
   overrides: Partial<ResolvedRemoteHeavyConfig> = {},
@@ -72,13 +90,15 @@ async function spawnTerminal(
   extra: {
     isolationRequirement?: "none" | "t1_required";
     events?: IsolationEvent[];
+    timeoutMs?: number;
+    timing?: { nowMs: () => number; sleepMs: (ms: number) => Promise<void> };
   } = {},
 ): Promise<SpawnSandboxedResult> {
   const events = extra.events ?? [];
   return await spawnSandboxed({
     argv,
     cwd: dir,
-    timeoutMs: 10_000,
+    timeoutMs: extra.timeoutMs ?? 10_000,
     outputMaxBytes: 65_536,
     ...(Bun.env["PATH"] !== undefined ? { path: Bun.env["PATH"] } : {}),
     worktreeRoot: dir,
@@ -89,6 +109,7 @@ async function spawnTerminal(
     isolationEvents: (event: IsolationEvent): void => {
       events.push(event);
     },
+    ...(extra.timing !== undefined ? { isolationRetryTiming: extra.timing } : {}),
   });
 }
 
@@ -262,4 +283,37 @@ test("a blocked spawn leaves no host-side side effects", async () => {
   });
   expect(result.isolationState).toBe("blocked_isolation");
   expect(existsSync(marker)).toBe(false);
+});
+
+describe("isolation retry budget (fake clock)", () => {
+  test("retries run until the attempt's wall-clock deadline, past the per-command timeout", async () => {
+    const dir = realpathSync(tempDir());
+    const client = deferWithHintClient(dir, 20_000);
+    const cfg = cfgFor([client], {
+      backend: "llamactl",
+      sandboxCommand: [client],
+      deadlineSlackMs: 30_000,
+    });
+    const events: IsolationEvent[] = [];
+    const result = await spawnTerminal(dir, testArgv, cfg, {
+      isolationRequirement: "t1_required",
+      events,
+      timeoutMs: 10_000,
+      timing: fakeClock(),
+    });
+    expect(result.isolationState).toBe("blocked_isolation_timeout");
+    expect(result.exitCode).toBe(75);
+    const refused = events.filter((event) => event.kind === "sandbox.refused");
+    // The deadline is timeoutMs + slack = 40s: refusals at t=0 and t=20s both
+    // retry, and only the third refusal (t=40s) exhausts the budget. A budget
+    // of timeoutMs alone would have blocked after the first refusal.
+    expect(refused).toHaveLength(3);
+    expect(events.at(-1)).toEqual({
+      kind: "sandbox.blocked",
+      meta: {
+        reason: "defer:engaged retry_after_ms=20000",
+        state: "blocked_isolation_timeout",
+      },
+    });
+  });
 });

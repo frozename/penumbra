@@ -90,6 +90,8 @@ export interface SpawnSandboxedOpts {
   isolationRequirement?: IsolationRequirement | undefined;
   /** #713: terminal-path audit sink for sandbox.refused / sandbox.blocked events. */
   isolationEvents?: IsolationEmit | undefined;
+  /** #713: fake-clock seam for the isolation retry loop (tests only). */
+  isolationRetryTiming?: { nowMs: () => number; sleepMs: (ms: number) => Promise<void> };
 }
 
 export const SANDBOX_EXEC_PATH = "/usr/bin/sandbox-exec";
@@ -490,9 +492,13 @@ async function resolveRemoteRefusal(input: RemoteRefusalInput): Promise<SpawnSan
   }
   const outcome = await runIsolationRetries<TerminalRemoteResult>({
     reason: refusal.reason,
-    budgetMs: opts.timeoutMs,
-    nowMs: (): number => performance.now() - attemptStartedAtMs,
-    sleepMs: (ms: number): Promise<void> => Bun.sleep(ms),
+    // The retry budget is the attempt's wall-clock deadline, not the
+    // per-command timeout: every launch gets timeoutMs + deadlineSlackMs, so
+    // a budget of timeoutMs alone would outlive the attempt's own deadline.
+    budgetMs: opts.timeoutMs + attempt.cfg.deadlineSlackMs,
+    nowMs:
+      opts.isolationRetryTiming?.nowMs ?? ((): number => performance.now() - attemptStartedAtMs),
+    sleepMs: opts.isolationRetryTiming?.sleepMs ?? Bun.sleep,
     isAborted: (): boolean => opts.signal?.aborted === true,
     emit: opts.isolationEvents,
     retry: input.launch,
