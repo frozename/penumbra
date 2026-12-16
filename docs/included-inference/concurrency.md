@@ -123,8 +123,7 @@ example `included-openai-2-executor-acp` next to
 
 Except for the shared scoped-jobs link, every mutable path above lives
 inside the seat home, and the gate writes there only inside each dispatch's
-own UUID-named subdirectory, so N sibling homes give N isolated sessions
-with no code change.
+own UUID-named subdirectory, so N sibling homes give N isolated sessions.
 
 Scoped delivery follows the same grammar. The delivery evidence gate accepts
 every seat name the shared parser resolves to an `executor` role on a
@@ -153,9 +152,10 @@ index on `jobs(lane)` allows one running job per lane, so each drain claims
 at most one job per group. Keep such groups at 1 until #732 lands; raising
 `max_in_flight` above 1 breaks `chain submit` and `chain drain`.
 
-After #732 the pool-busy probe is count-based, and each drain claims up to
-the group's `max_in_flight` minus the group's current in-flight count; the
-group cap governs drain concurrency. With `PENUMBRA_SCOPED_POOL_DEFER=1`
+The defer probe is implemented by PR #732 as a count-based pool-busy check:
+each drain claims up to the group's `max_in_flight` minus the group's
+current in-flight count, so the group cap governs drain concurrency. This
+section assumes #732 has landed. With `PENUMBRA_SCOPED_POOL_DEFER=1`
 the probe counts the group's scoped-queue claims plus the daemon's
 in-flight handoffs for the group's seats, so handoffs submitted directly
 via `chain_start` outside the scoped queue consume the same claim budget.
@@ -178,9 +178,10 @@ Owner steps per new seat:
    itself must satisfy the scoped-work seat grammar the shared parser in
    `packages/cli/src/commands/scoped-seat.ts` enforces — `parseWork` in the
    same file uses it, and scoped delivery validates through it too: the role
-   token sits directly before `-acp`, with any numbering earlier in the name
-   (so `included-openai-2-executor-acp` is a valid sibling name and a suffix
-   after the role is not).
+   token sits directly before `-acp`, and a sibling ordinal is accepted only
+   for a delivery provider and only from 2 up (so `included-openai-2-executor-acp`
+   is a valid sibling name, `included-openai-1-executor-acp` is rejected, and
+   a suffix after the role is not).
 2. Copy `launch.sh` (or, for a scoped seat, `scoped-launch.sh` with
    `work-session.ts` and `projects.json`, and install `scoped-preload.ts`
    under the name `loopback.ts` next to it, since that is the file
