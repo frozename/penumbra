@@ -8,6 +8,7 @@ import type {
 import { DispatchEventKindSchema } from "@penumbra/api-contract";
 import { z } from "zod";
 
+import { getPrincipal } from "../auth.js";
 import { json } from "./_helpers.js";
 import { sseIteratorStream } from "./_sse.js";
 
@@ -36,6 +37,44 @@ const BatchSchema = z.object({
   events: z.array(EventSchema).min(1).max(50),
 });
 
+// #713: the sandbox markers are the only channel by which a dispatch reports
+// that required isolation could not be met, and they drive the sub-state the
+// status route reports. Only the worker that holds the dispatch (or the daemon
+// itself) may post them: a marker is checked against the handoff's own claim,
+// not against a worker_id the caller picks.
+const ISOLATION_EVENT_KINDS: ReadonlySet<DispatchEventKind> = new Set<DispatchEventKind>([
+  "sandbox.refused",
+  "sandbox.blocked",
+]);
+
+function isolationEventForbidden(): Response {
+  return json(
+    {
+      error: {
+        code: "isolation_event_forbidden",
+        message: "sandbox events require the credential of the worker that holds the handoff",
+      },
+    },
+    403,
+  );
+}
+
+function isolationEventAuthError(
+  events: DispatchEventInput[],
+  req: Request,
+  services: Services,
+): Response | null {
+  const principal = getPrincipal(req);
+  if (principal === null) return null;
+  for (const event of events) {
+    if (!ISOLATION_EVENT_KINDS.has(event.kind)) continue;
+    if (principal.kind === "shared") return null;
+    if (services.handoffReader.get(event.handoff_id)?.worker_id === principal.worker_id) continue;
+    return isolationEventForbidden();
+  }
+  return null;
+}
+
 export async function dispatchEventsPostRoute(req: Request, services: Services): Promise<Response> {
   let body: unknown;
   try {
@@ -49,6 +88,12 @@ export async function dispatchEventsPostRoute(req: Request, services: Services):
   }
 
   const events = parsed.data.events as DispatchEventInput[];
+  if (getPrincipal(req) === null) {
+    const unclaimed = events.some((event) => ISOLATION_EVENT_KINDS.has(event.kind));
+    if (unclaimed) return isolationEventForbidden();
+  }
+  const denied = isolationEventAuthError(events, req, services);
+  if (denied !== null) return denied;
   services.dispatchEventLog.recordBatch(events);
   return json({ recorded: events.length });
 }

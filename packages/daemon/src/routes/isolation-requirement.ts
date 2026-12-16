@@ -8,6 +8,7 @@ import {
   SandboxBlockedEventMetaSchema,
 } from "@penumbra/api-contract";
 
+import { getPrincipal } from "../auth.js";
 import { json } from "./_helpers.js";
 
 /**
@@ -106,11 +107,77 @@ export function recordIsolationRequirement(
 }
 
 /**
+ * #713: the requirement a worker principal must carry into a chain it starts
+ * itself. The no-lowering rule can only compare against a parent, so a root
+ * start would let a constrained dispatch's worker open an unconstrained sibling
+ * chain. A worker instead inherits the strictest requirement among the handoffs
+ * it currently holds.
+ */
+export function workerHeldRequirement(
+  services: Services,
+  worker_id: string,
+): IsolationRequirement | null {
+  const rows = services.db
+    .query<
+      { handoff_id: string },
+      [string]
+    >(`SELECT handoff_id FROM handoffs WHERE worker_id = ? AND status = 'dispatched'`)
+    .all(worker_id);
+  let held: IsolationRequirement | null = null;
+  for (const row of rows) {
+    const requirement = isolationRequirementOf(services, row.handoff_id);
+    if (requirement === null) continue;
+    if (requirement === "t1_required") return requirement;
+    held = requirement;
+  }
+  return held;
+}
+
+/** Raises a resolved requirement to what the calling worker already holds. */
+export function withWorkerInheritedRequirement(
+  requirement: IsolationRequirement | null,
+  req: Request,
+  services: Services,
+): IsolationRequirement | null {
+  const principal = getPrincipal(req);
+  if (principal?.kind !== "worker") return requirement;
+  return workerHeldRequirement(services, principal.worker_id) === "t1_required"
+    ? "t1_required"
+    : requirement;
+}
+
+/**
+ * Same rule for the raw chain-start body: a worker that holds a constrained
+ * dispatch cannot start a parentless chain that drops the constraint.
+ */
+export function raiseRootChainRequirementForWorker(
+  raw: unknown,
+  req: Request,
+  services: Services,
+): unknown {
+  const principal = getPrincipal(req);
+  if (principal?.kind !== "worker") return raw;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return raw;
+  const input = raw as Record<string, unknown>;
+  // A parented start already goes through the no-lowering check.
+  if (input["parent_handoff_id"] !== undefined) return raw;
+  if (workerHeldRequirement(services, principal.worker_id) !== "t1_required") return raw;
+  return { ...input, isolation_requirement: "t1_required" };
+}
+
+/**
  * The additive sub-state reported beside `status`: derived from the newest
  * `sandbox.blocked` event a worker posted for the handoff, so nothing stale
- * outlives the event stream and no column tracks it.
+ * outlives the event stream and no column tracks it. A blocked command is not a
+ * blocked dispatch — the agent carries on and the handoff can still complete —
+ * so a dispatch that completed successfully reports no sub-state.
  */
-export function isolationStateOf(services: Services, handoff_id: string): IsolationState | null {
+export function isolationStateOf(
+  services: Services,
+  handoff_id: string,
+  status: string,
+): IsolationState | null {
+  if (status === "completed") return null;
   const event = services.dispatchEventLog.latestByKind(handoff_id, "sandbox.blocked");
   const parsed = SandboxBlockedEventMetaSchema.safeParse(eventMeta(event));
   if (!parsed.success) return null;

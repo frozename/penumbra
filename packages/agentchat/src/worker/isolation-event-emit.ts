@@ -10,6 +10,8 @@ import type { IsolationEmit } from "./isolation-policy.js";
 
 export interface DispatchIsolationEmitDeps {
   handoffId: string;
+  /** The daemon admits these only from the credential of the posting worker. */
+  workerId: string;
   post: (events: DispatchEventInput[]) => Promise<void>;
   onWarn?: (message: string, err: unknown) => void;
 }
@@ -18,6 +20,7 @@ export function createDispatchIsolationEmit(deps: DispatchIsolationEmitDeps): Is
   return (event) => {
     const input: DispatchEventInput = {
       handoff_id: deps.handoffId,
+      worker_id: deps.workerId,
       source: "worker",
       kind: event.kind,
       ts: new Date().toISOString(),

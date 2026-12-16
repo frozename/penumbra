@@ -4,6 +4,7 @@ import { registerWorkerForTest } from "@penumbra/daemon/test-utils";
 import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
 
+import { setPrincipalForTest } from "@src/auth.js";
 import { chainStartFromInput } from "@src/routes/chains.js";
 import { dispatchEventsPostRoute } from "@src/routes/dispatch-events.js";
 import {
@@ -11,7 +12,7 @@ import {
   handoffsGetRoute,
   handoffsStatusRoute,
 } from "@src/routes/handoffs.js";
-import { isolationRequirementOf } from "@src/routes/isolation-requirement.js";
+import { isolationRequirementOf, isolationStateOf } from "@src/routes/isolation-requirement.js";
 import { createDaemonFetchHandler } from "@src/serve.js";
 
 const SHARED_TOKEN = "shared-test-token";
@@ -32,6 +33,14 @@ let uuidCounter: number;
 
 function isolationOf(handoffId: string): string | null {
   return isolationRequirementOf(services, handoffId);
+}
+
+function isolationStateOfHandoff(handoffId: string): string | null {
+  return isolationStateOf(
+    services,
+    handoffId,
+    services.handoffReader.get(handoffId)?.status ?? "approved",
+  );
 }
 
 function baseStart(extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -261,41 +270,64 @@ describe("POST /handoffs isolation_requirement", () => {
 });
 
 describe("isolation_state recording from the dispatch event stream", () => {
-  async function seedHandoff(): Promise<string> {
+  async function seedHandoff(workerId = "w-owner"): Promise<string> {
     const res = await chainStartFromInput(
       baseStart({ isolation_requirement: "t1_required" }),
       services,
     );
     const body = (await res.json()) as { handoff_id: string };
+    // A worker only posts sandbox markers while it holds the dispatch.
+    db.query("UPDATE handoffs SET worker_id = ? WHERE handoff_id = ?").run(
+      workerId,
+      body.handoff_id,
+    );
     return body.handoff_id;
   }
 
-  async function postBlocked(handoffId: string, meta: Record<string, unknown>): Promise<Response> {
-    return await dispatchEventsPostRoute(
-      new Request("http://x/dispatch/events", {
-        method: "POST",
-        body: JSON.stringify({
-          events: [
-            {
-              handoff_id: handoffId,
-              source: "worker",
-              kind: "sandbox.blocked",
-              ts: "2026-05-21T10:00:01Z",
-              meta,
-            },
-          ],
-        }),
+  function postBlocked(
+    handoffId: string,
+    meta: Record<string, unknown>,
+    workerId?: string,
+  ): Promise<Response> {
+    return dispatchEventsPostRoute(workerEventRequest(handoffId, meta, workerId), services);
+  }
+
+  function workerEventRequest(
+    handoffId: string,
+    meta: Record<string, unknown>,
+    workerId?: string,
+  ): Request {
+    const req = new Request("http://x/dispatch/events", {
+      method: "POST",
+      body: JSON.stringify({
+        events: [
+          {
+            handoff_id: handoffId,
+            ...(workerId === undefined ? {} : { worker_id: workerId }),
+            source: "worker",
+            kind: "sandbox.blocked",
+            ts: "2026-05-21T10:00:01Z",
+            meta,
+          },
+        ],
       }),
-      services,
-    );
+    });
+    if (workerId !== undefined) {
+      setPrincipalForTest(req, { kind: "worker", worker_id: workerId, token_hash: "h" });
+    }
+    return req;
   }
 
   test("a sandbox.blocked event records the additive sub-state on the handoff", async () => {
     const handoffId = await seedHandoff();
-    const res = await postBlocked(handoffId, {
-      reason: "remote_disabled",
-      state: "blocked_isolation",
-    });
+    const res = await postBlocked(
+      handoffId,
+      {
+        reason: "remote_disabled",
+        state: "blocked_isolation",
+      },
+      "w-owner",
+    );
     expect(res.status).toBe(200);
 
     const status = handoffsStatusRoute(
@@ -306,15 +338,21 @@ describe("isolation_state recording from the dispatch event stream", () => {
     const body = (await status.json()) as { status: string; isolation_state?: string | null };
     expect(body.isolation_state).toBe("blocked_isolation");
     expect(body.status).toBe("approved");
+    expect(isolationStateOfHandoff(handoffId)).toBe("blocked_isolation");
   });
 
   test("a blocked_isolation_timeout event overwrites the sub-state", async () => {
     const handoffId = await seedHandoff();
-    await postBlocked(handoffId, { reason: "remote_disabled", state: "blocked_isolation" });
-    await postBlocked(handoffId, {
-      reason: "budget exhausted",
-      state: "blocked_isolation_timeout",
-    });
+    await postBlocked(
+      handoffId,
+      { reason: "remote_disabled", state: "blocked_isolation" },
+      "w-owner",
+    );
+    await postBlocked(
+      handoffId,
+      { reason: "budget exhausted", state: "blocked_isolation_timeout" },
+      "w-owner",
+    );
 
     const status = handoffsStatusRoute(
       new Request(`http://x/handoffs/${handoffId}/status`),
@@ -327,7 +365,7 @@ describe("isolation_state recording from the dispatch event stream", () => {
 
   test("an event without a valid state leaves the sub-state unset", async () => {
     const handoffId = await seedHandoff();
-    await postBlocked(handoffId, { reason: "remote_disabled" });
+    await postBlocked(handoffId, { reason: "remote_disabled" }, "w-owner");
 
     const status = handoffsStatusRoute(
       new Request(`http://x/handoffs/${handoffId}/status`),
@@ -338,7 +376,7 @@ describe("isolation_state recording from the dispatch event stream", () => {
     expect(body.isolation_state ?? null).toBeNull();
   });
 
-  test("the status response carries isolation_state null for an untouched handoff", async () => {
+  test("the status response omits isolation_state for an untouched handoff", async () => {
     const handoffId = await seedHandoff();
     const status = handoffsStatusRoute(
       new Request(`http://x/handoffs/${handoffId}/status`),
@@ -346,6 +384,127 @@ describe("isolation_state recording from the dispatch event stream", () => {
       services,
     );
     const body = (await status.json()) as { isolation_state?: string | null };
-    expect(body.isolation_state ?? null).toBeNull();
+    expect("isolation_state" in body).toBe(false);
+  });
+
+  test("a sandbox marker posted without a credential is refused", async () => {
+    const handoffId = await seedHandoff();
+    const res = await dispatchEventsPostRoute(
+      workerEventRequest(handoffId, { reason: "remote_disabled", state: "blocked_isolation" }),
+      services,
+    );
+    expect(res.status).toBe(403);
+    const body = (await res.json()) as { error?: { code?: string } };
+    expect(body.error?.code).toBe("isolation_event_forbidden");
+    expect(isolationStateOfHandoff(handoffId)).toBeNull();
+  });
+
+  test("a worker cannot mark a handoff another worker holds", async () => {
+    const handoffId = await seedHandoff("w-owner");
+    const res = await dispatchEventsPostRoute(
+      workerEventRequest(
+        handoffId,
+        { reason: "remote_disabled", state: "blocked_isolation" },
+        "w-intruder",
+      ),
+      services,
+    );
+    expect(res.status).toBe(403);
+    const body = (await res.json()) as { error?: { code?: string } };
+    expect(body.error?.code).toBe("isolation_event_forbidden");
+    expect(isolationStateOfHandoff(handoffId)).toBeNull();
+  });
+
+  test("the daemon may post a sandbox marker for any handoff", async () => {
+    const handoffId = await seedHandoff();
+    const req = new Request("http://x/dispatch/events", {
+      method: "POST",
+      body: JSON.stringify({
+        events: [
+          {
+            handoff_id: handoffId,
+            source: "daemon",
+            kind: "sandbox.blocked",
+            ts: "2026-05-21T10:00:02Z",
+            meta: { reason: "remote_disabled", state: "blocked_isolation" },
+          },
+        ],
+      }),
+    });
+    setPrincipalForTest(req, { kind: "shared", via: "config" });
+    expect((await dispatchEventsPostRoute(req, services)).status).toBe(200);
+    expect(isolationStateOfHandoff(handoffId)).toBe("blocked_isolation");
+  });
+
+  test("a blocked command that later completed reports no isolation sub-state", async () => {
+    const handoffId = await seedHandoff();
+    await postBlocked(
+      handoffId,
+      { reason: "remote_disabled", state: "blocked_isolation" },
+      "w-owner",
+    );
+    db.query("UPDATE handoffs SET status = 'completed', resolved_at = ? WHERE handoff_id = ?").run(
+      "2026-05-21T10:05:00Z",
+      handoffId,
+    );
+
+    const body = (await handoffsStatusRoute(
+      new Request(`http://x/handoffs/${handoffId}/status`),
+      handoffId,
+      services,
+    ).json()) as { status: string; isolation_state?: string | null };
+    expect(body.status).toBe("completed");
+    expect("isolation_state" in body).toBe(false);
+  });
+
+  test("a worker holding a constrained dispatch cannot start a requirement-free root chain", async () => {
+    const held = await seedHandoff();
+    db.query("UPDATE handoffs SET status = 'dispatched', worker_id = ? WHERE handoff_id = ?").run(
+      "w-holder",
+      held,
+    );
+    const fetchHandler = createDaemonFetchHandler({ services, token: SHARED_TOKEN });
+    const { worker_token } = await registerWorkerForTest({
+      baseUrl: "http://x",
+      sharedBearer: SHARED_TOKEN,
+      worker_id: "w-holder",
+      fetcher: makeFetcher(fetchHandler),
+    });
+    const res = await fetchHandler(
+      new Request("http://x/chains/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${worker_token}` },
+        body: JSON.stringify(baseStart()),
+      }),
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { handoff_id: string };
+    expect(isolationOf(body.handoff_id)).toBe("t1_required");
+  });
+
+  test("a worker holding an unconstrained dispatch keeps a requirement-free root chain", async () => {
+    const held = await chainStartFromInput(baseStart(), services);
+    const heldBody = (await held.json()) as { handoff_id: string };
+    db.query("UPDATE handoffs SET status = 'dispatched', worker_id = ? WHERE handoff_id = ?").run(
+      "w-free",
+      heldBody.handoff_id,
+    );
+    const fetchHandler = createDaemonFetchHandler({ services, token: SHARED_TOKEN });
+    const { worker_token } = await registerWorkerForTest({
+      baseUrl: "http://x",
+      sharedBearer: SHARED_TOKEN,
+      worker_id: "w-free",
+      fetcher: makeFetcher(fetchHandler),
+    });
+    const res = await fetchHandler(
+      new Request("http://x/chains/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${worker_token}` },
+        body: JSON.stringify(baseStart()),
+      }),
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { handoff_id: string };
+    expect(isolationOf(body.handoff_id)).toBeNull();
   });
 });

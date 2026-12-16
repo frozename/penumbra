@@ -1251,6 +1251,7 @@ function buildDispatchExecutor(
       : {}),
     isolationEvents: createDispatchIsolationEmit({
       handoffId: handoff.handoff_id,
+      workerId,
       post: (events) => client.postDispatchEvents(events),
       onWarn: (message, err) => {
         log.warn({ event: "isolation.event_post_failed" }, message);

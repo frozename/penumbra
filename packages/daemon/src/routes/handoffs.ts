@@ -45,6 +45,7 @@ import {
   isolationStateOf,
   recordIsolationRequirement,
   resolveIsolationRequirementForServices,
+  withWorkerInheritedRequirement,
 } from "./isolation-requirement.js";
 import {
   resolveSingleRoute,
@@ -636,6 +637,8 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
 
   const gates = createGates(parsed.data, services);
   if (gates.response) return gates.response;
+  // #713: a worker may not open an unconstrained sibling of a dispatch it holds.
+  const requirement = withWorkerInheritedRequirement(gates.requirement, req, services);
 
   const depthResponse = enforceRecursionDepthGuard(parsed.data, services);
   if (depthResponse) return depthResponse;
@@ -758,7 +761,7 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
       caller_cwd: resolveEffectiveCallerCwd(parsed.data, services),
       cwd_override: null,
     });
-    recordIsolationRequirement(services, handoff_id, gates.requirement, ts);
+    recordIsolationRequirement(services, handoff_id, requirement, ts);
   })();
 
   return json({
@@ -1663,7 +1666,7 @@ export function handoffsStatusRoute(
   const reliability = buildDispatchAuditReportForHandoff(services, row);
   // #713: additive and unset for almost every dispatch, so it is omitted rather
   // than sent as null: the lean status shape stays byte-identical for the rest.
-  const isolationState = isolationStateOf(services, handoff_id);
+  const isolationState = isolationStateOf(services, handoff_id, row.status);
 
   return json({
     handoff_id,
