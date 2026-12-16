@@ -188,8 +188,13 @@ test("a running queue claim holds its pool before the daemon records its handoff
   claim(reviewer, "completed");
   const probe = poolProbe(root, on, loadSeats)!;
   expect(flat(await probe([executor, reviewer]))).toEqual({ anthropic: 0, openai: 0 });
+  expect(await poolIdle(root, on, loadSeats)!(executor)).toBe(true);
   claim(peer, "running");
-  expect(flat(await probe([executor, reviewer]))).toEqual({ anthropic: 1, openai: 0 });
+  // The drain probe reports the daemon-side hold only: the claim transaction
+  // counts the queue's own running claims itself and decrements per claim.
+  expect(flat(await probe([executor, reviewer]))).toEqual({ anthropic: 0, openai: 0 });
+  // The delivery idle check has no in-transaction count, so it still adds the
+  // queue's running claims to the same daemon hold.
   expect(await poolIdle(root, on, loadSeats)!(executor)).toBe(false);
 });
 
@@ -228,8 +233,13 @@ test("queue claims count toward the group max_in_flight, not merely any claim", 
   q.close();
   const jobs = new Database(join(root, "scoped-work", "jobs.sqlite"));
   jobs.run("UPDATE jobs SET state='running' WHERE id=?", [first]);
-  expect(flat(await wide([executor, peer]))).toEqual({ anthropic: 1 });
+  // The drain probe never sees the queue's own claims, however many run...
+  expect(flat(await wide([executor, peer]))).toEqual({ anthropic: 0 });
+  // ...while the idle check counts them against the group max: one claim on a
+  // sibling seat still leaves the max-2 group a slot.
+  expect(await poolIdle(root, on, wideLoadSeats)!(executor)).toBe(true);
   jobs.run("UPDATE jobs SET state='running' WHERE id=?", [second]);
   jobs.close();
-  expect(flat(await wide([executor, peer]))).toEqual({ anthropic: 2 });
+  // The group's second claim fills it.
+  expect(await poolIdle(root, on, wideLoadSeats)!(executor)).toBe(false);
 });
