@@ -2,8 +2,7 @@ import { createHash } from "node:crypto";
 
 import { createScopedDispatcher } from "./chain-implement.js";
 import { conduct, parseWork, sessionDirectory } from "./chain-work.js";
-import { deliveryProviders } from "./delivery-tree.js";
-import { parseScopedSeat } from "./scoped-seat.js";
+import { deliveryProviders, parseScopedSeat } from "./scoped-seat.js";
 
 interface Review {
   project_id: string;

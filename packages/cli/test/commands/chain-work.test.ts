@@ -82,6 +82,20 @@ test("the shared seat parser splits provider, sibling ordinal and role", () => {
   ])
     expect(parseScopedSeat(bad)).toBeUndefined();
 });
+test("the shared seat parser takes a sibling ordinal only for delivery providers from 2 up", () => {
+  // A trailing number off a delivery provider stays part of the provider name.
+  expect(parseScopedSeat("included-gpt-4-executor-acp")).toEqual({
+    provider: "gpt-4",
+    index: undefined,
+    role: "executor",
+  });
+  for (const bad of [
+    "included-openai-1-executor-acp",
+    "included-anthropic-1-reviewer-acp",
+    "included-openai-1-planner-acp",
+  ])
+    expect(parseScopedSeat(bad)).toBeUndefined();
+});
 test("read and search expose only the operator's immutable snapshot and stop at the budget", () => {
   for (const action of [
     { op: "read", file: "outside.ts" },

@@ -15,9 +15,12 @@ import type { Policy } from "./delivery-policy.js";
 import { checkSources } from "./chain-watch.js";
 import { parseWork } from "./chain-work.js";
 import { withHookPath } from "./delivery-github.js";
-import { parseScopedSeat, type ScopedSeat, scopedSeatName } from "./scoped-seat.js";
-
-export const deliveryProviders = new Set(["anthropic", "openai"]);
+import {
+  deliveryProviders,
+  parseScopedSeat,
+  type ScopedSeat,
+  scopedSeatName,
+} from "./scoped-seat.js";
 
 export const hash = (s: string): string => Bun.SHA256.hash(s, "hex");
 export function requireProof(condition: unknown): asserts condition {
