@@ -8,10 +8,14 @@ function formatSse(evt: EmittedPermissionEvent): string {
 
 function parseLastEventSeq(header: string | null): number | null {
   if (!header) return null;
-  // Format: "seq:<n>" — uses a prefix so future event-id schemes can co-exist.
-  const m = /^seq:(\d+)$/.exec(header);
-  if (!m) return null;
-  return Number(m[1]);
+  // Legacy form: "seq:<n>".
+  const legacy = /^seq:(\d+)$/.exec(header);
+  if (legacy) return Number(legacy[1]);
+  // Emitted form: "<permission_id>:<seq>" — an EventSource client echoes back
+  // the last id it received, so resume must accept exactly what formatSse writes.
+  const emitted = /^(?:.+):(\d+)$/.exec(header);
+  if (emitted) return Number(emitted[1]);
+  return null;
 }
 
 export function permissionsEventsRoute(req: Request, services: Services): Response {
