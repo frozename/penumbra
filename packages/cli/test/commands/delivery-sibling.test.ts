@@ -164,6 +164,21 @@ test("an unreadable config blocks sibling reviewer selection instead of falling 
   }
 });
 
+test("recordedReviewer takes the primary reviewer or the seat's own sibling ordinal only", () => {
+  const sibling = parseScopedSeat("included-openai-2-executor-acp")!;
+  expect(recordedReviewer(sibling, "included-anthropic-reviewer-acp")).toBe(true);
+  expect(recordedReviewer(sibling, "included-anthropic-2-reviewer-acp")).toBe(true);
+  expect(recordedReviewer(sibling, "included-anthropic-3-reviewer-acp")).toBe(false);
+  expect(recordedReviewer(sibling, "included-openai-reviewer-acp")).toBe(false);
+  expect(recordedReviewer(sibling, "included-anthropic-2-executor-acp")).toBe(false);
+  const primary = parseScopedSeat("included-openai-executor-acp")!;
+  expect(recordedReviewer(primary, "included-anthropic-reviewer-acp")).toBe(true);
+  expect(recordedReviewer(primary, "included-anthropic-2-reviewer-acp")).toBe(false);
+  const anthropic = parseScopedSeat("included-anthropic-2-executor-acp")!;
+  expect(recordedReviewer(anthropic, "included-openai-2-reviewer-acp")).toBe(true);
+  expect(recordedReviewer(anthropic, "included-openai-3-reviewer-acp")).toBe(false);
+});
+
 test("a sibling delivery waits restartably while the config is unreadable", async () => {
   const broken = realpathSync(mkdtempSync(join(tmpdir(), "seat-config-")));
   configDirs.push(broken);

@@ -273,12 +273,15 @@ export function reviewSeat(seat: ScopedSeat): string {
 // Later ticks validate the reviewer recorded with the review evidence against
 // this static rule instead of recomputing selection from live config: a seat
 // registered after review start, or a config outage, must neither re-route nor
-// fence a recorded delivery.
+// fence a recorded delivery. A recorded reviewer must be the opposite
+// provider's reviewer with no ordinal (the primary fallback) or the seat's own
+// sibling ordinal.
 export function recordedReviewer(seat: ScopedSeat, reviewer: string): boolean {
   const recorded = parseScopedSeat(reviewer);
   return (
     recorded?.role === "reviewer" &&
-    recorded.provider === (seat.provider === "openai" ? "anthropic" : "openai")
+    recorded.provider === (seat.provider === "openai" ? "anthropic" : "openai") &&
+    (recorded.index === undefined || recorded.index === seat.index)
   );
 }
 
