@@ -335,8 +335,16 @@ function migrateQueueSchema(db: Database, clock: () => number): void {
       .get(table, name)?.one === 1;
   if (!hasColumn("jobs", "dispatching"))
     db.run("ALTER TABLE jobs ADD COLUMN dispatching INTEGER NOT NULL DEFAULT 0");
-  if (!hasColumn("claims", "max_in_flight"))
+  if (!hasColumn("claims", "max_in_flight")) {
+    // Every claim row predates the column and defaults to one slot, so dead
+    // claim recovery can never release a multi-slot group's claim: fence
+    // these running rows exactly like the claimless ones below.
+    db.run(
+      "UPDATE jobs SET state='unconfirmed',receipt=?,updated=? WHERE state='running' AND EXISTS(SELECT 1 FROM claims WHERE job=jobs.id)",
+      [JSON.stringify({ failure: "crashed" }), clock()],
+    );
     db.run("ALTER TABLE claims ADD COLUMN max_in_flight INTEGER NOT NULL DEFAULT 1");
+  }
   if (!hasColumn("claims", "token"))
     db.run("ALTER TABLE claims ADD COLUMN token TEXT NOT NULL DEFAULT ''");
   db.run("DELETE FROM claims WHERE job NOT IN(SELECT id FROM jobs WHERE state='running')");

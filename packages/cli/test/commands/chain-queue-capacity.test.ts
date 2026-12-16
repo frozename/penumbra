@@ -510,6 +510,24 @@ test("the upgrade fences pre-upgrade running rows that have no claim to recover"
   q.close();
 });
 
+test("the upgrade fences pre-upgrade running rows that already hold a claim", () => {
+  const dir = root();
+  mkdirSync(join(dir, "scoped-work"), { mode: 0o700 });
+  const db = new Database(dbFile(dir));
+  db.run(`CREATE TABLE jobs(id TEXT PRIMARY KEY,agent TEXT NOT NULL,lane TEXT NOT NULL,project_id TEXT NOT NULL,state TEXT NOT NULL,created INTEGER NOT NULL,updated INTEGER NOT NULL,request TEXT NOT NULL,receipt TEXT,handoff_id TEXT);
+ CREATE TABLE claims(job TEXT PRIMARY KEY,pid INTEGER NOT NULL);`);
+  db.run(
+    "INSERT INTO jobs VALUES('legacy','included-first-reviewer-acp','first','cell','running',1,1,'{}',NULL,NULL)",
+  );
+  db.run("INSERT INTO claims VALUES('legacy',?)", [process.pid]);
+  db.close();
+  const q = open(dir);
+  expect(q.detail("legacy")).toMatchObject({ state: "unconfirmed", handoff_id: null });
+  expect(q.detail("legacy").receipt).toEqual({ failure: "crashed" });
+  expect(read(dir, "SELECT 1 AS one FROM claims WHERE job=?", "legacy")).toBeNull();
+  q.close();
+});
+
 test("seats sharing a capacity group must agree on max_in_flight", () => {
   const agree = [
     { capacity_group: { id: "g", max_in_flight: 2 } },
