@@ -164,7 +164,7 @@ test("an unreadable config blocks sibling reviewer selection instead of falling 
   }
 });
 
-test("a sibling delivery stays blocked while the config is unreadable", async () => {
+test("a sibling delivery waits restartably while the config is unreadable", async () => {
   const broken = realpathSync(mkdtempSync(join(tmpdir(), "seat-config-")));
   configDirs.push(broken);
   const previous = process.env.PENUMBRA_CONFIG_DIR;
@@ -178,9 +178,13 @@ test("a sibling delivery stays blocked while the config is unreadable", async ()
       "included-openai-2-executor-acp",
     );
     const row = await f.tick();
-    expect(row).toMatchObject({ state: "blocked" });
+    expect(row).toMatchObject({ state: "awaiting-review" });
     expect(f.counts.review).toBe(0);
     expect(f.counts.push).toBe(0);
+    process.env.PENUMBRA_CONFIG_DIR = seatConfig("included-openai-2-executor-acp");
+    const next = await f.tick();
+    expect(next).toMatchObject({ state: "passed", number: 21 });
+    expect(f.counts).toMatchObject({ review: 1, push: 1 });
   } finally {
     if (previous === undefined) delete process.env.PENUMBRA_CONFIG_DIR;
     else process.env.PENUMBRA_CONFIG_DIR = previous;

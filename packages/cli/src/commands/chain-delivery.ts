@@ -271,10 +271,12 @@ async function advance(
       requireProof(current && candidate(storage, current, p).binding === c.binding);
     };
     if (!row) {
+      // A config-read failure while selecting the reviewer must stay restartable,
+      // so it never fences the delivery in the terminal "blocked" state.
+      failure = "awaiting-review";
       // The selected reviewer is recorded with the review evidence here; later
       // ticks never recompute it from live config.
       const reviewer = reviewSeat(c.seat);
-      failure = "awaiting-review";
       await reviewerIdle(rt, reviewer);
       failure = "awaiting-access";
       const base = rt.head(p);
