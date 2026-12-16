@@ -255,7 +255,7 @@ test("identical submissions are recorded once without repeated review or accepta
     const request = JSON.stringify(next, Object.keys(next).sort());
     const id = Bun.SHA256.hash(request, "hex");
     db.run(
-      "INSERT INTO jobs SELECT ?,agent,lane,project_id,state,created,updated,?,receipt,handoff_id FROM jobs",
+      "INSERT INTO jobs SELECT ?,agent,lane,project_id,state,created,updated,?,receipt,handoff_id,dispatching FROM jobs",
       [id, request],
     );
     f.p.jobs.push(id);

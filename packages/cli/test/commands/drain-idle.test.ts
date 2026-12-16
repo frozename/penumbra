@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -81,6 +81,46 @@ test("a missing, unindexed or unsafe queue falls through to the full path", () =
   const open = seeded(false);
   chmodSync(join(open, "scoped-work"), 0o755);
   expect(idleDrainTick(["chain", "drain", "first"], open)).toBe("full");
+});
+
+test("the idle tick recovers a dead multi-slot claim before deciding", () => {
+  const dir = root();
+  const q = openWorkQueue(dir);
+  const id = q.submit(job, lane);
+  q.close();
+  const db = new Database(join(dir, "scoped-work", "jobs.sqlite"));
+  db.run("UPDATE jobs SET state='running',dispatching=0 WHERE id=?", [id]);
+  db.run("INSERT INTO claims(job,pid,max_in_flight,token) VALUES(?,?,?,?)", [
+    id,
+    2147483646,
+    2,
+    "t",
+  ]);
+  db.close();
+  expect(idleDrainTick(["chain", "drain", "first"], dir)).toBe("full");
+  const check = openWorkQueue(dir);
+  expect(check.detail(id)).toMatchObject({ state: "pending", handoff_id: null });
+  check.close();
+});
+
+test("an unmigrated schema falls through to the full path without writing", () => {
+  const dir = root();
+  mkdirSync(join(dir, "scoped-work"), { mode: 0o700 });
+  const file = join(dir, "scoped-work", "jobs.sqlite");
+  const db = new Database(file);
+  db.run(`CREATE TABLE jobs(id TEXT PRIMARY KEY,agent TEXT NOT NULL,lane TEXT NOT NULL,project_id TEXT NOT NULL,state TEXT NOT NULL,created INTEGER NOT NULL,updated INTEGER NOT NULL,request TEXT NOT NULL,receipt TEXT,handoff_id TEXT);
+ CREATE TABLE claims(job TEXT PRIMARY KEY,pid INTEGER NOT NULL);`);
+  db.close();
+  const before = readFileSync(file);
+  expect(idleDrainTick(["chain", "drain", "first"], dir)).toBe("full");
+  expect(readFileSync(file).equals(before)).toBe(true);
+});
+
+test("a missing queue file is never created by the idle check", () => {
+  const dir = root();
+  mkdirSync(join(dir, "scoped-work"), { mode: 0o700 });
+  expect(idleDrainTick(["chain", "drain", "first"], dir)).toBe("full");
+  expect(existsSync(join(dir, "scoped-work", "jobs.sqlite"))).toBe(false);
 });
 
 test("only a well-formed drain command is eligible", () => {
