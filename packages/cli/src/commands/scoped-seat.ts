@@ -14,7 +14,7 @@ export const deliveryProviders = new Set(["openai", "anthropic"]);
 // segment before the role (included-openai-2-executor-acp). A sibling ordinal
 // is accepted only for a delivery provider and only from 2 up; for any other
 // provider a trailing number stays part of the provider name, so
-// included-gpt-4-executor-acp is the seat "gpt-4", never provider "gpt"
+// included-acme-4-executor-acp is the seat "acme-4", never provider "acme"
 // at index 4.
 const pattern = /^included-([a-z0-9]+(?:-[a-z0-9]+)*)-(executor|reviewer|planner)-acp$/;
 const ordinal = /^[1-9]\d*$/;

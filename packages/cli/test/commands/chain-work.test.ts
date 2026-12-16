@@ -84,8 +84,8 @@ test("the shared seat parser splits provider, sibling ordinal and role", () => {
 });
 test("the shared seat parser takes a sibling ordinal only for delivery providers from 2 up", () => {
   // A trailing number off a delivery provider stays part of the provider name.
-  expect(parseScopedSeat("included-gpt-4-executor-acp")).toEqual({
-    provider: "gpt-4",
+  expect(parseScopedSeat("included-acme-4-executor-acp")).toEqual({
+    provider: "acme-4",
     index: undefined,
     role: "executor",
   });
