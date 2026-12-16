@@ -7,6 +7,7 @@ import { join } from "node:path";
 
 import { capacityLimits, openWorkQueue } from "@src/commands/chain-queue.js";
 import { recoverDeadClaims } from "@src/commands/dead-claims.js";
+import { poolProbe } from "@src/commands/pool-busy.js";
 
 import { expectAsyncThrow } from "./_helpers.js";
 
@@ -58,6 +59,21 @@ const busy =
   (...entries: [string, number][]) =>
   (): Promise<Map<string, number>> =>
     Promise.resolve(new Map(entries));
+
+// A daemon database holding no handoffs: the real probe reads it, the queue
+// never writes it.
+const stubDaemon = (dir: string): void => {
+  const db = new Database(join(dir, "db.sqlite"));
+  db.run(`CREATE TABLE handoffs(handoff_id TEXT PRIMARY KEY, status TEXT NOT NULL, to_agent TEXT NOT NULL, redirected_to TEXT, worker_id TEXT, last_dispatch_started_at INTEGER, resolved_by TEXT);
+ CREATE TABLE dispatch_events(handoff_id TEXT NOT NULL, worker_id TEXT, source TEXT NOT NULL, kind TEXT NOT NULL, ts TEXT NOT NULL);
+ CREATE TABLE worker_tokens(worker_id TEXT PRIMARY KEY, revoked_at TEXT, last_seen_at TEXT NOT NULL, issued_at TEXT NOT NULL);`);
+  db.close();
+};
+const deferOn = { PENUMBRA_SCOPED_POOL_DEFER: "1" };
+const wideSeats = (): readonly {
+  name: string;
+  capacity_group?: { id: string; max_in_flight?: number };
+}[] => [{ name: job.agent, capacity_group: { id: "first", max_in_flight: 2 } }];
 
 test("an in-flight pool defers its job without a claim or handoff while other pools proceed", async () => {
   const q = open();
@@ -126,6 +142,60 @@ test("pool headroom below the group cap bounds claims to the remaining slots", a
   expect(runs).toEqual(["one"]);
   expect(q.detail(next)).toMatchObject({ state: "pending" });
   q.close();
+});
+
+test("a probe-on drain counts the queue's own running claim once and refills the freed slot", async () => {
+  // The probe reports only the daemon-side hold: the claim transaction counts
+  // the queue's own running claims, so a second drain must still claim the
+  // second slot while the first claim runs.
+  const dir = root();
+  stubDaemon(dir);
+  const q = open(dir);
+  const held = q.submit({ ...job, instruction: "held" }, lane);
+  const probe = poolProbe(dir, deferOn, wideSeats)!;
+  expect([...(await probe([job.agent]))]).toEqual([["first", 0]]);
+  let release!: () => void;
+  const block = new Promise<void>((r) => (release = r));
+  let started!: () => void;
+  const isRunning = new Promise<void>((resolve) => (started = resolve));
+  const cap2 = (): number => 2;
+  const first = q.drain(
+    lane,
+    ready,
+    async () => {
+      started();
+      await block;
+      return { ok: true };
+    },
+    "first",
+    undefined,
+    probe,
+    cap2,
+  );
+  await isRunning;
+  // The running claim is the queue's own, so the probe still reports zero.
+  expect([...(await probe([job.agent]))]).toEqual([["first", 0]]);
+  const next = q.submit({ ...job, instruction: "next" }, lane);
+  const other = open(dir);
+  let runs = 0;
+  const second = await other.drain(
+    lane,
+    ready,
+    () => {
+      runs++;
+      return Promise.resolve({ ok: true });
+    },
+    "first",
+    undefined,
+    probe,
+    cap2,
+  );
+  expect(second).toEqual([{ id: next, state: "completed" }]);
+  expect(runs).toBe(1);
+  release();
+  expect(await first).toEqual([{ id: held, state: "completed" }]);
+  q.close();
+  other.close();
 });
 
 test("a stale probe snapshot never gives a cap-one group a second running claim", async () => {
@@ -415,8 +485,10 @@ const expectRace = (
     expect(peak).toBe(0);
     for (const id of ids) expect(check.detail(id).state).toBe("pending");
   } else {
-    expect(peak).toBeGreaterThan(0);
-    expect(peak).toBeLessThanOrEqual(cap);
+    // The group must sustain its full external headroom, not merely stay
+    // under the cap: a probe that double-counted the queue's own running
+    // claims would strand slots below this.
+    expect(peak).toBe(cap - outside);
     for (const id of ids) expect(check.detail(id).state).toBe("completed");
   }
 };
@@ -424,8 +496,8 @@ const expectRace = (
 // Spawned children synchronize through FIFOs, never timers: every child has
 // its own gate FIFO, which the parent holds open until every child has
 // connected so a late starter still finds its writer and the release is one
-// barrier. With the probe on, the children report the group's running rows
-// plus `outside` external in-flight, the count shape production returns.
+// barrier. With the probe on, the children report only `outside` external
+// in-flight: production's probe excludes the queue's own running claims.
 const race = async (cap: number, outside: number, procs: number, probe: boolean): Promise<void> => {
   const dir = root();
   const ids = seedRace(dir);

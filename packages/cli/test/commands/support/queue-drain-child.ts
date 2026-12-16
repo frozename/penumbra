@@ -10,9 +10,9 @@ import { openWorkQueue } from "@src/commands/chain-queue.js";
 // DIR/gate-INDEX fifo, reads one start-INDEX-SEQ line per started job on
 // SIGNAL and releases each held run through its own DIR/hold-INDEX-SEQ fifo,
 // so no timer ever orders the overlap and every release write has exactly one
-// reader even when runs overlap. With PROBE on, the busy probe reports the
-// group's running rows plus OUTSIDE external in-flight, the count shape the
-// production probe returns.
+// reader even when runs overlap. With PROBE on, the busy probe reports only
+// OUTSIDE external in-flight: the production probe excludes the queue's own
+// running claims, which the in-transaction count already carries.
 const [dir, log, capText, index, signalPath, outsideText, probeText] = process.argv.slice(2);
 if (!dir || !log || !capText || !index || !signalPath || !probeText)
   throw new Error("usage: queue-drain-child.ts DIR LOG CAP INDEX SIGNAL OUTSIDE PROBE");
@@ -38,17 +38,7 @@ const count = (state: string): boolean => {
     db.close();
   }
 };
-const busy = (): Promise<Map<string, number>> => {
-  const db = new Database(join(dir, "scoped-work", "jobs.sqlite"), { readonly: true });
-  try {
-    const n =
-      db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM jobs WHERE state='running'").get()
-        ?.n ?? 0;
-    return Promise.resolve(new Map([[lane(), n + outside]]));
-  } finally {
-    db.close();
-  }
-};
+const busy = (): Promise<Map<string, number>> => Promise.resolve(new Map([[lane(), outside]]));
 
 // Every child has its own gate fifo and the parent holds all gates open until
 // every child has connected, so a late starter still finds its writer and the

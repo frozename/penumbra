@@ -68,13 +68,17 @@ function ownedHandoffs(jobs: Database | null): string[] {
 export type PoolProbe = (agents: readonly string[]) => Promise<ReadonlyMap<string, number>>;
 
 // Per-group in-flight counts: daemon handoffs for the group's seats, minus any
-// owned by this queue's own claims, plus this queue's running claims. The claim
-// loop decrements the remaining headroom per claim, so a drain never claims
-// more than max_in_flight - in_flight.
+// owned by this queue's own claims. The drain's probe (withQueueClaims false)
+// reports the daemon-side hold only: the claim transaction counts the queue's
+// own running claims itself and decrements the headroom per claim, so adding
+// them here would count every running claim twice. The delivery idle check
+// (true) has no in-transaction count to fall back on and adds the queue's
+// running claims to the same daemon hold.
 function readInFlight(
   storageRoot: string,
   agents: readonly string[],
   seats: () => readonly Seat[],
+  withQueueClaims: boolean,
 ): Map<string, number> {
   const db = new Database(resolveStorageDbPath(storageRoot), { readonly: true });
   let jobs: Database | null = null;
@@ -89,7 +93,10 @@ function readInFlight(
       if (group === undefined) throw new Error("Ungrouped agent " + agent);
       if (counts.has(group.id)) continue;
       const members = all.filter((s) => s.capacity_group?.id === group.id).map((s) => s.name);
-      counts.set(group.id, daemonInFlight(db, members, owned) + queueInFlight(jobs, members));
+      counts.set(
+        group.id,
+        daemonInFlight(db, members, owned) + (withQueueClaims ? queueInFlight(jobs, members) : 0),
+      );
     }
     return counts;
   } finally {
@@ -106,7 +113,7 @@ export function poolProbe(
   if (!getScopedWorkEnv(env).poolDefer) return undefined;
   return (agents): Promise<ReadonlyMap<string, number>> => {
     try {
-      return Promise.resolve(readInFlight(storageRoot, agents, seats));
+      return Promise.resolve(readInFlight(storageRoot, agents, seats, false));
     } catch (error) {
       // Fail closed: the drain treats a rejected probe as zero headroom.
       return Promise.reject(error instanceof Error ? error : new Error("Pool probe failed"));
@@ -119,16 +126,15 @@ export function poolIdle(
   env: NodeJS.ProcessEnv = process.env,
   seats?: () => readonly Seat[],
 ): ((agent: string) => Promise<boolean>) | undefined {
-  const probe = poolProbe(storageRoot, env, seats);
-  if (!probe) return undefined;
+  if (!getScopedWorkEnv(env).poolDefer) return undefined;
   const load = seats ?? ((): readonly Seat[] => loadAgentChatConfig().agents);
-  return async (agent): Promise<boolean> => {
+  return (agent): Promise<boolean> => {
     try {
       const group = load().find((s) => s.name === agent)?.capacity_group;
-      const counts = await probe([agent]);
-      return (counts.get(group?.id ?? "") ?? 0) < (group?.max_in_flight ?? 1);
+      const counts = readInFlight(storageRoot, [agent], load, true);
+      return Promise.resolve((counts.get(group?.id ?? "") ?? 0) < (group?.max_in_flight ?? 1));
     } catch {
-      return false;
+      return Promise.resolve(false);
     }
   };
 }

@@ -214,8 +214,9 @@ function createDrain(db: Database, clock: () => number, storage: string): WorkQu
 // One claim transaction per drain: BEGIN IMMEDIATE serialises writers, so the
 // fresh per-lane running count read inside the transaction fences concurrent
 // claimers at the group cap whether or not a pool probe runs. The probe only
-// adds the in-flight count held outside this queue's claims; its snapshot is
-// never trusted alone. Each claim carries the group cap and a per-claim
+// adds the in-flight count the daemon holds outside this queue; the queue's
+// own running claims are excluded from it, and its snapshot is never trusted
+// alone. Each claim carries the group cap and a per-claim
 // token, so recovery reads the slot count without config and a stale
 // completion can never match a re-claim.
 function selectClaims(
@@ -300,8 +301,9 @@ function probeSkip(
 
 // Remaining claimable slots for one group, computed inside the claim
 // transaction: the fresh running count applies with or without the probe, and
-// the probe's in-flight count (which already excludes the handoffs owned by
-// this queue's claims) subtracts on top of it. A null probe fails closed.
+// the probe's count — daemon-side holds only, the queue's own claims and the
+// handoffs they own excluded — subtracts on top of it. A null probe fails
+// closed.
 function takeSlot(
   occupied: ReadonlyMap<string, number> | null,
   running: ReadonlyMap<string, number>,
