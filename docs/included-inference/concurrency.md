@@ -136,7 +136,9 @@ the same index — `included-openai-2-executor-acp` is reviewed by
 agents config; otherwise it falls back to the opposite provider's primary
 reviewer (`included-anthropic-reviewer-acp`), exactly as the primary
 executor seat is reviewed today. Selection lives in `reviewSeat()` in
-`packages/cli/src/commands/delivery-tree.ts`.
+`packages/cli/src/commands/delivery-tree.ts`. While the agents config is
+unreadable, a sibling delivery waits in the restartable `awaiting-review`
+state and picks its reviewer again on a later tick once the config reads.
 
 What sibling seats buy depends on the dispatch path. Direct `chain_start`
 scales with the group: the daemon admits in-flight handoffs per capacity
@@ -176,8 +178,9 @@ Owner steps per new seat:
    `packages/cli/src/commands/chain-work.ts`) does not match, so a
    differently named directory fails every scoped dispatch. The agent name
    itself must satisfy the scoped-work seat grammar the shared parser in
-   `packages/cli/src/commands/scoped-seat.ts` enforces — `parseWork` in the
-   same file uses it, and scoped delivery validates through it too: the role
+   `packages/cli/src/commands/scoped-seat.ts` enforces — `parseWork` in
+   `packages/cli/src/commands/chain-work.ts` uses it, and scoped delivery
+   validates through it too: the role
    token sits directly before `-acp`, and a sibling ordinal is accepted only
    for a delivery provider and only from 2 up (so `included-openai-2-executor-acp`
    is a valid sibling name, `included-openai-1-executor-acp` is rejected, and
