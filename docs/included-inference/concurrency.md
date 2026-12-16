@@ -29,7 +29,7 @@ Seat-home outputs, mutable during a session:
 | ------------------------------------------------ | ----------------------------------- | ---------------------- |
 | `$HOME/profile/**`                               | Pi agent dir: settings state, auth, caches, `pi-debug.log` | shared by every session of the seat |
 | `$HOME/sessions/**`                              | Pi session dir (`--session-dir`): session-state entries | per-session ids, one shared directory |
-| anything the agent writes under the child cwd    | the agent                           | shared: the child cwd is `$HOME/work` in both modes; the scoped launcher records its start directory (the registered checkout) in `PENUMBRA_LAUNCH_ROOT`, then changes to it |
+| anything the agent writes under the child cwd    | the agent                           | shared: the child cwd is `$HOME/work` in both modes; the scoped launcher records the registered checkout in `PENUMBRA_LAUNCH_ROOT`, then changes to `$HOME/work` |
 | `$HOME/jobs/<dispatch-uuid>/claim-<n>`           | preload gate, `O_EXCL` create       | per dispatch           |
 | `$HOME/jobs/<dispatch-uuid>/answer-<n>.tmp` -> `answer-<n>` | preload gate (`work-session.ts`), temp + rename | per dispatch, per turn |
 | `$HOME/jobs/<dispatch-uuid>/permit-<n>`, `stop`  | host coordinator, not the child     | per dispatch           |
