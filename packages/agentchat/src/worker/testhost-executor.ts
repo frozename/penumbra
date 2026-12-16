@@ -260,6 +260,8 @@ export interface RemoteHeavyRunRequest {
   repo?: string;
   outputMaxBytes?: number;
   signal?: AbortSignal;
+  /** Caps the launch at the attempt's remaining wall clock (#713 retry clamp). */
+  maxDurationMs?: number;
   placement?: RemoteHeavyPlacement;
   /** Adds firstOutputAtMs (epoch ms of the first stdout/stderr chunk, null if none) to the result. */
   recordTimings?: true;

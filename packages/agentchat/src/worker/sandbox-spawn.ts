@@ -372,7 +372,9 @@ function remoteTerminalLeg(
         env,
         Object.keys(env),
         {
-          timeoutMs: opts.timeoutMs + cfg.deadlineSlackMs,
+          // #713: a clamped retry launch runs no longer than the attempt's
+          // remaining wall clock, so it can never outlive the attempt's deadline.
+          timeoutMs: req.maxDurationMs ?? opts.timeoutMs + cfg.deadlineSlackMs,
         },
       );
       const verdict = terminalRemoteVerdict(result, req.jobClass);
@@ -409,7 +411,8 @@ async function runRemoteHeavySpawn(
     repo: opts.remoteRepo,
   };
   const run = remoteTerminalLeg(opts, attempt);
-  const launch = (): Promise<TerminalRemoteResult> => run(request);
+  const launch = (maxDurationMs?: number): Promise<TerminalRemoteResult> =>
+    run(maxDurationMs === undefined ? request : { ...request, maxDurationMs });
   const attemptStartedAtMs = performance.now();
   const { result: remoteResult, verdict } = await (opts.remoteShadow?.runPrimaryWithShadow(
     attempt.cfg,
@@ -450,7 +453,7 @@ interface RemoteRefusalInput {
   remoteResult: SpawnSandboxedResult;
   refusal: Extract<TerminalVerdict, { ran: false }>;
   attemptStartedAtMs: number;
-  launch: () => Promise<TerminalRemoteResult>;
+  launch: (maxDurationMs?: number) => Promise<TerminalRemoteResult>;
   finishRemote: (
     result: SpawnSandboxedResult,
     verdict: Extract<TerminalVerdict, { ran: true }>,

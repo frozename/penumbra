@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -83,6 +90,18 @@ function fakeClock(): { nowMs: () => number; sleepMs: (ms: number) => Promise<vo
       now += ms;
       return Promise.resolve();
     },
+  };
+}
+
+/** A clock that reads the budget as spent the first time it is asked again. */
+function deadlineReachedClock(): { nowMs: () => number; sleepMs: (ms: number) => Promise<void> } {
+  let reads = 0;
+  return {
+    nowMs: (): number => {
+      reads += 1;
+      return reads <= 1 ? 0 : 300_000;
+    },
+    sleepMs: (): Promise<void> => Promise.resolve(),
   };
 }
 
@@ -321,10 +340,10 @@ describe("isolation retry budget (fake clock)", () => {
     expect(result.isolationState).toBe("blocked_isolation_timeout");
     expect(result.exitCode).toBe(75);
     const refused = events.filter((event) => event.kind === "sandbox.refused");
-    // The deadline is timeoutMs + slack = 40s: refusals at t=0 and t=20s both
-    // retry, and only the third refusal (t=40s) exhausts the budget. A budget
-    // of timeoutMs alone would have blocked after the first refusal.
-    expect(refused).toHaveLength(3);
+    // The deadline is timeoutMs + slack = 40s: the refusal at t=0 retries and
+    // its wait lands exactly on the deadline, so nothing is launched after it.
+    // A budget of timeoutMs alone would have blocked after the first refusal.
+    expect(refused).toHaveLength(2);
     expect(events.at(-1)).toEqual({
       kind: "sandbox.blocked",
       meta: {
@@ -332,6 +351,33 @@ describe("isolation retry budget (fake clock)", () => {
         state: "blocked_isolation_timeout",
       },
     });
+  });
+
+  test("a retry that would start past the deadline is never launched", async () => {
+    const dir = realpathSync(tempDir());
+    const countFile = join(dir, "slow-count");
+    // The retry would run for 30s and pass: only the wall clock stops it.
+    const client = writeFakeClient(
+      dir,
+      "slow-after-defer",
+      `n=$(cat "${countFile}" 2>/dev/null || echo 0)\nn=$((n + 1))\necho "$n" > "${countFile}"\nif [ "$n" -lt 2 ]; then\n  echo "testhost-run: DEFER engaged retry_after_ms=1" >&2\n  exit 75\nfi\nsleep 30\necho "all checks passed"\nexit 0`,
+    );
+    const cfg = cfgFor([client], {
+      backend: "llamactl",
+      sandboxCommand: [client],
+      deadlineSlackMs: 10_000,
+    });
+    const events: IsolationEvent[] = [];
+    const result = await spawnTerminal(dir, testArgv, cfg, {
+      isolationRequirement: "t1_required",
+      events,
+      timeoutMs: 10_000,
+      timing: deadlineReachedClock(),
+    });
+    expect(result.isolationState).toBe("blocked_isolation_timeout");
+    expect(result.exitCode).toBe(75);
+    expect(events.filter((event) => event.kind === "sandbox.refused")).toHaveLength(1);
+    expect(readFileSync(countFile, "utf8").trim()).toBe("1");
   });
 
   test("drain-then-undrain: a hinted refusal retries and the undrained attempt runs", async () => {

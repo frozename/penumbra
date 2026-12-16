@@ -302,6 +302,33 @@ describe("runIsolationRetries", () => {
     });
   });
 
+  test("every retry launch is clamped to the wall clock left in the budget", async () => {
+    const clock = fakeClock(10_000);
+    const { emit } = recordingEmit();
+    const clamps: number[] = [];
+    const outcome = await runIsolationRetries<string>({
+      reason: "defer:draining retry_after_ms=5000",
+      budgetMs: 30_000,
+      nowMs: clock.nowMs,
+      sleepMs: clock.sleepMs,
+      isAborted: () => false,
+      emit,
+      retry: (maxDurationMs: number): Promise<string> => {
+        clamps.push(maxDurationMs);
+        return Promise.resolve("deferred");
+      },
+      observe: (): { ran: true } | { ran: false; reason: string } => ({
+        ran: false,
+        reason: "defer:draining retry_after_ms=5000",
+      }),
+    });
+    // t=10s, 15s, 20s when each launch starts: each gets what is left of the
+    // 30s budget, never the full one, and the launch after the last wait has no
+    // runway at all so it is blocked instead of started.
+    expect(clamps).toEqual([15_000, 10_000, 5_000]);
+    expect(outcome.kind).toBe("blocked");
+  });
+
   test("budget exhaustion ends in blocked_isolation_timeout after refused events", async () => {
     const clock = fakeClock(50_000);
     const { events, emit } = recordingEmit();

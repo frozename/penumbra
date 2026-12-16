@@ -151,17 +151,15 @@ export type IsolationRetryOutcome<T> =
  * attempt's wall clock allows, and exhaustion ends in a sandbox.blocked event
  * plus a blocked outcome. `observe` classifies each attempt's verdict; only
  * `ran: true` ends the loop.
+ *
+ * `retry` receives the wall clock left for its launch: a launch that merely
+ * fits the budget check would otherwise start a full-length run near the
+ * deadline and push the dispatch past its own budget. A launch with no runway
+ * left is never started.
  */
-export async function runIsolationRetries<T>(input: {
-  reason: string;
-  budgetMs: number;
-  nowMs: () => number;
-  sleepMs: (ms: number) => Promise<void>;
-  isAborted: () => boolean;
-  emit: IsolationEmit;
-  retry: () => Promise<T>;
-  observe: (attempt: T) => { ran: true } | { ran: false; reason: string };
-}): Promise<IsolationRetryOutcome<T>> {
+export async function runIsolationRetries<T>(
+  input: IsolationRetryInput<T>,
+): Promise<IsolationRetryOutcome<T>> {
   let reason = input.reason;
   for (;;) {
     const retryAfterMs = parseRetryAfterMs(reason);
@@ -176,14 +174,49 @@ export async function runIsolationRetries<T>(input: {
     if (decision.action === "local") {
       throw new Error("isolation retry driver requires active enforcement");
     }
-    if (input.isAborted()) return { kind: "aborted" };
-    await input.sleepMs(decision.retryAfterMs);
-    if (input.isAborted()) return { kind: "aborted" };
-    const attempt = await input.retry();
+    const runway = await waitThenRunway({
+      budgetMs: input.budgetMs,
+      nowMs: input.nowMs,
+      sleepMs: input.sleepMs,
+      isAborted: input.isAborted,
+      retryAfterMs: decision.retryAfterMs,
+    });
+    if (runway === "aborted") return { kind: "aborted" };
+    if (runway === "spent") return emitBlocked(input.emit, reason, true);
+    const attempt = await input.retry(runway);
     const observed = input.observe(attempt);
     if (observed.ran) return { kind: "ran", attempt };
     reason = observed.reason;
   }
+}
+
+interface IsolationRetryInput<T> {
+  reason: string;
+  budgetMs: number;
+  nowMs: () => number;
+  sleepMs: (ms: number) => Promise<void>;
+  isAborted: () => boolean;
+  emit: IsolationEmit;
+  retry: (maxDurationMs: number) => Promise<T>;
+  observe: (attempt: T) => { ran: true } | { ran: false; reason: string };
+}
+
+/**
+ * Waits out the refusal's hint, then reports the runway left for the next
+ * launch: the milliseconds it may run for, or "spent" when the budget is gone
+ * and launching would only over-run the attempt's deadline.
+ */
+async function waitThenRunway(input: {
+  budgetMs: number;
+  nowMs: () => number;
+  sleepMs: (ms: number) => Promise<void>;
+  isAborted: () => boolean;
+  retryAfterMs: number;
+}): Promise<number | "aborted" | "spent"> {
+  await input.sleepMs(input.retryAfterMs);
+  if (input.isAborted()) return "aborted";
+  const remainingMs = input.budgetMs - input.nowMs();
+  return remainingMs <= 0 ? "spent" : remainingMs;
 }
 
 function refusedMeta(
