@@ -1,4 +1,3 @@
-import { loadSqliteVec, migrate } from "@penumbra/core";
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -9,14 +8,6 @@ import { openWorkQueue } from "@src/commands/chain-queue.js";
 import { daemonInFlight, poolIdle, poolProbe } from "@src/commands/pool-busy.js";
 
 import { expectAsyncThrow } from "./_helpers.js";
-
-try {
-  if (process.platform === "darwin") {
-    Database.setCustomSQLite("/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib");
-  }
-} catch {
-  /* already loaded */
-}
 
 const seats = [
   { name: "included-anthropic-executor-acp", capacity_group: { id: "anthropic" } },
@@ -43,14 +34,21 @@ const reviewer = "included-openai-reviewer-acp";
 const loadSeats = (): typeof seats => seats;
 const on = { PENUMBRA_SCOPED_POOL_DEFER: "1" };
 
+// The pool probe reads only the daemon's handoff, dispatch-event and worker
+// token tables, so a stub schema stands in for the full daemon migration:
+// migrate() rebuilds t2_fts before t2_memories gains its recall columns, and
+// SQLite rejects the rebuild, which would kill every case in beforeEach.
+const daemonDdl = `CREATE TABLE handoffs(handoff_id TEXT PRIMARY KEY, ts TEXT NOT NULL, conversation_id TEXT NOT NULL, from_agent TEXT NOT NULL, to_agent TEXT NOT NULL, message TEXT NOT NULL, status TEXT NOT NULL, redirected_to TEXT, worker_id TEXT, last_dispatch_started_at INTEGER, resolved_by TEXT);
+ CREATE TABLE dispatch_events(handoff_id TEXT NOT NULL, worker_id TEXT, source TEXT NOT NULL, kind TEXT NOT NULL, ts TEXT NOT NULL);
+ CREATE TABLE worker_tokens(worker_id TEXT PRIMARY KEY, revoked_at TEXT, last_seen_at TEXT NOT NULL, issued_at TEXT NOT NULL);`;
+
 let root = "";
 let db: Database;
 let n = 0;
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "penumbra-pool-busy-"));
   db = new Database(join(root, "db.sqlite"), { create: true });
-  loadSqliteVec(db);
-  migrate(db, { embeddingDim: 384 });
+  db.run(daemonDdl);
 });
 afterEach(() => {
   db.close();
