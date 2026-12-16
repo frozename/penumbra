@@ -1462,6 +1462,10 @@ function persistChainStart(args: PersistChainStartArgs): void {
       payload_summary: input.message.slice(0, 240),
       origin: null,
     });
+    // #713: createApproved emits the row on the HandoffEventBus synchronously,
+    // and the worker dispatches from that SSE row, so the requirement event has
+    // to be visible to the emit — record it first, inside this transaction.
+    recordIsolationRequirement(services, handoff_id, isolationRequirement, ts);
     services.handoffWriter.createApproved({
       handoff_id,
       ts,
@@ -1493,7 +1497,6 @@ function persistChainStart(args: PersistChainStartArgs): void {
       caller_cwd: input.caller_cwd ?? null,
       cwd_override: input.cwd_override ?? null,
     });
-    recordIsolationRequirement(services, handoff_id, isolationRequirement, ts);
     if (openPrOnReviewBool !== undefined) {
       services.db
         .query<

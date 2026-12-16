@@ -742,6 +742,10 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
       payload_summary: parsed.data.message.slice(0, 240),
     });
 
+    // #713: record the requirement before the row write so every surface that
+    // resolves the handoff — including one reached through a later emit — sees
+    // the same event the daemon wrote beside it.
+    recordIsolationRequirement(services, handoff_id, requirement, ts);
     services.handoffWriter.create({
       handoff_id,
       ts,
@@ -762,7 +766,6 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
       caller_cwd: resolveEffectiveCallerCwd(parsed.data, services),
       cwd_override: null,
     });
-    recordIsolationRequirement(services, handoff_id, requirement, ts);
   })();
 
   return json({

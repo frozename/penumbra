@@ -3,6 +3,7 @@ import { TestEmbedder } from "@penumbra/core/testing";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
+import { chainStartFromInput } from "@src/routes/chains.js";
 import { handoffsEventsRoute } from "@src/routes/handoffs-events.js";
 import { handoffsApproveRoute, handoffsCreateRoute } from "@src/routes/handoffs.js";
 
@@ -19,6 +20,26 @@ type HandoffSseEvent = {
   status?: string;
   isolation_requirement?: string;
 };
+
+function wireChainStartRuntime(services: Services): void {
+  services.watchdog = {
+    recordHeartbeat: (): void => undefined,
+    hasActiveWorker: (): boolean => true,
+    getStaleWorkers: (): string[] => [],
+    getStaleHeartbeatAges: (): { worker_id: string; last_seen_age_ms: number }[] => [],
+    tick: (): Promise<void> => Promise.resolve(),
+  };
+  services.agentchatConfig = {
+    agents: [
+      {
+        name: "codex",
+        roles: [],
+        adapter: "stdio-acp",
+        enforces_permission_profiles: [],
+      },
+    ],
+  };
+}
 
 function tempServices(): Services {
   const db = new Database(":memory:");
@@ -230,6 +251,35 @@ test("GET /handoffs/events carries the isolation requirement on emitted rows", a
   const [event] = await readSseEvents(requireBody(res), 1);
   expect(event).toMatchObject({
     handoff_id: create.handoff_id,
+    status: "approved",
+    isolation_requirement: "t1_required",
+  });
+});
+
+// The worker's SSE fast path dispatches the row chain_start emits and marks the
+// handoff_id seen, so a later poll row is dropped as a duplicate: the emitted
+// row must already carry the requirement, not the one recorded after it.
+test("GET /handoffs/events carries the isolation requirement on the row chain_start emits", async () => {
+  const services = tempServices();
+  wireChainStartRuntime(services);
+  const res = handoffsEventsRoute(new Request("http://x/handoffs/events"), services);
+
+  const start = await chainStartFromInput(
+    {
+      initial_agent: "codex",
+      message: "run the heavy suite",
+      use_worktree: false,
+      task_type: "implement_substantial",
+      isolation_requirement: "t1_required",
+    },
+    services,
+  );
+  expect(start.status).toBe(200);
+  const startBody = (await start.json()) as { handoff_id: string };
+
+  const [event] = await readSseEvents(requireBody(res), 1);
+  expect(event).toMatchObject({
+    handoff_id: startBody.handoff_id,
     status: "approved",
     isolation_requirement: "t1_required",
   });
