@@ -120,42 +120,31 @@ interface AncestorEntry {
   depth: number;
 }
 
-function resolveHandoff(db: Database, task: PlanTaskRecord | undefined): string | undefined {
-  if (task?.task_id_in_board === null || task?.task_id_in_board === undefined) return undefined;
-  const handoffRow = db
-    .query<{ chain_handoff_id: string; branch_name: string | null }, [string]>(
-      `SELECT m.chain_handoff_id, h.branch_name
-         FROM maestro_sessions m
-         LEFT JOIN handoffs h ON h.handoff_id = m.chain_handoff_id
-        WHERE m.task_id = ?
-        LIMIT 1`,
-    )
-    .get(task.task_id_in_board);
-  return handoffRow
-    ? resolveHandoffBranchName({
-        handoff_id: handoffRow.chain_handoff_id,
-        branch_name: handoffRow.branch_name,
-      })
-    : undefined;
+interface TaskHandoffResolution {
+  chain_handoff_id: string | null;
+  branch_name: string | null;
+  to_agent: string | null;
+  redirected_to: string | null;
+  agentic_posture: number | null;
 }
 
-function resolveHandoffSeats(
+// One deterministic read returns the task's handoff branch and seats together,
+// so the fan-in refs and the agentic posture can never come from two separate
+// queries that could observe different rows. maestro_sessions.task_id is the
+// primary key; the ORDER BY keeps the single-row pick explicit, and the claim
+// posture subquery orders by ts then id so a same-instant re-claim resolves
+// to its newest event.
+function resolveTaskHandoff(
   db: Database,
   task: PlanTaskRecord | undefined,
-):
-  | {
-      to_agent: string | null;
-      redirected_to: string | null;
-      agentic_posture: number | null;
-    }
-  | undefined {
+): TaskHandoffResolution | undefined {
   if (task?.task_id_in_board === null || task?.task_id_in_board === undefined) return undefined;
-  const seatRow = db
-    .query<
-      { to_agent: string | null; redirected_to: string | null; agentic_posture: number | null },
-      [string]
-    >(
-      `SELECT h.to_agent, h.redirected_to,
+  const row = db
+    .query<TaskHandoffResolution, [string]>(
+      `SELECT m.chain_handoff_id,
+              h.branch_name,
+              h.to_agent,
+              h.redirected_to,
               (SELECT json_extract(de.meta_json, '$.agentic_posture')
                  FROM dispatch_events de
                 WHERE de.handoff_id = h.handoff_id
@@ -165,10 +154,21 @@ function resolveHandoffSeats(
          FROM maestro_sessions m
          LEFT JOIN handoffs h ON h.handoff_id = m.chain_handoff_id
         WHERE m.task_id = ?
+        ORDER BY m.started_at DESC
         LIMIT 1`,
     )
     .get(task.task_id_in_board);
-  return seatRow ?? undefined;
+  return row ?? undefined;
+}
+
+function resolveHandoffBranch(db: Database, task: PlanTaskRecord | undefined): string | undefined {
+  const resolution = resolveTaskHandoff(db, task);
+  const chainHandoffId = resolution?.chain_handoff_id ?? null;
+  if (chainHandoffId === null) return undefined;
+  return resolveHandoffBranchName({
+    handoff_id: chainHandoffId,
+    branch_name: resolution?.branch_name ?? null,
+  });
 }
 
 function collectSameProjectAncestors(ctx: BranchBaseCtx): AncestorEntry[] {
@@ -216,9 +216,20 @@ async function maybeStageMergedBase(
   const distinct = new Set(ancestors.map((ancestor) => ancestor.canonical));
   if (distinct.size <= 1 || !ctx.worktreeManager) return undefined;
 
-  const ancestorRefs = ancestors
-    .map((ancestor) => resolveHandoff(ctx.db, ancestor.task))
-    .filter((ref): ref is string => Boolean(ref));
+  // One resolution per ancestor feeds both the merge refs and the posture
+  // check, so the two can never disagree about the ancestor's handoff row.
+  const resolutions = ancestors.map((ancestor) => resolveTaskHandoff(ctx.db, ancestor.task));
+  const ancestorRefs = resolutions.flatMap((resolution) => {
+    const chainHandoffId = resolution?.chain_handoff_id ?? null;
+    return chainHandoffId === null
+      ? []
+      : [
+          resolveHandoffBranchName({
+            handoff_id: chainHandoffId,
+            branch_name: resolution?.branch_name ?? null,
+          }),
+        ];
+  });
   if (ancestorRefs.length <= 1) return undefined;
 
   const stageHandoffId = `${ctx.planId}__${ctx.taskMeta.id}`;
@@ -229,14 +240,13 @@ async function maybeStageMergedBase(
   // plain seat cannot launder an agentic branch's hooks. A seat that left the
   // config falls back to the posture persisted on the claim event; an absent
   // persisted posture fails closed as agentic.
-  const agentic = ancestors.some((ancestor) => {
-    const seats = resolveHandoffSeats(ctx.db, ancestor.task);
-    if (seats === undefined) return false;
+  const agentic = resolutions.some((resolution) => {
+    if (resolution === undefined) return false;
     return handoffAgenticPosture(
       (seat: string): boolean => ctx.isAgenticSeat?.(seat) === true,
       (seat: string): boolean => ctx.isKnownSeat?.(seat) ?? true,
-      seats,
-      seats.agentic_posture,
+      resolution,
+      resolution.agentic_posture,
     );
   });
   ctx.log?.warn?.(
@@ -273,7 +283,7 @@ async function computeBranchBase(ctx: BranchBaseCtx): Promise<string | undefined
     }
   }
 
-  return resolveHandoff(ctx.db, ancestors[0]?.task);
+  return resolveHandoffBranch(ctx.db, ancestors[0]?.task);
 }
 
 function deriveLeafPrompt(
