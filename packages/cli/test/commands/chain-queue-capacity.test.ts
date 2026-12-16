@@ -177,6 +177,91 @@ test("a stale probe snapshot never gives a cap-one group a second running claim"
   other.close();
 });
 
+test("a cap-one group silently skips pending rows beside a running job where a cap-two group reports the deferral", async () => {
+  // Cap one keeps the pre-headroom output exactly: a sibling drain holding a
+  // running job makes the lane full, and the pending row is skipped silently
+  // with no deferred:capacity entry, whether the probe is off or reporting
+  // the group's live running count.
+  const dir = root();
+  const q = open(dir);
+  const held = q.submit({ ...job, instruction: "held" }, lane);
+  const pending = q.submit({ ...job, instruction: "waits" }, lane);
+  let release!: () => void;
+  const block = new Promise<void>((r) => (release = r));
+  let started!: () => void;
+  const isRunning = new Promise<void>((resolve) => (started = resolve));
+  const first = q.drain(
+    lane,
+    ready,
+    async () => {
+      started();
+      await block;
+      return { ok: true };
+    },
+    undefined,
+    undefined,
+    undefined,
+    (): number => 1,
+  );
+  await isRunning;
+  const other = open(dir);
+  let runs = 0;
+  const never = (): Promise<object> => {
+    runs++;
+    return Promise.resolve({ ok: true });
+  };
+  const live = (): Promise<Map<string, number>> => {
+    const row = read(dir, "SELECT COUNT(*) AS n FROM jobs WHERE state='running'");
+    const n = (row as { n: number } | undefined)?.n ?? 0;
+    return Promise.resolve(new Map([["first", n]]));
+  };
+  expect(
+    await other.drain(lane, ready, never, undefined, undefined, undefined, (): number => 1),
+  ).toEqual([]);
+  expect(
+    await other.drain(lane, ready, never, undefined, undefined, live, (): number => 1),
+  ).toEqual([]);
+  expect(runs).toBe(0);
+  expect(other.detail(pending).state).toBe("pending");
+  expect(other.detail(held).state).toBe("running");
+  release();
+  expect(await first).toEqual([{ id: held, state: "completed" }]);
+  q.close();
+  other.close();
+
+  // One slot wider, the same shape reports the deferral instead of skipping
+  // silently: the silent skip is specific to the cap-one group.
+  const dir2 = root();
+  const q2 = open(dir2);
+  q2.submit({ ...job, instruction: "held a" }, lane);
+  q2.submit({ ...job, instruction: "held b" }, lane);
+  const waiting = q2.submit({ ...job, instruction: "waiting" }, lane);
+  let release2!: () => void;
+  const block2 = new Promise<void>((r) => (release2 = r));
+  let started2 = 0;
+  let both!: () => void;
+  const twoRunning = new Promise<void>((resolve) => (both = resolve));
+  const holdTwo = async (): Promise<object> => {
+    started2++;
+    if (started2 === 2) both();
+    await block2;
+    return { ok: true };
+  };
+  const busy2 = q2.drain(lane, ready, holdTwo, undefined, undefined, undefined, (): number => 2);
+  await twoRunning;
+  const other2 = open(dir2);
+  expect(
+    await other2.drain(lane, ready, never, undefined, undefined, undefined, (): number => 2),
+  ).toEqual([{ id: waiting, state: "pending", deferred: "capacity" }]);
+  expect(runs).toBe(0);
+  release2();
+  const results2 = await busy2;
+  expect(results2.filter((r) => r.state === "completed")).toHaveLength(2);
+  expect(other2.detail(waiting).state).toBe("pending");
+  q2.close();
+  other2.close();
+});
+
 test("an undefined limit claims one per lane serially and never defers on capacity", async () => {
   const q = open();
   const first = q.submit({ ...job, instruction: "one" }, lane);
