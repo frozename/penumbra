@@ -271,8 +271,6 @@ export function createStdioAcpAdapter(
       envByProject:
         opts.envByProject ??
         (o as { env_by_project?: Record<string, Record<string, string>> }).env_by_project,
-      perDispatchHome:
-        opts.perDispatchHome ?? (o as { per_dispatch_home?: boolean }).per_dispatch_home,
     },
     {
       startServer: startStdioAcpServer,

@@ -1,10 +1,9 @@
 # Can one included seat run concurrent sessions?
 
 **Finding: no.** With the current seat layout a seat serves exactly one
-session at a time, and `max_in_flight: 1` stays correct. An opt-in
-`per_dispatch_home` seat setting now exists for operators who want to
-evaluate concurrency anyway; it is off by default and changes nothing when
-omitted.
+session at a time, and `max_in_flight: 1` stays correct. Scale a provider by
+adding sibling seats, each with its own home, not concurrent sessions on one
+seat; see [Scaling an included provider](#scaling-an-included-provider).
 
 ## Every file one session touches in the seat HOME or workdir
 
@@ -28,12 +27,44 @@ Seat-home outputs, mutable during a session:
 
 | Path                                             | Writer                              | Granularity            |
 | ------------------------------------------------ | ----------------------------------- | ---------------------- |
-| `$HOME/profile/**`                               | Pi agent dir: settings state, auth, caches | shared by every session of the seat |
+| `$HOME/profile/**`                               | Pi agent dir: settings state, auth, caches, `pi-debug.log` | shared by every session of the seat |
 | `$HOME/sessions/**`                              | Pi session dir (`--session-dir`): session-state entries | per-session ids, one shared directory |
 | anything the agent writes under the child cwd    | the agent                           | shared: cwd is `$HOME/work` (offline seat) or the registered worktree (scoped production) |
 | `$HOME/jobs/<dispatch-uuid>/claim-<n>`           | preload gate, `O_EXCL` create       | per dispatch           |
 | `$HOME/jobs/<dispatch-uuid>/answer-<n>.tmp` -> `answer-<n>` | preload gate (`work-session.ts`), temp + rename | per dispatch, per turn |
 | `$HOME/jobs/<dispatch-uuid>/permit-<n>`, `stop`  | host coordinator, not the child     | per dispatch           |
+
+State and paths that are not plain seat-home files:
+
+- **Preload nonce state is per process.** The scoped preload
+  (`loopback.ts`) installs `__penumbraWorkGate` and a one-shot `sent` flag as
+  in-memory closure state in the child; the dispatch nonce arrives in the
+  prompt token (`PENUMBRA_WORK_<uuid>`). No nonce store is shared between
+  processes, but each process gates exactly one nonce, so a reused or pooled
+  process could never host a second session even if the files were isolated.
+- **Pi log file.** Pi's debug log path is `<agent-dir>/pi-debug.log`, and the
+  launchers pass `--agent-dir "$HOME/profile"`, so the log appends into the
+  shared profile directory. Same for auth and settings state Pi rewrites
+  there.
+- **Lock files.** No lock files exist in the seat home. The only mutual
+  exclusion is the `O_EXCL` `claim-<n>` create inside each dispatch's own
+  jobs directory. Pi's package-manager lock (`<managed>/update`) belongs to
+  the managed-package updater, which these seats never reach (`--no-install`).
+- **SQLite.** Nothing inside the seat home opens a database. The worker and
+  daemon databases (handoffs and `jobs.sqlite`) live on the host under the
+  daemon storage root, outside the seat home, and are serialized by their own
+  locks, keyed by handoff id.
+- **Paths outside HOME from the seat env.** `seat.json` renders its args as
+  `env -i HOME=@HOME@ PATH=/usr/bin:/bin PI_OFFLINE=1 PI_SKIP_VERSION_CHECK=1`,
+  so the child sees exactly those variables: no `XDG_CACHE_HOME`,
+  `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, no `TMPDIR`. Any tool
+  that follows the XDG spec falls back to `$HOME`-relative defaults
+  (`$HOME/.cache`, `$HOME/.config`, ...), which are further shared seat-home
+  state. If a future rendering exports `XDG_*` or other path variables, they
+  point somewhere new and must be provisioned per seat and counted here. The
+  scoped launcher additionally exports `PENUMBRA_LAUNCH_ROOT` (the registered
+  worktree) and runs read-only `git worktree list` with
+  `GIT_OPTIONAL_LOCKS=0`, which writes no locks in the checkout.
 
 Written outside the seat home by the worker process (not shared files):
 thought-capture rows and dispatch events in the worker database, keyed by
@@ -45,61 +76,70 @@ in-memory child-stderr tail buffer.
 
 - **No collision:** the job gate. Each dispatch owns
   `$HOME/jobs/<dispatch-uuid>/`; permit claims are exclusive creates and
-  answer files are per-dispatch, per-turn. The gate state itself is
-  process-local to each child.
-- **Collision (shared mutable state):** `$HOME/profile`, `$HOME/sessions`
-  and the child cwd. Both Pi processes would run against the same agent
-  directory and the same session directory, and the same working directory.
-  Pi's per-session file naming inside `--session-dir` and whatever it caches
-  in `--agent-dir` are not part of any reviewed contract here, so both
-  directories must be treated as shared mutable state. Two writers in one
-  directory with no locking contract is exactly what `max_in_flight: 1`
-  exists to prevent.
+  answer files are per-dispatch, per-turn. The gate's in-memory nonce state
+  is process-local to each child.
+- **Collision (shared mutable state):** `$HOME/profile` (including
+  `pi-debug.log`, auth and settings rewrites), `$HOME/sessions` and the child
+  cwd. Both Pi processes would run against the same agent directory and the
+  same session directory, and the same working directory. Pi's per-session
+  file naming inside `--session-dir` and whatever it caches in `--agent-dir`
+  are not part of any reviewed contract here, so both directories must be
+  treated as shared mutable state. Two writers in one directory with no
+  locking contract is exactly what `max_in_flight: 1` exists to prevent.
 - **Read-only, safe:** the token, projects map, profiles and launcher
   scripts.
 
 Conclusion: the seat home is not safe for two concurrent sessions. The
-dispatch-unique job gate is necessary but not sufficient.
+dispatch-unique job gate and the per-process nonce state are necessary but
+not sufficient. `max_in_flight` stays 1 per seat.
 
-## Opt-in `per_dispatch_home`
+Tests: `packages/agentchat/test/adapters/stdio-acp-seat-concurrency.test.ts`
+spawns fake ACP children over the real stdio wire and proves both halves —
+two concurrent sessions on one seat write the same shared seat-home files,
+while two sibling seats with distinct homes running concurrently share no
+mutable path.
 
-`options.per_dispatch_home: true` on a `stdio-acp` seat (default `false`;
-omitting it is byte-identical to today) makes the adapter give each dispatch
-its own home:
+## Scaling an included provider
 
-- a unique `dispatch-home-*` subdirectory of the seat home root (the parent
-  of `options.cwd`) is created per dispatch and provisioned with empty
-  `work/`, `profile/` and `sessions/` directories;
-- the child spawns with that directory's `work/` as its cwd and `HOME`
-  pointed at the dispatch home;
-- the directory is removed when the dispatch ends, success or failure;
-- the warm pool is bypassed while the setting is on: a pooled process would
-  freeze the first dispatch's home for every later dispatch.
+Concurrency scales by seats, not by sessions. Add sibling seat entries — for
+example `included-openai-executor-2-acp` next to
+`included-openai-executor-acp` — where each sibling:
 
-What this isolates: the child cwd, `$HOME/sessions` and `$HOME/profile` —
-the three collision sources above. What it does not do:
+- has its own seat home: its own `@HOME@` rendering of `seat.json`, its own
+  `token`, `profile/` (settings, models, extensions), `sessions/`, `work/`
+  and launcher/preload copies;
+- is registered with its own name, `max_in_flight: 1` and the provider's
+  `capacity_group.id`;
+- passes the same qualification as the first seat (profile content, request
+  body approval, health gate).
 
-- The shipped `seat.json` and launchers bake absolute seat-home paths into
-  the seat args (`env -i HOME=@HOME@ ... $HOME/launch.sh`), so a rendered
-  seat ignores the adapter's `HOME`. A `per_dispatch_home` rendering must
-  let `HOME` reach the launcher from the inherited environment and resolve
-  every path from `$HOME` at runtime.
-- `token` and the profile content (`settings.json`, `models.json`,
-  extensions) live in the original seat home and must be provisioned into
-  each dispatch home by the launcher. Symlinking `profile` re-shares the
-  state this setting exists to isolate; a token file may be symlinked
-  read-only, profile content should be copied.
-- The scoped preload's jobs root is `loopback.ts`'s own directory, which
-  stays in the original seat home. That remains safe: job directories are
-  dispatch-unique there too.
+Because every mutable path above lives inside the seat home, N sibling homes
+give N isolated sessions with no code change.
 
-Tests: `packages/agentchat/test/adapters/stdio-acp-per-dispatch-home.test.ts`
-spawns a fake ACP child over the real stdio wire and proves both halves —
-with the setting off, two concurrent sessions write the same shared seat-home
-files; with it on, every child write lands in a distinct per-dispatch home
-that is removed afterwards.
+The provider's capacity group `max_in_flight` is then raised to the number of
+seats in it, and each seat keeps `max_in_flight: 1`. The group cap must also
+match the Sirius pool `maxActive` for the provider: raising the group past
+the pool only queues extra dispatches for gateway refusal, and a group cap
+above the seat count exceeds real capacity.
 
-Even with `per_dispatch_home` on, treat concurrency as unqualified until a
-real Pi run passes: gateway admission, per-seat `max_in_flight`, capacity
-groups and the approval process in `README.md` all still assume one session
-per seat.
+Owner steps per new seat (all in that seat's private home):
+
+1. Create the private directory (mode 0700, isolated user) with empty
+   `work/`, `profile/` and `sessions/` subdirectories.
+2. Copy `launch.sh` (or `scoped-launch.sh` with `loopback.ts`,
+   `work-session.ts` and `projects.json` for scoped mode) and put
+   `settings.json` plus the one approved model file in `profile/`.
+3. Provision a dedicated short-lived included token as one
+   newline-terminated line in `token`, mode 0600. Never reuse another
+   seat's token.
+4. Render `seat.json` substituting that seat's own `@HOME@` (and `@BUN@`,
+   `@PI@`, `@PI_PACKAGE@`, `@ALIAS@`) with absolute paths.
+5. If the seat uses the health gate, provision a dedicated discovery-only
+   bearer/probe file for its `health.bearer_file`.
+6. Register the seat in the agents config with the shared `capacity_group`,
+   the seat's `allowed_project_ids` and `roles`, then raise the group's
+   `max_in_flight` to the seat count in one reviewed change.
+
+Even with sibling seats, treat each seat as one session: gateway admission,
+per-seat `max_in_flight`, capacity groups and the approval process in
+`README.md` all still assume one session per seat.

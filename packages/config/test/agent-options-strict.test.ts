@@ -53,7 +53,6 @@ const fullAgentOptions = {
   openSessionTimeoutMs: 60000,
   opencodeBinary: "opencode",
   pass_via: "argv",
-  per_dispatch_home: true,
   permission_ttl_s: 60,
   provider: "openai-compat",
   repoRoot: "/tmp/repo",

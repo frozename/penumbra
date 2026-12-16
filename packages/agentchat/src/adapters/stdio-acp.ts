@@ -31,7 +31,6 @@ import {
   type AcpWarmPoolPrewarmEviction,
   poolKeyFor,
 } from "./acp-warm-pool.js";
-import { applyDispatchHome, type DispatchHomeBinding } from "./per-dispatch-home.js";
 import { StdioAcpClient } from "./stdio-acp-client.js";
 import {
   bindStdioAcpFleetReceiptBroker,
@@ -522,15 +521,6 @@ export interface StdioAcpOptions {
    * still wins). Only stdio-acp consumes this field.
    */
   envByProject?: Record<string, Record<string, string>>;
-  /**
-   * Opt-in per-dispatch HOME isolation. When true, each dispatch spawns its
-   * child in a fresh unique subdirectory of the seat home root (the parent of
-   * options.cwd) with HOME and the child cwd pointed at it; the directory is
-   * removed when the dispatch ends. The warm pool is bypassed while set: a
-   * pooled process freezes the first dispatch's HOME. Default (unset/false):
-   * unchanged shared-seat-home behaviour.
-   */
-  perDispatchHome?: boolean;
 }
 
 export interface StdioAcpThoughtInput {
@@ -1895,10 +1885,7 @@ export class StdioAcpAdapter implements Adapter {
       agent: this.opts.agentName ?? this.opts.model ?? this.opts.binary,
       cwd: poolScope,
     });
-    const warmPoolEnabled =
-      this.opts.warmPool === true &&
-      this.deps.pool !== undefined &&
-      this.opts.perDispatchHome !== true;
+    const warmPoolEnabled = this.opts.warmPool === true && this.deps.pool !== undefined;
     if (!warmPoolEnabled) return { deposited: false, poolKey };
     if (signal?.aborted === true)
       throw (signal.reason as Error | undefined) ?? new Error("prewarm aborted");
@@ -2295,9 +2282,6 @@ export class StdioAcpAdapter implements Adapter {
     try {
       input.signal.throwIfAborted();
       const mergedEnv = this.buildMergedEnv(input.conversation.project_id);
-      // Per-dispatch-home seats: spawn cwd and HOME redirect into a fresh
-      // directory stashed on state so the finally block removes it.
-      const effectiveCwd = applyDispatchHome(this.opts.perDispatchHome, cwd, mergedEnv, state);
       const bootDeadline = this.createBootDeadline();
 
       const warm: WarmAcquire = warmPoolEnabled
@@ -2307,7 +2291,7 @@ export class StdioAcpAdapter implements Adapter {
       const acquired: AcquireOrSpawnResult = warm.entry
         ? acquireReuseResult(warm.entry, input, this.kind, poolKey, dispatchStartTs)
         : buildSpawnResult({
-            spawned: await this.spawnAcpServer(effectiveCwd, mergedEnv, signal, sandboxProfile),
+            spawned: await this.spawnAcpServer(cwd, mergedEnv, signal, sandboxProfile),
             input,
             adapterKind: this.kind,
             binary: this.opts.binary,
@@ -2328,7 +2312,7 @@ export class StdioAcpAdapter implements Adapter {
       });
       const armPromptTimeout = wireActivity.activity;
       const turnCtx: DispatchTurnContext = buildInlineTurnContext({
-        cwd: effectiveCwd,
+        cwd,
         client,
         input,
         state,
@@ -2363,7 +2347,7 @@ export class StdioAcpAdapter implements Adapter {
         server,
         client,
         bootDeadline,
-        effectiveCwd,
+        cwd,
         input,
         mergedEnv,
         authMethods,
@@ -2413,7 +2397,6 @@ export class StdioAcpAdapter implements Adapter {
         holderId,
         warmPoolEnabled,
       });
-      state.dispatchHome?.release();
     }
   }
 }
@@ -2427,7 +2410,6 @@ interface MessagePhaseAccum {
 interface DispatchState {
   server: StdioAcpHandle | null;
   pooledEntry: AcpWarmPoolEntry | null;
-  dispatchHome: DispatchHomeBinding | null;
   accumulatedText: string;
   segmentBreak: boolean;
   messagePhase: MessagePhaseAccum;
@@ -2703,12 +2685,9 @@ function computeDispatchConstants(
     // Permission-profile dispatches never touch the warm pool: prewarmed
     // servers were spawned unsandboxed (before any profile was known), and a
     // sandboxed profile server must not be redeposited for unprofiled reuse.
-    // Per-dispatch-home seats likewise: a pooled process would freeze the
-    // first dispatch's HOME for every later dispatch.
     warmPoolEnabled:
       opts.warmPool === true &&
       pool !== undefined &&
-      opts.perDispatchHome !== true &&
       (input.permission_profile === undefined || input.permission_profile === null),
     poolKey: poolKeyFor({
       agent: opts.agentName ?? opts.model ?? opts.binary,
@@ -2740,7 +2719,6 @@ function createDispatchState(): DispatchState {
   return {
     server: null,
     pooledEntry: null,
-    dispatchHome: null,
     accumulatedText: "",
     segmentBreak: false,
     messagePhase: { sawPhasedChunk: false, finalAnswerText: "", finalAnswerSegmentBreak: false },
