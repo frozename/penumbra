@@ -104,8 +104,9 @@ not sufficient. `max_in_flight` stays 1 per seat.
 Tests: `packages/agentchat/test/adapters/stdio-acp-seat-concurrency.test.ts`
 spawns fake ACP children over the real stdio wire and proves both halves —
 two concurrent sessions on one seat write the same shared seat-home files,
-while two sibling seats with distinct homes running concurrently can write
-no directory except the documented shared scoped-jobs link.
+while two sibling seats with distinct homes running concurrently share no
+writable directory under their homes except the scoped-jobs link, and
+neither seat can write the other's home.
 
 ## Scaling an included provider
 
