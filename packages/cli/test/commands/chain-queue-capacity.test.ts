@@ -1,6 +1,7 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { open as openFifo, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -252,7 +253,17 @@ test("a group capped at three claims three concurrent jobs and defers the fourth
   q.close();
 });
 
-test("separate drain processes never exceed a group cap of three", async () => {
+// Spawned children synchronize through parent-written FIFOs, never timers:
+// the gate releases them together so their probes and claim transactions
+// overlap, and every start signal is mirrored with an end that releases the
+// held run. With the probe on, the children report the group's running rows
+// plus `outside` external in-flight, the count shape production returns.
+const race = async (
+  cap: number,
+  outside: number,
+  procs: number,
+  probe: boolean,
+): Promise<void> => {
   const dir = root();
   const q = open(dir);
   const ids = Array.from({ length: 8 }, (_, i) =>
@@ -260,16 +271,56 @@ test("separate drain processes never exceed a group cap of three", async () => {
   );
   q.close();
   const log = join(dir, "events.log");
+  const gate = join(dir, "gate"),
+    signal = join(dir, "signal"),
+    hold = join(dir, "hold");
+  for (const path of [gate, signal, hold]) {
+    const fifo = Bun.spawnSync({ cmd: ["mkfifo", path] });
+    if (fifo.exitCode !== 0) throw new Error("mkfifo failed: " + fifo.stderr.toString());
+  }
   const script = join(import.meta.dir, "support", "queue-drain-child.ts");
-  const procs = [0, 1, 2].map(() =>
-    Bun.spawn([process.execPath, script, dir, log], { stdout: "pipe", stderr: "pipe" }),
+  const children = Array.from({ length: procs }, () =>
+    Bun.spawn(
+      [
+        process.execPath,
+        script,
+        dir,
+        log,
+        String(cap),
+        gate,
+        signal,
+        hold,
+        String(outside),
+        probe ? "1" : "0",
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    ),
   );
-  const codes = await Promise.all(procs.map((p) => p.exited));
+  const gateFh = await openFifo(gate, "w");
+  await gateFh.write(Buffer.from("go\n".repeat(procs)));
+  await gateFh.close();
+  let holdFh: FileHandle | null = null;
+  const signalFh = await openFifo(signal, "r");
+  const buf = Buffer.alloc(64);
+  let text = "";
+  for (;;) {
+    const { bytesRead } = await signalFh.read(buf, 0, 64);
+    if (!bytesRead) break;
+    text += buf.toString("utf8", 0, bytesRead);
+    const lines = text.split("\n");
+    text = lines.pop() ?? "";
+    for (const line of lines) {
+      if (line !== "start") continue;
+      holdFh ??= await openFifo(hold, "w");
+      await holdFh.write(Buffer.from("end\n"));
+    }
+  }
+  await signalFh.close();
+  await holdFh?.close();
+  const codes = await Promise.all(children.map((p) => p.exited));
   for (const [index, code] of codes.entries()) {
     if (code !== 0) throw new Error("drain child " + String(index) + " exited " + String(code));
   }
-  // The children synchronize through the shared event log and their exit,
-  // never through polling.
   let live = 0,
     peak = 0;
   for (const line of readFileSync(log, "utf8").split("\n")) {
@@ -278,12 +329,31 @@ test("separate drain processes never exceed a group cap of three", async () => {
     peak = Math.max(peak, live);
   }
   expect(live).toBe(0);
-  expect(peak).toBeGreaterThan(0);
-  expect(peak).toBeLessThanOrEqual(3);
   const check = open(dir);
-  for (const id of ids) expect(check.detail(id).state).toBe("completed");
+  if (outside >= cap) {
+    expect(peak).toBe(0);
+    for (const id of ids) expect(check.detail(id).state).toBe("pending");
+  } else {
+    expect(peak).toBeGreaterThan(0);
+    expect(peak).toBeLessThanOrEqual(cap);
+    for (const id of ids) expect(check.detail(id).state).toBe("completed");
+  }
   check.close();
-}, 30_000);
+};
+
+test("separate drain processes never exceed a group cap of three", async () => {
+  await race(3, 0, 3, false);
+}, 60_000);
+
+test("spawned drain processes respect the cap with the probe counting running rows", async () => {
+  await race(2, 0, 3, true);
+  await race(1, 0, 3, true);
+  await race(2, 1, 3, true);
+}, 60_000);
+
+test("a group held full by external in-flight claims nothing across processes", async () => {
+  await race(1, 1, 2, true);
+}, 60_000);
 
 test("a crash before the handoff link fences the job as unconfirmed", async () => {
   const dir = root();
