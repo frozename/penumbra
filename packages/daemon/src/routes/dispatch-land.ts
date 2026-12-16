@@ -21,6 +21,7 @@ import {
 import { memoryVerifyAuthorizeRoute } from "./memory-verify.js";
 import {
   agenticSeatPredicate,
+  claimedAgenticPosture,
   handoffAgenticPosture,
   seatKnownInConfig,
 } from "./worker-profile-gate.js";
@@ -1412,12 +1413,13 @@ async function executeLand(input: {
   const branch = resolveHandoffBranchName(handoff);
   // Either seat decides the hook policy (the claim gate's rule): a handoff
   // FROM an agentic seat lands hook-less even when redirected to a plain seat.
-  // A seat that left the config falls back to the posture persisted at claim
-  // time; an absent persisted posture fails closed as agentic.
+  // A seat that left the config falls back to the posture persisted on the
+  // claim event; an absent persisted posture fails closed as agentic.
   const agentic = handoffAgenticPosture(
     agenticSeatPredicate(services),
     (seat: string): boolean => seatKnownInConfig(services, seat),
     handoff,
+    claimedAgenticPosture(services, handoff_id),
   );
   const messageResult = await resolveLandCommitMessage(deps, branch, commit_message);
   if ("error" in messageResult) return messageResult;

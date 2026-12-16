@@ -1150,6 +1150,7 @@ function recordClaimDispatchEvent(
   services: DaemonServices,
   handoff_id: string,
   worker_id: string,
+  posture: boolean,
 ): void {
   const claimedRoot = services.db
     .query<
@@ -1177,6 +1178,10 @@ function recordClaimDispatchEvent(
     meta: {
       root_handoff_id: claimedRoot.root_handoff_id ?? handoff_id,
       per_root_top3: perRootTop3,
+      // The posture the claim gate computed, persisted so land and fan-in
+      // staging keep the classification after the seat's config entry
+      // disappears. 1 = deny_sensitive required, 0 = explicitly plain.
+      agentic_posture: posture ? 1 : 0,
     },
   });
 }
@@ -1454,7 +1459,6 @@ export async function handoffsClaimRoute(
     maxSeatInFlight: seatDecision?.max_in_flight,
     groupSeatNames: groupDecision?.memberSeatNames,
     maxGroupInFlight: groupDecision?.max_in_flight,
-    agenticPosture: posture,
   });
   if (!won) {
     return (
@@ -1471,7 +1475,7 @@ export async function handoffsClaimRoute(
     );
   }
 
-  recordClaimDispatchEvent(services, handoff_id, body.data.worker_id);
+  recordClaimDispatchEvent(services, handoff_id, body.data.worker_id, posture);
   noteFleetReceiptClaim(
     services,
     fleetReceiptAuthority,

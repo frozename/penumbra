@@ -210,18 +210,33 @@ export function seatKnownInConfig(services: Services, agentName: string): boolea
 export function handoffAgenticPosture(
   isAgenticSeat: (seat: string) => boolean,
   isKnownSeat: (seat: string) => boolean,
-  handoff: {
-    to_agent: string | null | undefined;
-    redirected_to: string | null | undefined;
-    agentic_posture?: number | null;
-  },
+  handoff: { to_agent: string | null | undefined; redirected_to: string | null | undefined },
+  persistedPosture: number | null,
 ): boolean {
   if (handoffSeatRequiresDenySensitive(isAgenticSeat, handoff)) return true;
   const seats = [handoff.to_agent, handoff.redirected_to].filter(
     (seat): seat is string => seat !== null && seat !== undefined,
   );
   if (seats.every((seat) => isKnownSeat(seat))) return false;
-  return handoff.agentic_posture !== 0;
+  return persistedPosture !== 0;
+}
+
+// The posture the claim gate persisted on the handoff's latest 'claim'
+// dispatch event (dispatch_events.meta_json is the per-handoff flag store;
+// the handoffs table itself gains no columns). 1 = the claiming seat required
+// deny_sensitive, 0 = explicitly plain, null = never claimed (or claimed
+// before persistence landed), which callers must treat as agentic.
+export function claimedAgenticPosture(services: Services, handoffId: string): number | null {
+  const row = services.db
+    .query<{ posture: number | null }, [string]>(
+      `SELECT json_extract(meta_json, '$.agentic_posture') AS posture
+         FROM dispatch_events
+        WHERE handoff_id = ? AND kind = 'claim'
+        ORDER BY ts DESC, id DESC
+        LIMIT 1`,
+    )
+    .get(handoffId);
+  return row?.posture ?? null;
 }
 
 export function countFreshAgenticEnforcingWorkers(

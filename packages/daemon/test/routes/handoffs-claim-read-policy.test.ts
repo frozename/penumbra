@@ -207,7 +207,7 @@ test("claim of a seat without a read_policy omits seat_read_policy", async () =>
   expect(body.seat_read_policy).toBeUndefined();
 });
 
-test("claim persists the computed agentic posture on the handoff row", async () => {
+test("claim persists the computed agentic posture on the claim event", async () => {
   const services = tempServices();
   services.agentchatConfig = {
     agents: [
@@ -235,18 +235,58 @@ test("claim persists the computed agentic posture on the handoff row", async () 
   });
   expect(unlisted.status).toBe(200);
 
-  const postureOf = (handoff_id: string): number | null =>
-    services.db
-      .query<
-        { agentic_posture: number | null },
-        [string]
-      >("SELECT agentic_posture FROM handoffs WHERE handoff_id = ?")
-      .get(handoff_id)?.agentic_posture ?? null;
-
-  expect(postureOf("h-rp-persist-agentic")).toBe(1);
-  expect(postureOf("h-rp-persist-plain")).toBe(0);
-  expect(postureOf("h-rp-persist-unlisted")).toBe(0);
+  expect(postureOf(services, "h-rp-persist-agentic")).toBe(1);
+  expect(postureOf(services, "h-rp-persist-plain")).toBe(0);
+  expect(postureOf(services, "h-rp-persist-unlisted")).toBe(0);
 });
+
+// The handoffs table carries no posture column: the claim gate persists it on
+// the handoff's latest 'claim' dispatch event (the per-handoff flag store),
+// and a re-claim replaces it.
+test("a re-claim replaces the persisted agentic posture", async () => {
+  const services = tempServices();
+  services.agentchatConfig = {
+    agents: [
+      { name: "sensitive-seat", roles: [], read_policy: "deny_sensitive" },
+      { name: "plain-seat", roles: [] },
+    ],
+  };
+  seedApprovedHandoff(services, "h-rp-reclaim", "sensitive-seat");
+
+  const first = await claimAs(services, "h-rp-reclaim", {
+    worker_id: "W-RA",
+    metadata: AGENTIC_META,
+  });
+  expect(first.status).toBe(200);
+  expect(postureOf(services, "h-rp-reclaim")).toBe(1);
+
+  services.db.run(
+    "UPDATE handoffs SET status='approved', worker_id=NULL WHERE handoff_id='h-rp-reclaim'",
+  );
+  services.agentchatConfig = { agents: [{ name: "plain-seat", roles: [] }] };
+  const second = await claimAs(services, "h-rp-reclaim", {
+    worker_id: "W-RB",
+    metadata: AGENTIC_META,
+  });
+  expect(second.status).toBe(200);
+  expect(postureOf(services, "h-rp-reclaim")).toBe(0);
+});
+
+// Mirrors the land-side read (claimedAgenticPosture): the newest claim event
+// decides, and a handoff that was never claimed has no persisted posture.
+function postureOf(services: Services, handoff_id: string): number | null {
+  return (
+    services.db
+      .query<{ posture: number | null }, [string]>(
+        `SELECT json_extract(meta_json, '$.agentic_posture') AS posture
+         FROM dispatch_events
+        WHERE handoff_id = ? AND kind = 'claim'
+        ORDER BY ts DESC, id DESC
+        LIMIT 1`,
+      )
+      .get(handoff_id)?.posture ?? null
+  );
+}
 
 test("claim of an unlisted seat omits seat_read_policy", async () => {
   const services = tempServices();

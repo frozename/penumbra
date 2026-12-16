@@ -1135,7 +1135,6 @@ const HANDOFFS_ADDITIVE_COLUMNS: [string, string][] = [
   ["dispatch_attempts", "INTEGER NOT NULL DEFAULT 0"],
   ["max_dispatch_attempts", "INTEGER NOT NULL DEFAULT 3"],
   ["last_dispatch_started_at", "TEXT"],
-  ["agentic_posture", "INTEGER"],
   ["workflow_run_id", "TEXT"],
   ["permission_profile", "TEXT"],
   ["caller_cwd", "TEXT"],

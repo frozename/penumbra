@@ -209,9 +209,9 @@ function services(): Services {
     uuid: () => `id-${String(++n)}`,
   });
   // Land classifies seats against config; a seat absent from config is
-  // unknown and falls back to the claim-time posture (absent => agentic).
-  // Declare the seat this file's handoffs use so the plain paths exercise
-  // their live classification.
+  // unknown and falls back to the posture persisted on its claim event
+  // (absent => agentic). Declare the seat this file's handoffs use so the
+  // plain paths exercise their live classification.
   svc.agentchatConfig = { agents: [{ name: "codex", roles: [] }] };
   return svc;
 }
@@ -3751,12 +3751,22 @@ describe("agentic land hook fence", () => {
     expect(gitCalls.some((call) => call.includes("--no-verify"))).toBe(false);
   });
 
+  // The claim gate persists the posture on the handoff's 'claim' dispatch
+  // event; land reads it back from there (the handoffs table has no posture
+  // column).
+  function seedClaimedPosture(svc: Services, handoffId: string, posture: number): void {
+    svc.db.run(
+      `INSERT INTO dispatch_events (handoff_id, worker_id, source, kind, ts, meta_json)
+       VALUES (?, 'w-claim', 'daemon', 'claim', '2026-05-08T00:00:30.000Z', ?)`,
+      [handoffId, JSON.stringify({ agentic_posture: posture })],
+    );
+  }
+
   test("a seat that left config falls back to the posture persisted at claim time", async () => {
     const svc = servicesWithSeats([{ name: "codex" }]);
     seedSquashVerdict(svc, "h-ghost-agentic", "c-ghost-agentic");
-    svc.db.run(
-      "UPDATE handoffs SET to_agent='ghost-seat', agentic_posture=1 WHERE handoff_id='h-ghost-agentic'",
-    );
+    svc.db.run("UPDATE handoffs SET to_agent='ghost-seat' WHERE handoff_id='h-ghost-agentic'");
+    seedClaimedPosture(svc, "h-ghost-agentic", 1);
     stubTeardownWorktree(svc, () =>
       Promise.resolve({ worktreeRemoved: true, branchDeleted: true }),
     );
@@ -3788,9 +3798,8 @@ describe("agentic land hook fence", () => {
   test("an unknown seat with a persisted plain posture lands unfenced", async () => {
     const svc = servicesWithSeats([{ name: "codex" }]);
     seedSquashVerdict(svc, "h-ghost-plain", "c-ghost-plain");
-    svc.db.run(
-      "UPDATE handoffs SET to_agent='ghost-seat', agentic_posture=0 WHERE handoff_id='h-ghost-plain'",
-    );
+    svc.db.run("UPDATE handoffs SET to_agent='ghost-seat' WHERE handoff_id='h-ghost-plain'");
+    seedClaimedPosture(svc, "h-ghost-plain", 0);
     stubTeardownWorktree(svc, () =>
       Promise.resolve({ worktreeRemoved: true, branchDeleted: true }),
     );
@@ -3805,7 +3814,7 @@ describe("agentic land hook fence", () => {
   test("a known plain seat keeps its live classification even with a persisted agentic posture", async () => {
     const svc = servicesWithSeats([{ name: "codex" }]);
     seedSquashVerdict(svc, "h-downgraded-seat", "c-downgraded-seat");
-    svc.db.run("UPDATE handoffs SET agentic_posture=1 WHERE handoff_id='h-downgraded-seat'");
+    seedClaimedPosture(svc, "h-downgraded-seat", 1);
     stubTeardownWorktree(svc, () =>
       Promise.resolve({ worktreeRemoved: true, branchDeleted: true }),
     );

@@ -154,6 +154,17 @@ function seedHandoffRow(
   );
 }
 
+// The claim gate persists the fan-in staging posture on the handoff's
+// 'claim' dispatch event; the sweeper reads it back from there (the handoffs
+// table has no posture column).
+function seedClaimedPosture(db: Database, handoffId: string, posture: number): void {
+  db.run(
+    `INSERT INTO dispatch_events (handoff_id, worker_id, source, kind, ts, meta_json)
+     VALUES (?, 'w-claim', 'daemon', 'claim', ?, ?)`,
+    [handoffId, new Date().toISOString(), JSON.stringify({ agentic_posture: posture })],
+  );
+}
+
 class ThrowingTaskWriter extends TaskWriter {
   constructor(
     db: Database,
@@ -783,7 +794,7 @@ test("fan-in staging falls back to the persisted posture when an ancestor seat i
   const task12 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.2");
   seedHandoffRow(db, "h-root-1", "ghost-seat");
   seedHandoffRow(db, "h-root-3", "plain-seat");
-  db.run("UPDATE handoffs SET agentic_posture = 1 WHERE handoff_id = 'h-root-1'");
+  seedClaimedPosture(db, "h-root-1", 1);
   seedMaestroSession(db, task11!.task_id_in_board!, "h-root-1");
   seedMaestroSession(db, task13!.task_id_in_board!, "h-root-3");
   plans.markTaskStatus("p1", "1.1", "completed");
@@ -892,7 +903,7 @@ test("fan-in staging keeps the live classification when every seat is known desp
   const task12 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.2");
   seedHandoffRow(db, "h-root-1", "plain-seat");
   seedHandoffRow(db, "h-root-3", "plain-seat");
-  db.run("UPDATE handoffs SET agentic_posture = 1 WHERE handoff_id = 'h-root-1'");
+  seedClaimedPosture(db, "h-root-1", 1);
   seedMaestroSession(db, task11!.task_id_in_board!, "h-root-1");
   seedMaestroSession(db, task13!.task_id_in_board!, "h-root-3");
   plans.markTaskStatus("p1", "1.1", "completed");
