@@ -110,7 +110,7 @@ no directory except the documented shared scoped-jobs link.
 ## Scaling an included provider
 
 Concurrency scales by seats, not by sessions. Add sibling seat entries — for
-example `included-openai-executor-2-acp` next to
+example `included-openai-2-executor-acp` next to
 `included-openai-executor-acp` — where each sibling:
 
 - has its own seat home: its own `@HOME@` rendering of `seat.json`, its own
@@ -155,7 +155,12 @@ Owner steps per new seat:
    as the seat identity, and the gate in `work-session.ts` refuses every
    permit whose `seat` field (written as `job.agent` by
    `packages/cli/src/commands/chain-work.ts`) does not match, so a
-   differently named directory fails every scoped dispatch.
+   differently named directory fails every scoped dispatch. The agent name
+   itself must satisfy the scoped-work seat pattern
+   `^included-[a-z0-9-]+-(executor|reviewer|planner)-acp$` that `parseWork`
+   in the same file enforces: the role token sits directly before `-acp`,
+   with any numbering earlier in the name (so `included-openai-2-executor-acp`
+   is a valid sibling name and a suffix after the role is not).
 2. Copy `launch.sh` (or `scoped-launch.sh` with `loopback.ts`,
    `work-session.ts` and `projects.json` for scoped mode) and put
    `settings.json` plus the one approved model file in `profile/`. For a
@@ -172,10 +177,12 @@ Owner steps per new seat:
    `@PI@`, `@PI_PACKAGE@`, `@ALIAS@`) with absolute paths.
 5. If the seat uses the health gate, provision a dedicated discovery-only
    bearer/probe file for its `health.bearer_file`.
-6. Register the seat in the agents config with the shared `capacity_group`,
-   the seat's `allowed_project_ids` and `roles`. Keep the group's
-   `max_in_flight` at 1 while scoped seats drain it (see above); the
-   capacity-group queue change must land before it goes higher.
+6. Register the seat in the agents config under its own name — matching the
+   step-1 pattern, role directly before `-acp`, so scoped handoffs naming it
+   pass `parseWork` — with the shared `capacity_group`, the seat's
+   `allowed_project_ids` and `roles`. Keep the group's `max_in_flight` at 1
+   while scoped seats drain it (see above); the capacity-group queue change
+   must land before it goes higher.
 7. For a scoped seat, link `jobs` under the seat home to the host's shared
    scoped-jobs directory (mode 0700, one per worker user): the CLI creates
    each dispatch directory under `sessionDirectory()` in

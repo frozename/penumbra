@@ -45,6 +45,15 @@ test("reject arbitrary workspace paths, unscoped seats, inconsistent permissions
     expect(() => parseWork({ ...spec, ...bad })).toThrow();
   expect(parseWork(spec).role).toBe("reviewer");
 });
+test("accepts the documented sibling seat name with the role directly before -acp", () => {
+  const job = parseWork({
+    ...spec,
+    agent: "included-openai-2-executor-acp",
+    target: "foo.ts",
+    acceptance: "private-test-code",
+  });
+  expect(job.role).toBe("executor");
+});
 test("read and search expose only the operator's immutable snapshot and stop at the budget", () => {
   for (const action of [
     { op: "read", file: "outside.ts" },

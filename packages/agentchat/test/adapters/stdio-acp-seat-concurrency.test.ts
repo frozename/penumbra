@@ -192,7 +192,7 @@ describe("stdio-acp seat concurrency (#included-inference)", () => {
   test("sibling seats: distinct homes share no writable directory except the scoped-jobs link", async () => {
     const sharedJobs = mkdtempSync(join(tmpdir(), "scoped-jobs-"));
     const first = provisionSeat("included-openai-executor-acp", sharedJobs);
-    const second = provisionSeat("included-openai-executor-2-acp", sharedJobs);
+    const second = provisionSeat("included-openai-2-executor-acp", sharedJobs);
     try {
       await Promise.all([runDispatch(first, "alpha"), runDispatch(second, "beta")]);
 
