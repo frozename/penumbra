@@ -58,6 +58,23 @@ const deferWithHintClient = (dir: string, hintMs: number): string =>
     `echo "testhost-run: DEFER engaged retry_after_ms=${String(hintMs)}" >&2\nexit 75`,
   );
 
+const drainThenUndrainClient = (dir: string, hintMs: number): string => {
+  const countFile = join(dir, "drain-count");
+  return writeFakeClient(
+    dir,
+    "drain-then-undrain",
+    `n=$(cat "${countFile}" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "${countFile}"
+if [ "$n" -lt 2 ]; then
+  echo "testhost-run: DEFER draining retry_after_ms=${String(hintMs)}" >&2
+  exit 75
+fi
+echo "all checks passed"
+exit 0`,
+  );
+};
+
 function fakeClock(): { nowMs: () => number; sleepMs: (ms: number) => Promise<void> } {
   let now = 0;
   return {
@@ -315,5 +332,27 @@ describe("isolation retry budget (fake clock)", () => {
         state: "blocked_isolation_timeout",
       },
     });
+  });
+
+  test("drain-then-undrain: a hinted refusal retries and the undrained attempt runs", async () => {
+    const dir = realpathSync(tempDir());
+    const client = drainThenUndrainClient(dir, 45_000);
+    const cfg = cfgFor([client], { backend: "llamactl", sandboxCommand: [client] });
+    const events: IsolationEvent[] = [];
+    const result = await spawnTerminal(dir, testArgv, cfg, {
+      isolationRequirement: "t1_required",
+      events,
+      timeoutMs: 60_000,
+      timing: fakeClock(),
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.executor).toBe("cell");
+    expect(result.isolationState).toBeUndefined();
+    expect(events).toEqual([
+      {
+        kind: "sandbox.refused",
+        meta: { reason: "defer:draining retry_after_ms=45000", retry_after_ms: 45_000 },
+      },
+    ]);
   });
 });
