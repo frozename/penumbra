@@ -127,6 +127,55 @@ test("pool headroom below the group cap bounds claims to the remaining slots", a
   q.close();
 });
 
+test("a stale probe snapshot never gives a cap-one group a second running claim", async () => {
+  const dir = root();
+  const q = open(dir);
+  const id = q.submit(job, lane);
+  // A sibling drain probes before this claim commits, so it holds exactly
+  // this snapshot: the fresh in-transaction count must still fence it.
+  const stale = (): Promise<Map<string, number>> => Promise.resolve(new Map([["first", 0]]));
+  const cap1 = (): number => 1;
+  let release!: () => void;
+  const block = new Promise<void>((r) => (release = r));
+  let started!: () => void;
+  const isRunning = new Promise<void>((resolve) => (started = resolve));
+  const first = q.drain(
+    lane,
+    ready,
+    async () => {
+      started();
+      await block;
+      return { ok: true };
+    },
+    undefined,
+    undefined,
+    stale,
+    cap1,
+  );
+  await isRunning;
+  const other = open(dir);
+  let runs = 0;
+  const second = await other.drain(
+    lane,
+    ready,
+    () => {
+      runs++;
+      return Promise.resolve({ ok: true });
+    },
+    undefined,
+    undefined,
+    stale,
+    cap1,
+  );
+  expect(second).toEqual([]);
+  expect(runs).toBe(0);
+  expect(other.detail(id).state).toBe("running");
+  release();
+  expect(await first).toEqual([{ id, state: "completed" }]);
+  q.close();
+  other.close();
+});
+
 test("an undefined limit claims one per lane serially and never defers on capacity", async () => {
   const q = open();
   const first = q.submit({ ...job, instruction: "one" }, lane);
