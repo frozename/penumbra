@@ -162,9 +162,11 @@ Owner steps per new seat:
    in the same file enforces: the role token sits directly before `-acp`,
    with any numbering earlier in the name (so `included-openai-2-executor-acp`
    is a valid sibling name and a suffix after the role is not).
-2. Copy `launch.sh` (or `scoped-launch.sh` with `loopback.ts`,
-   `work-session.ts` and `projects.json` for scoped mode) and put
-   `settings.json` plus the one approved model file in `profile/`. For a
+2. Copy `launch.sh` (or, for a scoped seat, `scoped-launch.sh` with
+   `work-session.ts` and `projects.json`, and install `scoped-preload.ts`
+   under the name `loopback.ts` next to it, since that is the file
+   `scoped-launch.sh` preloads) and put `settings.json` plus the one
+   approved model file in `profile/`. For a
    scoped seat also install `work-extension.ts` as
    `profile/extensions/work.ts`: `scoped-launch.sh` passes
    `--agent-dir "$HOME/profile"`, and that extension is the only code that
@@ -175,7 +177,9 @@ Owner steps per new seat:
    newline-terminated line in `token`, mode 0600. Never reuse another
    seat's token.
 4. Render `seat.json` substituting that seat's own `@HOME@` (and `@BUN@`,
-   `@PI@`, `@PI_PACKAGE@`, `@ALIAS@`) with absolute paths.
+   `@PI@`, `@PI_PACKAGE@`, `@ALIAS@`) with absolute paths; a scoped seat's
+   rendering passes `$HOME/scoped-launch.sh` in place of the `launch.sh`
+   argument.
 5. If the seat uses the health gate, provision a dedicated discovery-only
    bearer/probe file for its `health.bearer_file`.
 6. Register the seat in the agents config under its own name — matching the
