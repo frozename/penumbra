@@ -141,6 +141,12 @@ export const AgentOptionsSchema = z.strictObject({
   openSessionTimeoutMs: z.number().int().positive().optional(),
   opencodeBinary: z.string().optional(),
   pass_via: z.enum(["stdin", "argv"]).optional(),
+  /**
+   * stdio-acp only: give each dispatch its own HOME subdirectory (unique
+   * dispatch-home child of the seat home root) instead of the shared seat
+   * home. Default false: unchanged shared-home behaviour.
+   */
+  per_dispatch_home: z.boolean().optional(),
   provider: z.string().optional(),
   repoRoot: z.string().optional(),
   requestExtras: FleetRequestPayloadSchema.optional(),
@@ -280,6 +286,7 @@ export const ADAPTER_SPECIFIC_OPTION_KEYS = {
     "env_by_project",
     "framing",
     "hostEnvPolicy",
+    "per_dispatch_home",
     "repoRoot",
     "sanitizeClaudeHostEnv",
     ...STDIO_ACP_WARM_OPTION_KEYS,
