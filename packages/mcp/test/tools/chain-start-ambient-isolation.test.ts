@@ -1,7 +1,7 @@
 import { expect, mock, test } from "bun:test";
 
+import { ambientHandoffId } from "@src/ambient-handoff.js";
 import { type DaemonClient, DaemonHttpError } from "@src/daemon-client.js";
-import { ambientHandoffId } from "@src/tools/ambient-isolation.js";
 import { chainStartHandler } from "@src/tools/chain-start.js";
 
 import { fakeDaemon } from "../helpers.js";

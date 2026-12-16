@@ -1,5 +1,4 @@
 import { type IsolationRequirement, IsolationRequirementSchema } from "@penumbra/api-contract";
-import { EnvSchema } from "@penumbra/config";
 
 import { type DaemonClient, DaemonHttpError } from "../daemon-client.js";
 
@@ -20,19 +19,6 @@ const REQUIREMENT_STRENGTH: Record<IsolationRequirement, number> = {
   none: 0,
   t1_required: 1,
 };
-
-/**
- * The dispatch this MCP server runs inside, if any. Parsed through the config
- * env registry one key at a time: a full parse would fail the start over an
- * unrelated malformed variable.
- */
-export function ambientHandoffId(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const schema = EnvSchema.shape["PENUMBRA_HANDOFF_ID"];
-  const parsed = schema?.safeParse(env["PENUMBRA_HANDOFF_ID"]);
-  if (!parsed?.success) return undefined;
-  const value = parsed.data;
-  return typeof value === "string" && value !== "" ? value : undefined;
-}
 
 /** Strongest of a requested and an inherited requirement: a weaker one never wins. */
 export function strongestIsolationRequirement(

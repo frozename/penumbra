@@ -5,7 +5,7 @@ import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
 
 import { setPrincipalForTest } from "@src/auth.js";
-import { chainStartFromInput } from "@src/routes/chains.js";
+import { chainsStartRoute, chainStartFromInput } from "@src/routes/chains.js";
 import { dispatchEventsPostRoute } from "@src/routes/dispatch-events.js";
 import {
   handoffsCreateRoute,
@@ -743,5 +743,78 @@ describe("the isolation requirement cannot be lowered through dispatch events", 
       meta: { requirement: "none" },
     });
     expect(isolationOf(body.handoff_id)).toBe("none");
+  });
+});
+
+describe("the ambient handoff header enforces the raise daemon-side", () => {
+  function recordRequirement(handoffId: string, requirement: "none" | "t1_required"): void {
+    services.dispatchEventLog.record({
+      handoff_id: handoffId,
+      source: "daemon",
+      kind: "dispatch.isolation_requirement",
+      ts: "2026-05-21T10:00:00Z",
+      meta: { requirement },
+    });
+  }
+
+  async function startWith(
+    req: Request,
+    extra: Record<string, unknown> = {},
+  ): Promise<{ handoff_id: string }> {
+    const res = await chainsStartRoute(req, services);
+    expect(res.status).toBe(200);
+    return (await res.json()) as { handoff_id: string };
+  }
+
+  function startRequest(headers: Record<string, string> = {}): Request {
+    return new Request("http://x/chains/start", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify(baseStart()),
+    });
+  }
+
+  test("the declared ambient dispatch raises a requirement-free chain start", async () => {
+    recordRequirement("h-ambient", "t1_required");
+    const req = startRequest({ "x-penumbra-handoff-id": "h-ambient" });
+    setPrincipalForTest(req, { kind: "shared", via: "config" });
+
+    const body = await startWith(req);
+    expect(isolationOf(body.handoff_id)).toBe("t1_required");
+  });
+
+  test("an ambient header for a dispatch with no recorded requirement is inert", async () => {
+    const req = startRequest({ "x-penumbra-handoff-id": "h-unknown" });
+    setPrincipalForTest(req, { kind: "shared", via: "config" });
+
+    const body = await startWith(req);
+    expect(isolationOf(body.handoff_id)).toBeNull();
+  });
+
+  test("a worker principal inherits the ambient requirement of its declared dispatch", async () => {
+    recordRequirement("h-ambient", "t1_required");
+    const req = startRequest({ "x-penumbra-handoff-id": "h-ambient" });
+    setPrincipalForTest(req, { kind: "worker", worker_id: "w-mcp", token_hash: "h" });
+
+    const body = await startWith(req);
+    expect(isolationOf(body.handoff_id)).toBe("t1_required");
+  });
+
+  test("a weaker ambient header never lowers what the worker already holds", async () => {
+    const held = await chainStartFromInput(
+      baseStart({ isolation_requirement: "t1_required" }),
+      services,
+    );
+    const heldBody = (await held.json()) as { handoff_id: string };
+    db.query("UPDATE handoffs SET status = 'dispatched', worker_id = ? WHERE handoff_id = ?").run(
+      "w-strong",
+      heldBody.handoff_id,
+    );
+    recordRequirement("h-weak", "none");
+    const req = startRequest({ "x-penumbra-handoff-id": "h-weak" });
+    setPrincipalForTest(req, { kind: "worker", worker_id: "w-strong", token_hash: "h" });
+
+    const body = await startWith(req);
+    expect(isolationOf(body.handoff_id)).toBe("t1_required");
   });
 });

@@ -31,6 +31,8 @@ import type { z } from "zod";
 
 import { RecallRequestSchema } from "@penumbra/core";
 
+import { ambientHandoffHeaders } from "./ambient-handoff.js";
+
 type RecallInput = z.input<typeof RecallRequestSchema>;
 
 export interface StaticDaemonClientOpts {
@@ -1245,7 +1247,7 @@ export class DaemonClient {
   ): Promise<T> {
     const { baseUrl, token } = this.resolve();
     const res = await fetch(`${baseUrl}${path}`, {
-      headers: { ...this.authHeaders(token), ...extraHeaders },
+      headers: { ...this.authHeaders(token), ...ambientHandoffHeaders(), ...extraHeaders },
       signal: daemonRequestSignal(opts.timeoutMs),
     });
     if (!res.ok) throw await daemonHttpError(path, res);
@@ -1263,6 +1265,7 @@ export class DaemonClient {
       method: "POST",
       headers: {
         ...this.authHeaders(token),
+        ...ambientHandoffHeaders(),
         ...extraHeaders,
         "content-type": "application/json",
       },

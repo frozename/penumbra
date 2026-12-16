@@ -15,12 +15,9 @@ import { z } from "zod";
 
 import type { DaemonClient } from "../daemon-client.js";
 
+import { ambientHandoffId } from "../ambient-handoff.js";
 import { formatChainStart, wrapWithSummary } from "../format-summary.js";
-import {
-  ambientHandoffId,
-  ambientIsolationRequirement,
-  strongestIsolationRequirement,
-} from "./ambient-isolation.js";
+import { ambientIsolationRequirement, strongestIsolationRequirement } from "./ambient-isolation.js";
 
 type ChainStartDaemonBody = Parameters<DaemonClient["startChain"]>[0] & {
   task_class?: z.input<typeof TaskClassSchema>;
