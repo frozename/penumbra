@@ -50,6 +50,7 @@ const columns = "id,agent,lane,project_id,state,created,updated,handoff_id";
 type WatchValidator = (rule: string, revision: string, job: Job) => boolean;
 type DrainResult = { id: string; state: string; deferred?: "capacity" }[];
 type BusyPools = (agents: readonly string[]) => Promise<ReadonlySet<string>>;
+export type ClaimLimit = (lane: string) => number;
 type WorkQueue = {
   submit: (value: unknown, lane: Lane) => string;
   pickup: (
@@ -63,6 +64,7 @@ type WorkQueue = {
     group?: string,
     valid?: WatchValidator,
     busy?: BusyPools,
+    limit?: ClaimLimit,
   ) => Promise<DrainResult>;
   detail: (id: string) => Row & { receipt: unknown };
   list: () => Row[];
@@ -72,6 +74,25 @@ type WorkQueue = {
   cancel: (id: string) => boolean;
   close: () => void;
 };
+function queuedJob(
+  db: Database,
+  clock: () => number,
+  storage: string,
+  row: Row & { request: string },
+  lane: Lane,
+  valid: WatchValidator | undefined,
+): Job | null {
+  try {
+    const job = verifyQueued(db, row, lane, valid);
+    validateRevision(db, storage, row.id, job);
+    validateCorrection(db, storage, row.id, job);
+    return job;
+  } catch {
+    db.run("UPDATE jobs SET state='blocked',updated=? WHERE id=?", [clock(), row.id]);
+    return null;
+  }
+}
+
 function verifyQueued(
   db: Database,
   row: Row & { request: string },
@@ -101,13 +122,18 @@ function createDrain(db: Database, clock: () => number, storage: string): WorkQu
     group?: string,
     valid?: (rule: string, revision: string, job: Job) => boolean,
     busy?: BusyPools,
+    limit?: ClaimLimit,
   ): Promise<DrainResult> {
+    const limitOf = limit ?? ((): number => 1);
     const expire = (): ReturnType<Database["run"]> =>
       db.run(
         "UPDATE jobs SET state='expired',updated=? WHERE state='pending' AND (created<=? OR created>?)",
         [clock(), clock() - 43200000, clock()],
       );
     expire();
+    // Recovery precedes the idle fast path so a dead claim frees its slot even
+    // when no new work is queued behind it.
+    releaseDeadClaims(db, clock, limitOf);
     if (
       !db
         .query("SELECT 1 FROM jobs WHERE state='pending' AND (? IS NULL OR lane=?) LIMIT 1")
@@ -120,33 +146,18 @@ function createDrain(db: Database, clock: () => number, storage: string): WorkQu
     const claim = db.transaction(() => {
       deferred = [];
       expire();
-      const rows = db
-        .query<
-          Row & { request: string },
-          []
-        >(`SELECT ${columns},request FROM jobs WHERE state='pending' AND lane NOT IN(SELECT lane FROM jobs WHERE state='running') ORDER BY created,rowid`)
-        .all();
-      const selected = new Map<string, { id: string; job: Job }>();
-      for (const row of rows) {
-        if ((group !== undefined && row.lane !== group) || selected.has(row.lane)) continue;
-        let job: Job;
-        try {
-          job = verifyQueued(db, row, lane, valid);
-          validateRevision(db, storage, row.id, job);
-          validateCorrection(db, storage, row.id, job);
-        } catch {
-          db.run("UPDATE jobs SET state='blocked',updated=? WHERE id=?", [clock(), row.id]);
-          continue;
-        }
-        if (!ready.has(row.agent)) continue;
-        if (occupied.has(row.agent)) {
-          deferred.push({ id: row.id, state: "pending", deferred: "capacity" });
-          continue;
-        }
-        db.run("UPDATE jobs SET state='running',updated=? WHERE id=?", [clock(), row.id]);
-        selected.set(row.lane, { job, id: row.id });
-      }
-      return [...selected.values()];
+      return selectClaims(
+        db,
+        clock,
+        storage,
+        lane,
+        group,
+        valid,
+        ready,
+        occupied,
+        limitOf,
+        deferred,
+      );
     });
     // Persist the claim before any external action. A crash leaves this group fenced.
     const results = await Promise.allSettled(
@@ -178,6 +189,7 @@ function createDrain(db: Database, clock: () => number, storage: string): WorkQu
           ]).changes !== 1
         )
           throw new Error("Lost work claim");
+        db.run("DELETE FROM claims WHERE job=?", [id]);
         return { id, state };
       }),
     );
@@ -189,6 +201,94 @@ function createDrain(db: Database, clock: () => number, storage: string): WorkQu
       ...deferred,
     ];
   };
+}
+
+// One claim transaction per drain: BEGIN IMMEDIATE serialises writers, so the
+// per-lane running count below fences concurrent claimers at the group cap.
+function selectClaims(
+  db: Database,
+  clock: () => number,
+  storage: string,
+  lane: Lane,
+  group: string | undefined,
+  valid: WatchValidator | undefined,
+  ready: ReadonlySet<string>,
+  occupied: ReadonlySet<string>,
+  limitOf: ClaimLimit,
+  deferred: DrainResult,
+): { id: string; job: Job }[] {
+  const running = new Map(
+    db
+      .query<{ lane: string; used: number }, []>(
+        "SELECT lane,COUNT(*) AS used FROM jobs WHERE state='running' GROUP BY lane",
+      )
+      .all()
+      .map((r) => [r.lane, r.used] as const),
+  );
+  const rows = db
+    .query<
+      Row & { request: string },
+      [string | null, string | null]
+    >(`SELECT ${columns},request FROM jobs WHERE state='pending' AND (? IS NULL OR lane=?) ORDER BY created,rowid`)
+    .all(group ?? null, group ?? null);
+  const selected: { id: string; job: Job }[] = [];
+  for (const row of rows) {
+    const used = running.get(row.lane) ?? 0;
+    const cap = limitOf(row.lane);
+    if (used >= cap) {
+      if (cap > 1) deferred.push({ id: row.id, state: "pending", deferred: "capacity" });
+      continue;
+    }
+    const job = queuedJob(db, clock, storage, row, lane, valid);
+    if (job === null) continue;
+    if (!ready.has(row.agent)) continue;
+    if (occupied.has(row.agent)) {
+      deferred.push({ id: row.id, state: "pending", deferred: "capacity" });
+      continue;
+    }
+    db.run("UPDATE jobs SET state='running',updated=? WHERE id=?", [clock(), row.id]);
+    db.run("INSERT OR REPLACE INTO claims(job,pid) VALUES(?,?)", [row.id, process.pid]);
+    running.set(row.lane, used + 1);
+    selected.push({ job, id: row.id });
+  }
+  return selected;
+}
+
+// A crashed claimant leaves its claim running. Only multi-claim groups recover:
+// a live owner keeps the claim, a dead owner frees the slot without replaying
+// work that already reached the daemon.
+function claimOwnerAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error: unknown) {
+    return (error as { code?: unknown }).code === "EPERM";
+  }
+}
+
+function releaseDeadClaims(db: Database, clock: () => number, limitOf: ClaimLimit): void {
+  const rows = db
+    .query<
+      { id: string; lane: string; handoff_id: string | null; pid: number },
+      []
+    >("SELECT jobs.id,jobs.lane,jobs.handoff_id,claims.pid FROM jobs JOIN claims ON claims.job=jobs.id WHERE jobs.state='running'")
+    .all();
+  for (const row of rows) {
+    if (limitOf(row.lane) === 1 || !Number.isInteger(row.pid)) continue;
+    if (row.pid > 0 && claimOwnerAlive(row.pid)) continue;
+    if (row.handoff_id === null) {
+      db.run("UPDATE jobs SET state='pending',updated=? WHERE id=? AND state='running'", [
+        clock(),
+        row.id,
+      ]);
+    } else {
+      db.run(
+        "UPDATE jobs SET state='unconfirmed',receipt=?,updated=? WHERE id=? AND state='running'",
+        [JSON.stringify({ failure: "crashed" }), clock(), row.id],
+      );
+    }
+    db.run("DELETE FROM claims WHERE job=?", [row.id]);
+  }
 }
 
 // Claiming behind a live handoff in the same provider pool risks a gateway
@@ -220,8 +320,12 @@ export function openWorkQueue(storageRoot: string, clock: () => number = Date.no
   db.run(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
  CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,agent TEXT NOT NULL,lane TEXT NOT NULL,project_id TEXT NOT NULL,state TEXT NOT NULL,created INTEGER NOT NULL,updated INTEGER NOT NULL,request TEXT NOT NULL,receipt TEXT,handoff_id TEXT);
  CREATE TABLE IF NOT EXISTS pickups(rule TEXT NOT NULL,revision TEXT NOT NULL,fingerprint TEXT NOT NULL,job TEXT NOT NULL UNIQUE,PRIMARY KEY(rule,fingerprint));
- CREATE UNIQUE INDEX IF NOT EXISTS active_lane ON jobs(lane) WHERE state='running';
+ CREATE TABLE IF NOT EXISTS claims(job TEXT PRIMARY KEY,pid INTEGER NOT NULL);
  CREATE INDEX IF NOT EXISTS intake ON jobs(state,created);`);
+  // Groups above one concurrent claim need the per-lane unique index gone;
+  // BEGIN IMMEDIATE fencing counts running claims inside the claim transaction.
+  db.run("DROP INDEX IF EXISTS active_lane");
+  db.run("DELETE FROM claims WHERE job NOT IN(SELECT id FROM jobs WHERE state='running')");
   const list = (): Row[] =>
     db.query<Row, []>(`SELECT ${columns} FROM jobs ORDER BY rowid DESC LIMIT 100`).all();
   function detail(id: string): Row & { receipt: unknown } {
@@ -323,6 +427,16 @@ export function openWorkQueue(storageRoot: string, clock: () => number = Date.no
   };
 }
 
+type SeatLimits = { capacity_group?: { id: string; max_in_flight: number } };
+function capacityLimits(seats: readonly SeatLimits[]): Map<string, number> {
+  const limits = new Map<string, number>();
+  for (const seat of seats) {
+    const group = seat.capacity_group;
+    if (group !== undefined) limits.set(group.id, group.max_in_flight);
+  }
+  return limits;
+}
+
 function validateCommand(verb: string, arg?: string): void {
   if (
     ["work-alerts", "watch-preview", "pickup", "deliver", "delivery-status"].includes(verb)
@@ -346,18 +460,24 @@ export async function queueCommand(root: string, verb: string, arg?: string): Pr
     if (verb === "confirm-refusal") return { refused: queue.refused(arg ?? "") };
     if (verb === "withdraw") return { cancelled: queue.cancel(arg ?? "") };
     const agents = loadAgentChatConfig().agents;
+    const limits = capacityLimits(agents);
     const lane = (job: Job): string => {
       const seats = agents.filter((a) => a.name === job.agent);
       const seat = seats[0];
+      const group = seat?.capacity_group;
       if (
         seats.length !== 1 ||
         seat?.adapter !== "stdio-acp" ||
         !seat.roles.includes(job.role) ||
         !seat.allowed_project_ids?.includes(job.project_id) ||
-        seat.capacity_group?.max_in_flight !== 1
+        group === undefined ||
+        group.max_in_flight < 1 ||
+        group.max_in_flight > 16
       )
-        throw new Error("Expected one authorized scoped seat with a shared capacity limit");
-      return seat.capacity_group.id;
+        throw new Error(
+          "Expected one authorized scoped seat in a capacity group of one to sixteen",
+        );
+      return group.id;
     };
     if (verb === "submit") return queue.detail(queue.submit(readWork(arg ?? ""), lane));
     const config = join(realpathSync(root), "scoped-work", "watches.json");
@@ -434,6 +554,7 @@ export async function queueCommand(root: string, verb: string, arg?: string): Pr
         return true;
       },
       poolGuard(root),
+      (group): number => limits.get(group) ?? 1,
     );
   } finally {
     queue.close();
