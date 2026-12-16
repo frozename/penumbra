@@ -254,15 +254,16 @@ export function candidate(storage: string, q: Queued, p: Policy): Candidate {
   };
 }
 
-// A sibling executor is reviewed by the same-provider sibling reviewer of
-// the same index when that seat is registered; otherwise it falls back to
-// the primary reviewer under the existing cross-provider rule, exactly as
-// the primary executor seat is reviewed today. Unreadable config also falls
-// back, so a delivery never blocks on seat registration alone.
+// A sibling executor is reviewed by the opposite provider's sibling reviewer
+// of the same index when that seat is registered; otherwise it falls back to
+// the opposite provider's primary reviewer, exactly as the primary executor
+// seat is reviewed today. Unreadable config also falls back, so a delivery
+// never blocks on seat registration alone.
 function reviewSeat(seat: ScopedSeat): string {
-  const primary = scopedSeatName(seat.provider === "openai" ? "anthropic" : "openai", "reviewer");
+  const other = seat.provider === "openai" ? "anthropic" : "openai";
+  const primary = scopedSeatName(other, "reviewer");
   if (seat.index === undefined) return primary;
-  const sibling = scopedSeatName(seat.provider, "reviewer", seat.index);
+  const sibling = scopedSeatName(other, "reviewer", seat.index);
   try {
     if (loadAgentChatConfig().agents.some((a) => a.name === sibling)) return sibling;
   } catch {

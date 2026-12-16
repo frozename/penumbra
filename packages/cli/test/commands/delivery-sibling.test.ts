@@ -56,7 +56,30 @@ test("a sibling executor delivers through the primary reviewer when no sibling r
   });
 }, 60000);
 
-test("a registered same-index sibling reviewer reviews its sibling executor", async () => {
+test("a registered opposite-provider sibling reviewer reviews its sibling executor", async () => {
+  await withConfig(
+    ["included-openai-2-executor-acp", "included-anthropic-2-reviewer-acp"],
+    async () => {
+      const f = await fixture(
+        undefined,
+        undefined,
+        "one",
+        undefined,
+        "included-openai-2-executor-acp",
+        "included-anthropic-2-reviewer-acp",
+      );
+      const row = await f.tick();
+      expect(row).toMatchObject({
+        state: "passed",
+        number: 21,
+        reviewer: "included-anthropic-2-reviewer-acp",
+      });
+      expect(f.counts).toMatchObject({ review: 1, push: 1 });
+    },
+  );
+}, 60000);
+
+test("a registered same-provider sibling reviewer never pulls the review off the opposite provider", async () => {
   await withConfig(
     ["included-openai-2-executor-acp", "included-openai-2-reviewer-acp"],
     async () => {
@@ -66,13 +89,12 @@ test("a registered same-index sibling reviewer reviews its sibling executor", as
         "one",
         undefined,
         "included-openai-2-executor-acp",
-        "included-openai-2-reviewer-acp",
       );
       const row = await f.tick();
       expect(row).toMatchObject({
         state: "passed",
         number: 21,
-        reviewer: "included-openai-2-reviewer-acp",
+        reviewer: "included-anthropic-reviewer-acp",
       });
       expect(f.counts).toMatchObject({ review: 1, push: 1 });
     },

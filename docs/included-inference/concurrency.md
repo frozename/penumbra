@@ -131,12 +131,12 @@ every seat name the shared parser resolves to an `executor` role on a
 delivery provider (`openai` or `anthropic`), and requires the queued job to
 sit on that provider's lane — `included-openai` for both
 `included-openai-executor-acp` and `included-openai-2-executor-acp`. A
-sibling executor is reviewed by the same-provider sibling reviewer of the
-same index — `included-openai-2-executor-acp` is reviewed by
-`included-openai-2-reviewer-acp` — when that seat is registered in the
-agents config; otherwise it falls back to the other provider's primary
+sibling executor is reviewed by the opposite provider's sibling reviewer of
+the same index — `included-openai-2-executor-acp` is reviewed by
+`included-anthropic-2-reviewer-acp` — when that seat is registered in the
+agents config; otherwise it falls back to the opposite provider's primary
 reviewer (`included-anthropic-reviewer-acp`), exactly as the primary
-executor seat is reviewed today. Selection lives in `candidate()` in
+executor seat is reviewed today. Selection lives in `reviewSeat()` in
 `packages/cli/src/commands/delivery-tree.ts`.
 
 What sibling seats buy depends on the dispatch path. Direct `chain_start`
