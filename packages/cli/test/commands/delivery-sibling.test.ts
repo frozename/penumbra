@@ -4,9 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { reviewFiles } from "@src/commands/delivery-review.js";
-import { candidate, type Queued } from "@src/commands/delivery-tree.js";
+import {
+  candidate,
+  type Queued,
+  recordedReviewer,
+  reviewSeat,
+} from "@src/commands/delivery-tree.js";
+import { parseScopedSeat } from "@src/commands/scoped-seat.js";
 
-import { cleanupFixtures, fixture } from "./support/delivery-fixture.js";
+import { type Admission, cleanupFixtures, fixture } from "./support/delivery-fixture.js";
 
 afterEach(() => {
   cleanupFixtures();
@@ -120,7 +126,99 @@ test("a sibling executor keeps its provider lane and is rejected off it", async 
     expect(() => candidate(f.storage, { ...q, lane: "included-openai-2" }, f.p)).toThrow(
       "Invalid delivery evidence",
     );
-    expect(candidate(f.storage, q, f.p).reviewer).toBe("included-anthropic-reviewer-acp");
+    expect(candidate(f.storage, q, f.p).seat).toEqual({
+      provider: "openai",
+      index: 2,
+      role: "executor",
+    });
+    expect(reviewSeat(parseScopedSeat(q.agent)!)).toBe("included-anthropic-reviewer-acp");
+  });
+}, 60000);
+
+test("an unreadable config blocks sibling reviewer selection instead of falling back", () => {
+  const broken = realpathSync(mkdtempSync(join(tmpdir(), "seat-config-")));
+  configDirs.push(broken);
+  const previous = process.env.PENUMBRA_CONFIG_DIR;
+  process.env.PENUMBRA_CONFIG_DIR = broken;
+  try {
+    expect(() => reviewSeat(parseScopedSeat("included-openai-2-executor-acp")!)).toThrow();
+    // The primary executor consults no config, so it stays selectable.
+    expect(reviewSeat(parseScopedSeat("included-openai-executor-acp")!)).toBe(
+      "included-anthropic-reviewer-acp",
+    );
+    expect(
+      recordedReviewer(
+        parseScopedSeat("included-openai-2-executor-acp")!,
+        "included-openai-executor-acp",
+      ),
+    ).toBe(false);
+    expect(
+      recordedReviewer(
+        parseScopedSeat("included-openai-2-executor-acp")!,
+        "included-anthropic-2-reviewer-acp",
+      ),
+    ).toBe(true);
+  } finally {
+    if (previous === undefined) delete process.env.PENUMBRA_CONFIG_DIR;
+    else process.env.PENUMBRA_CONFIG_DIR = previous;
+  }
+});
+
+test("a sibling delivery stays blocked while the config is unreadable", async () => {
+  const broken = realpathSync(mkdtempSync(join(tmpdir(), "seat-config-")));
+  configDirs.push(broken);
+  const previous = process.env.PENUMBRA_CONFIG_DIR;
+  process.env.PENUMBRA_CONFIG_DIR = broken;
+  try {
+    const f = await fixture(
+      undefined,
+      undefined,
+      "one",
+      undefined,
+      "included-openai-2-executor-acp",
+    );
+    const row = await f.tick();
+    expect(row).toMatchObject({ state: "blocked" });
+    expect(f.counts.review).toBe(0);
+    expect(f.counts.push).toBe(0);
+  } finally {
+    if (previous === undefined) delete process.env.PENUMBRA_CONFIG_DIR;
+    else process.env.PENUMBRA_CONFIG_DIR = previous;
+  }
+}, 60000);
+
+test("an approved delivery keeps its recorded reviewer across late registration and config failure", async () => {
+  await withConfig(["included-openai-2-executor-acp"], async () => {
+    const f = await fixture(
+      undefined,
+      undefined,
+      "one",
+      undefined,
+      "included-openai-2-executor-acp",
+    );
+    const acquire = f.rt.acquire;
+    f.rt.acquire = (): Admission => Promise.resolve(null);
+    expect(await f.tick()).toMatchObject({
+      state: "approved",
+      deferred: "capacity",
+      reviewer: "included-anthropic-reviewer-acp",
+    });
+    const broken = realpathSync(mkdtempSync(join(tmpdir(), "seat-config-")));
+    configDirs.push(broken);
+    process.env.PENUMBRA_CONFIG_DIR = broken;
+    expect(await f.tick()).toMatchObject({ state: "approved", deferred: "capacity" });
+    process.env.PENUMBRA_CONFIG_DIR = seatConfig(
+      "included-openai-2-executor-acp",
+      "included-anthropic-2-reviewer-acp",
+    );
+    f.rt.acquire = acquire;
+    const row = await f.tick();
+    expect(row).toMatchObject({
+      state: "passed",
+      number: 21,
+      reviewer: "included-anthropic-reviewer-acp",
+    });
+    expect(f.counts).toMatchObject({ review: 1, gates: 1, push: 1 });
   });
 }, 60000);
 

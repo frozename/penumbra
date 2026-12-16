@@ -157,7 +157,7 @@ export interface Candidate {
   b: Bundle;
   hasCompanion: boolean;
   watch: boolean;
-  reviewer: string;
+  seat: ScopedSeat;
   sha: string;
   binding: string;
 }
@@ -225,7 +225,6 @@ export function candidate(storage: string, q: Queued, p: Policy): Candidate {
     ["title.ts", b.title],
     ...b.files.map((f): [string, string] => [f.path, f.content]),
   ]);
-  const reviewer = reviewSeat(seat);
   return {
     job: j,
     code,
@@ -234,7 +233,7 @@ export function candidate(storage: string, q: Queued, p: Policy): Candidate {
     b,
     hasCompanion: companion !== undefined,
     watch: companion?.target !== undefined,
-    reviewer,
+    seat,
     sha: r.sha256,
     binding: hash(
       JSON.stringify([
@@ -257,19 +256,27 @@ export function candidate(storage: string, q: Queued, p: Policy): Candidate {
 // A sibling executor is reviewed by the opposite provider's sibling reviewer
 // of the same index when that seat is registered; otherwise it falls back to
 // the opposite provider's primary reviewer, exactly as the primary executor
-// seat is reviewed today. Unreadable config also falls back, so a delivery
-// never blocks on seat registration alone.
-function reviewSeat(seat: ScopedSeat): string {
+// seat is reviewed today. An unreadable config throws: a silent fallback to
+// the primary would misattribute a registered sibling's review.
+export function reviewSeat(seat: ScopedSeat): string {
   const other = seat.provider === "openai" ? "anthropic" : "openai";
   const primary = scopedSeatName(other, "reviewer");
   if (seat.index === undefined) return primary;
   const sibling = scopedSeatName(other, "reviewer", seat.index);
-  try {
-    if (loadAgentChatConfig().agents.some((a) => a.name === sibling)) return sibling;
-  } catch {
-    // Config unreadable: the primary reviewer stays a valid delivery target.
-  }
+  if (loadAgentChatConfig().agents.some((a) => a.name === sibling)) return sibling;
   return primary;
+}
+
+// Later ticks validate the reviewer recorded with the review evidence against
+// this static rule instead of recomputing selection from live config: a seat
+// registered after review start, or a config outage, must neither re-route nor
+// fence a recorded delivery.
+export function recordedReviewer(seat: ScopedSeat, reviewer: string): boolean {
+  const recorded = parseScopedSeat(reviewer);
+  return (
+    recorded?.role === "reviewer" &&
+    recorded.provider === (seat.provider === "openai" ? "anthropic" : "openai")
+  );
 }
 
 export function prepare(

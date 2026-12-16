@@ -46,7 +46,9 @@ import {
   intact,
   prepare,
   type Queued,
+  recordedReviewer,
   requireProof,
+  reviewSeat,
   StaleCompanion,
 } from "./delivery-tree.js";
 import { poolIdle } from "./pool-busy.js";
@@ -269,8 +271,11 @@ async function advance(
       requireProof(current && candidate(storage, current, p).binding === c.binding);
     };
     if (!row) {
+      // The selected reviewer is recorded with the review evidence here; later
+      // ticks never recompute it from live config.
+      const reviewer = reviewSeat(c.seat);
       failure = "awaiting-review";
-      await reviewerIdle(rt, c.reviewer);
+      await reviewerIdle(rt, reviewer);
       failure = "awaiting-access";
       const base = rt.head(p);
       failure = "blocked";
@@ -278,13 +283,13 @@ async function advance(
       const { patch, context } = prepare(storage, p, q.id, c, base);
       const digest = hash(patch);
       const identity = hash(JSON.stringify([p.repo, digest]));
-      const r = start(q, p, c, base, identity, digest);
+      const r = start(q, p, c, base, identity, digest, reviewer);
       if (db.query("SELECT 1 FROM deliveries WHERE identity=?").get(identity)) {
         save(r, "duplicate");
         return;
       }
       failure = "awaiting-review";
-      await reviewerIdle(rt, c.reviewer);
+      await reviewerIdle(rt, r.reviewer);
       row = r;
       failure = "uncertain";
       save(r, "reviewing");
@@ -295,7 +300,7 @@ async function advance(
     requireProof(
       row.binding === c.binding &&
         row.verdict === "approve" &&
-        row.reviewer === c.reviewer &&
+        recordedReviewer(c.seat, row.reviewer) &&
         row.review &&
         row.review !== row.implementation,
     );
@@ -439,7 +444,7 @@ async function obtainReview(
     storage,
     {
       project_id: q.project_id,
-      agent: c.reviewer,
+      agent: r.reviewer,
       base,
       diff: patch,
       context,
@@ -455,7 +460,7 @@ async function obtainReview(
   requireProof(
     r.review &&
       result.handoff_id === r.review &&
-      result.agent === c.reviewer &&
+      result.agent === r.reviewer &&
       result.digest === digest,
   );
   r.verdict = result.verdict;
@@ -562,6 +567,7 @@ function start(
   base: string,
   identity: string,
   digest: string,
+  reviewer: string,
 ): RecordState {
   const r: RecordState = {
     id: q.id,
@@ -577,7 +583,7 @@ function start(
     candidate: c.sha,
     binding: c.binding,
     digest,
-    reviewer: c.reviewer,
+    reviewer,
   };
   return r;
 }
