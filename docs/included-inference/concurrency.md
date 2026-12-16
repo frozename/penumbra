@@ -136,13 +136,25 @@ concurrency; raise it to the seat count then, and still keep every seat at
 extra dispatches for gateway refusal, and a group cap above the seat count
 exceeds real capacity.
 
-Owner steps per new seat (all in that seat's private home):
+Owner steps per new seat:
 
 1. Create the private directory (mode 0700, isolated user) with empty
-   `work/`, `profile/` and `sessions/` subdirectories.
+   `work/`, `profile/` and `sessions/` subdirectories. For a scoped seat,
+   name the directory exactly after the agent name you will register:
+   `scoped-preload.ts` passes `basename(import.meta.dir)` — the seat home —
+   as the seat identity, and the gate in `work-session.ts` refuses every
+   permit whose `seat` field (written as `job.agent` by
+   `packages/cli/src/commands/chain-work.ts`) does not match, so a
+   differently named directory fails every scoped dispatch.
 2. Copy `launch.sh` (or `scoped-launch.sh` with `loopback.ts`,
    `work-session.ts` and `projects.json` for scoped mode) and put
-   `settings.json` plus the one approved model file in `profile/`.
+   `settings.json` plus the one approved model file in `profile/`. For a
+   scoped seat also install `work-extension.ts` as
+   `profile/extensions/work.ts`: `scoped-launch.sh` passes
+   `--agent-dir "$HOME/profile"`, and that extension is the only code that
+   opens the gate and submits answers, so without it no permit is ever
+   claimed and the host dispatch in `packages/cli/src/commands/chain-work.ts`
+   fails at its work deadline.
 3. Provision a dedicated short-lived included token as one
    newline-terminated line in `token`, mode 0600. Never reuse another
    seat's token.
@@ -154,6 +166,12 @@ Owner steps per new seat (all in that seat's private home):
    the seat's `allowed_project_ids` and `roles`. Keep the group's
    `max_in_flight` at 1 while scoped seats drain it (see above); the
    capacity-group queue change must land before it goes higher.
+7. For a scoped seat, link `jobs` under the seat home to the host's shared
+   scoped-jobs directory (mode 0700, one per worker user): the CLI creates
+   each dispatch directory under `sessionDirectory()` in
+   `packages/cli/src/commands/chain-work.ts`, while the child gate
+   (`scoped-preload.ts`) reads `$HOME/jobs`. Both must resolve to the same
+   directory or no permit is ever claimed.
 
 Even with sibling seats, treat each seat as one session: gateway admission,
 per-seat `max_in_flight`, capacity groups and the approval process in
