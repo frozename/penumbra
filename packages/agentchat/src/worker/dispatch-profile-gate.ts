@@ -63,6 +63,32 @@ export function assertAgenticTrustPosture(
   }
 }
 
+// The daemon's claim response states the seat's required read policy. A
+// worker whose local config disagrees (stale or different agents.yaml) would
+// otherwise pass the registration-declared handshake and run the seat with no
+// fences, so the dispatch fails closed instead — before any prompt is sent.
+export class DaemonReadPolicyMismatchError extends Error {
+  constructor(readonly agentName: string) {
+    super(
+      `daemon_read_policy_mismatch: agent '${agentName}' cannot run: the daemon requires read_policy 'deny_sensitive' but the worker's local seat config does not declare it`,
+    );
+    this.name = "DaemonReadPolicyMismatchError";
+  }
+}
+
+export function assertDaemonRequiredReadPolicy(opts: {
+  agentName: string;
+  seatReadPolicy: "deny_sensitive" | undefined;
+  daemonRequiredReadPolicy: "deny_sensitive" | null | undefined;
+}): void {
+  if (
+    opts.daemonRequiredReadPolicy === "deny_sensitive" &&
+    opts.seatReadPolicy !== "deny_sensitive"
+  ) {
+    throw new DaemonReadPolicyMismatchError(opts.agentName);
+  }
+}
+
 export class AgenticIsolationError extends Error {
   constructor(message: string) {
     super(message);

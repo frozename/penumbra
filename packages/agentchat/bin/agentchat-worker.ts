@@ -81,6 +81,7 @@ import { buildDispatchHandoffInput } from "../src/worker/dispatch-handoff-input.
 import {
   assertAgenticDispatchIsolation,
   assertAgenticTrustPosture,
+  assertDaemonRequiredReadPolicy,
   assertProfileDispatchSeat,
   assertSeatReadPolicySupported,
 } from "../src/worker/dispatch-profile-gate.js";
@@ -1453,8 +1454,20 @@ async function setUpDispatchWorktree(
   return { overrideConfig, dispatchedHandoff, executor, sandboxDenyRoots };
 }
 
+function assertClaimReadPolicy(
+  agentName: string,
+  seatReadPolicy: string | undefined,
+  daemonRequiredReadPolicy: "deny_sensitive" | null | undefined,
+): void {
+  assertDaemonRequiredReadPolicy({
+    agentName,
+    seatReadPolicy: seatReadPolicy === "deny_sensitive" ? "deny_sensitive" : undefined,
+    daemonRequiredReadPolicy: daemonRequiredReadPolicy ?? null,
+  });
+}
+
 async function runDispatch(
-  handoff: HandoffRow & { hop_idx?: number },
+  handoff: HandoffRow & { hop_idx?: number; seat_read_policy?: "deny_sensitive" | null },
   onChunk: (delta: string) => void,
   signal: AbortSignal,
 ): Promise<import("../src/cli/dispatch-handoff.js").DispatchHandoffResult> {
@@ -1478,6 +1491,8 @@ async function runDispatch(
     assertSeatReadPolicySupported(agentCfg);
     assertAgenticTrustPosture(agentCfg, handoff.chain_trust_mode ?? defaultTrust);
   }
+  // The claim-required read policy fails closed before any worktree setup or prompt.
+  assertClaimReadPolicy(handoff.to_agent, agentCfg?.read_policy, handoff.seat_read_policy);
   const dispatchCwd = await resolveDispatchCwdWithReload({
     project_id: handoff.project_id ?? undefined,
     defaultCwd: process.cwd(),
@@ -1567,6 +1582,7 @@ async function runDispatch(
       projectContext,
       executor: setup.executor,
       sandboxDenyRoots: setup.sandboxDenyRoots,
+      daemonRequiredReadPolicy: handoff.seat_read_policy ?? null,
       observe: (e: Record<string, unknown>) => client.observe(e),
       createHandoff: (body: Parameters<typeof client.createHandoff>[0]) =>
         client.createHandoff(body),
@@ -1688,7 +1704,10 @@ const dispatcher = createWorkerDispatcher({
   onClaimRetryable: (id) => eventSourceRef?.forget(id),
   reportTerminal: (report) => terminalOutbox.reportTerminal(report),
   dispatch: async (rawHandoff, onChunk, signal) => {
-    const handoff = rawHandoff as HandoffRow & { hop_idx?: number };
+    const handoff = rawHandoff as HandoffRow & {
+      hop_idx?: number;
+      seat_read_policy?: "deny_sensitive" | null;
+    };
     return await runDispatch(handoff, onChunk, signal);
   },
 });
