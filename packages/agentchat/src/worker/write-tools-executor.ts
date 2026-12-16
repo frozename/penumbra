@@ -1,3 +1,4 @@
+import type { IsolationRequirement } from "@penumbra/api-contract";
 import type { HeavyJobGate, Logger, PermissionProfile } from "@penumbra/core";
 
 import {
@@ -11,6 +12,7 @@ import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/prom
 import path, { dirname, isAbsolute, relative, resolve } from "node:path";
 
 import type { ToolCallContext } from "../sdk/adapter.js";
+import type { IsolationEmit } from "./isolation-policy.js";
 import type { PermissionCallback } from "./permission-callback.js";
 import type { SandboxConfig } from "./sandbox-config.js";
 import type { ShadowHeavyRunner, ShadowPreparation } from "./shadow-heavy.js";
@@ -60,6 +62,10 @@ export interface WriteToolsExecutorOpts {
    * outside the worktree just because terminal cwd resolution differs.
    */
   sandboxDenyRoots?: readonly string[];
+  /** #713: the handoff's isolation intent, forwarded to the spawn sandbox. */
+  isolationRequirement?: IsolationRequirement;
+  /** #713: sink for sandbox.refused / sandbox.blocked events on the dispatch stream. */
+  isolationEvents?: IsolationEmit;
   /**
    * Host-wide heavy-job gate (lock + memory floor) applied to terminal spawns
    * whose command classifies as lint / typecheck / test / build, so agent-run
@@ -427,6 +433,8 @@ export class WriteToolsExecutor {
         remoteLog: this.opts.remoteLog,
         remoteRepo: this.opts.remoteRepo,
         remoteTag: `penumbra:terminal:${this.opts.handoffId}`,
+        isolationRequirement: this.opts.isolationRequirement,
+        isolationEvents: this.opts.isolationEvents,
       });
 
       const handle: TerminalHandle = {

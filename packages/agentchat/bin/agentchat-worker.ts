@@ -86,6 +86,7 @@ import { registerExecutor, unregisterExecutor } from "../src/worker/executor-reg
 import { emitHeartbeat } from "../src/worker/heartbeat-emit.js";
 import { startHeartbeatLoop } from "../src/worker/heartbeat-loop.js";
 import { workerInjectRoute } from "../src/worker/inject-route.js";
+import { createDispatchIsolationEmit } from "../src/worker/isolation-event-emit.js";
 import { setupWorkerJobResources } from "../src/worker/job-resources.js";
 import { createMergeReconciler, type MergeResult } from "../src/worker/merge-reconciler.js";
 import { loadNotificationConfig } from "../src/worker/notification-config.js";
@@ -1245,6 +1246,16 @@ function buildDispatchExecutor(
     handoffId: handoff.handoff_id,
     dispatchId: handoff.handoff_id,
     permissionProfile: handoff.permission_profile ?? null,
+    ...(handoff.isolation_requirement !== undefined && handoff.isolation_requirement !== null
+      ? { isolationRequirement: handoff.isolation_requirement }
+      : {}),
+    isolationEvents: createDispatchIsolationEmit({
+      handoffId: handoff.handoff_id,
+      post: (events) => client.postDispatchEvents(events),
+      onWarn: (message, err) => {
+        log.warn({ event: "isolation.event_post_failed" }, message);
+      },
+    }),
     heavyJobGate: jobResources.heavyStageGate,
     remoteHeavy: workerRemoteHeavy.terminalConfig,
     remoteShadow: workerRemoteHeavy.shadow,

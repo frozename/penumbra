@@ -1663,6 +1663,7 @@ export function handoffsStatusRoute(
     started_at,
     resolved_at,
     latency_seconds,
+    isolation_state: row.isolation_state ?? null,
     reliability: {
       status: reliability.status,
       trustworthy: reliability.trustworthy,

@@ -1,4 +1,8 @@
-import type { IsolationRequirement, PermissionProfile } from "@penumbra/api-contract";
+import type {
+  IsolationRequirement,
+  IsolationState,
+  PermissionProfile,
+} from "@penumbra/api-contract";
 import type { Database } from "bun:sqlite";
 
 import type { HandoffEventBus } from "../events/handoff-events.js";
@@ -229,6 +233,14 @@ export class HandoffWriter {
       if (row) this.events.emit(row);
     }
     return params.handoff_id;
+  }
+  recordIsolationState(handoff_id: string, state: IsolationState | null): void {
+    this.db
+      .query<
+        unknown,
+        [string | null, string]
+      >(`UPDATE handoffs SET isolation_state=? WHERE handoff_id=?`)
+      .run(state, handoff_id);
   }
   approve(handoff_id: string, opts: ApproveOpts): ApproveResult {
     const status = opts.redirect_to ? "redirected" : "approved";

@@ -5,7 +5,8 @@ import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
 
 import { chainStartFromInput } from "@src/routes/chains.js";
-import { handoffsCreateRoute } from "@src/routes/handoffs.js";
+import { dispatchEventsPostRoute } from "@src/routes/dispatch-events.js";
+import { handoffsCreateRoute, handoffsStatusRoute } from "@src/routes/handoffs.js";
 import { createDaemonFetchHandler } from "@src/serve.js";
 
 const SHARED_TOKEN = "shared-test-token";
@@ -221,5 +222,95 @@ describe("POST /handoffs isolation_requirement", () => {
     expect(res.status).toBe(400);
     const body = (await res.json()) as { error?: { code?: string } };
     expect(body.error?.code).toBe("isolation_requirement_lowering");
+  });
+});
+
+describe("isolation_state recording from the dispatch event stream", () => {
+  async function seedHandoff(): Promise<string> {
+    const res = await chainStartFromInput(
+      baseStart({ isolation_requirement: "t1_required" }),
+      services,
+    );
+    const body = (await res.json()) as { handoff_id: string };
+    return body.handoff_id;
+  }
+
+  async function postBlocked(handoffId: string, meta: Record<string, unknown>): Promise<Response> {
+    return await dispatchEventsPostRoute(
+      new Request("http://x/dispatch/events", {
+        method: "POST",
+        body: JSON.stringify({
+          events: [
+            {
+              handoff_id: handoffId,
+              source: "worker",
+              kind: "sandbox.blocked",
+              ts: "2026-05-21T10:00:01Z",
+              meta,
+            },
+          ],
+        }),
+      }),
+      services,
+    );
+  }
+
+  test("a sandbox.blocked event records the additive sub-state on the handoff", async () => {
+    const handoffId = await seedHandoff();
+    const res = await postBlocked(handoffId, {
+      reason: "remote_disabled",
+      state: "blocked_isolation",
+    });
+    expect(res.status).toBe(200);
+
+    const status = handoffsStatusRoute(
+      new Request(`http://x/handoffs/${handoffId}/status`),
+      handoffId,
+      services,
+    );
+    const body = (await status.json()) as { status: string; isolation_state?: string | null };
+    expect(body.isolation_state).toBe("blocked_isolation");
+    expect(body.status).toBe("approved");
+  });
+
+  test("a blocked_isolation_timeout event overwrites the sub-state", async () => {
+    const handoffId = await seedHandoff();
+    await postBlocked(handoffId, { reason: "remote_disabled", state: "blocked_isolation" });
+    await postBlocked(handoffId, {
+      reason: "budget exhausted",
+      state: "blocked_isolation_timeout",
+    });
+
+    const status = handoffsStatusRoute(
+      new Request(`http://x/handoffs/${handoffId}/status`),
+      handoffId,
+      services,
+    );
+    const body = (await status.json()) as { isolation_state?: string | null };
+    expect(body.isolation_state).toBe("blocked_isolation_timeout");
+  });
+
+  test("an event without a valid state leaves the sub-state unset", async () => {
+    const handoffId = await seedHandoff();
+    await postBlocked(handoffId, { reason: "remote_disabled" });
+
+    const status = handoffsStatusRoute(
+      new Request(`http://x/handoffs/${handoffId}/status`),
+      handoffId,
+      services,
+    );
+    const body = (await status.json()) as { isolation_state?: string | null };
+    expect(body.isolation_state ?? null).toBeNull();
+  });
+
+  test("the status response carries isolation_state null for an untouched handoff", async () => {
+    const handoffId = await seedHandoff();
+    const status = handoffsStatusRoute(
+      new Request(`http://x/handoffs/${handoffId}/status`),
+      handoffId,
+      services,
+    );
+    const body = (await status.json()) as { isolation_state?: string | null };
+    expect(body.isolation_state ?? null).toBeNull();
   });
 });
