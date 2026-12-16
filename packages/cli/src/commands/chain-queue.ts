@@ -282,9 +282,12 @@ function atCap(
   return true;
 }
 
-// A pool probe can only deny a slot here: it reports the group full. A
-// cap-one lane with a running job keeps the historical silent skip; every
-// other full group, including a failed probe, reports the deferral.
+// A pool probe can only deny a slot here: it reports the group full. The
+// fresh in-transaction count shapes the deferral exactly as the probe-off
+// path does: a lane the count alone fills defers when the group is wider
+// than one and skips silently when it is not — a failed probe included, so a
+// cap-one group beside a running job stays byte-identical to the base. A lane
+// below its cap fails closed against the reported headroom and defers.
 function probeSkip(
   occupied: ReadonlyMap<string, number> | null | undefined,
   running: ReadonlyMap<string, number>,
@@ -293,8 +296,7 @@ function probeSkip(
   cap: number,
 ): boolean {
   if (occupied === undefined || takeSlot(occupied, running, row.lane, cap)) return false;
-  const fresh = running.get(row.lane) ?? 0;
-  if (occupied === null || cap > 1 || fresh < cap)
+  if ((running.get(row.lane) ?? 0) < cap || cap > 1)
     deferred.push({ id: row.id, state: "pending", deferred: "capacity" });
   return true;
 }

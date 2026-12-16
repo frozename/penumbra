@@ -250,8 +250,8 @@ test("a stale probe snapshot never gives a cap-one group a second running claim"
 test("a cap-one group silently skips pending rows beside a running job where a cap-two group reports the deferral", async () => {
   // Cap one keeps the pre-headroom output exactly: a sibling drain holding a
   // running job makes the lane full, and the pending row is skipped silently
-  // with no deferred:capacity entry, whether the probe is off or reporting
-  // the group's live running count.
+  // with no deferred:capacity entry, whether the probe is off, reporting the
+  // group's live running count, or failing.
   const dir = root();
   const q = open(dir);
   const held = q.submit({ ...job, instruction: "held" }, lane);
@@ -290,6 +290,14 @@ test("a cap-one group silently skips pending rows beside a running job where a c
   ).toEqual([]);
   expect(
     await other.drain(lane, ready, never, undefined, undefined, live, (): number => 1),
+  ).toEqual([]);
+  // A failed probe on a full cap-one lane stays byte-identical to the base:
+  // the fresh in-transaction count already fills the lane, so the row is
+  // skipped silently and no deferred:capacity entry appears beside the
+  // running job.
+  const failed = (): Promise<Map<string, number>> => Promise.reject(new Error("unreadable"));
+  expect(
+    await other.drain(lane, ready, never, undefined, undefined, failed, (): number => 1),
   ).toEqual([]);
   expect(runs).toBe(0);
   expect(other.detail(pending).state).toBe("pending");
