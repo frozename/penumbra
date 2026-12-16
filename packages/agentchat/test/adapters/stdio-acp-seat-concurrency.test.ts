@@ -215,8 +215,7 @@ describe("stdio-acp seat concurrency (#included-inference)", () => {
       // The write-probe walks prove the isolation claim beyond the two files
       // above: the seats' writable-directory realpath sets intersect in
       // exactly one directory, the shared scoped-jobs directory linked in as
-      // $HOME/jobs. Every other writable directory belongs to one seat only,
-      // and neither seat can write into the other's home.
+      // $HOME/jobs, and neither seat's set contains the other's home root.
       const shared = realpathSync(sharedJobs);
       const secondDirs = new Set(b.writableDirs);
       const overlap = a.writableDirs.filter((dir) => secondDirs.has(dir));

@@ -105,8 +105,7 @@ Tests: `packages/agentchat/test/adapters/stdio-acp-seat-concurrency.test.ts`
 spawns fake ACP children over the real stdio wire and proves both halves —
 two concurrent sessions on one seat write the same shared seat-home files,
 while two sibling seats with distinct homes running concurrently share no
-writable directory under their homes except the scoped-jobs link, and
-neither seat can write the other's home.
+writable directory under their homes except the scoped-jobs link.
 
 ## Scaling an included provider
 
