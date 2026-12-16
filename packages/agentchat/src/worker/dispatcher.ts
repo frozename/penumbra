@@ -28,6 +28,9 @@ export interface DispatcherHandoff {
   chain_task_type?: string | null;
   /** From the claim response on a re-claim; see WorkerDispatcherDeps.claim. */
   prior_attempt_dead?: boolean | null;
+  /** The seat's required read policy from the claim response; see
+   *  WorkerDispatcherDeps.claim. The worker enforces it fail-closed. */
+  seat_read_policy?: "deny_sensitive" | null;
 }
 
 export interface WorkerDispatcherDeps<H extends DispatcherHandoff = DispatcherHandoff> {
@@ -36,7 +39,12 @@ export interface WorkerDispatcherDeps<H extends DispatcherHandoff = DispatcherHa
    * daemon's proof that the prior attempt is gone, required before the
    * worktree manager adopts that attempt's worktree.
    */
-  claim: (handoff_id: string) => Promise<{ status: string; prior_attempt_dead?: boolean }>;
+  claim: (handoff_id: string) => Promise<{
+    status: string;
+    prior_attempt_dead?: boolean;
+    /** The seat's required read policy, per the daemon's claim gate. */
+    seat_read_policy?: "deny_sensitive";
+  }>;
   dispatch: (
     handoff: H,
     onChunk: (delta: string) => void,
@@ -454,17 +462,29 @@ function emitClaimRetryEvent(
   });
 }
 
+interface ClaimOutcome {
+  ok: true;
+  priorAttemptDead?: boolean;
+  seatReadPolicy?: "deny_sensitive";
+}
+
 async function attemptClaim(
   deps: WorkerDispatcherDeps,
   handoff: DispatcherHandoff,
   claimRetryState: Map<string, ClaimRetryEntry>,
-): Promise<{ ok: true; priorAttemptDead?: boolean } | { ok: false }> {
+): Promise<ClaimOutcome | { ok: false }> {
   try {
     const claimed = await deps.claim(handoff.handoff_id);
     claimRetryState.delete(handoff.handoff_id);
-    return typeof claimed.prior_attempt_dead === "boolean"
-      ? { ok: true, priorAttemptDead: claimed.prior_attempt_dead }
-      : { ok: true };
+    return {
+      ok: true,
+      ...(typeof claimed.prior_attempt_dead === "boolean"
+        ? { priorAttemptDead: claimed.prior_attempt_dead }
+        : {}),
+      ...(claimed.seat_read_policy === "deny_sensitive"
+        ? { seatReadPolicy: claimed.seat_read_policy }
+        : {}),
+    };
   } catch (err: unknown) {
     const status = err instanceof PenumbraHttpError ? err.status : null;
     const isTerminal = status !== null && isTerminalHttpStatus(status);
@@ -1337,9 +1357,13 @@ async function handleOne(state: DispatcherState, handoff: DispatcherHandoff): Pr
     state.currentProgress = ctx.progress;
     await runDispatchLifecycle(
       state.deps,
-      claim.priorAttemptDead === undefined
-        ? handoff
-        : { ...handoff, prior_attempt_dead: claim.priorAttemptDead },
+      {
+        ...handoff,
+        ...(claim.priorAttemptDead === undefined
+          ? {}
+          : { prior_attempt_dead: claim.priorAttemptDead }),
+        ...(claim.seatReadPolicy === undefined ? {} : { seat_read_policy: claim.seatReadPolicy }),
+      },
       ctx,
     );
   } finally {

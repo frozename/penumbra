@@ -141,6 +141,35 @@ test("a re-claim passes the daemon's prior-attempt proof through to the dispatch
   expect(dispatched?.prior_attempt_dead).toBe(false);
 });
 
+test("the claim response's seat_read_policy rides through to the dispatch", async () => {
+  const d = deps({
+    claim: mock().mockResolvedValue({
+      status: "dispatched",
+      seat_read_policy: "deny_sensitive",
+    }),
+  });
+  const dispatcher = createWorkerDispatcher(d);
+  await dispatcher.handle(baseHandoff("h-rp-policy"));
+  await dispatcher.idle();
+  const [dispatched] = mockCalls<[{ handoff_id: string; seat_read_policy?: string }]>(
+    d.dispatch,
+  )[0] ?? [undefined];
+  expect(dispatched?.handoff_id).toBe("h-rp-policy");
+  expect(dispatched?.seat_read_policy).toBe("deny_sensitive");
+});
+
+test("a claim without seat_read_policy leaves the field off the dispatch", async () => {
+  const d = deps();
+  const dispatcher = createWorkerDispatcher(d);
+  await dispatcher.handle(baseHandoff("h-rp-none"));
+  await dispatcher.idle();
+  const [dispatched] = mockCalls<[{ handoff_id: string; seat_read_policy?: string }]>(
+    d.dispatch,
+  )[0] ?? [undefined];
+  expect(dispatched?.handoff_id).toBe("h-rp-none");
+  expect(dispatched?.seat_read_policy).toBeUndefined();
+});
+
 interface ProgressPayload {
   type: string;
 }

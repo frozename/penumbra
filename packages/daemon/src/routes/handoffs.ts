@@ -1476,18 +1476,45 @@ export async function handoffsClaimRoute(
     handoff_id,
     cur.dispatch_attempts + 1,
   );
-  return json(claimedResponseBody(services, handoff_id, cur.dispatch_attempts));
+  return json(
+    claimedResponseBody(
+      services,
+      handoff_id,
+      cur.dispatch_attempts,
+      cur.redirected_to ?? cur.to_agent,
+    ),
+  );
 }
 
+// The claim response also states the seat's required read policy, so the
+// worker enforces the daemon's decision instead of its own (possibly stale)
+// local config: a worker that does not declare the policy fails the dispatch
+// closed rather than running the seat un-fenced.
 function claimedResponseBody(
   services: DaemonServices,
   handoff_id: string,
   priorAttempts: number,
-): { handoff_id: string; status: "dispatched"; prior_attempt_dead?: boolean } {
-  if (priorAttempts === 0) return { handoff_id, status: "dispatched" };
+  seatName: string,
+): {
+  handoff_id: string;
+  status: "dispatched";
+  prior_attempt_dead?: boolean;
+  seat_read_policy?: "deny_sensitive";
+} {
+  const requiresDenySensitive = seatDeclaresReadPolicy(services, seatName);
+  if (priorAttempts === 0) {
+    return requiresDenySensitive
+      ? { handoff_id, status: "dispatched", seat_read_policy: "deny_sensitive" }
+      : { handoff_id, status: "dispatched" };
+  }
   // A re-claim may adopt the prior attempt's worktree only with this proof.
   const evidence = priorAttemptEvidence(services, handoff_id, workerHeartbeatStaleMs());
-  return { handoff_id, status: "dispatched", prior_attempt_dead: evidence.dead };
+  return {
+    handoff_id,
+    status: "dispatched",
+    prior_attempt_dead: evidence.dead,
+    ...(requiresDenySensitive ? { seat_read_policy: "deny_sensitive" as const } : {}),
+  };
 }
 
 export async function handoffsRecordBranchRoute(
