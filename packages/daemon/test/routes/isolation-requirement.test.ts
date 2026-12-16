@@ -1,0 +1,225 @@
+import { buildServices, loadSqliteVec, migrate, type Services } from "@penumbra/core";
+import { TestEmbedder } from "@penumbra/core/testing";
+import { registerWorkerForTest } from "@penumbra/daemon/test-utils";
+import { Database } from "bun:sqlite";
+import { beforeEach, describe, expect, test } from "bun:test";
+
+import { chainStartFromInput } from "@src/routes/chains.js";
+import { handoffsCreateRoute } from "@src/routes/handoffs.js";
+import { createDaemonFetchHandler } from "@src/serve.js";
+
+const SHARED_TOKEN = "shared-test-token";
+
+function makeFetcher(handler: (req: Request) => Promise<Response>): typeof fetch {
+  return ((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const req =
+      typeof input === "string" || input instanceof URL
+        ? new Request(input.toString(), init)
+        : input;
+    return handler(req);
+  }) as typeof fetch;
+}
+
+let services: Services;
+let db: Database;
+let uuidCounter: number;
+
+function isolationOf(handoffId: string): string | null {
+  const row = db
+    .query<
+      { isolation_requirement: string | null },
+      [string]
+    >(`SELECT isolation_requirement FROM handoffs WHERE handoff_id=?`)
+    .get(handoffId);
+  return row?.isolation_requirement ?? null;
+}
+
+function baseStart(extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    initial_agent: "codex",
+    message: "run the heavy suite",
+    use_worktree: false,
+    task_type: "implement_substantial",
+    ...extra,
+  };
+}
+
+function wireRuntimeStubs(s: Services): void {
+  s.watchdog = {
+    recordHeartbeat: (): void => undefined,
+    hasActiveWorker: (): boolean => true,
+    getStaleWorkers: (): string[] => [],
+    getStaleHeartbeatAges: (): { worker_id: string; last_seen_age_ms: number }[] => [],
+    tick: (): Promise<void> => Promise.resolve(),
+  };
+  s.agentchatConfig = {
+    agents: [
+      {
+        name: "codex",
+        roles: [],
+        adapter: "stdio-acp",
+        enforces_permission_profiles: [],
+      },
+    ],
+  };
+}
+
+beforeEach(() => {
+  db = new Database(":memory:");
+  loadSqliteVec(db);
+  migrate(db, { embeddingDim: 384 });
+  uuidCounter = 0;
+  services = buildServices({
+    env: {},
+    input: {},
+    storageRoot: "/tmp/isolation-requirement-test",
+    db,
+    embedder: new TestEmbedder({ dim: 384 }),
+    clock: (): Date => new Date("2026-05-21T10:00:00Z"),
+    uuid: (): string => `e-${String(++uuidCounter)}`,
+  });
+  wireRuntimeStubs(services);
+});
+
+describe("chain_start isolation_requirement", () => {
+  test("persists the requirement on the handoff row", async () => {
+    const res = await chainStartFromInput(
+      baseStart({ isolation_requirement: "t1_required" }),
+      services,
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { handoff_id: string };
+    expect(isolationOf(body.handoff_id)).toBe("t1_required");
+  });
+
+  test("a start without a requirement persists no requirement", async () => {
+    const res = await chainStartFromInput(baseStart(), services);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { handoff_id: string };
+    expect(isolationOf(body.handoff_id)).toBeNull();
+  });
+
+  test("a follow-on hop copies the requirement from the parent when unset", async () => {
+    const parentRes = await chainStartFromInput(
+      baseStart({ isolation_requirement: "t1_required" }),
+      services,
+    );
+    const parent = (await parentRes.json()) as { handoff_id: string };
+    const childRes = await chainStartFromInput(
+      baseStart({ parent_handoff_id: parent.handoff_id }),
+      services,
+    );
+    expect(childRes.status).toBe(200);
+    const child = (await childRes.json()) as { handoff_id: string };
+    expect(isolationOf(child.handoff_id)).toBe("t1_required");
+  });
+
+  test("a follow-on hop cannot lower the requirement", async () => {
+    const parentRes = await chainStartFromInput(
+      baseStart({ isolation_requirement: "t1_required" }),
+      services,
+    );
+    const parent = (await parentRes.json()) as { handoff_id: string };
+    const childRes = await chainStartFromInput(
+      baseStart({ parent_handoff_id: parent.handoff_id, isolation_requirement: "none" }),
+      services,
+    );
+    expect(childRes.status).toBe(400);
+    const body = (await childRes.json()) as {
+      error?: { code?: string; parent_isolation_requirement?: string };
+    };
+    expect(body.error?.code).toBe("isolation_requirement_lowering");
+    expect(body.error?.parent_isolation_requirement).toBe("t1_required");
+  });
+
+  test("a hop may raise the requirement even when the parent has none", async () => {
+    const parentRes = await chainStartFromInput(baseStart(), services);
+    const parent = (await parentRes.json()) as { handoff_id: string };
+    const childRes = await chainStartFromInput(
+      baseStart({ parent_handoff_id: parent.handoff_id, isolation_requirement: "t1_required" }),
+      services,
+    );
+    expect(childRes.status).toBe(200);
+    const child = (await childRes.json()) as { handoff_id: string };
+    expect(isolationOf(child.handoff_id)).toBe("t1_required");
+  });
+});
+
+describe("POST /handoffs isolation_requirement", () => {
+  async function createHandoff(body: Record<string, unknown>): Promise<Response> {
+    return await handoffsCreateRoute(
+      new Request("http://x/handoffs", { method: "POST", body: JSON.stringify(body) }),
+      services,
+    );
+  }
+
+  async function seedParent(): Promise<{ handoffId: string; conversationId: string }> {
+    const res = await chainStartFromInput(
+      baseStart({ isolation_requirement: "t1_required" }),
+      services,
+    );
+    const body = (await res.json()) as { handoff_id: string; conversation_id: string };
+    return { handoffId: body.handoff_id, conversationId: body.conversation_id };
+  }
+
+  test("a child task copies the requirement when unset and persists it", async () => {
+    const parent = await seedParent();
+    const res = await createHandoff({
+      from: "codex",
+      to: "codex",
+      message: "child hop",
+      conversation_id: parent.conversationId,
+      triggered_by_event_id: "e-child",
+      parent_handoff_id: parent.handoffId,
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { handoff_id: string };
+    expect(isolationOf(body.handoff_id)).toBe("t1_required");
+  });
+
+  test("agent output cannot lower the requirement on a child handoff", async () => {
+    const parent = await seedParent();
+    const res = await createHandoff({
+      from: "codex",
+      to: "codex",
+      message: "child hop without isolation",
+      conversation_id: parent.conversationId,
+      triggered_by_event_id: "e-child",
+      parent_handoff_id: parent.handoffId,
+      isolation_requirement: "none",
+    });
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error?: { code?: string } };
+    expect(body.error?.code).toBe("isolation_requirement_lowering");
+    expect(isolationOf(parent.handoffId)).toBe("t1_required");
+  });
+
+  test("a worker-token principal cannot lower the requirement", async () => {
+    const parent = await seedParent();
+    const fetchHandler = createDaemonFetchHandler({ services, token: SHARED_TOKEN });
+    const { worker_token } = await registerWorkerForTest({
+      baseUrl: "http://x",
+      sharedBearer: SHARED_TOKEN,
+      worker_id: "worker-lower-attempt",
+      fetcher: makeFetcher(fetchHandler),
+    });
+    const res = await fetchHandler(
+      new Request("http://x/handoffs", {
+        method: "POST",
+        headers: { authorization: `Bearer ${worker_token}` },
+        body: JSON.stringify({
+          from: "codex",
+          to: "codex",
+          message: "child hop without isolation",
+          conversation_id: parent.conversationId,
+          triggered_by_event_id: "e-child",
+          parent_handoff_id: parent.handoffId,
+          isolation_requirement: "none",
+        }),
+      }),
+    );
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error?: { code?: string } };
+    expect(body.error?.code).toBe("isolation_requirement_lowering");
+  });
+});

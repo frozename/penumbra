@@ -1139,6 +1139,8 @@ const HANDOFFS_ADDITIVE_COLUMNS: [string, string][] = [
   ["permission_profile", "TEXT"],
   ["caller_cwd", "TEXT"],
   ["cwd_override", "TEXT"],
+  ["isolation_requirement", "TEXT"],
+  ["isolation_state", "TEXT"],
 ];
 
 const TASKS_ADDITIVE_COLUMNS: [string, string][] = [

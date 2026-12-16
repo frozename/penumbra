@@ -1,4 +1,9 @@
-import { type ChainStartResponse, ChainStartResponseSchema } from "@penumbra/api-contract";
+import {
+  type ChainStartResponse,
+  ChainStartResponseSchema,
+  type IsolationRequirement,
+  IsolationRequirementSchema,
+} from "@penumbra/api-contract";
 import { WORKLOADS } from "@penumbra/config";
 import {
   ChainStartRequestSchema,
@@ -136,6 +141,9 @@ export const ChainStartInputShape = {
   permission_profile: PermissionProfileSchema.optional().describe(
     "Optional closed-enum permission profile for the dispatched seat. review_readonly denies file writes and mutating shell commands end-to-end (tool-call gate, MCP allowlist, sandbox-exec backstop). The daemon rejects profiles no routed seat can enforce with 422.",
   ),
+  isolation_requirement: IsolationRequirementSchema.optional().describe(
+    "Optional isolation intent for the dispatch: t1_required blocks any local route that cannot run the work isolated. Follow-on hops inherit it and cannot lower it.",
+  ),
   task_class: TaskClassSchema.describe("Required task class for dispatch routing"),
   caller_cwd: z
     .string()
@@ -223,6 +231,7 @@ interface ChainStartInput {
   isolated_install?: boolean;
   tool_free?: boolean;
   permission_profile?: PermissionProfile;
+  isolation_requirement?: IsolationRequirement;
   task_class?: z.input<typeof TaskClassSchema>;
   caller_cwd?: string;
 }
@@ -357,6 +366,7 @@ const OPTIONAL_BODY_FIELDS = [
   "isolated_install",
   "tool_free",
   "permission_profile",
+  "isolation_requirement",
   "task_class",
   "caller_cwd",
 ] as const satisfies readonly (keyof ChainStartInput)[];

@@ -2,6 +2,7 @@ import {
   type ChainRoutingAdvisory,
   type ChainRoutingWarning,
   ChainStartResponseSchema,
+  type IsolationRequirement,
 } from "@penumbra/api-contract";
 import { WORKLOADS } from "@penumbra/config";
 import {
@@ -49,6 +50,7 @@ import { enforceMaestroBudget } from "../maestro/chain-budget-gate.js";
 import { json } from "./_helpers.js";
 import { chainStartAdmissionDrainGuard } from "./admission-drain.js";
 import { availableBranchNameBestEffort } from "./chains-branch-precheck.js";
+import { resolveIsolationRequirementForServices } from "./isolation-requirement.js";
 import {
   firstAgentOutsideCooldown,
   readActiveRoutingBiases,
@@ -1399,6 +1401,7 @@ interface PersistChainStartArgs {
   handoffMessage: string;
   route: InitialRoute | null;
   isolatedInstall: boolean | null;
+  isolationRequirement: IsolationRequirement | null;
   openPrOnReviewBool: boolean | undefined;
   lane_id: string | null;
   taskClass: TaskClass | undefined;
@@ -1422,6 +1425,7 @@ function persistChainStart(args: PersistChainStartArgs): void {
     handoffMessage,
     route,
     isolatedInstall,
+    isolationRequirement,
     openPrOnReviewBool,
     lane_id,
     taskClass,
@@ -1483,6 +1487,7 @@ function persistChainStart(args: PersistChainStartArgs): void {
       permission_profile: input.permission_profile ?? null,
       caller_cwd: input.caller_cwd ?? null,
       cwd_override: input.cwd_override ?? null,
+      isolation_requirement: isolationRequirement,
     });
     if (openPrOnReviewBool !== undefined) {
       services.db
@@ -2112,6 +2117,8 @@ async function startActiveChain(
   const openPrOnReviewBool = typeof openPrOnReview === "boolean" ? openPrOnReview : undefined;
   const taskClass = (input as { task_class?: TaskClass }).task_class;
   const isolatedInstall = resolveIsolatedInstall(input, services, taskClass);
+  const isolationGate = resolveIsolationRequirementForServices(input, services);
+  if (isolationGate.errorResponse) return isolationGate.errorResponse;
   const branchName = await (async (): Promise<string | null> => {
     if (input.use_worktree === false) return null;
     // input.message is the raw, pre-stamp/pre-recall message (stamped/handoffMessage
@@ -2173,6 +2180,7 @@ async function startActiveChain(
     handoffMessage,
     route,
     isolatedInstall,
+    isolationRequirement: isolationGate.requirement,
     openPrOnReviewBool,
     lane_id,
     taskClass,

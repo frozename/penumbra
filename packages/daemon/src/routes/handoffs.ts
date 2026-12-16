@@ -1,4 +1,4 @@
-import { HandoffFailRequestSchema } from "@penumbra/api-contract";
+import { HandoffFailRequestSchema, type IsolationRequirement } from "@penumbra/api-contract";
 import {
   agentEnforcesPermissionProfile,
   ApproveHandoffRequestSchema,
@@ -39,6 +39,10 @@ import { json } from "./_helpers.js";
 import { admissionDrainGuardUnlessContinuation } from "./admission-drain.js";
 import { enforceRecursionDepthGuard, getNearestAgents } from "./chains.js";
 import { claimCancelRequestedResponse, completeCancelFallback } from "./handoffs-cancel.js";
+import {
+  type IsolationRequirementResolution,
+  resolveIsolationRequirementForServices,
+} from "./isolation-requirement.js";
 import {
   resolveSingleRoute,
   RouterHardConstraintExhaustedError,
@@ -586,6 +590,22 @@ function cwdOverrideGateResponse(
   return scratchBoundaryGateResponse(data, services);
 }
 
+function createGates(
+  data: {
+    isolation_requirement?: IsolationRequirement | null;
+    parent_handoff_id?: string | null;
+    conversation_id: string;
+  },
+  services: Services,
+): IsolationRequirementResolution & { response: Response | null } {
+  const parentResponse = validateParentHandoff(data, services);
+  if (parentResponse) {
+    return { requirement: null, errorResponse: parentResponse, response: parentResponse };
+  }
+  const isolation = resolveIsolationRequirementForServices(data, services);
+  return { ...isolation, response: isolation.errorResponse };
+}
+
 export async function handoffsCreateRoute(req: Request, services: Services): Promise<Response> {
   const raw = await safeJson(req);
   if (raw === null)
@@ -611,8 +631,8 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
   const draining = admissionDrainGuardUnlessContinuation(services, parsed.data.parent_handoff_id);
   if (draining) return draining;
 
-  const parentResponse = validateParentHandoff(parsed.data, services);
-  if (parentResponse) return parentResponse;
+  const gates = createGates(parsed.data, services);
+  if (gates.response) return gates.response;
 
   const depthResponse = enforceRecursionDepthGuard(parsed.data, services);
   if (depthResponse) return depthResponse;
@@ -734,6 +754,7 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
       permission_profile: effectiveProfile,
       caller_cwd: resolveEffectiveCallerCwd(parsed.data, services),
       cwd_override: null,
+      isolation_requirement: gates.requirement,
     });
   })();
 

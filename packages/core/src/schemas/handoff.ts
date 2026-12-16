@@ -105,5 +105,7 @@ export const CreateHandoffRequestSchema = z.object({
   // Chain hops inherit this from the parent row; a hop that sets a different
   // scratch root than its parent's is rejected at chain_start.
   cwd_override: z.string().min(1).nullable().optional(),
+  // #713: isolation intent; inherited from the parent row and never lowered.
+  isolation_requirement: IsolationRequirementSchema.nullable().optional(),
 });
 export type CreateHandoffRequest = z.infer<typeof CreateHandoffRequestSchema>;

@@ -1,4 +1,4 @@
-import type { PermissionProfile } from "@penumbra/api-contract";
+import type { IsolationRequirement, PermissionProfile } from "@penumbra/api-contract";
 import type { Database } from "bun:sqlite";
 
 import type { HandoffEventBus } from "../events/handoff-events.js";
@@ -55,6 +55,7 @@ export interface CreateApprovedParams {
   permission_profile?: PermissionProfile | null;
   caller_cwd?: string | null;
   cwd_override?: string | null;
+  isolation_requirement?: IsolationRequirement | null;
 }
 export interface ApproveOpts {
   resolved_by: string;
@@ -104,12 +105,13 @@ export class HandoffWriter {
           string | null,
           string | null,
           string | null,
+          string | null,
         ]
       >(
         `INSERT INTO handoffs (
           handoff_id, ts, project_id, conversation_id,
-          from_agent, to_agent, to_role, message, status, triggered_by_event_id, use_worktree, isolated_install, parent_handoff_id, chain_task_type, branch_base, chain_max_hops, branch_name, root_handoff_id, permission_profile, caller_cwd, cwd_override
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          from_agent, to_agent, to_role, message, status, triggered_by_event_id, use_worktree, isolated_install, parent_handoff_id, chain_task_type, branch_base, chain_max_hops, branch_name, root_handoff_id, permission_profile, caller_cwd, cwd_override, isolation_requirement
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         params.handoff_id,
@@ -132,6 +134,7 @@ export class HandoffWriter {
         params.permission_profile ?? null,
         params.caller_cwd ?? null,
         params.cwd_override ?? null,
+        params.isolation_requirement ?? null,
       );
     return params.handoff_id;
   }
@@ -176,13 +179,14 @@ export class HandoffWriter {
           string | null,
           string | null,
           string | null,
+          string | null,
         ]
       >(
         `INSERT INTO handoffs (
           handoff_id, ts, project_id, conversation_id,
           from_agent, to_agent, to_role, requested_agent, routing_resolution_reason, message, status,
-          resolved_by, resolved_at, dispatch_kind, long_lived_agent_id, long_lived_tick_id, chain_max_hops, chain_trust_mode, triggered_by_event_id, use_worktree, isolated_install, open_pr_on_review, parent_handoff_id, chain_task_type, branch_base, branch_name, root_handoff_id, workflow_run_id, max_dispatch_attempts, permission_profile, caller_cwd, cwd_override
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          resolved_by, resolved_at, dispatch_kind, long_lived_agent_id, long_lived_tick_id, chain_max_hops, chain_trust_mode, triggered_by_event_id, use_worktree, isolated_install, open_pr_on_review, parent_handoff_id, chain_task_type, branch_base, branch_name, root_handoff_id, workflow_run_id, max_dispatch_attempts, permission_profile, caller_cwd, cwd_override, isolation_requirement
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         params.handoff_id,
@@ -216,6 +220,7 @@ export class HandoffWriter {
         params.permission_profile ?? null,
         params.caller_cwd ?? null,
         params.cwd_override ?? null,
+        params.isolation_requirement ?? null,
       );
     if (this.events) {
       const row = this.db
