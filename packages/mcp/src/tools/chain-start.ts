@@ -16,6 +16,11 @@ import { z } from "zod";
 import type { DaemonClient } from "../daemon-client.js";
 
 import { formatChainStart, wrapWithSummary } from "../format-summary.js";
+import {
+  ambientHandoffId,
+  ambientIsolationRequirement,
+  strongestIsolationRequirement,
+} from "./ambient-isolation.js";
 
 type ChainStartDaemonBody = Parameters<DaemonClient["startChain"]>[0] & {
   task_class?: z.input<typeof TaskClassSchema>;
@@ -169,6 +174,11 @@ export interface ChainStartHandlerOpts {
    */
   resolveProjectIdFromPath?: (path: string) => string | undefined;
   logger?: ChainStartDeprecationLogger;
+  /**
+   * The dispatch this MCP server runs inside. Defaults to the injected
+   * PENUMBRA_HANDOFF_ID; tests inject their own.
+   */
+  resolveAmbientHandoffId?: () => string | undefined;
 }
 
 export class RegistryUnavailableError extends Error {
@@ -451,6 +461,14 @@ export function chainStartHandler(
     }
 
     const body = buildDaemonBody(input, effectiveProjectId, resolvedTaskType);
+    const inherited = await ambientIsolationRequirement(
+      daemon,
+      (opts.resolveAmbientHandoffId ?? ambientHandoffId)(),
+    );
+    const requirement = strongestIsolationRequirement(input.isolation_requirement, inherited);
+    if (requirement !== undefined) {
+      (body as Record<string, unknown>)["isolation_requirement"] = requirement;
+    }
     const res: ChainStartResponse = ChainStartResponseSchema.parse(await daemon.startChain(body));
     if (
       input.permission_profile !== undefined &&
