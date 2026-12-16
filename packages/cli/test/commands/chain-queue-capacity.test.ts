@@ -1,7 +1,7 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { open as openFifo, type FileHandle } from "node:fs/promises";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { open as openFifo } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -253,83 +253,79 @@ test("a group capped at three claims three concurrent jobs and defers the fourth
   q.close();
 });
 
-// Spawned children synchronize through parent-written FIFOs, never timers:
-// the gate releases them together so their probes and claim transactions
-// overlap, and every start signal is mirrored with an end that releases the
-// held run. With the probe on, the children report the group's running rows
-// plus `outside` external in-flight, the count shape production returns.
-const race = async (
-  cap: number,
-  outside: number,
-  procs: number,
-  probe: boolean,
-): Promise<void> => {
-  const dir = root();
+const seedRace = (dir: string): string[] => {
   const q = open(dir);
   const ids = Array.from({ length: 8 }, (_, i) =>
     q.submit({ ...job, instruction: "race " + String(i) }, lane),
   );
   q.close();
-  const log = join(dir, "events.log");
-  const gate = join(dir, "gate"),
-    signal = join(dir, "signal"),
-    hold = join(dir, "hold");
-  for (const path of [gate, signal, hold]) {
-    const fifo = Bun.spawnSync({ cmd: ["mkfifo", path] });
-    if (fifo.exitCode !== 0) throw new Error("mkfifo failed: " + fifo.stderr.toString());
+  return ids;
+};
+
+const mkfifoAll = (paths: string[]): void => {
+  for (const path of paths) {
+    const made = Bun.spawnSync({ cmd: ["mkfifo", path] });
+    if (made.exitCode !== 0) throw new Error("mkfifo failed: " + made.stderr.toString());
   }
-  const script = join(import.meta.dir, "support", "queue-drain-child.ts");
-  const children = Array.from({ length: procs }, () =>
-    Bun.spawn(
-      [
-        process.execPath,
-        script,
-        dir,
-        log,
-        String(cap),
-        gate,
-        signal,
-        hold,
-        String(outside),
-        probe ? "1" : "0",
-      ],
-      { stdout: "pipe", stderr: "pipe" },
-    ),
-  );
-  const gateFh = await openFifo(gate, "w");
-  await gateFh.write(Buffer.from("go\n".repeat(procs)));
-  await gateFh.close();
-  let holdFh: FileHandle | null = null;
-  const signalFh = await openFifo(signal, "r");
-  const buf = Buffer.alloc(64);
-  let text = "";
-  for (;;) {
-    const { bytesRead } = await signalFh.read(buf, 0, 64);
-    if (!bytesRead) break;
-    text += buf.toString("utf8", 0, bytesRead);
-    const lines = text.split("\n");
-    text = lines.pop() ?? "";
-    for (const line of lines) {
-      if (line !== "start") continue;
-      holdFh ??= await openFifo(hold, "w");
-      await holdFh.write(Buffer.from("end\n"));
+};
+
+const releaseGate = async (path: string): Promise<void> => {
+  const fh = await openFifo(path, "w");
+  try {
+    await fh.write(Buffer.from("go\n"));
+  } finally {
+    await fh.close();
+  }
+};
+
+// Answers every start-INDEX-SEQ signal with one end on that run's own hold
+// FIFO. Each hold FIFO has exactly one writer and one reader, so overlapping
+// runs never steal each other's release.
+const serveStarts = async (dir: string, signalPath: string): Promise<void> => {
+  const fh = await openFifo(signalPath, "r");
+  try {
+    const buf = Buffer.alloc(64);
+    let text = "";
+    for (;;) {
+      const { bytesRead } = await fh.read(buf, 0, 64);
+      if (!bytesRead) break;
+      text += buf.toString("utf8", 0, bytesRead);
+      const lines = text.split("\n");
+      text = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.startsWith("start-")) continue;
+        const hold = await openFifo(join(dir, `hold-${line.slice("start-".length)}`), "w");
+        await hold.write(Buffer.from("end\n"));
+        await hold.close();
+      }
     }
+  } finally {
+    await fh.close();
   }
-  await signalFh.close();
-  await holdFh?.close();
-  const codes = await Promise.all(children.map((p) => p.exited));
-  for (const [index, code] of codes.entries()) {
-    if (code !== 0) throw new Error("drain child " + String(index) + " exited " + String(code));
-  }
+};
+
+const peakOf = (log: string): number => {
+  // A group held full from the start never runs a job, so the children
+  // never create the event log at all.
+  const events = existsSync(log) ? readFileSync(log, "utf8") : "";
   let live = 0,
     peak = 0;
-  for (const line of readFileSync(log, "utf8").split("\n")) {
+  for (const line of events.split("\n")) {
     if (line === "start") live += 1;
     if (line === "end") live -= 1;
     peak = Math.max(peak, live);
   }
   expect(live).toBe(0);
-  const check = open(dir);
+  return peak;
+};
+
+const expectRace = (
+  check: ReturnType<typeof openWorkQueue>,
+  ids: string[],
+  cap: number,
+  outside: number,
+  peak: number,
+): void => {
   if (outside >= cap) {
     expect(peak).toBe(0);
     for (const id of ids) expect(check.detail(id).state).toBe("pending");
@@ -338,7 +334,54 @@ const race = async (
     expect(peak).toBeLessThanOrEqual(cap);
     for (const id of ids) expect(check.detail(id).state).toBe("completed");
   }
-  check.close();
+};
+
+// Spawned children synchronize through FIFOs, never timers: every child has
+// its own gate FIFO, which the parent holds open until every child has
+// connected so a late starter still finds its writer and the release is one
+// barrier. With the probe on, the children report the group's running rows
+// plus `outside` external in-flight, the count shape production returns.
+const race = async (cap: number, outside: number, procs: number, probe: boolean): Promise<void> => {
+  const dir = root();
+  const ids = seedRace(dir);
+  const log = join(dir, "events.log");
+  const signal = join(dir, "signal");
+  const gates = Array.from({ length: procs }, (_, i) => join(dir, `gate-${String(i)}`));
+  mkfifoAll([signal, ...gates]);
+  const script = join(import.meta.dir, "support", "queue-drain-child.ts");
+  const children = Array.from({ length: procs }, (_, i) =>
+    Bun.spawn(
+      [
+        process.execPath,
+        script,
+        dir,
+        log,
+        String(cap),
+        String(i),
+        signal,
+        String(outside),
+        probe ? "1" : "0",
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    ),
+  );
+  let check: ReturnType<typeof openWorkQueue> | null = null;
+  try {
+    await Promise.all(gates.map(releaseGate));
+    await serveStarts(dir, signal);
+    const codes = await Promise.all(children.map((p) => p.exited));
+    for (const [index, code] of codes.entries()) {
+      if (code !== 0) throw new Error("drain child " + String(index) + " exited " + String(code));
+    }
+    const peak = peakOf(log);
+    check = open(dir);
+    expectRace(check, ids, cap, outside, peak);
+  } finally {
+    for (const child of children) {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+    }
+    check?.close();
+  }
 };
 
 test("separate drain processes never exceed a group cap of three", async () => {
