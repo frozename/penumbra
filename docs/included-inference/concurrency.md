@@ -142,22 +142,28 @@ executor seat is reviewed today. Selection lives in `candidate()` in
 What sibling seats buy depends on the dispatch path. Direct `chain_start`
 scales with the group: the daemon admits in-flight handoffs per capacity
 group up to its `max_in_flight`, so N sibling seats run N concurrent text
-tasks once the group cap matches the seat count. The scoped work queue does
-not scale with the group yet. Today scoped chain-queue drain and delivery
-serialize per capacity-group lane:
+tasks once the group cap matches the seat count. The scoped work queue
+scales with the group only after the capacity-group queue change (PR #732)
+lands; this section assumes it has. Until then scoped chain-queue drain and
+delivery serialize per capacity-group lane:
 `packages/cli/src/commands/chain-queue.ts` rejects every queue operation
 unless the seat's `capacity_group.max_in_flight` is exactly 1 ("Expected one
 authorized scoped seat with a shared capacity limit"), and a partial unique
-index on `jobs(lane)` allows one running job per lane. Raising
-`max_in_flight` above 1 for a group that scoped seats use therefore breaks
-`chain submit` and `chain drain` until the capacity-group queue change
-(PR #732) lands; keep such groups at 1. After that change lands, each drain
-claims up to the group's `max_in_flight` jobs and the group cap governs drain
-concurrency; raise it to the seat count then, and still keep every seat at
-`max_in_flight: 1`. When you do raise the group cap, match the Sirius pool
-`maxActive` for the provider: raising the group past the pool only queues
-extra dispatches for gateway refusal, and a group cap above the seat count
-exceeds real capacity.
+index on `jobs(lane)` allows one running job per lane, so each drain claims
+at most one job per group. Keep such groups at 1 until #732 lands; raising
+`max_in_flight` above 1 breaks `chain submit` and `chain drain`.
+
+After #732 the pool-busy probe is count-based, and each drain claims up to
+the group's `max_in_flight` minus the group's current in-flight count; the
+group cap governs drain concurrency. With `PENUMBRA_SCOPED_POOL_DEFER=1`
+the probe counts the group's scoped-queue claims plus the daemon's
+in-flight handoffs for the group's seats, so handoffs submitted directly
+via `chain_start` outside the scoped queue consume the same claim budget.
+Raise the group cap to the seat count once #732 has landed, and still keep
+every seat at `max_in_flight: 1`. When you do raise the group cap, match
+the Sirius pool `maxActive` for the provider: raising the group past the
+pool only queues extra dispatches for gateway refusal, and a group cap
+above the seat count exceeds real capacity.
 
 Owner steps per new seat:
 
