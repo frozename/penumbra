@@ -301,18 +301,20 @@ describe("agentic preload", () => {
     // with an abort error instead of hanging or retrying.
     expect(entry.abort.first_chunk).toBe(true);
     expect(entry.abort.abort_error).toContain("abort");
-    // Settle-before-kill: the aborted call settled promptly, far inside the
-    // seat's wall clock, so no explicit worker wait is needed.
+    // The in-flight read settled promptly with the abort error. This proves
+    // the fixture's abort plumbing only: the worker's own cancel path holds
+    // the provider slot for PENUMBRA_AGENTIC_CANCEL_GRACE_MS (production.md).
     expect(entry.abort.settled_ms).toBeLessThan(5000);
-    // No second request appeared after the abort, and the aborted call
-    // released the sequential slot for the explicit follow-up.
+    // The fixture yields to the event loop after the abort before snapshotting
+    // the relay counter, so a late retry would have been counted; none was,
+    // and the aborted call released the sequential slot for the follow-up.
     expect(entry.abort.calls_before_abort).toBe(1);
     expect(entry.abort.calls_after_abort).toBe(1);
     expect(entry.abort.after.status).toBe(200);
     expect(okBody(entry.abort.after)).toEqual({ ok: true, project: "approved" });
   });
 
-  test("per-handoff nonce stays off by default and is refused from the caller", () => {
+  test("dispatch nonce stays off by default and is refused from the caller", () => {
     const h = harness();
     dirs.push(h.dir);
     const echo = { PENUMBRA_TEST_ECHO_NONCE: "1" };

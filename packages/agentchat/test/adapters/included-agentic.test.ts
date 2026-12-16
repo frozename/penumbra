@@ -110,9 +110,11 @@ test("settle-before-kill: a POST admitted at the window edge settles inside the 
   expect(requestTimeoutMs).toBe(85000);
   expect(wallClockMs).toBe(1500000);
   // The preload only gates POST STARTS by the window; a call admitted at the
-  // last millisecond still settles under its own request timeout. That sum
-  // must stay below the worker's wall-clock kill so cancellation needs no
-  // explicit settle-before-kill wait in the worker.
+  // last millisecond still settles under its own inactivity watchdog, and
+  // that sum must stay below the worker's wall-clock kill. It does NOT bound
+  // how long the gateway keeps serving an abandoned call, so the worker holds
+  // the provider slot for PENUMBRA_AGENTIC_CANCEL_GRACE_MS after a cancel or
+  // wire-stall timeout (see the stdio-acp cancel grace).
   expect(windowMs + (requestTimeoutMs ?? 0)).toBeLessThan(wallClockMs ?? 0);
 });
 

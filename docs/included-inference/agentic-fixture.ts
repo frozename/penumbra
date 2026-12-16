@@ -153,6 +153,12 @@ for (const step of steps) {
       abortError = String(error);
     }
     const settledMs = Date.now() - started;
+    // Yield to the event loop so a retry the preload might have fired after
+    // the abort lands at the fake relay before the counter is snapshotted;
+    // without the yield, "no second request" would race the thing it excludes.
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 25);
+    });
     const callsAfterAbort = upstreamCalls;
     const after = await one(afterCall);
     requests.push({

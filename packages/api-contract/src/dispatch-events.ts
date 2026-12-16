@@ -90,6 +90,9 @@ export const DispatchEventKindSchema = z.enum([
   "acp.model_select_failed",
   // #392: capsule shadow compile recorded beside a chain_start dispatch.
   "dispatch.capsule_shadow",
+  // Agentic (deny_sensitive_reads) cancel/timeout grace: the worker holds the
+  // provider slot this long after an abandoned upstream call before ending.
+  "acp.cancel_grace_held",
 ]);
 export type DispatchEventKind = z.infer<typeof DispatchEventKindSchema>;
 

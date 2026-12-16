@@ -39,10 +39,12 @@ function boundedEnvInt(name: string, fallback: number): number {
 const postCap = boundedEnvInt("PENUMBRA_AGENTIC_POST_CAP", 25);
 const postDeadline = Date.now() + boundedEnvInt("PENUMBRA_AGENTIC_POST_WINDOW_MS", 1200000);
 
-// Per-handoff nonce: one dispatch is one cold env -i process on this profile
-// (warm_pool false, max_in_flight 1), so a per-process nonce is the
-// per-handoff nonce. Off unless the seat opts in; the header name is reserved
-// — a caller-supplied value is refused like a caller-supplied project.
+// Per-process nonce: stamped once per process, not per handoff. On this
+// profile each dispatch is normally one cold env -i process (warm_pool
+// false, max_in_flight 1), so the value coincides with a per-handoff nonce;
+// a pooled or in-process-retried process would reuse it across dispatches.
+// Off unless the seat opts in; the header name is reserved — a caller-supplied
+// value is refused like a caller-supplied project.
 const nonceFlag = process.env.PENUMBRA_AGENTIC_NONCE;
 if (nonceFlag !== undefined && nonceFlag !== "0" && nonceFlag !== "1")
   throw Error("PENUMBRA_AGENTIC_NONCE must be 0 or 1");

@@ -1,9 +1,11 @@
 export {
+  DEFAULT_AGENTIC_CANCEL_GRACE_MS,
   DEFAULT_ALIBABA_SYNTH_MAX_PLAUSIBLE_PCT,
   type DispatchCapsuleMode,
   ENV_REGISTRY,
   type EnvConfig,
   EnvSchema,
+  getAgenticCancelGraceMs,
   getDispatchCapsuleMode,
   getJobResourceEnv,
   getMcpResponseBudgetTokens,
