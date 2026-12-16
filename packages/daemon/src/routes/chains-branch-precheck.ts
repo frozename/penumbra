@@ -1,3 +1,4 @@
+import { hooklessGitEnv } from "@penumbra/core/worktree/git-hooks";
 import { execFile as execFileCb } from "node:child_process";
 import { promisify } from "node:util";
 
@@ -10,7 +11,7 @@ export type BranchProbeRunner = (
 ) => Promise<unknown>;
 
 const defaultRunGit: BranchProbeRunner = async (args, opts) =>
-  await execFile("git", [...args], opts);
+  await execFile("git", [...args], { ...opts, env: hooklessGitEnv() });
 
 async function gitBranchExists(
   runGit: BranchProbeRunner,

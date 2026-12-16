@@ -409,18 +409,12 @@ export class WorktreeManager {
     return this.#mainRepoDir;
   }
 
+  // Penumbra's own host-side git never runs repository hooks: the refs this
+  // plumbing materialises are agent-owned and may carry package.json-embedded
+  // hook configs the path fence cannot see (post-checkout on add/checkout,
+  // reference-transaction on branch -f). The fence rides in the environment so
+  // the argv shape callers and fixtures match stays unchanged.
   private git(
-    args: string[],
-    opts?: { cwd?: string; timeout?: number },
-  ): Promise<{ stdout: string; stderr: string }> {
-    return this.runner("git", args, { ...opts, encoding: "utf8" });
-  }
-
-  // Worktree/staging plumbing never executes the host repo's hooks: the refs
-  // it materialises are agent-owned and may carry package.json-embedded hook
-  // configs the path fence cannot see (post-checkout on add/checkout,
-  // reference-transaction on branch -f).
-  private gitHookless(
     args: string[],
     opts?: { cwd?: string; timeout?: number },
   ): Promise<{ stdout: string; stderr: string }> {
@@ -429,7 +423,15 @@ export class WorktreeManager {
 
   private async readHooksPath(wtPath: string): Promise<string | null> {
     try {
-      const { stdout } = await this.git(["-C", wtPath, "config", "--get", "core.hooksPath"]);
+      // Must observe the repository's real core.hooksPath: the hookless fence
+      // would mask the configured value with /dev/null.
+      const { stdout } = await this.runner("git", [
+        "-C",
+        wtPath,
+        "config",
+        "--get",
+        "core.hooksPath",
+      ]);
       return stdout.replace(/\r?\n$/, "");
     } catch {
       return null; // git exits 1 when core.hooksPath is unset
@@ -528,7 +530,7 @@ export class WorktreeManager {
     while (minSuffix <= 99) {
       const branchName = await this.availableBranchName(repoRoot, requestedName, minSuffix);
       try {
-        await this.gitHookless(["-C", wtPath, "checkout", "-b", branchName]);
+        await this.git(["-C", wtPath, "checkout", "-b", branchName]);
         return branchName;
       } catch (err) {
         if (!this.isBranchAlreadyExistsCheckoutError(err)) throw err;
@@ -726,7 +728,7 @@ export class WorktreeManager {
     // Kept outside the destructive-cleanup try so a `git worktree add`
     // failure does not fall into removePartialWorktree; whatever partial
     // state git left is reaped later by the grace-period GC.
-    await this.gitHookless(["worktree", "add", "--detach", wtPath, baseRef], { cwd: repoRoot });
+    await this.git(["worktree", "add", "--detach", wtPath, baseRef], { cwd: repoRoot });
 
     let createdBranchName: string | null = null;
     try {
@@ -1068,7 +1070,11 @@ export class WorktreeManager {
         // Ask Git to apply the same name normalization it uses for a commit.
         const author = await this.runner("git", ["-C", wtPath, "var", "GIT_AUTHOR_IDENT"], {
           encoding: "utf8",
-          env: { ...process.env, GIT_AUTHOR_NAME: identity.name, GIT_AUTHOR_EMAIL: identity.email },
+          env: {
+            ...hooklessGitEnv(),
+            GIT_AUTHOR_NAME: identity.name,
+            GIT_AUTHOR_EMAIL: identity.email,
+          },
         });
         return {
           baseSha: sha,
@@ -1158,15 +1164,16 @@ export class WorktreeManager {
     // break those reads. The worktree-gc sweeper reaps stage/* refs only
     // once every handoff whose branch_base points at the ref is terminal
     // + past grace.
-    await this.gitHookless(["-C", repoRoot, "branch", "-f", stageBranch, firstRef]);
-    await this.gitHookless(["worktree", "add", "--detach", scratchPath, stageBranch], {
+    await this.git(["-C", repoRoot, "branch", "-f", stageBranch, firstRef]);
+    await this.git(["worktree", "add", "--detach", scratchPath, stageBranch], {
       cwd: repoRoot,
     });
 
-    // Agentic branches (deny_sensitive seats) stage-merge with git hooks
-    // disabled: package.json-embedded hook configs are invisible to the path
-    // fence, and the merge commit would execute them on this host. Non-agentic
-    // staging stays verbatim.
+    // Penumbra's own host-side git never runs repository hooks: this.git()
+    // always fences core.hooksPath=/dev/null via the env, and package.json-
+    // embedded hook configs are invisible to the path fence anyway. Agentic
+    // branches (deny_sensitive seats) additionally pass the argv prefix and
+    // --no-verify as defense in depth for the merge commit.
     const agentic = opts?.agentic === true;
     try {
       for (const ref of ancestorRefs.slice(1)) {
@@ -1189,7 +1196,7 @@ export class WorktreeManager {
       }
       const { stdout } = await this.git(["-C", scratchPath, "rev-parse", "HEAD"]);
       const headSha = stdout.trim();
-      await this.gitHookless(["-C", repoRoot, "branch", "-f", stageBranch, headSha]);
+      await this.git(["-C", repoRoot, "branch", "-f", stageBranch, headSha]);
       return stageBranch;
     } finally {
       try {

@@ -1,4 +1,5 @@
 import { getGithubRepo, loadProjectRegistry, reconcileModeOf, verifyArgvOf } from "@penumbra/core";
+import { hooklessGitArgv } from "@penumbra/core/worktree/git-hooks";
 import {
   closeSync,
   constants,
@@ -136,7 +137,7 @@ export function deliveryPolicies(storageRoot: string): Policy[] {
 }
 
 function git(cwd: string, ...args: string[]): string {
-  const result = Bun.spawnSync(["git", ...args], {
+  const result = Bun.spawnSync(["git", ...hooklessGitArgv(args)], {
     cwd,
     env: { PATH: path, HOME: homedir(), GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
     timeout: 10000,

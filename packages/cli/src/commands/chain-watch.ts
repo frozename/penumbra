@@ -1,4 +1,5 @@
 import { isShipExcludedContent, isShipExcludedPath } from "@penumbra/core/redaction/secret-shapes";
+import { hooklessGitArgv } from "@penumbra/core/worktree/git-hooks";
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 
@@ -90,7 +91,7 @@ export function observe(
 } {
   if (!registered || realpathSync(registered) !== r.root) throw new Error("Changed registration");
   const git = (...args: string[]): string => {
-    const p = Bun.spawnSync(["/usr/bin/git", "-C", r.root, ...args], {
+    const p = Bun.spawnSync(["/usr/bin/git", "-C", r.root, ...hooklessGitArgv(args)], {
       env: { PATH: "/usr/bin:/bin", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
       timeout: 5000,
       maxBuffer: 4096,

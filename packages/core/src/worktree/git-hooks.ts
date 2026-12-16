@@ -119,3 +119,14 @@ export function hooklessGitEnv(): NodeJS.ProcessEnv {
     GIT_CONFIG_VALUE_0: "/dev/null",
   };
 }
+
+/**
+ * argv form of the same hook fence: prepend `-c core.hooksPath=/dev/null`
+ * for call sites that build a minimal env of their own (where the GIT_CONFIG_*
+ * keys would have to be added by hand) or that match the argv shape directly.
+ * Penumbra's own host-side git never runs repository hooks; this is the one
+ * place the fence is defined for both forms.
+ */
+export function hooklessGitArgv(args: readonly string[]): string[] {
+  return ["-c", "core.hooksPath=/dev/null", ...args];
+}

@@ -1,5 +1,6 @@
 import { getScopedWorkEnv } from "@penumbra/config";
 import { loadProjectRegistry } from "@penumbra/core";
+import { hooklessGitArgv } from "@penumbra/core/worktree/git-hooks";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -91,7 +92,7 @@ export function snapshot(
   sourceRef: boolean | ImplementationPin = false,
 ): Map<string, string> {
   function git(...args: string[]): string {
-    const r = Bun.spawnSync(["/usr/bin/git", "-C", root, ...args], {
+    const r = Bun.spawnSync(["/usr/bin/git", "-C", root, ...hooklessGitArgv(args)], {
       env: { PATH: "/usr/bin:/bin", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
       timeout: 5000,
       maxBuffer: 131072,

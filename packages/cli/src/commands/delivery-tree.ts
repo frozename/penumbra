@@ -1,3 +1,4 @@
+import { hooklessGitArgv } from "@penumbra/core/worktree/git-hooks";
 import {
   existsSync,
   lstatSync,
@@ -34,11 +35,19 @@ export function git(cwd: string, ...args: string[]): string {
 }
 
 export function commitWithHooks(cwd: string, bin: string, title: string): void {
-  withHookPath(bin, (path) => runGit(cwd, path, ["commit", "-m", title]));
+  // The delivery lane deliberately runs the repository's own hooks as a
+  // verification gate; every other delivery Git call goes through the fence.
+  withHookPath(bin, (path) => runGit(cwd, path, ["commit", "-m", title], { hooks: true }));
 }
 
-function runGit(cwd: string, path: string | undefined, args: string[]): string {
-  const r = Bun.spawnSync(["git", ...args], {
+function runGit(
+  cwd: string,
+  path: string | undefined,
+  args: string[],
+  opts: { hooks?: boolean } = {},
+): string {
+  const argv = opts.hooks === true ? args : hooklessGitArgv(args);
+  const r = Bun.spawnSync(["git", ...argv], {
     cwd,
     env: { HOME: homedir(), PATH: path, GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" },
     stdin: "ignore",

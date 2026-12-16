@@ -1,3 +1,4 @@
+import { hooklessGitArgv } from "@penumbra/core/worktree/git-hooks";
 import { mkdirSync, readdirSync, renameSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
@@ -105,7 +106,10 @@ function countModifiedCandidates(rootDir: string, relativeFiles: string[]): numb
   if (!existsLike(gitDir)) return 0;
 
   const proc = Bun.spawnSync({
-    cmd: ["git", "status", "--porcelain", "--untracked-files=no", "--", ...relativeFiles],
+    cmd: [
+      "git",
+      ...hooklessGitArgv(["status", "--porcelain", "--untracked-files=no", "--", ...relativeFiles]),
+    ],
     cwd: rootDir,
     stderr: "pipe",
     stdout: "pipe",

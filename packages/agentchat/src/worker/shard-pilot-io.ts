@@ -1,3 +1,4 @@
+import { hooklessGitArgv } from "@penumbra/core/worktree/git-hooks";
 import { existsSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -153,7 +154,19 @@ export function createTestFileLister(
   return async (worktreeRoot, testPaths, signal) => {
     const listed = await runCapture(
       deps.spawn ?? Bun.spawn,
-      ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...testPaths],
+      // Penumbra's own host-side git never runs repository hooks.
+      [
+        "git",
+        ...hooklessGitArgv([
+          "ls-files",
+          "-z",
+          "--cached",
+          "--others",
+          "--exclude-standard",
+          "--",
+          ...testPaths,
+        ]),
+      ],
       { cwd: worktreeRoot, signal },
     );
     if (listed.exitCode !== 0) throw new Error(`git ls-files exited ${String(listed.exitCode)}`);

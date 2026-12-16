@@ -567,14 +567,14 @@ describe("WorktreeManager.stageMergedBase", () => {
     fs.rmSync(path.dirname(marker), { recursive: true, force: true });
   });
 
-  it("runs the stage merge with hooks enabled when not agentic", async () => {
+  it("runs the stage merge hook-less even when not agentic", async () => {
     const [left, right] = await divergentRefs();
     const marker = await installRecordingPreMergeCommitHook();
 
     const manager = new WorktreeManager({ rootDir: worktreeRoot, mainRepoDir: repoDir });
     await manager.stageMergedBase("h1", [left, right]);
 
-    expect(fs.existsSync(marker)).toBe(true);
+    expect(fs.existsSync(marker)).toBe(false);
     fs.rmSync(path.dirname(marker), { recursive: true, force: true });
   });
 });

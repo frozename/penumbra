@@ -5,6 +5,8 @@ import { z } from "zod";
 
 import type { Services } from "../services.js";
 
+import { hooklessGitEnv } from "../worktree/git-hooks.js";
+
 const LaneCloseBasisSchema = z.object({
   kind: z.literal("lane_close"),
   lane_id: z.string().min(1),
@@ -127,6 +129,7 @@ function validateDispatchLand(
   }
   const proc = spawnSync("git", ["-C", mainRepoDir, "cat-file", "-e", basis.merge_commit], {
     encoding: "utf8",
+    env: hooklessGitEnv(),
   });
   if (proc.status !== 0) return { ok: false, status: 404, reason: "merge commit not found" };
   return { ok: true };

@@ -1,3 +1,4 @@
+import { hooklessGitEnv } from "@penumbra/core/worktree/git-hooks";
 import { execFile, execFileSync } from "node:child_process";
 
 export type WorkerCodeShaResult =
@@ -18,12 +19,14 @@ interface WorkerCodeShaExecOptions {
   stdio: ["ignore", "pipe", "pipe"];
   timeout: number;
   killSignal: "SIGKILL";
+  env?: NodeJS.ProcessEnv;
 }
 
 interface WorkerCodeShaAsyncExecOptions {
   encoding: "utf8";
   timeout: number;
   killSignal: "SIGKILL";
+  env?: NodeJS.ProcessEnv;
 }
 
 export type WorkerCodeShaExecFileSync = (
@@ -72,6 +75,7 @@ export function resolveWorkerCodeSha(
       stdio: ["ignore", "pipe", "pipe"],
       timeout: WORKER_CODE_SHA_GIT_TIMEOUT_MS,
       killSignal: "SIGKILL",
+      env: { ...process.env, ...hooklessGitEnv() },
     });
     const sha = normalizeSha(output);
     if (sha === null) {
@@ -100,6 +104,7 @@ export async function resolveWorkerCodeShaAsync(
         encoding: "utf8",
         timeout: WORKER_CODE_SHA_GIT_TIMEOUT_MS,
         killSignal: "SIGKILL",
+        env: { ...process.env, ...hooklessGitEnv() },
       },
       (err, stdout) => {
         if (err) {

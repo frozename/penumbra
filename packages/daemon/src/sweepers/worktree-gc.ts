@@ -6,6 +6,7 @@ import {
   type Services,
   type WorktreeManager as WorktreeManagerLocal,
 } from "@penumbra/core";
+import { hooklessGitEnv } from "@penumbra/core/worktree/git-hooks";
 import { execFile as execFileCb } from "node:child_process";
 import { promisify } from "node:util";
 
@@ -123,7 +124,9 @@ function buildDefaultBranchLandedCheck(
 ): (branch: string) => Promise<BranchLandStatus> {
   return async (branch: string): Promise<BranchLandStatus> => {
     try {
-      await execFile("git", ["-C", mainRepoDir, "rev-parse", "--verify", "--quiet", branch]);
+      await execFile("git", ["-C", mainRepoDir, "rev-parse", "--verify", "--quiet", branch], {
+        env: hooklessGitEnv(),
+      });
     } catch (err) {
       const code = (err as { code?: number | string | null }).code;
       // git rev-parse --verify --quiet exits 1 when the ref doesn't exist;
@@ -163,13 +166,11 @@ async function reapStageBranches(
 
   let refsOut: string;
   try {
-    const { stdout } = await execFile("git", [
-      "-C",
-      mainRepoDir,
-      "for-each-ref",
-      "--format=%(refname:short)",
-      "refs/heads/stage/",
-    ]);
+    const { stdout } = await execFile(
+      "git",
+      ["-C", mainRepoDir, "for-each-ref", "--format=%(refname:short)", "refs/heads/stage/"],
+      { env: hooklessGitEnv() },
+    );
     refsOut = stdout;
   } catch (err) {
     log?.warn?.({ err: String(err) }, "worktree-gc stage listing failed");
@@ -220,7 +221,9 @@ async function reapStageBranches(
     }
 
     try {
-      await execFile("git", ["-C", mainRepoDir, "branch", "-D", ref]);
+      await execFile("git", ["-C", mainRepoDir, "branch", "-D", ref], {
+        env: hooklessGitEnv(),
+      });
     } catch (err) {
       deferred.push(ref);
       log?.warn?.(

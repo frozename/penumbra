@@ -4,6 +4,7 @@ import {
   resolveHandoffBranchName,
   stampAgentPerformanceGateOutcomeForHandoff,
 } from "@penumbra/core";
+import { hooklessGitEnv } from "@penumbra/core/worktree/git-hooks";
 import { spawn } from "node:child_process";
 
 import { getPrincipal } from "../auth.js";
@@ -242,6 +243,7 @@ function createDefaultDeps(services: Services, repoDir: string): DispatchLandDep
         const cwd = opts?.cwd ?? repoDir;
         const proc = spawn("git", ["-C", cwd, ...args], {
           shell: false,
+          env: hooklessGitEnv(),
         });
         let stdout = "";
         let stderr = "";
