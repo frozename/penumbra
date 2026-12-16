@@ -3,6 +3,7 @@ import type { DispatchEventKind, Services } from "@penumbra/core";
 import {
   type IsolationRequirement,
   IsolationRequirementEventMetaSchema,
+  IsolationRequirementSchema,
   type IsolationState,
   IsolationStateSchema,
   SandboxBlockedEventMetaSchema,
@@ -87,6 +88,9 @@ function* handoffIdChunks(handoff_ids: readonly string[]): Generator<readonly st
   }
 }
 
+/** The read surface the requirement lookups need: the event-stream database. */
+export type IsolationDb = Pick<Services, "db">;
+
 /**
  * Every event of `kind` per handoff, parsed and ordered newest-first — one
  * batched query per chunk of handoff ids, because the list and SSE surfaces
@@ -94,7 +98,7 @@ function* handoffIdChunks(handoff_ids: readonly string[]): Generator<readonly st
  * dispatch_events.
  */
 function eventMetasByHandoff(
-  services: Services,
+  services: IsolationDb,
   kind: DispatchEventKind,
   handoff_ids: readonly string[],
 ): Map<string, (Record<string, unknown> | null)[]> {
@@ -122,7 +126,7 @@ function eventMetasByHandoff(
 
 /** The requirement recorded for a handoff at creation time, or null. */
 export function isolationRequirementOf(
-  services: Services,
+  services: IsolationDb,
   handoff_id: string,
 ): IsolationRequirement | null {
   return isolationRequirementsFor(services, [handoff_id]).get(handoff_id) ?? null;
@@ -137,7 +141,7 @@ export function isolationRequirementOf(
  * able to reorder or dilute the resolved value.
  */
 export function isolationRequirementsFor(
-  services: Services,
+  services: IsolationDb,
   handoff_ids: readonly string[],
 ): Map<string, IsolationRequirement> {
   const out = new Map<string, IsolationRequirement>();
@@ -163,7 +167,7 @@ export function isolationRequirementsFor(
 
 /** Records a handoff's isolation requirement beside its row. No-op when unset. */
 export function recordIsolationRequirement(
-  services: Services,
+  services: Pick<Services, "dispatchEventLog">,
   handoff_id: string,
   requirement: IsolationRequirement | null,
   ts: string,
@@ -186,7 +190,7 @@ export function recordIsolationRequirement(
  * it currently holds.
  */
 export function workerHeldRequirement(
-  services: Services,
+  services: IsolationDb,
   worker_id: string,
 ): IsolationRequirement | null {
   const rows = services.db
@@ -209,7 +213,7 @@ export function workerHeldRequirement(
 export function withWorkerInheritedRequirement(
   requirement: IsolationRequirement | null,
   req: Request,
-  services: Services,
+  services: IsolationDb,
 ): IsolationRequirement | null {
   const principal = getPrincipal(req);
   if (principal?.kind !== "worker") return requirement;
@@ -219,22 +223,76 @@ export function withWorkerInheritedRequirement(
 }
 
 /**
- * Same rule for the raw chain-start body: a worker that holds a constrained
- * dispatch cannot start a parentless chain that drops the constraint.
+ * #713: the header an MCP server running inside a dispatch declares its
+ * ambient handoff in. The daemon authenticates that MCP with the shared
+ * config token and has no other identity to inherit from, so the client
+ * echoes PENUMBRA_HANDOFF_ID here and the daemon resolves the requirement
+ * from the recorded dispatch event. Keep the literal in sync with
+ * packages/mcp/src/ambient-handoff.ts.
  */
-export function raiseRootChainRequirementForWorker(
+export const AMBIENT_HANDOFF_ID_HEADER = "x-penumbra-handoff-id";
+
+/** The handoff the caller declared it runs inside, if any. */
+export function ambientHandoffIdFromRequest(req: Request): string | undefined {
+  const value = req.headers.get(AMBIENT_HANDOFF_ID_HEADER);
+  if (typeof value !== "string" || value === "") return undefined;
+  return value;
+}
+
+/**
+ * #713: the strongest isolation requirement the starter itself is under:
+ * what a worker principal already holds, merged strongest-wins with what the
+ * caller's declared ambient handoff records. Every daemon path that starts a
+ * chain on behalf of a caller — the workflow-run context, maestro sessions —
+ * resolves this once and raises it onto each chain it starts, so a constrained
+ * dispatch cannot spawn an unconstrained child through an indirect route the
+ * way a root /chains/start cannot.
+ */
+export function ambientStarterRequirement(
+  req: Request,
+  services: IsolationDb,
+): IsolationRequirement | null {
+  const principal = getPrincipal(req);
+  const held =
+    principal?.kind === "worker" ? workerHeldRequirement(services, principal.worker_id) : null;
+  const handoffId = ambientHandoffIdFromRequest(req);
+  const ambient = handoffId === undefined ? null : isolationRequirementOf(services, handoffId);
+  if (held === "t1_required" || ambient === "t1_required") return "t1_required";
+  return held ?? ambient;
+}
+
+/**
+ * The raw chain-start body form of the ambient raise, strongest-wins: an
+ * ambient requirement is never weakened by an absent or weaker explicit field.
+ * This subsumes the old root-only worker raise and covers parented starts too,
+ * where the parent itself may record no requirement.
+ */
+export function raiseChainStartRequirementForStarter(
   raw: unknown,
   req: Request,
-  services: Services,
+  services: IsolationDb,
 ): unknown {
-  const principal = getPrincipal(req);
-  if (principal?.kind !== "worker") return raw;
+  const ambient = ambientStarterRequirement(req, services);
+  if (ambient === null || ambient === "none") return raw;
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return raw;
   const input = raw as Record<string, unknown>;
-  // A parented start already goes through the no-lowering check.
-  if (input["parent_handoff_id"] !== undefined) return raw;
-  if (workerHeldRequirement(services, principal.worker_id) !== "t1_required") return raw;
-  return { ...input, isolation_requirement: "t1_required" };
+  const parsed = IsolationRequirementSchema.safeParse(input["isolation_requirement"]);
+  if (parsed.success && parsed.data === ambient) return raw;
+  return { ...input, isolation_requirement: ambient };
+}
+
+/**
+ * The typed-input form of the same raise, for the daemon-internal chain starts
+ * (the workflow-run context and maestro sessions) that build a
+ * ChainStartRequest before calling chainStartInternal.
+ */
+export function withAmbientIsolationRequirement<T extends object>(
+  input: T & { isolation_requirement?: IsolationRequirement | null },
+  ambient: IsolationRequirement | null,
+): T {
+  if (ambient === null || ambient === "none") return input;
+  if (input.isolation_requirement === ambient) return input;
+  return { ...input, isolation_requirement: ambient };
 }
 
 /**

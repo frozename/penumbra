@@ -1,4 +1,5 @@
 import type { loadShellConfig } from "@penumbra/agentchat/worker/shell-config";
+import type { IsolationRequirement } from "@penumbra/api-contract";
 
 import { getAgentDescriptor } from "@penumbra/agentchat";
 import {
@@ -164,6 +165,10 @@ import {
   type ResolveBuildInfoOpts,
   startBuildInfoProbe,
 } from "./routes/health.js";
+import {
+  isolationRequirementOf,
+  recordIsolationRequirement,
+} from "./routes/isolation-requirement.js";
 import { lanesCloseRoute, lanesOpenRoute, lanesRecentRoute } from "./routes/lanes.js";
 import { longLivedFederationHealthRoute } from "./routes/long-lived-federation-health.js";
 import { longLivedFederationToolsRoute } from "./routes/long-lived-federation-tools.js";
@@ -1494,6 +1499,17 @@ function buildReactorStack(deps: ReactorStackDeps): ReactorStack {
     worktreeManager: deps.services.worktreeManager,
     log: deps.services.log,
     now: (): number => deps.services.clock().getTime(),
+    isolationRequirement: {
+      of: (plan_id): IsolationRequirement | null => isolationRequirementOf(deps.services, plan_id),
+      record: (task_id, requirement): void => {
+        recordIsolationRequirement(
+          deps.services,
+          task_id,
+          requirement,
+          deps.services.clock().toISOString(),
+        );
+      },
+    },
   });
   planRuntimeSweeper.start();
   const planRuntimeUnsub = planRuntimeSweeper.subscribe(deps.taskEvents);
@@ -1505,6 +1521,8 @@ function buildReactorStack(deps: ReactorStackDeps): ReactorStack {
     chainCancel: (chain_handoff_id: string): Promise<void> =>
       cancelChainByHandoffId(deps.services, chain_handoff_id),
     chainStart: (request: ChainStartRequest) => chainStartForOrchestrate(deps.services, request),
+    isolationRequirementOf: (task_id): IsolationRequirement | null =>
+      isolationRequirementOf(deps.services, task_id),
     resolveAgent: deps.resolveAgent,
     defaults: {
       wall_clock_ms: 1_800_000,

@@ -51,7 +51,7 @@ import { json } from "./_helpers.js";
 import { chainStartAdmissionDrainGuard } from "./admission-drain.js";
 import { availableBranchNameBestEffort } from "./chains-branch-precheck.js";
 import {
-  raiseRootChainRequirementForWorker,
+  raiseChainStartRequirementForStarter,
   recordIsolationRequirement,
   resolveIsolationRequirementForServices,
 } from "./isolation-requirement.js";
@@ -553,7 +553,7 @@ export async function chainsStartRoute(req: Request, services: Services): Promis
       { error: { code: "invalid_json", message: "request body was not valid JSON" } },
       400,
     );
-  const raw = raiseRootChainRequirementForWorker(parsedRaw, req, services);
+  const raw = raiseChainStartRequirementForStarter(parsedRaw, req, services);
   return await chainStartFromInput(raw, services, {
     applyMaestroBudgetGate: true,
     requireActiveWorker: true,

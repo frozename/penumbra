@@ -1,3 +1,4 @@
+import type { IsolationRequirement } from "@penumbra/api-contract";
 import type {
   AgentChatConfigLike,
   Registry,
@@ -45,6 +46,10 @@ import { json } from "./_helpers.js";
 import { admissionDrainGuard } from "./admission-drain.js";
 import { chainStartFromInput } from "./chains.js";
 import { conversationsCancelRoute } from "./conversations.js";
+import {
+  ambientStarterRequirement,
+  withAmbientIsolationRequirement,
+} from "./isolation-requirement.js";
 import { lookupSessionStart } from "./sessions.js";
 import { inspectWorktreeForHandoff, type WorktreeInspection } from "./worktree-inspection.js";
 const SESSION_START_FALLBACK_MS = 8 * 60 * 60 * 1000;
@@ -636,6 +641,19 @@ function attachRunPersistHandlers(
     });
 }
 
+/**
+ * #713: the ambient isolation raise for a run/trigger started on a caller's
+ * behalf, as the exec-opts spread fragment. "none" is not worth carrying: it
+ * constrains nothing.
+ */
+function ambientRequirementExecOpts(
+  req: Request,
+  services: Services,
+): { ambientIsolationRequirement?: IsolationRequirement } {
+  const ambient = ambientStarterRequirement(req, services);
+  return ambient === null || ambient === "none" ? {} : { ambientIsolationRequirement: ambient };
+}
+
 type WorkflowExecOpts = {
   entry: NonNullable<ReturnType<Registry["getEntry"]>>;
   services: Services;
@@ -656,6 +674,12 @@ type WorkflowExecOpts = {
     workflowRunId: string | null;
   };
   observationCtx?: { sessionId?: string | null; projectId?: string | null };
+  /**
+   * #713: the isolation requirement the run's starter is under. Raised onto
+   * every chain the workflow context starts, strongest-wins, so a constrained
+   * dispatch cannot spawn an unconstrained child through a workflow.
+   */
+  ambientIsolationRequirement?: IsolationRequirement;
 };
 
 type WorkflowExecutionResult = Awaited<ReturnType<typeof executeWorkflow>>;
@@ -732,6 +756,7 @@ function buildWorkflowRunExecOpts(opts: {
   templateCtx: TemplateVarContext;
   agentRegistry: { listAgents: () => { name: string }[] } | undefined;
   workflowRunId: string | null;
+  ambientIsolationRequirement?: IsolationRequirement;
 }): WorkflowExecOpts {
   return {
     entry: opts.prepared.entry,
@@ -744,6 +769,9 @@ function buildWorkflowRunExecOpts(opts: {
     templateCtx: opts.templateCtx,
     agentRegistry: opts.agentRegistry,
     workflowRunId: opts.workflowRunId,
+    ...(opts.ambientIsolationRequirement === undefined
+      ? {}
+      : { ambientIsolationRequirement: opts.ambientIsolationRequirement }),
     sessionId: "daemon-direct",
     progressIdentity: {
       project: opts.project,
@@ -805,7 +833,10 @@ type DaemonWorkflowCtx = WorkflowCtx & {
 function buildDaemonTsWorkflowCtx(opts: WorkflowExecOpts): DaemonWorkflowCtx {
   const chainStart = (input: ChainStartRequest): Promise<Response> | Response =>
     chainStartFromInput(
-      { ...input, workflow_run_id: opts.workflowRunId ?? undefined },
+      {
+        ...withAmbientIsolationRequirement(input, opts.ambientIsolationRequirement ?? null),
+        workflow_run_id: opts.workflowRunId ?? undefined,
+      },
       opts.services,
       { applyMaestroBudgetGate: true, allowCwdOverride: true },
     );
@@ -992,6 +1023,7 @@ export async function workflowsRunRoute(req: Request, services: Services): Promi
       templateCtx,
       agentRegistry,
       workflowRunId,
+      ...ambientRequirementExecOpts(req, services),
     });
     const bundle = await composeWorkflowBundle(execOpts);
     const runPromise = startWorkflowExecution(execOpts, bundle);
@@ -1561,6 +1593,7 @@ async function executeMatchedTriggerSpec(opts: {
   bootPickupRecorded: { value: boolean };
   workflowRunId?: string | null;
   retainRun?: boolean;
+  ambientIsolationRequirement?: IsolationRequirement;
 }): Promise<Response | undefined> {
   const {
     spec,
@@ -1639,6 +1672,9 @@ async function executeMatchedTriggerSpec(opts: {
       templateCtx,
       agentRegistry,
       workflowRunId,
+      ...(opts.ambientIsolationRequirement === undefined
+        ? {}
+        : { ambientIsolationRequirement: opts.ambientIsolationRequirement }),
       sessionId: "hook-trigger",
       progressIdentity: {
         project,
@@ -1729,6 +1765,7 @@ async function runAllMatchedTriggerSpecs(opts: {
   services: Services;
   additionalContextParts: string[];
   bootPickupRecorded: { value: boolean };
+  ambientIsolationRequirement?: IsolationRequirement;
 }): Promise<Response | undefined> {
   // session-handoff must publish the skeleton before session-handoff-draft reads it.
   for (const spec of [...opts.matched].sort((a, b) => a.name.localeCompare(b.name))) {
@@ -1746,6 +1783,9 @@ async function runAllMatchedTriggerSpecs(opts: {
       services: opts.services,
       additionalContextParts: opts.additionalContextParts,
       bootPickupRecorded: opts.bootPickupRecorded,
+      ...(opts.ambientIsolationRequirement === undefined
+        ? {}
+        : { ambientIsolationRequirement: opts.ambientIsolationRequirement }),
     });
     if (earlyResponse) return earlyResponse;
   }
@@ -1834,6 +1874,7 @@ function launchDetachedTriggerRuns(opts: {
   repoRoot: string;
   services: Services;
   continuityKey: string | null;
+  ambientIsolationRequirement?: IsolationRequirement;
 }): void {
   const task = async (): Promise<void> => {
     const bootPickupRecorded = { value: false };
@@ -1855,6 +1896,9 @@ function launchDetachedTriggerRuns(opts: {
           bootPickupRecorded,
           workflowRunId: run.workflowRunId,
           retainRun: true,
+          ...(opts.ambientIsolationRequirement === undefined
+            ? {}
+            : { ambientIsolationRequirement: opts.ambientIsolationRequirement }),
         });
       }
     } finally {
@@ -1930,6 +1974,9 @@ export async function workflowsTriggerRoute(req: Request, services: Services): P
 
   const additionalContextParts: string[] = [];
   const bootPickupRecorded = { value: false };
+  // #713: matched workflows start chains on the trigger's behalf, so they
+  // inherit the trigger caller's ambient isolation requirement.
+  const ambientOpts = ambientRequirementExecOpts(req, services);
   const earlyResponse = await runAllMatchedTriggerSpecs({
     reg,
     matched: inline,
@@ -1942,6 +1989,7 @@ export async function workflowsTriggerRoute(req: Request, services: Services): P
     services,
     additionalContextParts,
     bootPickupRecorded,
+    ...ambientOpts,
   });
   if (earlyResponse) return earlyResponse;
 
@@ -1994,6 +2042,7 @@ export async function workflowsTriggerRoute(req: Request, services: Services): P
         repoRoot,
         services,
         continuityKey: continuity.key,
+        ...ambientOpts,
       });
     }
   }

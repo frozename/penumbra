@@ -15,6 +15,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { setPrincipalForTest } from "@src/auth.js";
+import { chainStartFromInput } from "@src/routes/chains.js";
+import {
+  isolationRequirementOf,
+  recordIsolationRequirement,
+} from "@src/routes/isolation-requirement.js";
 import { workflowsRunRoute } from "@src/routes/workflows.js";
 import { createWorkflowRunsRegistry } from "@src/services/workflow-runs-registry.js";
 
@@ -352,6 +358,85 @@ test("raw dispatch remains blocked after the workflow run deadline expires", asy
     expect(body.outcome).toBe("success");
     expect(body.runResult?.results?.map((result) => result.status)).toEqual([408]);
     expect(readHandoffs(db)).toHaveLength(0);
+  } finally {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// #713: a workflow run started on behalf of a constrained caller — through an
+// MCP workflow_run from inside a t1_required dispatch, or by a worker token
+// that already holds one — must raise the ambient requirement onto every
+// chain the workflow context starts.
+test("a workflow run inherits the ambient dispatch's isolation requirement", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wf-native-dispatch-ambient-"));
+  const { services, db } = await setupHarness(root, { withRunRegistry: false });
+  try {
+    recordIsolationRequirement(services, "h-ambient", "t1_required", "2026-09-12T12:00:00.000Z");
+    const response = await workflowsRunRoute(
+      new Request("http://localhost/workflows/run", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-penumbra-handoff-id": "h-ambient" },
+        body: JSON.stringify({
+          name: "native-dispatch-context",
+          cwd: root,
+          wait: true,
+          args: { count: 1 },
+        }),
+      }),
+      services,
+    );
+    expect(response.status).toBe(200);
+    const rows = readHandoffs(db);
+    expect(rows).toHaveLength(1);
+    const first = rows[0];
+    if (!first) throw new Error("expected one workflow handoff");
+    expect(isolationRequirementOf(services, first.handoff_id)).toBe("t1_required");
+  } finally {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a worker holding a constrained dispatch raises its workflow's child chains", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wf-native-dispatch-worker-"));
+  const { services, db } = await setupHarness(root, { withRunRegistry: false });
+  try {
+    const held = await chainStartFromInput(
+      {
+        initial_agent: "codex",
+        message: "run the heavy suite",
+        use_worktree: false,
+        task_type: "implement_substantial",
+        isolation_requirement: "t1_required",
+      },
+      services,
+    );
+    const heldBody = (await held.json()) as { handoff_id: string };
+    db.query("UPDATE handoffs SET status = 'dispatched', worker_id = ? WHERE handoff_id = ?").run(
+      "w-holder",
+      heldBody.handoff_id,
+    );
+
+    const req = new Request("http://localhost/workflows/run", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "native-dispatch-context",
+        cwd: root,
+        wait: true,
+        args: { count: 1 },
+      }),
+    });
+    setPrincipalForTest(req, { kind: "worker", worker_id: "w-holder", token_hash: "h" });
+    const response = await workflowsRunRoute(req, services);
+    expect(response.status).toBe(200);
+
+    const rows = readHandoffs(db).filter((row) => row.handoff_id !== heldBody.handoff_id);
+    expect(rows).toHaveLength(1);
+    const first = rows[0];
+    if (!first) throw new Error("expected one workflow child handoff");
+    expect(isolationRequirementOf(services, first.handoff_id)).toBe("t1_required");
   } finally {
     db.close();
     rmSync(root, { recursive: true, force: true });

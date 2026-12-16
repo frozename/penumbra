@@ -479,3 +479,81 @@ test("orchestrateOneTask fails with unknown_agent when selected agent does not r
   expect(sessions.get(task_id)).toBeNull();
   db.close();
 });
+
+// #713: the plan-runtime sweeper copies the filer's ambient requirement onto
+// the fired task; orchestrateOneTask must raise it onto the chain it starts so
+// a constrained dispatch cannot spawn an unconstrained sibling through the
+// task board.
+test("orchestrateOneTask: the task's ambient isolation requirement is raised onto the chain", async () => {
+  const db = setupDb();
+  const bus = new TaskEventBus();
+  const sessions = new MaestroSessionWriter({ db });
+  const taskWriter = new TaskWriter(db, {
+    bus,
+    resolveAgent: resolveKnownAgent,
+  });
+
+  const { task_id } = taskWriter.file({
+    prompt: "Ship task 4.1",
+    kind: "orchestrate",
+    eligibility: { allow_agents: [MAESTRO_AGENT.name] },
+    created_by_kind: "human",
+    created_by_id: "cli",
+  });
+
+  const chainStartCalls: ChainStartRequest[] = [];
+  const result = await orchestrateOneTask(task_id, {
+    db,
+    sessions,
+    taskWriter,
+    chainStart: (req) => {
+      chainStartCalls.push(req);
+      return resolvedChainStartResult("handoff-ambient", "conv-ambient");
+    },
+    resolveAgent: resolveKnownAgent,
+    defaults: DEFAULT_BOUNDS,
+    isolationRequirementOf: (id) => (id === task_id ? "t1_required" : null),
+  });
+
+  expect(result.status).toBe("dispatched");
+  expect(chainStartCalls).toHaveLength(1);
+  expect(chainStartCalls[0]?.isolation_requirement).toBe("t1_required");
+  db.close();
+});
+
+test("orchestrateOneTask: no ambient requirement leaves the chain unconstrained", async () => {
+  const db = setupDb();
+  const bus = new TaskEventBus();
+  const sessions = new MaestroSessionWriter({ db });
+  const taskWriter = new TaskWriter(db, {
+    bus,
+    resolveAgent: resolveKnownAgent,
+  });
+
+  const { task_id } = taskWriter.file({
+    prompt: "Ship task 4.2",
+    kind: "orchestrate",
+    eligibility: { allow_agents: [MAESTRO_AGENT.name] },
+    created_by_kind: "human",
+    created_by_id: "cli",
+  });
+
+  const chainStartCalls: ChainStartRequest[] = [];
+  const result = await orchestrateOneTask(task_id, {
+    db,
+    sessions,
+    taskWriter,
+    chainStart: (req) => {
+      chainStartCalls.push(req);
+      return resolvedChainStartResult("handoff-free", "conv-free");
+    },
+    resolveAgent: resolveKnownAgent,
+    defaults: DEFAULT_BOUNDS,
+    isolationRequirementOf: () => null,
+  });
+
+  expect(result.status).toBe("dispatched");
+  expect(chainStartCalls).toHaveLength(1);
+  expect(chainStartCalls[0]?.isolation_requirement).toBeUndefined();
+  db.close();
+});

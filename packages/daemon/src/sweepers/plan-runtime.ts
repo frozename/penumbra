@@ -1,3 +1,4 @@
+import type { IsolationRequirement } from "@penumbra/api-contract";
 import type {
   PlanTaskRecord,
   PlanWriter,
@@ -81,6 +82,16 @@ export interface PlanRuntimeSweeperOpts {
   intervalMs?: number;
   log?: PlanRuntimeLog;
   now?: () => number;
+  /**
+   * #713: the plan's ambient isolation requirement, recorded at registration
+   * on the plan id, copied onto each fired task so the orchestrate reactor's
+   * chain inherits it. Optional: a sweeper without it fires unconstrained
+   * tasks exactly as before.
+   */
+  isolationRequirement?: {
+    of: (plan_id: string) => IsolationRequirement | null;
+    record: (task_id: string, requirement: IsolationRequirement) => void;
+  };
 }
 
 const defaultBounds: PlanRuntimeBounds = {
@@ -317,6 +328,10 @@ async function fireLeaf(
       branch_base: branchBase,
     });
     ctx.opts.plans.bindTaskToBoard(ctx.plan.plan_id, taskMeta.id, result.task_id);
+    const planRequirement = ctx.opts.isolationRequirement?.of(ctx.plan.plan_id) ?? null;
+    if (planRequirement === "t1_required") {
+      ctx.opts.isolationRequirement?.record(result.task_id, planRequirement);
+    }
     return { fired: true };
   } catch (error: unknown) {
     if (error instanceof OrchestrateAgentNotMaestroCapable) {

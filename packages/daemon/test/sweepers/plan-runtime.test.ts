@@ -996,3 +996,82 @@ test("quarantine warn passes context as pino's first positional arg (not dropped
   expect((firstArg as Record<string, unknown>).plan_id).toBe("p-missing-2");
   expect(typeof secondArg).toBe("string");
 });
+
+// #713: the filer's ambient isolation requirement is recorded on the plan id
+// at registration; the sweeper must copy it onto each fired task so the
+// orchestrate reactor raises it onto the chain it starts.
+test("the plan's ambient isolation requirement is copied onto each fired task", async () => {
+  const db = makeDb();
+  const plans = new PlanWriter(db);
+  const taskWriter = makeTaskWriter(db);
+  plans.register({
+    plan_id: "p-ambient",
+    file_path: makePlanFile("p-ambient.md"),
+    home_project: "penumbra",
+    tasks: [{ task_meta_id: "1.1", project_id: "penumbra" }],
+  });
+
+  const recorded: { task_id: string; requirement: string }[] = [];
+  const sweeper = createPlanRuntimeSweeper({
+    db,
+    plans,
+    taskWriter,
+    planParser: fakeParser({ plan_id: "p-ambient", home_project: "penumbra" }, [
+      { ...baseTask, id: "1.1", depends_on: [] },
+    ]),
+    isolationRequirement: {
+      of: (plan_id) => (plan_id === "p-ambient" ? "t1_required" : null),
+      record: (task_id, requirement) => {
+        recorded.push({ task_id, requirement });
+      },
+    },
+  });
+
+  const r1 = await sweeper.tick();
+  expect(r1.fired).toEqual(["1.1"]);
+  expect(recorded).toHaveLength(1);
+  expect(recorded[0]?.requirement).toBe("t1_required");
+  const bound = db
+    .query<
+      { task_id_in_board: string | null },
+      [string, string]
+    >("SELECT task_id_in_board FROM plan_tasks WHERE plan_id = ? AND task_meta_id = ?")
+    .get("p-ambient", "1.1");
+  const boundTaskId = bound?.task_id_in_board;
+  expect(boundTaskId).not.toBeNull();
+  expect(recorded[0]?.task_id).toBe(boundTaskId ?? undefined);
+  db.close();
+});
+
+test("a plan with no ambient requirement fires unconstrained tasks", async () => {
+  const db = makeDb();
+  const plans = new PlanWriter(db);
+  const taskWriter = makeTaskWriter(db);
+  plans.register({
+    plan_id: "p-free",
+    file_path: makePlanFile("p-free.md"),
+    home_project: "penumbra",
+    tasks: [{ task_meta_id: "1.1", project_id: "penumbra" }],
+  });
+
+  const recorded: { task_id: string; requirement: string }[] = [];
+  const sweeper = createPlanRuntimeSweeper({
+    db,
+    plans,
+    taskWriter,
+    planParser: fakeParser({ plan_id: "p-free", home_project: "penumbra" }, [
+      { ...baseTask, id: "1.1", depends_on: [] },
+    ]),
+    isolationRequirement: {
+      of: () => null,
+      record: (task_id, requirement) => {
+        recorded.push({ task_id, requirement });
+      },
+    },
+  });
+
+  const r1 = await sweeper.tick();
+  expect(r1.fired).toEqual(["1.1"]);
+  expect(recorded).toHaveLength(0);
+  db.close();
+});

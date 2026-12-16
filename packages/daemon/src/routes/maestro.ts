@@ -14,6 +14,10 @@ import { z } from "zod";
 import { orchestrateOneTask } from "../maestro/orchestrate-one-task.js";
 import { json } from "./_helpers.js";
 import { chainStartInternal } from "./chains.js";
+import {
+  ambientStarterRequirement,
+  withAmbientIsolationRequirement,
+} from "./isolation-requirement.js";
 
 function isEnvTruthy(value: string | undefined): boolean {
   if (value === undefined) return false;
@@ -326,12 +330,20 @@ export async function maestroSessionStartAdhocRoute(
     created_by_id: "maestro.session.start_adhoc",
   });
 
+  // #713: the adhoc session's chain is started on the caller's behalf, so it
+  // inherits the caller's ambient isolation requirement (worker-held or the
+  // dispatch its MCP declares), strongest-wins.
+  const ambientRequirement = ambientStarterRequirement(req, services);
   const dispatched = await orchestrateOneTask(created.task_id, {
     db: services.db,
     sessions: maestroSessions,
     taskWriter,
     chainStart: async (input) => {
-      const response = await chainStartInternal(input, services, { applyMaestroBudgetGate: false });
+      const response = await chainStartInternal(
+        withAmbientIsolationRequirement(input, ambientRequirement),
+        services,
+        { applyMaestroBudgetGate: false },
+      );
       if (!response.ok) {
         const bodyText = await response.text();
         let errorBody: Record<string, unknown> | null = null;
