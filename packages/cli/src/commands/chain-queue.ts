@@ -212,10 +212,12 @@ function createDrain(db: Database, clock: () => number, storage: string): WorkQu
 }
 
 // One claim transaction per drain: BEGIN IMMEDIATE serialises writers, so the
-// per-lane running count fences concurrent claimers at the group cap when no
-// pool probe runs, and the probe's headroom bounds claims below it otherwise.
-// Each claim carries the group cap and a per-claim token, so recovery reads the
-// slot count without config and a stale completion can never match a re-claim.
+// fresh per-lane running count read inside the transaction fences concurrent
+// claimers at the group cap whether or not a pool probe runs. The probe only
+// adds the in-flight count held outside this queue's claims; its snapshot is
+// never trusted alone. Each claim carries the group cap and a per-claim
+// token, so recovery reads the slot count without config and a stale
+// completion can never match a re-claim.
 function selectClaims(
   db: Database,
   clock: () => number,
@@ -243,17 +245,13 @@ function selectClaims(
     >(`SELECT ${columns},request FROM jobs WHERE state='pending' AND (? IS NULL OR lane=?) ORDER BY created,rowid`)
     .all(group ?? null, group ?? null);
   const selected: { id: string; job: Job; token: string }[] = [];
-  const headroom = new Map<string, number>();
   for (const row of rows) {
     const cap = limitOf(row.lane);
     if (atCap(occupied, running, deferred, row, cap)) continue;
     const job = queuedJob(db, clock, storage, row, lane, valid);
     if (job === null) continue;
     if (!ready.has(row.agent)) continue;
-    if (occupied !== undefined && !takeSlot(occupied, headroom, row.lane, cap)) {
-      deferred.push({ id: row.id, state: "pending", deferred: "capacity" });
-      continue;
-    }
+    if (probeSkip(occupied, running, deferred, row, cap)) continue;
     const token = randomUUID();
     db.run("UPDATE jobs SET state='running',updated=?,dispatching=0 WHERE id=?", [clock(), row.id]);
     db.run("INSERT OR REPLACE INTO claims(job,pid,max_in_flight,token) VALUES(?,?,?,?)", [
@@ -283,23 +281,35 @@ function atCap(
   return true;
 }
 
-// Remaining claimable slots for one group: the probe's in-flight count already
-// includes this queue's running claims, and a null probe fails closed with no
-// slots. A returned slot is consumed by the claim that takes it.
+// A pool probe can only deny a slot here: it reports the group full. A
+// cap-one lane with a running job keeps the historical silent skip; every
+// other full group, including a failed probe, reports the deferral.
+function probeSkip(
+  occupied: ReadonlyMap<string, number> | null | undefined,
+  running: ReadonlyMap<string, number>,
+  deferred: DrainResult,
+  row: { id: string; lane: string },
+  cap: number,
+): boolean {
+  if (occupied === undefined || takeSlot(occupied, running, row.lane, cap)) return false;
+  const fresh = running.get(row.lane) ?? 0;
+  if (occupied === null || cap > 1 || fresh < cap)
+    deferred.push({ id: row.id, state: "pending", deferred: "capacity" });
+  return true;
+}
+
+// Remaining claimable slots for one group, computed inside the claim
+// transaction: the fresh running count applies with or without the probe, and
+// the probe's in-flight count (which already excludes the handoffs owned by
+// this queue's claims) subtracts on top of it. A null probe fails closed.
 function takeSlot(
   occupied: ReadonlyMap<string, number> | null,
-  headroom: Map<string, number>,
+  running: ReadonlyMap<string, number>,
   lane: string,
   cap: number,
 ): boolean {
-  let left = headroom.get(lane);
-  if (left === undefined) {
-    left = cap - (occupied === null ? cap : (occupied.get(lane) ?? 0));
-    headroom.set(lane, left);
-  }
-  if (left <= 0) return false;
-  headroom.set(lane, left - 1);
-  return true;
+  if (occupied === null) return false;
+  return (running.get(lane) ?? 0) + (occupied.get(lane) ?? 0) < cap;
 }
 
 // Claiming behind a live handoff in the same provider pool risks a gateway
