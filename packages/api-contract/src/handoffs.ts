@@ -63,8 +63,10 @@ export const HandoffRowSchema = z
     permission_profile: PermissionProfileSchema.nullable().optional(),
     caller_cwd: z.string().nullable().optional(),
     cwd_override: z.string().nullable().optional(),
+    // #713: not a handoffs column. The daemon reconstructs it from the
+    // creation-time dispatch.isolation_requirement event on GET /handoffs/:id,
+    // which is how the claiming worker learns the handoff's isolation intent.
     isolation_requirement: IsolationRequirementSchema.nullable().optional(),
-    isolation_state: IsolationStateSchema.nullable().optional(),
   })
   .loose();
 export type HandoffRow = z.infer<typeof HandoffRowSchema>;

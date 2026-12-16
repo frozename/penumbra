@@ -6,7 +6,12 @@ import { beforeEach, describe, expect, test } from "bun:test";
 
 import { chainStartFromInput } from "@src/routes/chains.js";
 import { dispatchEventsPostRoute } from "@src/routes/dispatch-events.js";
-import { handoffsCreateRoute, handoffsStatusRoute } from "@src/routes/handoffs.js";
+import {
+  handoffsCreateRoute,
+  handoffsGetRoute,
+  handoffsStatusRoute,
+} from "@src/routes/handoffs.js";
+import { isolationRequirementOf } from "@src/routes/isolation-requirement.js";
 import { createDaemonFetchHandler } from "@src/serve.js";
 
 const SHARED_TOKEN = "shared-test-token";
@@ -26,13 +31,7 @@ let db: Database;
 let uuidCounter: number;
 
 function isolationOf(handoffId: string): string | null {
-  const row = db
-    .query<
-      { isolation_requirement: string | null },
-      [string]
-    >(`SELECT isolation_requirement FROM handoffs WHERE handoff_id=?`)
-    .get(handoffId);
-  return row?.isolation_requirement ?? null;
+  return isolationRequirementOf(services, handoffId);
 }
 
 function baseStart(extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -83,6 +82,42 @@ beforeEach(() => {
 });
 
 describe("chain_start isolation_requirement", () => {
+  test("carries the requirement without adding handoffs columns", async () => {
+    const columns = db
+      .query<{ name: string }, []>(`SELECT name FROM pragma_table_info('handoffs')`)
+      .all()
+      .map((row) => row.name);
+    expect(columns).not.toContain("isolation_requirement");
+    expect(columns).not.toContain("isolation_state");
+
+    const res = await chainStartFromInput(
+      baseStart({ isolation_requirement: "t1_required" }),
+      services,
+    );
+    const body = (await res.json()) as { handoff_id: string };
+    const event = services.dispatchEventLog.latestByKind(
+      body.handoff_id,
+      "dispatch.isolation_requirement",
+    );
+    expect(event?.source).toBe("daemon");
+    expect(JSON.parse(event?.meta_json ?? "null")).toEqual({ requirement: "t1_required" });
+  });
+
+  test("hands the requirement back to a claiming worker on GET /handoffs/:id", async () => {
+    const res = await chainStartFromInput(
+      baseStart({ isolation_requirement: "t1_required" }),
+      services,
+    );
+    const body = (await res.json()) as { handoff_id: string };
+    const fetched = handoffsGetRoute(
+      new Request(`http://x/handoffs/${body.handoff_id}`),
+      body.handoff_id,
+      services,
+    );
+    const fetchedBody = (await fetched.json()) as { handoff: { isolation_requirement?: string } };
+    expect(fetchedBody.handoff.isolation_requirement).toBe("t1_required");
+  });
+
   test("persists the requirement on the handoff row", async () => {
     const res = await chainStartFromInput(
       baseStart({ isolation_requirement: "t1_required" }),

@@ -5,7 +5,7 @@ import type {
   Services,
 } from "@penumbra/core";
 
-import { DispatchEventKindSchema, IsolationStateSchema } from "@penumbra/api-contract";
+import { DispatchEventKindSchema } from "@penumbra/api-contract";
 import { z } from "zod";
 
 import { json } from "./_helpers.js";
@@ -50,20 +50,7 @@ export async function dispatchEventsPostRoute(req: Request, services: Services):
 
   const events = parsed.data.events as DispatchEventInput[];
   services.dispatchEventLog.recordBatch(events);
-  recordIsolationStateFromEvents(events, services);
   return json({ recorded: events.length });
-}
-
-// #713: a worker's sandbox.blocked event is the only channel by which the
-// dispatch loop reports that required isolation could not be met, so the
-// handoff row records the additive sub-state beside its status.
-function recordIsolationStateFromEvents(events: DispatchEventInput[], services: Services): void {
-  for (const event of events) {
-    if (event.kind !== "sandbox.blocked") continue;
-    const parsedState = IsolationStateSchema.safeParse(event.meta?.["state"]);
-    if (!parsedState.success) continue;
-    services.handoffWriter.recordIsolationState(event.handoff_id, parsedState.data);
-  }
 }
 
 export function dispatchEventsGetRoute(req: Request, services: Services): Response {

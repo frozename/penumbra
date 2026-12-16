@@ -3,6 +3,7 @@ import {
   DispatchEventKindSchema,
   DispatchEventSchema,
   HandoffRowSchema,
+  IsolationRequirementEventMetaSchema,
   IsolationRequirementSchema,
   IsolationStateSchema,
   SandboxBlockedEventMetaSchema,
@@ -35,7 +36,7 @@ describe("#713 isolation contracts", () => {
     ).toBe(false);
   });
 
-  test("handoff rows parse the additive requirement and state fields", () => {
+  test("handoff rows parse the additive requirement field", () => {
     const row = {
       handoff_id: "h-1",
       ts: "2026-12-16T00:00:00Z",
@@ -65,7 +66,6 @@ describe("#713 isolation contracts", () => {
     const withIsolation = HandoffRowSchema.safeParse({
       ...row,
       isolation_requirement: "t1_required",
-      isolation_state: "blocked_isolation",
     });
     expect(withIsolation.success).toBe(true);
     expect(
@@ -73,9 +73,10 @@ describe("#713 isolation contracts", () => {
     ).toBe(false);
   });
 
-  test("the dispatch-event kinds include the sandbox refusal and blocked markers", () => {
+  test("the dispatch-event kinds include the sandbox markers and the requirement carrier", () => {
     expect(DispatchEventKindSchema.safeParse("sandbox.refused").success).toBe(true);
     expect(DispatchEventKindSchema.safeParse("sandbox.blocked").success).toBe(true);
+    expect(DispatchEventKindSchema.safeParse("dispatch.isolation_requirement").success).toBe(true);
     expect(DispatchEventKindSchema.safeParse("sandbox.fallback").success).toBe(false);
   });
 });
@@ -108,6 +109,19 @@ describe("#713 event fixtures", () => {
     expect(
       SandboxRefusedEventMetaSchema.safeParse({ reason: "x", retry_after_ms: -1 }).success,
     ).toBe(false);
+  });
+
+  test("the requirement carrier meta contract accepts exactly one requirement", () => {
+    expect(
+      IsolationRequirementEventMetaSchema.safeParse({ requirement: "t1_required" }).success,
+    ).toBe(true);
+    expect(IsolationRequirementEventMetaSchema.safeParse({ requirement: "none" }).success).toBe(
+      true,
+    );
+    expect(IsolationRequirementEventMetaSchema.safeParse({}).success).toBe(false);
+    expect(IsolationRequirementEventMetaSchema.safeParse({ requirement: "host" }).success).toBe(
+      false,
+    );
   });
 
   test("a sandbox.blocked event validates as a dispatch event and as its meta contract", () => {

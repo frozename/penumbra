@@ -40,7 +40,10 @@ import { admissionDrainGuardUnlessContinuation } from "./admission-drain.js";
 import { enforceRecursionDepthGuard, getNearestAgents } from "./chains.js";
 import { claimCancelRequestedResponse, completeCancelFallback } from "./handoffs-cancel.js";
 import {
+  isolationRequirementOf,
   type IsolationRequirementResolution,
+  isolationStateOf,
+  recordIsolationRequirement,
   resolveIsolationRequirementForServices,
 } from "./isolation-requirement.js";
 import {
@@ -754,8 +757,8 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
       permission_profile: effectiveProfile,
       caller_cwd: resolveEffectiveCallerCwd(parsed.data, services),
       cwd_override: null,
-      isolation_requirement: gates.requirement,
     });
+    recordIsolationRequirement(services, handoff_id, gates.requirement, ts);
   })();
 
   return json({
@@ -1624,7 +1627,12 @@ export function handoffsGetRoute(_req: Request, handoff_id: string, services: Se
   if (!handoff) {
     return json({ error: { code: "not_found", message: `handoff ${handoff_id} not found` } }, 404);
   }
-  return json({ handoff });
+  // #713: the requirement is not a column, so the row is completed from its
+  // creation-time event here — this is how the claiming worker learns it.
+  const requirement = isolationRequirementOf(services, handoff_id);
+  return json({
+    handoff: requirement === null ? handoff : { ...handoff, isolation_requirement: requirement },
+  });
 }
 
 export function handoffsStatusRoute(
@@ -1663,7 +1671,7 @@ export function handoffsStatusRoute(
     started_at,
     resolved_at,
     latency_seconds,
-    isolation_state: row.isolation_state ?? null,
+    isolation_state: isolationStateOf(services, handoff_id),
     reliability: {
       status: reliability.status,
       trustworthy: reliability.trustworthy,

@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { IsolationStateSchema } from "./handoffs.js";
+import { IsolationRequirementSchema, IsolationStateSchema } from "./handoffs.js";
 
 export const WorkerAdmissionSchema = z.object({
   floor_gib: z.number().nonnegative(),
@@ -96,6 +96,10 @@ export const DispatchEventKindSchema = z.enum([
   // and the dispatch ended blocked because the refusal could not be retried.
   "sandbox.refused",
   "sandbox.blocked",
+  // #713: the dispatcher's isolation requirement for the handoff, recorded at
+  // creation time. The handoffs table has no column for it, so the event stream
+  // is the carrier the daemon hands to each hop and to the claiming worker.
+  "dispatch.isolation_requirement",
 ]);
 export type DispatchEventKind = z.infer<typeof DispatchEventKindSchema>;
 
@@ -115,6 +119,11 @@ export const SandboxBlockedEventMetaSchema = z.object({
   state: IsolationStateSchema.optional(),
 });
 export type SandboxBlockedEventMeta = z.infer<typeof SandboxBlockedEventMetaSchema>;
+
+export const IsolationRequirementEventMetaSchema = z.object({
+  requirement: IsolationRequirementSchema,
+});
+export type IsolationRequirementEventMeta = z.infer<typeof IsolationRequirementEventMetaSchema>;
 
 export const DispatchEventSourceSchema = z.enum(["worker", "daemon", "workflow", "sweeper"]);
 export type DispatchEventSource = z.infer<typeof DispatchEventSourceSchema>;

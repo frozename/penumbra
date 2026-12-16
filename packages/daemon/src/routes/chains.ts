@@ -50,7 +50,10 @@ import { enforceMaestroBudget } from "../maestro/chain-budget-gate.js";
 import { json } from "./_helpers.js";
 import { chainStartAdmissionDrainGuard } from "./admission-drain.js";
 import { availableBranchNameBestEffort } from "./chains-branch-precheck.js";
-import { resolveIsolationRequirementForServices } from "./isolation-requirement.js";
+import {
+  recordIsolationRequirement,
+  resolveIsolationRequirementForServices,
+} from "./isolation-requirement.js";
 import {
   firstAgentOutsideCooldown,
   readActiveRoutingBiases,
@@ -1487,8 +1490,8 @@ function persistChainStart(args: PersistChainStartArgs): void {
       permission_profile: input.permission_profile ?? null,
       caller_cwd: input.caller_cwd ?? null,
       cwd_override: input.cwd_override ?? null,
-      isolation_requirement: isolationRequirement,
     });
+    recordIsolationRequirement(services, handoff_id, isolationRequirement, ts);
     if (openPrOnReviewBool !== undefined) {
       services.db
         .query<
