@@ -94,8 +94,11 @@ export async function routeRemoteHeavy(
   analysis: HeavyCommandAnalysis | null,
   cfg: ResolvedRemoteHeavyConfig | null,
 ): Promise<RemoteHeavyRouting> {
-  if (!cfg?.terminals) return { kind: "local", reason: "remote_disabled" };
+  // not_heavy is classified before the remote config: a non-heavy command needs
+  // no sandbox, so it stays local even when remote terminals are disabled and
+  // the must-block gate must not read that as a refused lease.
   if (analysis === null) return { kind: "local", reason: "not_heavy" };
+  if (!cfg?.terminals) return { kind: "local", reason: "remote_disabled" };
   if (analysis.jobClass === "build" || analysis.background || opts.worktreeRoot === undefined) {
     return { kind: "local", reason: "remote_ineligible" };
   }
