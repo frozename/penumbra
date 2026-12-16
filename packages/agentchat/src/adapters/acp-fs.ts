@@ -82,17 +82,51 @@ async function readConfiguredHooksPath(worktreeRoot: string): Promise<string | n
   }
 }
 
-function resolveHooksDir(worktreeReal: string, configured: string): string {
-  if (configured === "~" || configured.startsWith("~/")) {
-    return path.join(os.homedir(), configured.slice(1));
+function errCodeOf(err: unknown): string | undefined {
+  if (typeof err === "object" && err !== null && "code" in err) {
+    const code = (err as { code?: unknown }).code;
+    return typeof code === "string" ? code : undefined;
   }
-  // git runs hooks from the working-tree root, so a relative core.hooksPath
-  // resolves inside the worktree; anything resolving outside it fences nothing.
-  return path.isAbsolute(configured) ? configured : path.resolve(worktreeReal, configured);
+  return undefined;
 }
 
+// git runs hooks from the working-tree root, so a relative core.hooksPath
+// resolves inside the worktree; anything resolving outside it fences nothing.
+// The result is realpath'd through its deepest existing ancestor (re-appending
+// any missing tail), so a symlinked hooks dir compares on the real path git
+// would run from, and a not-yet-created hooks dir still compares at the place
+// a write would create it.
+async function resolveHooksDir(worktreeReal: string, configured: string): Promise<string> {
+  const candidate =
+    configured === "~" || configured.startsWith("~/")
+      ? path.join(os.homedir(), configured.slice(1))
+      : path.isAbsolute(configured)
+        ? configured
+        : path.resolve(worktreeReal, configured);
+  let ancestor = candidate;
+  let missingTail = "";
+  for (;;) {
+    try {
+      const real = await fs.realpath(ancestor);
+      return path.resolve(real, missingTail);
+    } catch (err) {
+      const code = errCodeOf(err);
+      if (code !== "ENOENT" && code !== "ENOTDIR") break;
+    }
+    const parent = path.dirname(ancestor);
+    if (parent === ancestor) break;
+    missingTail = path.join(path.basename(ancestor), missingTail);
+    ancestor = parent;
+  }
+  return candidate;
+}
+
+// The comparison case-folds: macOS and Windows volumes treat case variants of
+// a path as the same directory, and the configured hooksPath may be spelled
+// differently from the directory git actually resolves it to. Folding only
+// ever widens the fence.
 function isInsideDir(dir: string, candidate: string): boolean {
-  const rel = path.relative(dir, candidate);
+  const rel = path.relative(dir.toLowerCase(), candidate.toLowerCase());
   return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
@@ -122,7 +156,7 @@ export async function assertAgentWritePathAllowed(args: {
   }
   const hooksPath = await readConfiguredHooksPath(args.worktreeRoot);
   if (hooksPath !== null) {
-    const hooksDir = resolveHooksDir(resolved.worktreeReal, hooksPath);
+    const hooksDir = await resolveHooksDir(resolved.worktreeReal, hooksPath);
     if (isInsideDir(hooksDir, resolved.resolved)) {
       throw new GitMetadataWriteDeniedError(
         `path denied by git-metadata fence: ${args.path} resolves into git metadata or hook automation (configured core.hooksPath)`,

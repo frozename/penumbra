@@ -17,7 +17,7 @@ type StageMergedBaseWorktreeManager = {
   stageMergedBase(
     handoffId: string,
     ancestorRefs: string[],
-    opts?: { project_id?: string },
+    opts?: { project_id?: string; agentic?: boolean },
   ): Promise<string>;
 };
 
@@ -81,6 +81,9 @@ export interface PlanRuntimeSweeperOpts {
   intervalMs?: number;
   log?: PlanRuntimeLog;
   now?: () => number;
+  // Reports whether a seat declares read_policy deny_sensitive. When any
+  // fan-in ancestor came from such a seat, merge staging runs hook-less.
+  isAgenticSeat?: (seatName: string) => boolean;
 }
 
 const defaultBounds: PlanRuntimeBounds = {
@@ -100,6 +103,7 @@ interface BranchBaseCtx {
   db: Database;
   worktreeManager?: StageMergedBaseWorktreeManager;
   log?: PlanRuntimeLog;
+  isAgenticSeat?: (seatName: string) => boolean;
 }
 
 interface AncestorEntry {
@@ -125,6 +129,21 @@ function resolveHandoff(db: Database, task: PlanTaskRecord | undefined): string 
         branch_name: handoffRow.branch_name,
       })
     : undefined;
+}
+
+function resolveHandoffSeat(db: Database, task: PlanTaskRecord | undefined): string | undefined {
+  if (task?.task_id_in_board === null || task?.task_id_in_board === undefined) return undefined;
+  const seatRow = db
+    .query<{ to_agent: string | null; redirected_to: string | null }, [string]>(
+      `SELECT h.to_agent, h.redirected_to
+         FROM maestro_sessions m
+         LEFT JOIN handoffs h ON h.handoff_id = m.chain_handoff_id
+        WHERE m.task_id = ?
+        LIMIT 1`,
+    )
+    .get(task.task_id_in_board);
+  if (!seatRow) return undefined;
+  return seatRow.redirected_to ?? seatRow.to_agent ?? undefined;
 }
 
 function collectSameProjectAncestors(ctx: BranchBaseCtx): AncestorEntry[] {
@@ -178,12 +197,20 @@ async function maybeStageMergedBase(
   if (ancestorRefs.length <= 1) return undefined;
 
   const stageHandoffId = `${ctx.planId}__${ctx.taskMeta.id}`;
+  // Agentic branches (deny_sensitive seats) stage-merge hook-less: the merge
+  // commit would otherwise execute package.json-embedded hook configs that
+  // the path fence cannot see. Plain-seat staging stays verbatim.
+  const agentic = ancestors.some((ancestor) => {
+    const seat = resolveHandoffSeat(ctx.db, ancestor.task);
+    return seat !== undefined && ctx.isAgenticSeat?.(seat) === true;
+  });
   ctx.log?.warn?.(
     `[plan-runtime] leaf ${ctx.taskMeta.id} has multiple same-project ancestors ${[...distinct].join(", ")}; phase 2b will merge-stage.`,
   );
   try {
     return await ctx.worktreeManager.stageMergedBase(stageHandoffId, ancestorRefs, {
       project_id: ctx.effectiveProject,
+      ...(agentic ? { agentic: true } : {}),
     });
   } catch (error: unknown) {
     ctx.log?.warn?.(
@@ -302,6 +329,7 @@ async function fireLeaf(
       db: ctx.opts.db,
       worktreeManager: ctx.opts.worktreeManager,
       log: ctx.opts.log,
+      isAgenticSeat: ctx.opts.isAgenticSeat,
     });
     const allowAgents = [taskMeta.preferred_agent, taskMeta.fallback_agent].filter(
       (agent): agent is string => Boolean(agent),

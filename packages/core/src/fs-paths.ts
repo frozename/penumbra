@@ -197,7 +197,17 @@ export async function resolveWriteTargetPath(
   return { resolved: real, worktreeReal };
 }
 
-const GIT_AUTOMATION_SEGMENT = new Set([
+// lefthook reads its config as lefthook[.|-local][.<ext>] under four base
+// spellings (dotted and undotted) x five config extensions.
+const LEFTHOOK_CONFIG_BASES = [
+  "lefthook",
+  ".lefthook",
+  "lefthook-local",
+  ".lefthook-local",
+] as const;
+const LEFTHOOK_CONFIG_EXTENSIONS = ["yml", "yaml", "json", "jsonc", "toml"] as const;
+
+const GIT_AUTOMATION_SEGMENT = new Set<string>([
   ".git",
   ".gitmodules",
   ".githooks",
@@ -205,17 +215,23 @@ const GIT_AUTOMATION_SEGMENT = new Set([
   ".pre-commit-config.yaml",
   ".husky",
   ".lefthook",
-  ".lefthook.yml",
-  "lefthook.yml",
-  "lefthook-local.yml",
+  ...LEFTHOOK_CONFIG_BASES.flatMap((base) =>
+    LEFTHOOK_CONFIG_EXTENSIONS.map((extension) => `${base}.${extension}`),
+  ),
 ]);
 
 // Prefix/extension families the exact-name set cannot enumerate: every
-// .lintstagedrc* variant, lint-staged.config.<ext>, and .simple-git-hooks*.
+// .lintstagedrc* variant, lint-staged.config.<ext>, .simple-git-hooks* and
+// simple-git-hooks.<config ext>, husky v4's .huskyrc[.<ext>] and
+// husky.config.<ext>.
 const GIT_AUTOMATION_SEGMENT_PATTERNS: readonly RegExp[] = [
   /^\.lintstagedrc.*$/,
   /^lint-staged\.config\..+$/,
   /^\.simple-git-hooks.*$/,
+  /^simple-git-hooks\.(?:json|jsonc|ya?ml|toml)$/,
+  /^\.huskyrc$/,
+  /^\.huskyrc\..+$/,
+  /^husky\.config\..+$/,
 ];
 
 function isFencedSegment(segment: string): boolean {
@@ -223,6 +239,12 @@ function isFencedSegment(segment: string): boolean {
     GIT_AUTOMATION_SEGMENT.has(segment) ||
     GIT_AUTOMATION_SEGMENT_PATTERNS.some((pattern) => pattern.test(segment))
   );
+}
+
+// lefthook also reads a config named lefthook* under a .config directory;
+// the two-segment rule the single-segment matchers cannot express.
+function isLefthookConfigUnderConfigDir(segment: string, previous: string | undefined): boolean {
+  return previous === ".config" && segment.startsWith("lefthook");
 }
 
 /**
@@ -234,5 +256,9 @@ function isFencedSegment(segment: string): boolean {
  * as the same file.
  */
 export function isGitAutomationPath(relPath: string): boolean {
-  return relPath.split(/[\\/]/).some((segment) => isFencedSegment(segment.toLowerCase()));
+  const segments = relPath.split(/[\\/]/).map((segment) => segment.toLowerCase());
+  return segments.some((segment, index) => {
+    const previous = index > 0 ? segments[index - 1] : undefined;
+    return isFencedSegment(segment) || isLefthookConfigUnderConfigDir(segment, previous);
+  });
 }

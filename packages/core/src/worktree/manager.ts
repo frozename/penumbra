@@ -1123,7 +1123,7 @@ export class WorktreeManager {
   async stageMergedBase(
     handoffId: string,
     ancestorRefs: string[],
-    opts?: { project_id?: string },
+    opts?: { project_id?: string; agentic?: boolean },
   ): Promise<string> {
     const firstRef = ancestorRefs[0];
     if (firstRef === undefined) {
@@ -1145,6 +1145,11 @@ export class WorktreeManager {
     await this.git(["-C", repoRoot, "branch", "-f", stageBranch, firstRef]);
     await this.git(["-C", repoRoot, "worktree", "add", "--detach", scratchPath, stageBranch]);
 
+    // Agentic branches (deny_sensitive seats) stage-merge with git hooks
+    // disabled: package.json-embedded hook configs are invisible to the path
+    // fence, and the merge commit would execute them on this host. Non-agentic
+    // staging stays verbatim.
+    const agentic = opts?.agentic === true;
     try {
       for (const ref of ancestorRefs.slice(1)) {
         await this.git([
@@ -1154,9 +1159,11 @@ export class WorktreeManager {
           "user.email=plan-runtime@penumbra.local",
           "-c",
           "user.name=Plan Runtime",
+          ...(agentic ? ["-c", "core.hooksPath=/dev/null"] : []),
           "merge",
           "--no-ff",
           "--no-edit",
+          ...(agentic ? ["--no-verify"] : []),
           "-m",
           `stage: merge ${ref}`,
           ref,

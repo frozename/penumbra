@@ -1945,6 +1945,53 @@ describe("deny_sensitive_reads write fence and trust posture", () => {
     }
   });
 
+  test("denies writes inside a symlinked core.hooksPath directory", async () => {
+    const init = Bun.spawnSync(["git", "init", "--quiet", worktree]);
+    expect(init.exitCode).toBe(0);
+    await mkdir(path.join(worktree, "real-hooks"));
+    await symlink(path.join(worktree, "real-hooks"), path.join(worktree, "custom-hooks"), "dir");
+    git(worktree, "config", "core.hooksPath", "custom-hooks");
+
+    const harness = harnessWith(true);
+    await harness.runDispatch();
+    const handler = harness.getHandler("fs/write_text_file");
+    expect(handler).toBeDefined();
+
+    // The write lands on the symlink target's realpath, which is the hooks
+    // directory git actually runs from.
+    for (const p of ["real-hooks/pre-commit", "custom-hooks/pre-commit"]) {
+      const { error } = await captureError(
+        Promise.resolve(handler?.({ path: p, content: "mutated" })),
+      );
+      expect(error).toBeInstanceOf(Error);
+      expect(error?.message).toContain("git metadata");
+    }
+    const { error: allowed } = await captureError(
+      Promise.resolve(handler?.({ path: "src/index.ts", content: "fine" })),
+    );
+    expect(allowed).toBeNull();
+  });
+
+  test("denies writes under a differently cased core.hooksPath directory", async () => {
+    const init = Bun.spawnSync(["git", "init", "--quiet", worktree]);
+    expect(init.exitCode).toBe(0);
+    await mkdir(path.join(worktree, "Custom-Hooks"));
+    git(worktree, "config", "core.hooksPath", "custom-hooks");
+
+    const harness = harnessWith(true);
+    await harness.runDispatch();
+    const handler = harness.getHandler("fs/write_text_file");
+    expect(handler).toBeDefined();
+
+    // Case variants of the configured hooks dir name denote the same
+    // directory on case-insensitive volumes and must not escape the fence.
+    const { error } = await captureError(
+      Promise.resolve(handler?.({ path: "custom-hooks/pre-commit", content: "mutated" })),
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect(error?.message).toContain("git metadata");
+  });
+
   test("refuses dispatch on a sensitive seat under trust_mode=all", async () => {
     const harness = createHarness(
       { fsWriteTextFile: true },
