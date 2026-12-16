@@ -40,7 +40,8 @@ import { admissionDrainGuardUnlessContinuation } from "./admission-drain.js";
 import { enforceRecursionDepthGuard, getNearestAgents } from "./chains.js";
 import { claimCancelRequestedResponse, completeCancelFallback } from "./handoffs-cancel.js";
 import {
-  isolationRequirementOf,
+  attachIsolationContext,
+  attachIsolationContextToRow,
   type IsolationRequirementResolution,
   isolationStateOf,
   recordIsolationRequirement,
@@ -976,14 +977,17 @@ function handoffsListPendingWithStatus(
     });
     return json({ done });
   }
-  const handoffs = services.handoffReader
-    .listByStatus({
-      statuses: statuses as HandoffStatus[],
-      conversation_id: conv,
-      project_id,
-      to_agent: agentParam ?? undefined,
-    })
-    .map(coerceHandoffBooleans);
+  const handoffs = attachIsolationContext(
+    services,
+    services.handoffReader
+      .listByStatus({
+        statuses: statuses as HandoffStatus[],
+        conversation_id: conv,
+        project_id,
+        to_agent: agentParam ?? undefined,
+      })
+      .map(coerceHandoffBooleans),
+  );
   return json({ handoffs });
 }
 
@@ -1033,7 +1037,10 @@ export function handoffsListPendingRoute(req: Request, services: DaemonServices)
     to_agent: agentParam ?? undefined,
     project_id,
   };
-  const handoffs = services.handoffReader.listPending(pendingOpts).map(coerceHandoffBooleans);
+  const handoffs = attachIsolationContext(
+    services,
+    services.handoffReader.listPending(pendingOpts).map(coerceHandoffBooleans),
+  );
   return json({ handoffs });
 }
 
@@ -1630,12 +1637,10 @@ export function handoffsGetRoute(_req: Request, handoff_id: string, services: Se
   if (!handoff) {
     return json({ error: { code: "not_found", message: `handoff ${handoff_id} not found` } }, 404);
   }
-  // #713: the requirement is not a column, so the row is completed from its
-  // creation-time event here — this is how the claiming worker learns it.
-  const requirement = isolationRequirementOf(services, handoff_id);
-  return json({
-    handoff: requirement === null ? handoff : { ...handoff, isolation_requirement: requirement },
-  });
+  // #713: the requirement and sub-state are not columns, so the row is
+  // completed from its dispatch events here — the same fields the list route
+  // and the SSE stream attach, through the same helper.
+  return json({ handoff: attachIsolationContextToRow(services, handoff) });
 }
 
 export function handoffsStatusRoute(

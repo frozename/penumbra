@@ -14,7 +14,11 @@ try {
 }
 
 type HandoffCreateBody = { handoff_id: string };
-type HandoffSseEvent = { handoff_id: string; status?: string };
+type HandoffSseEvent = {
+  handoff_id: string;
+  status?: string;
+  isolation_requirement?: string;
+};
 
 function tempServices(): Services {
   const db = new Database(":memory:");
@@ -194,6 +198,41 @@ test("GET /handoffs/events: cancelling the stream unsubscribes from the bus; lat
 
   // The bus is healthy AFTER the cancelled subscriber's enqueue would have been attempted —
   // i.e. unsubscribe ran cleanly rather than crashing on a closed controller.
+});
+
+test("GET /handoffs/events carries the isolation requirement on emitted rows", async () => {
+  const services = tempServices();
+  const res = handoffsEventsRoute(new Request("http://x/handoffs/events"), services);
+
+  const createRes = await handoffsCreateRoute(
+    new Request("http://x/handoffs", {
+      method: "POST",
+      body: JSON.stringify({
+        from: "a",
+        to: "b",
+        message: "m",
+        conversation_id: "c1",
+        triggered_by_event_id: "e1",
+        isolation_requirement: "t1_required",
+      }),
+    }),
+    services,
+  );
+  expect(createRes.status).toBe(200);
+  const create = (await createRes.json()) as HandoffCreateBody;
+
+  await handoffsApproveRoute(
+    new Request(`http://x/handoffs/${create.handoff_id}/approve`, { method: "POST", body: "{}" }),
+    create.handoff_id,
+    services,
+  );
+
+  const [event] = await readSseEvents(requireBody(res), 1);
+  expect(event).toMatchObject({
+    handoff_id: create.handoff_id,
+    status: "approved",
+    isolation_requirement: "t1_required",
+  });
 });
 
 test("GET /handoffs/events preserves permission_profile on emitted handoff rows", async () => {

@@ -1,4 +1,4 @@
-import type { WorkerAdmission } from "@penumbra/api-contract";
+import type { IsolationRequirement, WorkerAdmission } from "@penumbra/api-contract";
 import type {
   ApprovePermissionRequest,
   CreatePermissionRequest,
@@ -106,6 +106,7 @@ type ChainStartInput = {
   parent_handoff_id?: string;
   branch_base?: string;
   open_pr_on_review?: boolean;
+  isolation_requirement?: IsolationRequirement;
 };
 
 export interface PenumbraClientLogger {

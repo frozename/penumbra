@@ -1,4 +1,4 @@
-import type { Services } from "@penumbra/core";
+import type { DispatchEventKind, Services } from "@penumbra/core";
 
 import {
   type IsolationRequirement,
@@ -21,7 +21,8 @@ import { json } from "./_helpers.js";
  * table has no column for it and gains no migration, so the creation-time
  * `dispatch.isolation_requirement` event is the carrier: it is written beside
  * the row, copied forward by each hop, and handed back to the claiming worker
- * on GET /handoffs/:id.
+ * on every row the daemon serves — the list route, the SSE stream, and
+ * GET /handoffs/:id alike, through one shared helper (attachIsolationContext).
  */
 
 export const ISOLATION_LOWERING_ERROR_CODE = "isolation_requirement_lowering";
@@ -76,17 +77,67 @@ function eventMeta(event: { meta_json: string | null } | null): Record<string, u
   }
 }
 
+const ISOLATION_LOOKUP_CHUNK_SIZE = 400;
+
+function* handoffIdChunks(handoff_ids: readonly string[]): Generator<readonly string[]> {
+  let rest = handoff_ids;
+  while (rest.length > 0) {
+    yield rest.slice(0, ISOLATION_LOOKUP_CHUNK_SIZE);
+    rest = rest.slice(ISOLATION_LOOKUP_CHUNK_SIZE);
+  }
+}
+
+/**
+ * The newest event of `kind` per handoff, parsed — one batched query per
+ * chunk of handoff ids, because the list and SSE surfaces complete many rows
+ * at once and a per-row lookup would be an N+1 against dispatch_events.
+ */
+function newestEventMetaByHandoff(
+  services: Services,
+  kind: DispatchEventKind,
+  handoff_ids: readonly string[],
+): Map<string, Record<string, unknown> | null> {
+  const out = new Map<string, Record<string, unknown> | null>();
+  for (const chunk of handoffIdChunks(handoff_ids)) {
+    const placeholders = chunk.map(() => "?").join(", ");
+    const rows = services.db
+      .query<{ handoff_id: string; meta_json: string | null }, string[]>(
+        `SELECT handoff_id, meta_json FROM dispatch_events
+           WHERE handoff_id IN (${placeholders}) AND kind = ?
+           ORDER BY handoff_id ASC, ts DESC, id DESC`,
+      )
+      .all(...chunk, kind);
+    for (const row of rows) {
+      // Rows arrive newest-first per handoff; keep the first seen per id.
+      if (!out.has(row.handoff_id)) out.set(row.handoff_id, eventMeta(row));
+    }
+  }
+  return out;
+}
+
 /** The requirement recorded for a handoff at creation time, or null. */
 export function isolationRequirementOf(
   services: Services,
   handoff_id: string,
 ): IsolationRequirement | null {
-  const event = services.dispatchEventLog.latestByKind(
-    handoff_id,
+  return isolationRequirementsFor(services, [handoff_id]).get(handoff_id) ?? null;
+}
+
+/** Batch form of isolationRequirementOf: the recorded requirement per handoff id. */
+export function isolationRequirementsFor(
+  services: Services,
+  handoff_ids: readonly string[],
+): Map<string, IsolationRequirement> {
+  const out = new Map<string, IsolationRequirement>();
+  for (const [handoff_id, meta] of newestEventMetaByHandoff(
+    services,
     ISOLATION_REQUIREMENT_EVENT_KIND,
-  );
-  const parsed = IsolationRequirementEventMetaSchema.safeParse(eventMeta(event));
-  return parsed.success ? parsed.data.requirement : null;
+    handoff_ids,
+  )) {
+    const parsed = IsolationRequirementEventMetaSchema.safeParse(meta);
+    if (parsed.success) out.set(handoff_id, parsed.data.requirement);
+  }
+  return out;
 }
 
 /** Records a handoff's isolation requirement beside its row. No-op when unset. */
@@ -178,11 +229,86 @@ export function isolationStateOf(
   status: string,
 ): IsolationState | null {
   if (status === "completed") return null;
-  const event = services.dispatchEventLog.latestByKind(handoff_id, "sandbox.blocked");
-  const parsed = SandboxBlockedEventMetaSchema.safeParse(eventMeta(event));
-  if (!parsed.success) return null;
-  const state = IsolationStateSchema.safeParse(parsed.data.state);
-  return state.success ? state.data : null;
+  return isolationStatesFor(services, [handoff_id]).get(handoff_id) ?? null;
+}
+
+/** Batch form of isolationStateOf, for rows whose status is not `completed`. */
+export function isolationStatesFor(
+  services: Services,
+  handoff_ids: readonly string[],
+): Map<string, IsolationState> {
+  const out = new Map<string, IsolationState>();
+  for (const [handoff_id, meta] of newestEventMetaByHandoff(
+    services,
+    "sandbox.blocked",
+    handoff_ids,
+  )) {
+    const parsed = SandboxBlockedEventMetaSchema.safeParse(meta);
+    if (!parsed.success) continue;
+    const state = IsolationStateSchema.safeParse(parsed.data.state);
+    if (state.success) out.set(handoff_id, state.data);
+  }
+  return out;
+}
+
+export interface IsolationContextRow {
+  handoff_id: string;
+  status?: string;
+}
+
+export interface IsolationContextFields {
+  isolation_requirement?: IsolationRequirement;
+  isolation_state?: IsolationState;
+}
+
+function withIsolationFields<T extends IsolationContextRow>(
+  row: T,
+  requirement: IsolationRequirement | undefined,
+  state: IsolationState | undefined,
+): T & IsolationContextFields {
+  return {
+    ...row,
+    ...(requirement === undefined ? {} : { isolation_requirement: requirement }),
+    ...(state === undefined ? {} : { isolation_state: state }),
+  };
+}
+
+/**
+ * #713: completes handoff rows with the two dispatch-event-derived isolation
+ * fields before they leave the daemon. Workers dispatch from GET /handoffs and
+ * the /handoffs/events stream — never from GET /handoffs/:id — so all three
+ * surfaces share this one helper: a batched pair of event lookups per page,
+ * never a per-row query. Fields are attached only when present, keeping the
+ * lean row shape elsewhere; a completed dispatch reports no sub-state (see
+ * isolationStateOf).
+ */
+export function attachIsolationContext<T extends IsolationContextRow>(
+  services: Services,
+  rows: readonly T[],
+): (T & IsolationContextFields)[] {
+  const ids = [...new Set(rows.map((row) => row.handoff_id))];
+  const requirements = isolationRequirementsFor(services, ids);
+  const states = isolationStatesFor(services, ids);
+  return rows.map((row) =>
+    withIsolationFields(
+      row,
+      requirements.get(row.handoff_id),
+      row.status === "completed" ? undefined : states.get(row.handoff_id),
+    ),
+  );
+}
+
+/** Single-row form of attachIsolationContext, for GET /handoffs/:id and the SSE stream. */
+export function attachIsolationContextToRow<T extends IsolationContextRow>(
+  services: Services,
+  row: T,
+): T & IsolationContextFields {
+  const requirement = isolationRequirementsFor(services, [row.handoff_id]).get(row.handoff_id);
+  const state =
+    row.status === "completed"
+      ? undefined
+      : isolationStatesFor(services, [row.handoff_id]).get(row.handoff_id);
+  return withIsolationFields(row, requirement, state);
 }
 
 export function resolveIsolationRequirementForServices(

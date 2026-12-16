@@ -10,10 +10,11 @@ import { dispatchEventsPostRoute } from "@src/routes/dispatch-events.js";
 import {
   handoffsCreateRoute,
   handoffsGetRoute,
+  handoffsListPendingRoute,
   handoffsStatusRoute,
 } from "@src/routes/handoffs.js";
 import { isolationRequirementOf, isolationStateOf } from "@src/routes/isolation-requirement.js";
-import { createDaemonFetchHandler } from "@src/serve.js";
+import { createDaemonFetchHandler, type DaemonServices } from "@src/serve.js";
 
 const SHARED_TOKEN = "shared-test-token";
 
@@ -266,6 +267,87 @@ describe("POST /handoffs isolation_requirement", () => {
     expect(res.status).toBe(400);
     const body = (await res.json()) as { error?: { code?: string } };
     expect(body.error?.code).toBe("isolation_requirement_lowering");
+  });
+});
+
+describe("isolation fields on the worker dispatch surfaces", () => {
+  // The worker dispatches from the list route, never from GET /handoffs/:id,
+  // so list rows must carry the same fields the :id route attaches.
+  function listRows(query: string): Promise<Record<string, unknown>[]> {
+    const res = handoffsListPendingRoute(
+      new Request(`http://x/handoffs?${query}`),
+      services as DaemonServices,
+    );
+    return res.json().then((body) => (body as { handoffs: Record<string, unknown>[] }).handoffs);
+  }
+
+  test("GET /handoffs list rows carry the requirement", async () => {
+    const res = await chainStartFromInput(
+      baseStart({ isolation_requirement: "t1_required" }),
+      services,
+    );
+    const body = (await res.json()) as { handoff_id: string };
+    const rows = await listRows("status=approved");
+    const row = rows.find((r) => r["handoff_id"] === body.handoff_id);
+    expect(row?.["isolation_requirement"]).toBe("t1_required");
+  });
+
+  test("GET /handoffs rows omit the field when no requirement was recorded", async () => {
+    const res = await chainStartFromInput(baseStart(), services);
+    const body = (await res.json()) as { handoff_id: string };
+    const rows = await listRows("status=approved");
+    const row = rows.find((r) => r["handoff_id"] === body.handoff_id);
+    expect(row && "isolation_requirement" in row).toBe(false);
+  });
+
+  test("GET /handoffs without a status param carries it on pending rows", async () => {
+    const create = await handoffsCreateRoute(
+      new Request("http://x/handoffs", {
+        method: "POST",
+        body: JSON.stringify({
+          from: "codex",
+          to: "codex",
+          message: "constrained hop",
+          conversation_id: "c1",
+          triggered_by_event_id: "e1",
+          isolation_requirement: "t1_required",
+        }),
+      }),
+      services,
+    );
+    expect(create.status).toBe(200);
+    const body = (await create.json()) as { handoff_id: string };
+    const rows = await listRows("");
+    const row = rows.find((r) => r["handoff_id"] === body.handoff_id);
+    expect(row?.["isolation_requirement"]).toBe("t1_required");
+  });
+
+  test("list rows carry the sub-state, suppressed once the dispatch completed", async () => {
+    const res = await chainStartFromInput(
+      baseStart({ isolation_requirement: "t1_required" }),
+      services,
+    );
+    const body = (await res.json()) as { handoff_id: string };
+    services.dispatchEventLog.record({
+      handoff_id: body.handoff_id,
+      source: "daemon",
+      kind: "sandbox.blocked",
+      ts: "2026-05-21T10:00:01Z",
+      meta: { reason: "remote_disabled", state: "blocked_isolation" },
+    });
+    let rows = await listRows("status=approved");
+    expect(rows.find((r) => r["handoff_id"] === body.handoff_id)?.["isolation_state"]).toBe(
+      "blocked_isolation",
+    );
+
+    db.query("UPDATE handoffs SET status = 'completed', resolved_at = ? WHERE handoff_id = ?").run(
+      "2026-05-21T10:05:00Z",
+      body.handoff_id,
+    );
+    rows = await listRows("status=completed");
+    const row = rows.find((r) => r["handoff_id"] === body.handoff_id);
+    expect(row?.["isolation_state"] ?? null).toBeNull();
+    expect(row?.["isolation_requirement"]).toBe("t1_required");
   });
 });
 
