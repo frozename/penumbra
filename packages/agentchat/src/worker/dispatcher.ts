@@ -468,6 +468,34 @@ interface ClaimOutcome {
   seatReadPolicy?: "deny_sensitive";
 }
 
+// The claim response contract only knows 'deny_sensitive'. A present but
+// unrecognized value means the daemon's fence cannot be verified; the caller
+// fails the dispatch closed instead of running un-fenced.
+function unrecognizedReadPolicy(claimed: { seat_read_policy?: "deny_sensitive" }): string | null {
+  const policy: unknown = claimed.seat_read_policy;
+  if (policy === undefined || policy === "deny_sensitive") return null;
+  if (typeof policy === "string") return policy;
+  return "non-string value";
+}
+
+async function failClaimClosedOnUnknownReadPolicy(
+  deps: WorkerDispatcherDeps,
+  handoff: DispatcherHandoff,
+  policy: string,
+): Promise<void> {
+  const reason = `unrecognized seat_read_policy in claim response: ${policy}`;
+  deps.log.warn({ handoff_id: handoff.handoff_id, seat_read_policy: policy }, reason);
+  try {
+    await deps.markFailed(handoff.handoff_id, reason);
+  } catch (err: unknown) {
+    deps.log.debug(
+      { handoff_id: handoff.handoff_id, err: String(err) },
+      "markFailed after unrecognized seat_read_policy also failed; marking retryable",
+    );
+    deps.onClaimRetryable?.(handoff.handoff_id);
+  }
+}
+
 async function attemptClaim(
   deps: WorkerDispatcherDeps,
   handoff: DispatcherHandoff,
@@ -476,6 +504,11 @@ async function attemptClaim(
   try {
     const claimed = await deps.claim(handoff.handoff_id);
     claimRetryState.delete(handoff.handoff_id);
+    const unrecognized = unrecognizedReadPolicy(claimed);
+    if (unrecognized !== null) {
+      await failClaimClosedOnUnknownReadPolicy(deps, handoff, unrecognized);
+      return { ok: false };
+    }
     return {
       ok: true,
       ...(typeof claimed.prior_attempt_dead === "boolean"

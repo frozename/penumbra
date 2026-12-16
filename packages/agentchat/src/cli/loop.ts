@@ -217,6 +217,22 @@ function applyDispatchStreamEvent(
   accumulation.outMeta = ev.result.meta;
 }
 
+// On a guard trip the stream is torn down before the guard error is thrown.
+// An agentic dispatch's adapter finally holds the cancel grace, so its
+// teardown must be awaited: dispatch.end and the provider-slot release may
+// only land after the hold finished. Non-agentic teardown stays fire-and-
+// forget so a non-agentic seat is never delayed.
+async function tearDownGuardedStream(
+  iterator: AsyncIterator<DispatchEvent>,
+  agentic: boolean,
+): Promise<void> {
+  if (agentic) {
+    await iterator.return?.().catch(() => undefined);
+    return;
+  }
+  void iterator.return?.().catch(() => undefined);
+}
+
 async function consumeGuardedDispatchStream(
   adapter: Adapter,
   dispatchInput: DispatchInput,
@@ -256,7 +272,7 @@ async function consumeGuardedDispatchStream(
       }
       if (step.kind === "guard") {
         void nextPromise.catch(() => undefined);
-        void iterator.return?.().catch(() => undefined);
+        await tearDownGuardedStream(iterator, dispatchInput.deny_sensitive_reads === true);
         throw step.error;
       }
       if (step.kind === "released") throw new Error("guard race released before stream completion");

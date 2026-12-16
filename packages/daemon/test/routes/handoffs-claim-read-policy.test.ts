@@ -21,6 +21,7 @@ interface ClaimBody {
   handoff_id: string;
   status: string;
   seat_read_policy?: string;
+  error?: { code?: string; message?: string };
 }
 
 function tempServices(): Services {
@@ -70,26 +71,34 @@ function seedApprovedHandoff(services: Services, handoff_id: string, to: string)
   });
 }
 
-async function claimAsEnforcingWorker(
+async function claimAs(
   services: Services,
   handoff_id: string,
+  worker: { worker_id: string; metadata: Record<string, unknown> },
 ): Promise<{ status: number; body: ClaimBody }> {
   const fetchHandler = createDaemonFetchHandler({ services, token: SHARED_TOKEN });
   const { worker_token } = await registerWorkerForTest({
     baseUrl: "http://x",
     sharedBearer: SHARED_TOKEN,
-    worker_id: "W-A",
-    metadata: AGENTIC_META,
+    worker_id: worker.worker_id,
+    metadata: worker.metadata,
     fetcher: makeFetcher(fetchHandler),
   });
   const res = await fetchHandler(
     new Request(`http://x/handoffs/${handoff_id}/claim`, {
       method: "POST",
       headers: { authorization: `Bearer ${worker_token}` },
-      body: JSON.stringify({ worker_id: "W-A" }),
+      body: JSON.stringify({ worker_id: worker.worker_id }),
     }),
   );
   return { status: res.status, body: (await res.json()) as ClaimBody };
+}
+
+function claimAsEnforcingWorker(
+  services: Services,
+  handoff_id: string,
+): Promise<{ status: number; body: ClaimBody }> {
+  return claimAs(services, handoff_id, { worker_id: "W-A", metadata: AGENTIC_META });
 }
 
 test("claim of a read_policy seat reports seat_read_policy deny_sensitive", async () => {
@@ -123,6 +132,66 @@ test("claim of a redirected read_policy seat reports seat_read_policy from the r
   expect(status).toBe(200);
   expect(body.status).toBe("dispatched");
   expect(body.seat_read_policy).toBe("deny_sensitive");
+});
+
+test("claim of a handoff redirected off a read_policy seat still reports seat_read_policy deny_sensitive", async () => {
+  const services = tempServices();
+  services.agentchatConfig = {
+    agents: [
+      { name: "sensitive-seat", roles: [], read_policy: "deny_sensitive" },
+      { name: "plain-seat", roles: [] },
+    ],
+  };
+  seedApprovedHandoff(services, "h-rp-5", "sensitive-seat");
+  services.db.run("UPDATE handoffs SET redirected_to = ? WHERE handoff_id = ?", [
+    "plain-seat",
+    "h-rp-5",
+  ]);
+
+  const { status, body } = await claimAsEnforcingWorker(services, "h-rp-5");
+  expect(status).toBe(200);
+  expect(body.status).toBe("dispatched");
+  expect(body.seat_read_policy).toBe("deny_sensitive");
+});
+
+test("claim of a redirected read_policy handoff by a non-agentic worker is refused in both redirect directions", async () => {
+  // Direction 1: the redirect target declares the policy; the original seat
+  // does not. The worker runs to_agent, so the requirement still holds.
+  const redirectTargetServices = tempServices();
+  redirectTargetServices.agentchatConfig = {
+    agents: [
+      { name: "plain-seat", roles: [] },
+      { name: "sensitive-seat", roles: [], read_policy: "deny_sensitive" },
+    ],
+  };
+  seedApprovedHandoff(redirectTargetServices, "h-rp-6", "plain-seat");
+  redirectTargetServices.db.run("UPDATE handoffs SET redirected_to = ? WHERE handoff_id = ?", [
+    "sensitive-seat",
+    "h-rp-6",
+  ]);
+
+  // Direction 2: the original seat declares the policy; the redirect target
+  // does not. The union still requires enforcement.
+  const originalSeatServices = tempServices();
+  originalSeatServices.agentchatConfig = {
+    agents: [
+      { name: "sensitive-seat", roles: [], read_policy: "deny_sensitive" },
+      { name: "plain-seat", roles: [] },
+    ],
+  };
+  seedApprovedHandoff(originalSeatServices, "h-rp-7", "sensitive-seat");
+  originalSeatServices.db.run("UPDATE handoffs SET redirected_to = ? WHERE handoff_id = ?", [
+    "plain-seat",
+    "h-rp-7",
+  ]);
+
+  const plainWorker = { worker_id: "W-PLAIN", metadata: {} };
+  const refused1 = await claimAs(redirectTargetServices, "h-rp-6", plainWorker);
+  expect(refused1.status).toBe(403);
+  expect(refused1.body.error?.code).toBe("read_policy_unenforceable");
+  const refused2 = await claimAs(originalSeatServices, "h-rp-7", plainWorker);
+  expect(refused2.status).toBe(403);
+  expect(refused2.body.error?.code).toBe("read_policy_unenforceable");
 });
 
 test("claim of a seat without a read_policy omits seat_read_policy", async () => {

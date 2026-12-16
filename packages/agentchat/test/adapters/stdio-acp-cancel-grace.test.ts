@@ -209,10 +209,11 @@ describe("stdio-acp agentic cancel grace", () => {
     });
   });
 
-  test("an agentic wire-stall timeout holds the stream for the grace window", async () => {
+  test("an agentic wire-stall timeout awaits the child exit, then holds the stream for the grace window", async () => {
     const graceMs = 250;
+    const exitDelayMs = 80;
     await withGraceEnv(String(graceMs), async (): Promise<void> => {
-      const fixture = createFixture({ hangPrompt: true, exitDelayMs: 0 });
+      const fixture = createFixture({ hangPrompt: true, exitDelayMs });
       const adapter = createAdapter(fixture, { requestTimeoutMs: 30 });
       const lifecycle: DispatchEventInput[] = [];
       const controller = new AbortController();
@@ -235,8 +236,11 @@ describe("stdio-acp agentic cancel grace", () => {
       const elapsedMs = Date.now() - startedAt;
       expect(caught).toBeInstanceOf(Error);
       expect(caught instanceof Error ? caught.message : "").toContain("no wire activity");
-      expect(elapsedMs).toBeGreaterThanOrEqual(graceMs - 25);
-      expect(elapsedMs).toBeLessThanOrEqual(graceMs + 10_000);
+      // The hold must outlast BOTH the child's real exit and the grace window;
+      // skipping the exit-await would settle at ~timeout + graceMs alone.
+      expect(elapsedMs).toBeGreaterThanOrEqual(exitDelayMs + graceMs - 40);
+      expect(elapsedMs).toBeLessThanOrEqual(exitDelayMs + graceMs + 10_000);
+      expect(fixture.kill).toHaveBeenCalled();
       const graceEvents = graceEventsOf(lifecycle);
       expect(graceEvents).toHaveLength(1);
       expect(graceEvents[0]?.meta).toMatchObject({ grace_ms: graceMs, reason: "prompt_timeout" });

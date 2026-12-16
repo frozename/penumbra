@@ -55,6 +55,7 @@ import { runWorkerBoot } from "../src/worker-boot.js";
 import { resolveWorkerId } from "../src/worker-id.js";
 import {
   autocommitOnChainEnd,
+  autocommitRequiresAgentic,
   type AutocommitResult,
 } from "../src/worker/autocommit-on-chain-end.js";
 import {
@@ -1655,7 +1656,7 @@ const dispatcher = createWorkerDispatcher({
     await client.markFailed(id, reason, workerId);
   },
   autocommitOnChainEnd: async (rawHandoff): Promise<AutocommitResult | undefined> => {
-    const handoff = rawHandoff as HandoffRow;
+    const handoff = rawHandoff as HandoffRow & { seat_read_policy?: "deny_sensitive" | null };
     const wt = worktreeManager.getWorktree(handoff.handoff_id);
     if (!wt) {
       return;
@@ -1663,7 +1664,7 @@ const dispatcher = createWorkerDispatcher({
     const seat = config.agents.find((agent) => agent.name === handoff.to_agent);
     return await autocommitOnChainEnd(handoff, wt, {
       log,
-      agentic: seat?.read_policy === "deny_sensitive",
+      agentic: autocommitRequiresAgentic(seat?.read_policy, handoff.seat_read_policy),
     });
   },
   onChainEnd: (

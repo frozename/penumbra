@@ -2,7 +2,11 @@ import type { execFile as nodeExecFile } from "node:child_process";
 
 import { expect, mock, test } from "bun:test";
 
-import { type AutocommitDeps, autocommitOnChainEnd } from "@src/worker/autocommit-on-chain-end.js";
+import {
+  type AutocommitDeps,
+  autocommitOnChainEnd,
+  autocommitRequiresAgentic,
+} from "@src/worker/autocommit-on-chain-end.js";
 
 const HID = "11111111-2222-3333-4444-555555555555";
 
@@ -68,6 +72,14 @@ test("non-agentic autocommit commit argv is unchanged", async () => {
   expect(args).not.toContain("--no-verify");
   expect(args).not.toContain("-c");
   expect(args.slice(0, 4)).toEqual(["-C", "/wt", "commit", "-m"]);
+});
+
+test("the autocommit agentic flag is true when either the seat config or the claim requires deny_sensitive", () => {
+  expect(autocommitRequiresAgentic("deny_sensitive", undefined)).toBe(true);
+  expect(autocommitRequiresAgentic(undefined, "deny_sensitive")).toBe(true);
+  expect(autocommitRequiresAgentic("deny_sensitive", "deny_sensitive")).toBe(true);
+  expect(autocommitRequiresAgentic(undefined, undefined)).toBe(false);
+  expect(autocommitRequiresAgentic(undefined, null)).toBe(false);
 });
 
 test("agentic autocommit leaves git add calls unchanged", async () => {
