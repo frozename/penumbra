@@ -1661,6 +1661,9 @@ export function handoffsStatusRoute(
       ? (row.resolution_reason.split("\n")[0]?.slice(0, 200) ?? null)
       : null;
   const reliability = buildDispatchAuditReportForHandoff(services, row);
+  // #713: additive and unset for almost every dispatch, so it is omitted rather
+  // than sent as null: the lean status shape stays byte-identical for the rest.
+  const isolationState = isolationStateOf(services, handoff_id);
 
   return json({
     handoff_id,
@@ -1671,7 +1674,7 @@ export function handoffsStatusRoute(
     started_at,
     resolved_at,
     latency_seconds,
-    isolation_state: isolationStateOf(services, handoff_id),
+    ...(isolationState === null ? {} : { isolation_state: isolationState }),
     reliability: {
       status: reliability.status,
       trustworthy: reliability.trustworthy,

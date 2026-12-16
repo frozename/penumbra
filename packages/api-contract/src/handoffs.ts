@@ -148,9 +148,9 @@ export const HandoffStatusResponseSchema = z
     started_at: z.string(),
     resolved_at: z.string().nullable(),
     latency_seconds: z.number().nullable(),
-    // #713: additive sub-state beside `status`; set when the dispatch ended
-    // because a required isolation could not be met.
-    isolation_state: IsolationStateSchema.nullable().optional(),
+    // #713: additive sub-state beside `status`, present only when the dispatch
+    // ended because a required isolation could not be met.
+    isolation_state: IsolationStateSchema.optional(),
     reliability: HandoffStatusReliabilitySchema,
   })
   .loose();
