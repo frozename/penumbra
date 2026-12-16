@@ -158,6 +158,42 @@ test("the claim response's seat_read_policy rides through to the dispatch", asyn
   expect(dispatched?.seat_read_policy).toBe("deny_sensitive");
 });
 
+test("a claim carrying an unrecognized seat_read_policy fails the dispatch closed without dispatching", async () => {
+  // Wire-level lie: the daemon sent a value outside the contract. The worker
+  // cannot verify the fence, so the dispatch fails closed before any prompt.
+  const d = deps({
+    claim: mock().mockResolvedValue({ status: "dispatched", seat_read_policy: "bogus-policy" }),
+  });
+  const dispatcher = createWorkerDispatcher(d);
+  await dispatcher.handle(baseHandoff("h-rp-bogus"));
+  await dispatcher.idle();
+  expect(d.dispatch).not.toHaveBeenCalled();
+  expect(d.markFailed).toHaveBeenCalledTimes(1);
+  expect(mockCalls<[string, string]>(d.markFailed)[0]?.[0]).toBe("h-rp-bogus");
+  expect(mockCalls<[string, string]>(d.markFailed)[0]?.[1]).toContain("seat_read_policy");
+});
+
+test("a redirected handoff carries the claim's seat_read_policy to the dispatch against the seat it runs", async () => {
+  // The daemon may resolve the policy seat from redirected_to; the dispatcher
+  // never swaps to_agent — the worker enforces against the seat it runs.
+  const d = deps({
+    claim: mock().mockResolvedValue({
+      status: "dispatched",
+      seat_read_policy: "deny_sensitive",
+    }),
+  });
+  const dispatcher = createWorkerDispatcher(d);
+  const redirected = { ...baseHandoff("h-rp-redirect"), redirected_to: "sensitive-seat" };
+  await dispatcher.handle(redirected);
+  await dispatcher.idle();
+  const [dispatched] = mockCalls<
+    [{ handoff_id: string; to_agent: string; seat_read_policy?: string }]
+  >(d.dispatch)[0] ?? [undefined];
+  expect(dispatched?.handoff_id).toBe("h-rp-redirect");
+  expect(dispatched?.to_agent).toBe("executor");
+  expect(dispatched?.seat_read_policy).toBe("deny_sensitive");
+});
+
 test("a claim without seat_read_policy leaves the field off the dispatch", async () => {
   const d = deps();
   const dispatcher = createWorkerDispatcher(d);

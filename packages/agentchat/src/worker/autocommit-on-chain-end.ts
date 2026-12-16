@@ -150,6 +150,16 @@ export function extractBriefCommitMessage(message: string | null | undefined): s
   return subject || null;
 }
 
+// The recovery commit runs hooks-disabled when EITHER the local seat config
+// or the daemon's claim response (seat_read_policy) requires the fence: a
+// stale local config must not re-enable hooks on an agentic dispatch.
+export function autocommitRequiresAgentic(
+  seatReadPolicy: string | undefined,
+  claimReadPolicy: "deny_sensitive" | null | undefined,
+): boolean {
+  return seatReadPolicy === "deny_sensitive" || claimReadPolicy === "deny_sensitive";
+}
+
 function buildCommitArgs(wtPath: string, message: string, agentic: boolean): string[] {
   if (!agentic) {
     return ["-C", wtPath, "commit", "-m", message];

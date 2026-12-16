@@ -1276,6 +1276,21 @@ function buildClaimConflictResponse(
   );
 }
 
+// A redirected handoff still runs on to_agent, but the daemon-side seat may
+// be the redirect target: if EITHER seat declares the policy, enforcement is
+// required — the worker fails the dispatch closed unless the seat it actually
+// runs declares it locally.
+function handoffSeatRequiresDenySensitive(
+  services: DaemonServices,
+  toAgent: string,
+  redirectedTo: string | null,
+): boolean {
+  return (
+    seatDeclaresReadPolicy(services, toAgent) ||
+    (redirectedTo !== null && seatDeclaresReadPolicy(services, redirectedTo))
+  );
+}
+
 // Profile enforcement and scratch-worktree support are both
 // registration-declared capabilities; a handoff requiring either stays
 // unclaimed rather than run unconstrained.
@@ -1328,7 +1343,7 @@ function claimCapabilityGateResponse(
     );
   }
   if (
-    seatDeclaresReadPolicy(services, cur.redirected_to ?? cur.to_agent) &&
+    handoffSeatRequiresDenySensitive(services, cur.to_agent, cur.redirected_to) &&
     !workerDeclaresAgenticEnforcement(services, tokenHash)
   ) {
     return json(
@@ -1481,7 +1496,8 @@ export async function handoffsClaimRoute(
       services,
       handoff_id,
       cur.dispatch_attempts,
-      cur.redirected_to ?? cur.to_agent,
+      cur.to_agent,
+      cur.redirected_to,
     ),
   );
 }
@@ -1494,14 +1510,15 @@ function claimedResponseBody(
   services: DaemonServices,
   handoff_id: string,
   priorAttempts: number,
-  seatName: string,
+  toAgent: string,
+  redirectedTo: string | null,
 ): {
   handoff_id: string;
   status: "dispatched";
   prior_attempt_dead?: boolean;
   seat_read_policy?: "deny_sensitive";
 } {
-  const requiresDenySensitive = seatDeclaresReadPolicy(services, seatName);
+  const requiresDenySensitive = handoffSeatRequiresDenySensitive(services, toAgent, redirectedTo);
   if (priorAttempts === 0) {
     return requiresDenySensitive
       ? { handoff_id, status: "dispatched", seat_read_policy: "deny_sensitive" }
