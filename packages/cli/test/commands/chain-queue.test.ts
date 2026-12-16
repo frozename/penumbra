@@ -56,13 +56,16 @@ test("parallel drains overlap independent groups, never duplicate or overlap the
   const calls: string[] = [];
   let release!: () => void;
   const block = new Promise<void>((r) => (release = r));
+  let both!: () => void;
+  const bothRunning = new Promise<void>((r) => (both = r));
   const run = async (j: typeof job): Promise<{ summary: string }> => {
     calls.push(lane(j));
+    if (calls.length === 2) both();
     await block;
     return { summary: "ok" };
   };
   const drain = a.drain(lane, ready, run);
-  await Bun.sleep(10);
+  await bothRunning;
   expect(calls.sort()).toEqual(["first", "second"]);
   expect(a.cancel(id)).toBe(false);
   await b.drain(lane, ready, () => Promise.reject(new Error("duplicate")));

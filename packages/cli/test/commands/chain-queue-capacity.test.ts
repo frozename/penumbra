@@ -1,6 +1,6 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -40,13 +40,6 @@ const read = (dir: string, sql: string, ...args: SQLQueryBindings[]): unknown =>
     db.close();
   }
 };
-async function until(condition: () => boolean): Promise<void> {
-  const deadline = Date.now() + 5000;
-  while (!condition()) {
-    if (Date.now() > deadline) throw new Error("Queue state did not settle");
-    await Bun.sleep(5);
-  }
-}
 const offline = (): Promise<Set<string>> => Promise.resolve(new Set<string>());
 const deadPid = 2147483646;
 const job = {
@@ -161,8 +154,15 @@ test("a single-slot group keeps its fence on a dead claim", async () => {
     await block;
     return { ok: true };
   };
-  const drain = q.drain(lane, ready, run);
-  await until(() => q.detail(id).state === "running");
+  let started!: () => void;
+  const isRunning = new Promise<void>((resolve) => (started = resolve));
+  const run2 = async (): Promise<object> => {
+    started();
+    await block;
+    return { ok: true };
+  };
+  const drain = q.drain(lane, ready, run2);
+  await isRunning;
   edit(dir, (db) => db.run("UPDATE claims SET pid=? WHERE job=?", [deadPid, id]));
   const other = open(dir);
   expect(await other.drain(lane, offline, run)).toEqual([]);
@@ -183,13 +183,16 @@ test("a group capped at three claims three concurrent jobs and defers the fourth
   let release!: () => void;
   const block = new Promise<void>((r) => (release = r));
   const runs: string[] = [];
+  let third!: () => void;
+  const threeRunning = new Promise<void>((resolve) => (third = resolve));
   const run = async (j: typeof job): Promise<object> => {
     runs.push(j.instruction);
+    if (runs.length === 3) third();
     await block;
     return { ok: true };
   };
   const drain = q.drain(lane, ready, run, undefined, undefined, undefined, cap3);
-  await until(() => runs.length === 3);
+  await threeRunning;
   const fourth = ids[3]!;
   expect(q.detail(fourth)).toMatchObject({ state: "pending" });
   release();
@@ -200,36 +203,61 @@ test("a group capped at three claims three concurrent jobs and defers the fourth
   q.close();
 });
 
-test("two racing claimers in one tick never exceed a group cap of three", async () => {
+test("separate drain processes never exceed a group cap of three", async () => {
   const dir = root();
-  const a = open(dir),
-    b = open(dir);
-  const cap3 = (): number => 3;
-  const ids = [0, 1, 2, 3].map((i) => a.submit({ ...job, instruction: "race " + String(i) }, lane));
-  let release!: () => void;
-  const block = new Promise<void>((r) => (release = r));
+  const q = open(dir);
+  const ids = Array.from({ length: 8 }, (_, i) =>
+    q.submit({ ...job, instruction: "race " + String(i) }, lane),
+  );
+  q.close();
+  const log = join(dir, "events.log");
+  const script = join(import.meta.dir, "support", "queue-drain-child.ts");
+  const procs = [0, 1, 2].map(() =>
+    Bun.spawn([process.execPath, script, dir, log], { stdout: "pipe", stderr: "pipe" }),
+  );
+  const codes = await Promise.all(procs.map((p) => p.exited));
+  for (const [index, code] of codes.entries()) {
+    if (code !== 0) throw new Error("drain child " + String(index) + " exited " + String(code));
+  }
+  // The children synchronize through the shared event log and their exit,
+  // never through polling.
+  let live = 0,
+    peak = 0;
+  for (const line of readFileSync(log, "utf8").split("\n")) {
+    if (line === "start") live += 1;
+    if (line === "end") live -= 1;
+    peak = Math.max(peak, live);
+  }
+  expect(live).toBe(0);
+  expect(peak).toBeGreaterThan(0);
+  expect(peak).toBeLessThanOrEqual(3);
+  const check = open(dir);
+  for (const id of ids) expect(check.detail(id).state).toBe("completed");
+  check.close();
+}, 30_000);
+
+test("a crash before the handoff link fences the job as unconfirmed", async () => {
+  const dir = root();
+  const q = open(dir);
+  const id = q.submit({ ...job, instruction: "crash" }, lane);
+  q.close();
+  const script = join(import.meta.dir, "support", "queue-crash-child.ts");
+  const child = Bun.spawn([process.execPath, script, dir], { stdout: "pipe", stderr: "pipe" });
+  const code = await child.exited;
+  expect(code).not.toBe(0);
+  const next = open(dir);
   const runs: string[] = [];
-  const run = async (j: typeof job): Promise<object> => {
+  const run = (j: typeof job): Promise<object> => {
     runs.push(j.instruction);
-    await block;
-    return { ok: true };
+    return Promise.resolve({ ok: true });
   };
-  const first = a.drain(lane, ready, run, undefined, undefined, undefined, cap3);
-  await until(() => runs.length === 3);
-  const second = b.drain(lane, ready, run, undefined, undefined, undefined, cap3);
-  release();
-  const [one, two] = await Promise.all([first, second]);
-  expect([...one, ...two].filter((r) => r.state === "completed")).toHaveLength(3);
-  expect(runs).toHaveLength(3);
-  expect(ids.filter((id) => a.detail(id).state !== "completed")).toHaveLength(1);
-  expect([...one, ...two]).toContainEqual({
-    id: ids[3]!,
-    state: "pending",
-    deferred: "capacity",
-  });
-  a.close();
-  b.close();
-});
+  const cap2 = (): number => 2;
+  expect(await next.drain(lane, ready, run, undefined, undefined, undefined, cap2)).toEqual([]);
+  expect(next.detail(id)).toMatchObject({ state: "unconfirmed", handoff_id: null });
+  expect(next.detail(id).receipt).toEqual({ failure: "crashed" });
+  expect(runs).toEqual([]);
+  next.close();
+}, 30_000);
 
 test("crash recovery releases exactly the dead pre-marker claim and leaves live claims untouched", async () => {
   const dir = root();
@@ -244,14 +272,20 @@ test("crash recovery releases exactly the dead pre-marker claim and leaves live 
   const liveB = q.submit(third, lane);
   let release!: () => void;
   const block = new Promise<void>((r) => (release = r));
+  let starts = 0;
+  let all!: () => void;
+  const threeRunning = new Promise<void>((resolve) => (all = resolve));
   const run = async (_j: typeof job): Promise<object> => {
+    starts += 1;
+    if (starts === 3) all();
     await block;
     return { ok: true };
   };
   const allReady = (): Promise<Set<string>> =>
     Promise.resolve(new Set([job.agent, "included-first-planner-acp", second.agent]));
   const first = q.drain(lane, allReady, run, undefined, undefined, undefined, cap3);
-  await until(() => [doomed, liveA, liveB].every((id) => q.detail(id).state === "running"));
+  await threeRunning;
+  expect([doomed, liveA, liveB].every((id) => q.detail(id).state === "running")).toBe(true);
   edit(dir, (db) => {
     db.run("UPDATE claims SET pid=? WHERE job=?", [deadPid, doomed]);
     db.run("UPDATE jobs SET dispatching=0 WHERE id=?", [doomed]);
@@ -278,8 +312,15 @@ test("a crash after the dispatch marker fences the claim as unconfirmed", async 
     return { ok: true };
   };
   const cap2 = (): number => 2;
-  const drain = q.drain(lane, ready, run, undefined, undefined, undefined, cap2);
-  await until(() => q.detail(id).state === "running");
+  let started!: () => void;
+  const isRunning = new Promise<void>((resolve) => (started = resolve));
+  const run2 = async (): Promise<object> => {
+    started();
+    await block;
+    return { ok: true };
+  };
+  const drain = q.drain(lane, ready, run2, undefined, undefined, undefined, cap2);
+  await isRunning;
   expect(read(dir, "SELECT dispatching FROM jobs WHERE id=?", id)).toEqual({ dispatching: 1 });
   edit(dir, (db) => db.run("UPDATE claims SET pid=? WHERE job=?", [deadPid, id]));
   const other = open(dir);
@@ -303,8 +344,15 @@ test("a crash before the dispatch marker returns the claim to pending", async ()
     return { ok: true };
   };
   const cap2 = (): number => 2;
-  const drain = q.drain(lane, ready, run, undefined, undefined, undefined, cap2);
-  await until(() => q.detail(id).state === "running");
+  let started!: () => void;
+  const isRunning = new Promise<void>((resolve) => (started = resolve));
+  const run2 = async (): Promise<object> => {
+    started();
+    await block;
+    return { ok: true };
+  };
+  const drain = q.drain(lane, ready, run2, undefined, undefined, undefined, cap2);
+  await isRunning;
   edit(dir, (db) => {
     db.run("UPDATE claims SET pid=? WHERE job=?", [deadPid, id]);
     db.run("UPDATE jobs SET dispatching=0 WHERE id=?", [id]);
@@ -328,10 +376,13 @@ test("a stale completion cannot overwrite a released row re-claimed under the sa
   const blockFirst = new Promise<void>((r) => (releaseFirst = r));
   let releaseSecond!: () => void;
   const blockSecond = new Promise<void>((r) => (releaseSecond = r));
+  let firstStarted!: () => void;
+  const firstRunning = new Promise<void>((resolve) => (firstStarted = resolve));
   const first = q.drain(
     lane,
     ready,
     async () => {
+      firstStarted();
       await blockFirst;
       return { stale: true };
     },
@@ -340,15 +391,18 @@ test("a stale completion cannot overwrite a released row re-claimed under the sa
     undefined,
     cap2,
   );
-  await until(() => q.detail(id).state === "running");
+  await firstRunning;
   edit(dir, (db) => {
     db.run("UPDATE claims SET pid=? WHERE job=?", [deadPid, id]);
     db.run("UPDATE jobs SET dispatching=0 WHERE id=?", [id]);
   });
+  let secondStarted!: () => void;
+  const secondRunning = new Promise<void>((resolve) => (secondStarted = resolve));
   const second = other.drain(
     lane,
     ready,
     async () => {
+      secondStarted();
       await blockSecond;
       return { live: true };
     },
@@ -357,7 +411,7 @@ test("a stale completion cannot overwrite a released row re-claimed under the sa
     undefined,
     cap2,
   );
-  await until(() => other.detail(id).state === "running");
+  await secondRunning;
   releaseFirst();
   await expectAsyncThrow(first, "Lost work claim");
   expect(other.detail(id).state).toBe("running");
