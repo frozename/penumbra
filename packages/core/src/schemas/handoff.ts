@@ -62,6 +62,9 @@ export const HandoffRowSchema = z.object({
   dispatch_attempts: z.number().int().nonnegative().default(0),
   max_dispatch_attempts: z.number().int().positive().default(3),
   last_dispatch_started_at: z.string().nullable().optional(),
+  // Posture persisted at claim time: 1 = seat required deny_sensitive, 0 =
+  // explicitly plain, NULL = never claimed (or claimed before this landed).
+  agentic_posture: z.number().int().nullable().optional(),
   workflow_run_id: z.string().nullable().optional(),
   permission_profile: PermissionProfileSchema.nullable().optional(),
   caller_cwd: z.string().nullable().optional(),

@@ -199,7 +199,7 @@ function services(): Services {
   loadSqliteVec(db);
   migrate(db, { embeddingDim: 384 });
   let n = 0;
-  return buildServices({
+  const svc = buildServices({
     env: {},
     input: {},
     storageRoot: "/tmp/dispatch-land-test",
@@ -208,6 +208,12 @@ function services(): Services {
     clock: () => new Date("2026-05-08T00:00:00.000Z"),
     uuid: () => `id-${String(++n)}`,
   });
+  // Land classifies seats against config; a seat absent from config is
+  // unknown and falls back to the claim-time posture (absent => agentic).
+  // Declare the seat this file's handoffs use so the plain paths exercise
+  // their live classification.
+  svc.agentchatConfig = { agents: [{ name: "codex", roles: [] }] };
+  return svc;
 }
 
 function seedHandoff(
@@ -3741,6 +3747,72 @@ describe("agentic land hook fence", () => {
     expect(body.status).toBe("done");
     expect(gitCalls).toContain("merge --squash agent/h-plain-squash");
     expect(gitCalls).toContain("commit -F -");
+    expect(gitCalls.some((call) => call.includes("core.hooksPath"))).toBe(false);
+    expect(gitCalls.some((call) => call.includes("--no-verify"))).toBe(false);
+  });
+
+  test("a seat that left config falls back to the posture persisted at claim time", async () => {
+    const svc = servicesWithSeats([{ name: "codex" }]);
+    seedSquashVerdict(svc, "h-ghost-agentic", "c-ghost-agentic");
+    svc.db.run(
+      "UPDATE handoffs SET to_agent='ghost-seat', agentic_posture=1 WHERE handoff_id='h-ghost-agentic'",
+    );
+    stubTeardownWorktree(svc, () =>
+      Promise.resolve({ worktreeRemoved: true, branchDeleted: true }),
+    );
+    const gitCalls: string[] = [];
+    const body = await runRecordingSquashLand(svc, "h-ghost-agentic", gitCalls);
+    expect(body.status).toBe("done");
+    expect(gitCalls).toContain(
+      "-c core.hooksPath=/dev/null merge --squash --no-verify agent/h-ghost-agentic",
+    );
+    expect(gitCalls).toContain("-c core.hooksPath=/dev/null commit --no-verify -F -");
+  });
+
+  test("an unknown seat with no persisted posture fails closed as agentic", async () => {
+    const svc = servicesWithSeats([{ name: "codex" }]);
+    seedSquashVerdict(svc, "h-ghost-noposture", "c-ghost-noposture");
+    svc.db.run("UPDATE handoffs SET to_agent='ghost-seat' WHERE handoff_id='h-ghost-noposture'");
+    stubTeardownWorktree(svc, () =>
+      Promise.resolve({ worktreeRemoved: true, branchDeleted: true }),
+    );
+    const gitCalls: string[] = [];
+    const body = await runRecordingSquashLand(svc, "h-ghost-noposture", gitCalls);
+    expect(body.status).toBe("done");
+    expect(gitCalls).toContain(
+      "-c core.hooksPath=/dev/null merge --squash --no-verify agent/h-ghost-noposture",
+    );
+    expect(gitCalls).toContain("-c core.hooksPath=/dev/null commit --no-verify -F -");
+  });
+
+  test("an unknown seat with a persisted plain posture lands unfenced", async () => {
+    const svc = servicesWithSeats([{ name: "codex" }]);
+    seedSquashVerdict(svc, "h-ghost-plain", "c-ghost-plain");
+    svc.db.run(
+      "UPDATE handoffs SET to_agent='ghost-seat', agentic_posture=0 WHERE handoff_id='h-ghost-plain'",
+    );
+    stubTeardownWorktree(svc, () =>
+      Promise.resolve({ worktreeRemoved: true, branchDeleted: true }),
+    );
+    const gitCalls: string[] = [];
+    const body = await runRecordingSquashLand(svc, "h-ghost-plain", gitCalls);
+    expect(body.status).toBe("done");
+    expect(gitCalls).toContain("merge --squash agent/h-ghost-plain");
+    expect(gitCalls.some((call) => call.includes("core.hooksPath"))).toBe(false);
+    expect(gitCalls.some((call) => call.includes("--no-verify"))).toBe(false);
+  });
+
+  test("a known plain seat keeps its live classification even with a persisted agentic posture", async () => {
+    const svc = servicesWithSeats([{ name: "codex" }]);
+    seedSquashVerdict(svc, "h-downgraded-seat", "c-downgraded-seat");
+    svc.db.run("UPDATE handoffs SET agentic_posture=1 WHERE handoff_id='h-downgraded-seat'");
+    stubTeardownWorktree(svc, () =>
+      Promise.resolve({ worktreeRemoved: true, branchDeleted: true }),
+    );
+    const gitCalls: string[] = [];
+    const body = await runRecordingSquashLand(svc, "h-downgraded-seat", gitCalls);
+    expect(body.status).toBe("done");
+    expect(gitCalls).toContain("merge --squash agent/h-downgraded-seat");
     expect(gitCalls.some((call) => call.includes("core.hooksPath"))).toBe(false);
     expect(gitCalls.some((call) => call.includes("--no-verify"))).toBe(false);
   });

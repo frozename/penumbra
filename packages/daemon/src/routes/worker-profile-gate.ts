@@ -198,6 +198,32 @@ export function handoffSeatRequiresDenySensitive(
   );
 }
 
+export function seatKnownInConfig(services: Services, agentName: string): boolean {
+  return services.agentchatConfig?.agents?.some((a) => a.name === agentName) ?? false;
+}
+
+// Land and fan-in staging classify through this rule so they cannot drift from
+// the claim gate. The live seat declaration decides while every seat of the
+// handoff is still in config; a seat that can no longer be classified falls
+// back to the posture persisted at claim time, and an absent persisted posture
+// fails closed as agentic.
+export function handoffAgenticPosture(
+  isAgenticSeat: (seat: string) => boolean,
+  isKnownSeat: (seat: string) => boolean,
+  handoff: {
+    to_agent: string | null | undefined;
+    redirected_to: string | null | undefined;
+    agentic_posture?: number | null;
+  },
+): boolean {
+  if (handoffSeatRequiresDenySensitive(isAgenticSeat, handoff)) return true;
+  const seats = [handoff.to_agent, handoff.redirected_to].filter(
+    (seat): seat is string => seat !== null && seat !== undefined,
+  );
+  if (seats.every((seat) => isKnownSeat(seat))) return false;
+  return handoff.agentic_posture !== 0;
+}
+
 export function countFreshAgenticEnforcingWorkers(
   services: WorkerGateServices,
   project_id: string | null,

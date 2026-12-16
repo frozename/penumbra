@@ -374,16 +374,27 @@ export class HandoffWriter {
       maxSeatInFlight?: number | null;
       groupSeatNames?: string[] | null;
       maxGroupInFlight?: number | null;
+      // The agentic posture the claim gate computed for this handoff, persisted
+      // so land and fan-in staging keep the classification after the seat's
+      // config entry disappears. Omit to leave any prior value untouched.
+      agenticPosture?: boolean | null;
     },
   ): boolean {
     const last_dispatch_started_at = new Date().toISOString();
+    const agenticPosture = opts?.agenticPosture;
+    const persistPosture = agenticPosture !== null && agenticPosture !== undefined;
     const whereClauses = [
       "handoff_id=?",
       "status IN ('approved','redirected')",
       "cancel_requested_at IS NULL",
       "dispatch_attempts < max_dispatch_attempts",
     ];
-    const params: (string | number)[] = [worker_id, last_dispatch_started_at, handoff_id];
+    const params: (string | number)[] = [
+      worker_id,
+      last_dispatch_started_at,
+      ...(persistPosture ? [agenticPosture ? 1 : 0] : []),
+      handoff_id,
+    ];
 
     if (
       opts?.workflow_run_id &&
@@ -461,7 +472,7 @@ export class HandoffWriter {
       .query<
         unknown,
         (string | number)[]
-      >(`UPDATE handoffs SET status='dispatched', worker_id=?, dispatch_attempts = dispatch_attempts + 1, last_dispatch_started_at=? WHERE ${whereClauses.join(" AND ")}`)
+      >(`UPDATE handoffs SET status='dispatched', worker_id=?, dispatch_attempts = dispatch_attempts + 1, last_dispatch_started_at=?${persistPosture ? ", agentic_posture=?" : ""} WHERE ${whereClauses.join(" AND ")}`)
       .run(...params);
     return changes.changes > 0;
   }

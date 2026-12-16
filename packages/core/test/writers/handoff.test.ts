@@ -1731,3 +1731,37 @@ test("create persists permission_profile on pending rows", () => {
     .get("h-prof-pending");
   expect(row?.permission_profile).toBe("review_readonly");
 });
+
+function readAgenticPosture(handoff_id: string): number | null {
+  const row = db
+    .query<
+      { agentic_posture: number | null },
+      [string]
+    >("SELECT agentic_posture FROM handoffs WHERE handoff_id=?")
+    .get(handoff_id);
+  return row?.agentic_posture ?? null;
+}
+
+test("claimDispatch persists the computed agentic posture on the handoff", () => {
+  createApprovedHandoff("h-posture-agentic", { to: "seat-a" });
+  createApprovedHandoff("h-posture-plain", { to: "seat-b" });
+  createApprovedHandoff("h-posture-absent", { to: "seat-c" });
+
+  expect(writer.claimDispatch("h-posture-agentic", "w1", { agenticPosture: true })).toBe(true);
+  expect(writer.claimDispatch("h-posture-plain", "w2", { agenticPosture: false })).toBe(true);
+  expect(writer.claimDispatch("h-posture-absent", "w3")).toBe(true);
+
+  expect(readAgenticPosture("h-posture-agentic")).toBe(1);
+  expect(readAgenticPosture("h-posture-plain")).toBe(0);
+  expect(readAgenticPosture("h-posture-absent")).toBeNull();
+});
+
+test("a re-claim overwrites the persisted agentic posture", () => {
+  createApprovedHandoff("h-posture-reclaim", { to: "seat-a" });
+  expect(writer.claimDispatch("h-posture-reclaim", "w1", { agenticPosture: true })).toBe(true);
+  expect(readAgenticPosture("h-posture-reclaim")).toBe(1);
+
+  expect(writer.requeueOrphanedDispatch("h-posture-reclaim", "w1")).toBe(true);
+  expect(writer.claimDispatch("h-posture-reclaim", "w2", { agenticPosture: false })).toBe(true);
+  expect(readAgenticPosture("h-posture-reclaim")).toBe(0);
+});

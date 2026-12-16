@@ -19,7 +19,11 @@ import {
   type LandConcurrentPrsWarning,
 } from "./dispatch-land-concurrent-prs.js";
 import { memoryVerifyAuthorizeRoute } from "./memory-verify.js";
-import { agenticSeatPredicate, handoffSeatRequiresDenySensitive } from "./worker-profile-gate.js";
+import {
+  agenticSeatPredicate,
+  handoffAgenticPosture,
+  seatKnownInConfig,
+} from "./worker-profile-gate.js";
 
 interface GitExecResult {
   code: number;
@@ -1408,7 +1412,13 @@ async function executeLand(input: {
   const branch = resolveHandoffBranchName(handoff);
   // Either seat decides the hook policy (the claim gate's rule): a handoff
   // FROM an agentic seat lands hook-less even when redirected to a plain seat.
-  const agentic = handoffSeatRequiresDenySensitive(agenticSeatPredicate(services), handoff);
+  // A seat that left the config falls back to the posture persisted at claim
+  // time; an absent persisted posture fails closed as agentic.
+  const agentic = handoffAgenticPosture(
+    agenticSeatPredicate(services),
+    (seat: string): boolean => seatKnownInConfig(services, seat),
+    handoff,
+  );
   const messageResult = await resolveLandCommitMessage(deps, branch, commit_message);
   if ("error" in messageResult) return messageResult;
   const resolvedCommitMessage = messageResult.message;

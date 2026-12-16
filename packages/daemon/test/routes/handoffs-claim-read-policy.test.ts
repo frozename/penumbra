@@ -207,6 +207,47 @@ test("claim of a seat without a read_policy omits seat_read_policy", async () =>
   expect(body.seat_read_policy).toBeUndefined();
 });
 
+test("claim persists the computed agentic posture on the handoff row", async () => {
+  const services = tempServices();
+  services.agentchatConfig = {
+    agents: [
+      { name: "sensitive-seat", roles: [], read_policy: "deny_sensitive" },
+      { name: "plain-seat", roles: [] },
+    ],
+  };
+  seedApprovedHandoff(services, "h-rp-persist-agentic", "sensitive-seat");
+  seedApprovedHandoff(services, "h-rp-persist-plain", "plain-seat");
+  seedApprovedHandoff(services, "h-rp-persist-unlisted", "unknown-seat");
+
+  const agentic = await claimAs(services, "h-rp-persist-agentic", {
+    worker_id: "W-PA",
+    metadata: AGENTIC_META,
+  });
+  expect(agentic.status).toBe(200);
+  const plain = await claimAs(services, "h-rp-persist-plain", {
+    worker_id: "W-PB",
+    metadata: AGENTIC_META,
+  });
+  expect(plain.status).toBe(200);
+  const unlisted = await claimAs(services, "h-rp-persist-unlisted", {
+    worker_id: "W-PC",
+    metadata: AGENTIC_META,
+  });
+  expect(unlisted.status).toBe(200);
+
+  const postureOf = (handoff_id: string): number | null =>
+    services.db
+      .query<
+        { agentic_posture: number | null },
+        [string]
+      >("SELECT agentic_posture FROM handoffs WHERE handoff_id = ?")
+      .get(handoff_id)?.agentic_posture ?? null;
+
+  expect(postureOf("h-rp-persist-agentic")).toBe(1);
+  expect(postureOf("h-rp-persist-plain")).toBe(0);
+  expect(postureOf("h-rp-persist-unlisted")).toBe(0);
+});
+
 test("claim of an unlisted seat omits seat_read_policy", async () => {
   const services = tempServices();
   services.agentchatConfig = undefined;

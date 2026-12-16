@@ -13,7 +13,7 @@ import { parsePlanMetaFile } from "@penumbra/workflows";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 
-import { handoffSeatRequiresDenySensitive } from "../routes/worker-profile-gate.js";
+import { handoffAgenticPosture } from "../routes/worker-profile-gate.js";
 
 type StageMergedBaseWorktreeManager = {
   stageMergedBase(
@@ -86,6 +86,10 @@ export interface PlanRuntimeSweeperOpts {
   // Reports whether a seat declares read_policy deny_sensitive. When any
   // fan-in ancestor came from such a seat, merge staging runs hook-less.
   isAgenticSeat?: (seatName: string) => boolean;
+  // Reports whether a seat still exists in config. An ancestor seat that can
+  // no longer be classified falls back to the posture persisted at claim time.
+  // Unwired: every seat counts as known and the live declaration decides.
+  isKnownSeat?: (seatName: string) => boolean;
 }
 
 const defaultBounds: PlanRuntimeBounds = {
@@ -106,6 +110,7 @@ interface BranchBaseCtx {
   worktreeManager?: StageMergedBaseWorktreeManager;
   log?: PlanRuntimeLog;
   isAgenticSeat?: (seatName: string) => boolean;
+  isKnownSeat?: (seatName: string) => boolean;
 }
 
 interface AncestorEntry {
@@ -136,11 +141,20 @@ function resolveHandoff(db: Database, task: PlanTaskRecord | undefined): string 
 function resolveHandoffSeats(
   db: Database,
   task: PlanTaskRecord | undefined,
-): { to_agent: string | null; redirected_to: string | null } | undefined {
+):
+  | {
+      to_agent: string | null;
+      redirected_to: string | null;
+      agentic_posture: number | null;
+    }
+  | undefined {
   if (task?.task_id_in_board === null || task?.task_id_in_board === undefined) return undefined;
   const seatRow = db
-    .query<{ to_agent: string | null; redirected_to: string | null }, [string]>(
-      `SELECT h.to_agent, h.redirected_to
+    .query<
+      { to_agent: string | null; redirected_to: string | null; agentic_posture: number | null },
+      [string]
+    >(
+      `SELECT h.to_agent, h.redirected_to, h.agentic_posture
          FROM maestro_sessions m
          LEFT JOIN handoffs h ON h.handoff_id = m.chain_handoff_id
         WHERE m.task_id = ?
@@ -205,12 +219,15 @@ async function maybeStageMergedBase(
   // commit would otherwise execute package.json-embedded hook configs that
   // the path fence cannot see. Plain-seat staging stays verbatim. Either seat
   // of an ancestor handoff decides (the claim gate's rule), so a redirect to a
-  // plain seat cannot launder an agentic branch's hooks.
+  // plain seat cannot launder an agentic branch's hooks. A seat that left the
+  // config falls back to the posture persisted at claim time; an absent
+  // persisted posture fails closed as agentic.
   const agentic = ancestors.some((ancestor) => {
     const seats = resolveHandoffSeats(ctx.db, ancestor.task);
     if (seats === undefined) return false;
-    return handoffSeatRequiresDenySensitive(
+    return handoffAgenticPosture(
       (seat: string): boolean => ctx.isAgenticSeat?.(seat) === true,
+      (seat: string): boolean => ctx.isKnownSeat?.(seat) ?? true,
       seats,
     );
   });
@@ -340,6 +357,7 @@ async function fireLeaf(
       worktreeManager: ctx.opts.worktreeManager,
       log: ctx.opts.log,
       isAgenticSeat: ctx.opts.isAgenticSeat,
+      isKnownSeat: ctx.opts.isKnownSeat,
     });
     const allowAgents = [taskMeta.preferred_agent, taskMeta.fallback_agent].filter(
       (agent): agent is string => Boolean(agent),

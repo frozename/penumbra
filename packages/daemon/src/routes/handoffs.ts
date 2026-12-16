@@ -1445,6 +1445,7 @@ export async function handoffsClaimRoute(
   if (caps.response) return caps.response;
   const { providerDecision, seatDecision, groupDecision } = caps;
 
+  const posture = handoffSeatRequiresDenySensitive(agenticSeatPredicate(services), cur);
   const won = services.handoffWriter.claimDispatch(handoff_id, body.data.worker_id, {
     workflow_run_id: spreadDecision?.workflow_run_id,
     maxWorkflowSiblingsPerWorker: spreadDecision?.max_per_worker,
@@ -1453,6 +1454,7 @@ export async function handoffsClaimRoute(
     maxSeatInFlight: seatDecision?.max_in_flight,
     groupSeatNames: groupDecision?.memberSeatNames,
     maxGroupInFlight: groupDecision?.max_in_flight,
+    agenticPosture: posture,
   });
   if (!won) {
     return (
@@ -1477,37 +1479,25 @@ export async function handoffsClaimRoute(
     handoff_id,
     cur.dispatch_attempts + 1,
   );
-  return json(
-    claimedResponseBody(
-      services,
-      handoff_id,
-      cur.dispatch_attempts,
-      cur.to_agent,
-      cur.redirected_to,
-    ),
-  );
+  return json(claimedResponseBody(services, handoff_id, cur.dispatch_attempts, posture));
 }
 
 // The claim response also states the seat's required read policy, so the
 // worker enforces the daemon's decision instead of its own (possibly stale)
 // local config: a worker that does not declare the policy fails the dispatch
-// closed rather than running the seat un-fenced.
+// closed rather than running the seat un-fenced. The same posture is persisted
+// on the handoff at claim time for land and fan-in staging to read back.
 function claimedResponseBody(
   services: DaemonServices,
   handoff_id: string,
   priorAttempts: number,
-  toAgent: string,
-  redirectedTo: string | null,
+  requiresDenySensitive: boolean,
 ): {
   handoff_id: string;
   status: "dispatched";
   prior_attempt_dead?: boolean;
   seat_read_policy?: "deny_sensitive";
 } {
-  const requiresDenySensitive = handoffSeatRequiresDenySensitive(agenticSeatPredicate(services), {
-    to_agent: toAgent,
-    redirected_to: redirectedTo,
-  });
   if (priorAttempts === 0) {
     return requiresDenySensitive
       ? { handoff_id, status: "dispatched", seat_read_policy: "deny_sensitive" }
