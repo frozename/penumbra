@@ -196,9 +196,13 @@ Owner steps per new seat:
    newline-terminated line in `token`, mode 0600. Never reuse another
    seat's token.
 4. Render `seat.json` substituting that seat's own `@HOME@` (and `@BUN@`,
-   `@PI@`, `@PI_PACKAGE@`, `@ALIAS@`) with absolute paths; a scoped seat's
-   rendering passes `$HOME/scoped-launch.sh` in place of the `launch.sh`
-   argument.
+   `@PI@`, `@PI_PACKAGE@`) with absolute paths and `@ALIAS@` with the model
+   alias. The template's `name` renders as `included-@ALIAS@`; replace it
+   with the seat's registered agent name — for a sibling, the sibling name,
+   which must equal the home-directory basename from step 1 — while
+   `@ALIAS@` stays the model alias in `subscription_model` and the launcher
+   argument. A scoped seat's rendering passes `$HOME/scoped-launch.sh` in
+   place of the `launch.sh` argument.
 5. If the seat uses the health gate, provision a dedicated discovery-only
    bearer/probe file for its `health.bearer_file`.
 6. Register the seat in the agents config under its own name — matching the
