@@ -1,3 +1,4 @@
+import { loadAgentChatConfig } from "@penumbra/daemon/agentchat-config";
 import {
   existsSync,
   lstatSync,
@@ -14,6 +15,9 @@ import type { Policy } from "./delivery-policy.js";
 import { checkSources } from "./chain-watch.js";
 import { parseWork } from "./chain-work.js";
 import { withHookPath } from "./delivery-github.js";
+import { parseScopedSeat, type ScopedSeat, scopedSeatName } from "./scoped-seat.js";
+
+export const deliveryProviders = new Set(["anthropic", "openai"]);
 
 export const hash = (s: string): string => Bun.SHA256.hash(s, "hex");
 export function requireProof(condition: unknown): asserts condition {
@@ -172,11 +176,12 @@ export function candidate(storage: string, q: Queued, p: Policy): Candidate {
     actions: string[];
   };
   const { target, acceptance } = j;
-  const provider = /^included-(openai|anthropic)-executor-acp$/.exec(q.agent)?.[1];
+  const seat = parseScopedSeat(q.agent);
   requireProof(
     hash(q.request) === q.id &&
-      provider &&
-      q.lane === "included-" + provider &&
+      seat?.role === "executor" &&
+      deliveryProviders.has(seat.provider) &&
+      q.lane === "included-" + seat.provider &&
       j.role === "executor" &&
       target &&
       acceptance &&
@@ -220,7 +225,7 @@ export function candidate(storage: string, q: Queued, p: Policy): Candidate {
     ["title.ts", b.title],
     ...b.files.map((f): [string, string] => [f.path, f.content]),
   ]);
-  const reviewer = "included-" + (provider === "openai" ? "anthropic" : "openai") + "-reviewer-acp";
+  const reviewer = reviewSeat(seat);
   return {
     job: j,
     code,
@@ -247,6 +252,23 @@ export function candidate(storage: string, q: Queued, p: Policy): Candidate {
       ]),
     ),
   };
+}
+
+// A sibling executor is reviewed by the same-provider sibling reviewer of
+// the same index when that seat is registered; otherwise it falls back to
+// the primary reviewer under the existing cross-provider rule, exactly as
+// the primary executor seat is reviewed today. Unreadable config also falls
+// back, so a delivery never blocks on seat registration alone.
+function reviewSeat(seat: ScopedSeat): string {
+  const primary = scopedSeatName(seat.provider === "openai" ? "anthropic" : "openai", "reviewer");
+  if (seat.index === undefined) return primary;
+  const sibling = scopedSeatName(seat.provider, "reviewer", seat.index);
+  try {
+    if (loadAgentChatConfig().agents.some((a) => a.name === sibling)) return sibling;
+  } catch {
+    // Config unreadable: the primary reviewer stays a valid delivery target.
+  }
+  return primary;
 }
 
 export function prepare(

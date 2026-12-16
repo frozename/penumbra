@@ -127,6 +127,19 @@ inside the seat home, and the gate writes there only inside each dispatch's
 own UUID-named subdirectory, so N sibling homes give N isolated sessions
 with no code change.
 
+Scoped delivery follows the same grammar. The delivery evidence gate accepts
+every seat name the shared parser resolves to an `executor` role on a
+delivery provider (`openai` or `anthropic`), and requires the queued job to
+sit on that provider's lane — `included-openai` for both
+`included-openai-executor-acp` and `included-openai-2-executor-acp`. A
+sibling executor is reviewed by the same-provider sibling reviewer of the
+same index — `included-openai-2-executor-acp` is reviewed by
+`included-openai-2-reviewer-acp` — when that seat is registered in the
+agents config; otherwise it falls back to the other provider's primary
+reviewer (`included-anthropic-reviewer-acp`), exactly as the primary
+executor seat is reviewed today. Selection lives in `candidate()` in
+`packages/cli/src/commands/delivery-tree.ts`.
+
 What sibling seats buy depends on the dispatch path. Direct `chain_start`
 scales with the group: the daemon admits in-flight handoffs per capacity
 group up to its `max_in_flight`, so N sibling seats run N concurrent text
@@ -157,11 +170,12 @@ Owner steps per new seat:
    permit whose `seat` field (written as `job.agent` by
    `packages/cli/src/commands/chain-work.ts`) does not match, so a
    differently named directory fails every scoped dispatch. The agent name
-   itself must satisfy the scoped-work seat pattern
-   `^included-[a-z0-9-]+-(executor|reviewer|planner)-acp$` that `parseWork`
-   in the same file enforces: the role token sits directly before `-acp`,
-   with any numbering earlier in the name (so `included-openai-2-executor-acp`
-   is a valid sibling name and a suffix after the role is not).
+   itself must satisfy the scoped-work seat grammar the shared parser in
+   `packages/cli/src/commands/scoped-seat.ts` enforces — `parseWork` in the
+   same file uses it, and scoped delivery validates through it too: the role
+   token sits directly before `-acp`, with any numbering earlier in the name
+   (so `included-openai-2-executor-acp` is a valid sibling name and a suffix
+   after the role is not).
 2. Copy `launch.sh` (or, for a scoped seat, `scoped-launch.sh` with
    `work-session.ts` and `projects.json`, and install `scoped-preload.ts`
    under the name `loopback.ts` next to it, since that is the file

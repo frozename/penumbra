@@ -1,0 +1,131 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { reviewFiles } from "@src/commands/delivery-review.js";
+import { candidate, type Queued } from "@src/commands/delivery-tree.js";
+
+import { cleanupFixtures, fixture } from "./support/delivery-fixture.js";
+
+afterEach(() => {
+  cleanupFixtures();
+  for (const dir of configDirs.splice(0)) rmSync(dir, { force: true, recursive: true });
+});
+
+const configDirs: string[] = [];
+function seatConfig(...names: string[]): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "seat-config-")));
+  configDirs.push(dir);
+  const agents = names
+    .map((name) => "  - name: " + name + "\n    adapter: mock\n    roles: [executor]")
+    .join("\n");
+  writeFileSync(join(dir, "agents.yaml"), "agents:\n" + agents + "\n");
+  writeFileSync(join(dir, "routing.yaml"), "default_roles: {}\n");
+  writeFileSync(join(dir, "quotas.yaml"), "providers: []\n");
+  return dir;
+}
+
+async function withConfig(names: string[], run: () => Promise<void>): Promise<void> {
+  const previous = process.env.PENUMBRA_CONFIG_DIR;
+  process.env.PENUMBRA_CONFIG_DIR = seatConfig(...names);
+  try {
+    await run();
+  } finally {
+    if (previous === undefined) delete process.env.PENUMBRA_CONFIG_DIR;
+    else process.env.PENUMBRA_CONFIG_DIR = previous;
+  }
+}
+
+test("a sibling executor delivers through the primary reviewer when no sibling reviewer is registered", async () => {
+  await withConfig(["included-openai-2-executor-acp"], async () => {
+    const f = await fixture(
+      undefined,
+      undefined,
+      "one",
+      undefined,
+      "included-openai-2-executor-acp",
+    );
+    const row = await f.tick();
+    expect(row).toMatchObject({
+      state: "passed",
+      number: 21,
+      reviewer: "included-anthropic-reviewer-acp",
+    });
+    expect(f.counts).toMatchObject({ review: 1, push: 1 });
+  });
+}, 60000);
+
+test("a registered same-index sibling reviewer reviews its sibling executor", async () => {
+  await withConfig(
+    ["included-openai-2-executor-acp", "included-openai-2-reviewer-acp"],
+    async () => {
+      const f = await fixture(
+        undefined,
+        undefined,
+        "one",
+        undefined,
+        "included-openai-2-executor-acp",
+        "included-openai-2-reviewer-acp",
+      );
+      const row = await f.tick();
+      expect(row).toMatchObject({
+        state: "passed",
+        number: 21,
+        reviewer: "included-openai-2-reviewer-acp",
+      });
+      expect(f.counts).toMatchObject({ review: 1, push: 1 });
+    },
+  );
+}, 60000);
+
+test("a sibling executor keeps its provider lane and is rejected off it", async () => {
+  await withConfig(["included-openai-2-executor-acp"], async () => {
+    const f = await fixture(
+      undefined,
+      undefined,
+      "one",
+      undefined,
+      "included-openai-2-executor-acp",
+    );
+    const db = f.db();
+    let q: Queued;
+    try {
+      q = db.query<Queued, [string]>("SELECT *, NULL AS rule FROM jobs WHERE id=?").get(f.id)!;
+    } finally {
+      db.close();
+    }
+    expect(() => candidate(f.storage, { ...q, lane: "included-openai-2" }, f.p)).toThrow(
+      "Invalid delivery evidence",
+    );
+    expect(candidate(f.storage, q, f.p).reviewer).toBe("included-anthropic-reviewer-acp");
+  });
+}, 60000);
+
+test("a seat outside the delivery providers stays blocked", async () => {
+  const f = await fixture(undefined, undefined, "one", undefined, "included-acme-executor-acp");
+  await f.tick();
+  expect(f.counts.review).toBe(0);
+  expect(f.counts.push).toBe(0);
+}, 60000);
+
+test("review input accepts sibling reviewers only for delivery providers", () => {
+  const diff = "+export const value = 2;";
+  const base = {
+    project_id: "one",
+    base: "a".repeat(40),
+    diff,
+    digest: Bun.SHA256.hash(diff, "hex"),
+    context: "export const value = 1;",
+    instruction: "return a value",
+  };
+  expect(() => reviewFiles({ ...base, agent: "included-openai-2-reviewer-acp" })).not.toThrow();
+  expect(() => reviewFiles({ ...base, agent: "included-anthropic-reviewer-acp" })).not.toThrow();
+  for (const agent of [
+    "included-openai-executor-acp",
+    "included-openai-2-executor-acp",
+    "included-acme-reviewer-acp",
+    "included-reviewer-acp",
+  ])
+    expect(() => reviewFiles({ ...base, agent })).toThrow("Invalid or excluded review input");
+});
