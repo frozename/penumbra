@@ -5,7 +5,7 @@ import { isResourceKill, wrapResourceScopeArgv } from "@penumbra/core";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 
-import type { RemoteAttempt, RemoteHeavyRouting } from "./remote-heavy-routing.js";
+import type { RemoteAttempt } from "./remote-heavy-routing.js";
 import type { ShadowHeavyRunner, ShadowPreparation, ShadowResult } from "./shadow-heavy.js";
 
 import {
@@ -532,6 +532,44 @@ export async function spawnSandboxed(opts: SpawnSandboxedOpts): Promise<SpawnSan
   if (refusal !== null) return refusal;
 
   const cfg = opts.remoteHeavy?.() ?? null;
+  // #713 must-block gate: under enforcement every local route except not_heavy,
+  // and every remote route that cannot satisfy the requirement, blocks instead
+  // of running the command on the host. It is decided before any remote
+  // preparation, so a blocked spawn does no snapshot work either.
+  const gateInput = {
+    enforcement: isolationEnforcementActive(opts.isolationRequirement, cfg?.onRefusal),
+    t1Required: opts.isolationRequirement === "t1_required",
+    jobClass: context.analysis?.jobClass ?? null,
+  };
+  const blocked = (reason: string): SpawnSandboxedResult =>
+    isolationBlockedResult({
+      reason,
+      jobClass: gateInput.jobClass,
+      state: "blocked_isolation",
+      durationMs: 0,
+      argv: context.argv,
+      envKeys: context.envKeys,
+      emit: opts.isolationEvents,
+    });
+  const routing = await routeRemoteHeavy(opts, context.analysis, cfg);
+  const gateBlock = isolationGateBlock({
+    ...gateInput,
+    ...(routing.kind === "remote"
+      ? { routing: { kind: "remote", backend: routing.attempt.cfg.backend } }
+      : { routing }),
+  });
+  if (gateBlock !== null) return blocked(gateBlock);
+  if (routing.kind === "local") {
+    const localResult = await runLocalHeavySpawn(
+      opts,
+      context.argv,
+      context.env,
+      context.envKeys,
+      context.analysis,
+    );
+    return { ...localResult, executor: "local", executorFallbackReason: routing.reason };
+  }
+
   const owned =
     opts.remotePreparation === undefined &&
     cfg?.terminals === true &&
@@ -551,51 +589,16 @@ export async function spawnSandboxed(opts: SpawnSandboxedOpts): Promise<SpawnSan
           signal: opts.signal,
         })
       : undefined;
-  const prep = opts.remotePreparation ?? owned;
-  // #713 must-block gate: under enforcement every local route except not_heavy,
-  // and every remote route that cannot satisfy the requirement, blocks instead
-  // of running the command on the host.
-  const gateInput = {
-    enforcement: isolationEnforcementActive(opts.isolationRequirement, cfg?.onRefusal),
-    t1Required: opts.isolationRequirement === "t1_required",
-    jobClass: context.analysis?.jobClass ?? null,
-  };
-  const blocked = (reason: string): SpawnSandboxedResult =>
-    isolationBlockedResult({
-      reason,
-      jobClass: gateInput.jobClass,
-      state: "blocked_isolation",
-      durationMs: 0,
-      argv: context.argv,
-      envKeys: context.envKeys,
-      emit: opts.isolationEvents,
-    });
-  let routing: RemoteHeavyRouting;
   try {
-    routing = await routeRemoteHeavy(opts, context.analysis, cfg);
-    if (routing.kind === "remote") {
-      const remoteBlock = isolationGateBlock({
-        ...gateInput,
-        routing: { kind: "remote", backend: routing.attempt.cfg.backend },
-      });
-      if (remoteBlock !== null) return blocked(remoteBlock);
-      return await runRemoteHeavySpawn(opts, context, routing.attempt, prep);
-    }
+    return await runRemoteHeavySpawn(
+      opts,
+      context,
+      routing.attempt,
+      opts.remotePreparation ?? owned,
+    );
   } finally {
     owned?.dispose();
   }
-
-  const gateBlock = isolationGateBlock({ ...gateInput, routing });
-  if (gateBlock !== null) return blocked(gateBlock);
-
-  const localResult = await runLocalHeavySpawn(
-    opts,
-    context.argv,
-    context.env,
-    context.envKeys,
-    context.analysis,
-  );
-  return { ...localResult, executor: "local", executorFallbackReason: routing.reason };
 }
 
 function spawnProcess(

@@ -12,6 +12,7 @@ import { join } from "node:path";
 
 import type { IsolationEvent } from "@src/worker/isolation-policy.js";
 import { spawnSandboxed, type SpawnSandboxedResult } from "@src/worker/sandbox-spawn.js";
+import { ShadowHeavyRunner } from "@src/worker/shadow-heavy.js";
 import type { ResolvedRemoteHeavyConfig } from "@src/worker/testhost-executor.js";
 
 const tempDirs: string[] = [];
@@ -105,6 +106,28 @@ function deadlineReachedClock(): { nowMs: () => number; sleepMs: (ms: number) =>
   };
 }
 
+const quietLog = { info: (): void => undefined, warn: (): void => undefined };
+
+/** A shadow runner that counts the snapshot work it was asked to prepare. */
+class CountingShadowRunner extends ShadowHeavyRunner {
+  prepares = 0;
+
+  override prepare(
+    ...args: Parameters<ShadowHeavyRunner["prepare"]>
+  ): ReturnType<ShadowHeavyRunner["prepare"]> {
+    this.prepares += 1;
+    return super.prepare(...args);
+  }
+}
+
+function countingShadow(): CountingShadowRunner {
+  return new CountingShadowRunner({
+    available: (): boolean => true,
+    record: (): void => undefined,
+    log: quietLog,
+  });
+}
+
 function cfgFor(
   command: string[],
   overrides: Partial<ResolvedRemoteHeavyConfig> = {},
@@ -128,6 +151,7 @@ async function spawnTerminal(
     events?: IsolationEvent[];
     timeoutMs?: number;
     timing?: { nowMs: () => number; sleepMs: (ms: number) => Promise<void> };
+    shadow?: ShadowHeavyRunner;
   } = {},
 ): Promise<SpawnSandboxedResult> {
   const events = extra.events ?? [];
@@ -146,6 +170,7 @@ async function spawnTerminal(
       events.push(event);
     },
     ...(extra.timing !== undefined ? { isolationRetryTiming: extra.timing } : {}),
+    ...(extra.shadow !== undefined ? { remoteShadow: extra.shadow } : {}),
   });
 }
 
@@ -401,4 +426,20 @@ describe("isolation retry budget (fake clock)", () => {
       },
     ]);
   });
+});
+
+test("the isolation gate runs before any shadow preparation", async () => {
+  const dir = realpathSync(tempDir());
+  const client = successClient(dir);
+  const shadow = countingShadow();
+  const cfg = cfgFor([client], {
+    backend: "shadow",
+    sandboxCommand: [client],
+  });
+  const result = await spawnTerminal(dir, testArgv, cfg, {
+    isolationRequirement: "t1_required",
+    shadow,
+  });
+  expect(result.isolationState).toBe("blocked_isolation");
+  expect(shadow.prepares).toBe(0);
 });
