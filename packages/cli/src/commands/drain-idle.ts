@@ -2,8 +2,11 @@ import { Database } from "bun:sqlite";
 import { lstatSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 
+import { recoverDeadClaims } from "./dead-claims.js";
+
 // Imported by the CLI entry before anything else, so it must stay free of
-// workspace packages: an idle 20-second drain tick should cost one read.
+// workspace packages: the idle 20-second drain tick recovers dead claims and
+// then answers with one indexed query.
 export type IdleTick = "idle" | "locked" | "full";
 
 function group(args: readonly string[]): string | null | undefined {
@@ -33,12 +36,14 @@ export function idleDrainTick(args: readonly string[], storageRoot: string): Idl
   if (!file) return "full";
   let db: Database;
   try {
-    db = new Database(file, { readonly: true });
+    db = new Database(file);
   } catch {
     return "full";
   }
   try {
     db.run("PRAGMA busy_timeout=250");
+    // A dead multi-slot claim frees its slot here even when no new work is queued.
+    recoverDeadClaims(db, Date.now);
     const pending = db
       .query(
         "SELECT 1 FROM jobs INDEXED BY intake WHERE state='pending' AND (?1 IS NULL OR lane=?1) LIMIT 1",

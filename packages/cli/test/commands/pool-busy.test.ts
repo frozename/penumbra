@@ -22,6 +22,19 @@ const seats = [
   { name: "included-openai-reviewer-acp", capacity_group: { id: "openai" } },
   { name: "ungrouped-acp" },
 ];
+const wideSeats = [
+  {
+    name: "included-anthropic-executor-acp",
+    capacity_group: { id: "anthropic", max_in_flight: 2 },
+  },
+  {
+    name: "included-anthropic-reviewer-acp",
+    capacity_group: { id: "anthropic", max_in_flight: 2 },
+  },
+  { name: "included-openai-reviewer-acp", capacity_group: { id: "openai" } },
+  { name: "ungrouped-acp" },
+];
+const wideLoadSeats = (): typeof wideSeats => wideSeats;
 const executor = "included-anthropic-executor-acp";
 const peer = "included-anthropic-reviewer-acp";
 const reviewer = "included-openai-reviewer-acp";
@@ -138,7 +151,7 @@ test("the delivery reviewer probe shares the opt-in and fails closed", async () 
   expect(await poolIdle(join(root, "nonexistent"), on, loadSeats)!(executor)).toBe(false);
 });
 
-function claim(agent: string, state: string): void {
+function claim(agent: string, state: string, instruction = "go"): void {
   const q = openWorkQueue(root);
   const id = q.submit(
     {
@@ -146,7 +159,7 @@ function claim(agent: string, state: string): void {
       project_id: "cell",
       base: "a".repeat(40),
       files: ["lib.ts"],
-      instruction: "go",
+      instruction,
       maxTurns: 3,
     },
     (j) => j.agent.split("-")[1]!,
@@ -165,4 +178,45 @@ test("a running queue claim holds its pool before the daemon records its handoff
   claim(peer, "running");
   expect([...(await guard([executor, reviewer]))]).toEqual([executor]);
   expect(await poolIdle(root, on, loadSeats)!(executor)).toBe(false);
+});
+
+test("a group with headroom below its max_in_flight is not busy", () => {
+  handoff(peer, "dispatched");
+  expect([...busyPools([executor, peer], daemonProbe(db), wideSeats)]).toEqual([]);
+  handoff(executor, "pending");
+  expect([...busyPools([executor, peer], daemonProbe(db), wideSeats)]).toEqual([executor, peer]);
+});
+
+test("queue claims count toward the group max_in_flight, not merely any claim", async () => {
+  const wide = poolGuard(root, on, wideLoadSeats)!;
+  const q = openWorkQueue(root);
+  const first = q.submit(
+    {
+      agent: peer,
+      project_id: "cell",
+      base: "a".repeat(40),
+      files: ["lib.ts"],
+      instruction: "first",
+      maxTurns: 3,
+    },
+    (j) => j.agent.split("-")[1]!,
+  );
+  const second = q.submit(
+    {
+      agent: peer,
+      project_id: "cell",
+      base: "a".repeat(40),
+      files: ["lib.ts"],
+      instruction: "second",
+      maxTurns: 3,
+    },
+    (j) => j.agent.split("-")[1]!,
+  );
+  q.close();
+  const jobs = new Database(join(root, "scoped-work", "jobs.sqlite"));
+  jobs.run("UPDATE jobs SET state='running' WHERE id=?", [first]);
+  expect([...(await wide([executor, peer]))]).toEqual([]);
+  jobs.run("UPDATE jobs SET state='running' WHERE id=?", [second]);
+  jobs.close();
+  expect([...(await wide([executor, peer]))]).toEqual([executor, peer]);
 });

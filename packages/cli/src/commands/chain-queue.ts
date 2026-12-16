@@ -1,7 +1,7 @@
 import { loadProjectRegistry } from "@penumbra/core";
 import { loadAgentChatConfig } from "@penumbra/daemon/agentchat-config";
 import { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 
@@ -10,6 +10,7 @@ import type { ImplementationPin } from "./chain-implement.js";
 import { observe, policies } from "./chain-watch.js";
 import { parseWork, readWork, runWorkValue } from "./chain-work.js";
 import { resolveDaemon } from "./chain.js";
+import { recoverDeadClaims } from "./dead-claims.js";
 import { validateCorrection } from "./delivery-correction-policy.js";
 import { deliveryPolicies, validatePolicy } from "./delivery-policy.js";
 import { validateRevision } from "./delivery-revision.js";
@@ -133,7 +134,7 @@ function createDrain(db: Database, clock: () => number, storage: string): WorkQu
     expire();
     // Recovery precedes the idle fast path so a dead claim frees its slot even
     // when no new work is queued behind it.
-    releaseDeadClaims(db, clock, limitOf);
+    recoverDeadClaims(db, clock);
     if (
       !db
         .query("SELECT 1 FROM jobs WHERE state='pending' AND (? IS NULL OR lane=?) LIMIT 1")
@@ -161,16 +162,25 @@ function createDrain(db: Database, clock: () => number, storage: string): WorkQu
     });
     // Persist the claim before any external action. A crash leaves this group fenced.
     const results = await Promise.allSettled(
-      claim.immediate().map(async ({ id, job }) => {
+      claim.immediate().map(async ({ id, job, token }) => {
         let receipt: string | null = null;
         let failure = "unknown";
         try {
+          // The dispatch marker commits before the run can reach the daemon, so
+          // a crash past this point is ambiguous work that recovery fences.
+          if (
+            db.run(
+              `UPDATE jobs SET dispatching=1,updated=? WHERE id=? AND state='running' AND EXISTS(SELECT 1 FROM claims WHERE job=jobs.id AND token=?)`,
+              [clock(), id, token],
+            ).changes !== 1
+          )
+            throw new Error("Lost work claim");
           receipt = JSON.stringify(
             await run(job, (handoff) => {
               if (
                 db.run(
-                  "UPDATE jobs SET handoff_id=?,updated=? WHERE id=? AND state='running' AND handoff_id IS NULL",
-                  [handoff, clock(), id],
+                  `UPDATE jobs SET handoff_id=?,updated=? WHERE id=? AND state='running' AND handoff_id IS NULL AND EXISTS(SELECT 1 FROM claims WHERE job=jobs.id AND token=?)`,
+                  [handoff, clock(), id, token],
                 ).changes !== 1
               )
                 throw new Error("Lost dispatch identity");
@@ -181,15 +191,13 @@ function createDrain(db: Database, clock: () => number, storage: string): WorkQu
         }
         const state = receipt ? "completed" : "unconfirmed";
         if (
-          db.run("UPDATE jobs SET state=?,updated=?,receipt=? WHERE id=? AND state='running'", [
-            state,
-            clock(),
-            receipt ?? JSON.stringify({ failure }),
-            id,
-          ]).changes !== 1
+          db.run(
+            `UPDATE jobs SET state=?,updated=?,receipt=? WHERE id=? AND state='running' AND EXISTS(SELECT 1 FROM claims WHERE job=jobs.id AND token=?)`,
+            [state, clock(), receipt ?? JSON.stringify({ failure }), id, token],
+          ).changes !== 1
         )
           throw new Error("Lost work claim");
-        db.run("DELETE FROM claims WHERE job=?", [id]);
+        db.run("DELETE FROM claims WHERE job=? AND token=?", [id, token]);
         return { id, state };
       }),
     );
@@ -205,6 +213,8 @@ function createDrain(db: Database, clock: () => number, storage: string): WorkQu
 
 // One claim transaction per drain: BEGIN IMMEDIATE serialises writers, so the
 // per-lane running count below fences concurrent claimers at the group cap.
+// Each claim carries the group cap and a per-claim token, so recovery reads the
+// slot count without config and a stale completion can never match a re-claim.
 function selectClaims(
   db: Database,
   clock: () => number,
@@ -216,7 +226,7 @@ function selectClaims(
   occupied: ReadonlySet<string>,
   limitOf: ClaimLimit,
   deferred: DrainResult,
-): { id: string; job: Job }[] {
+): { id: string; job: Job; token: string }[] {
   const running = new Map(
     db
       .query<{ lane: string; used: number }, []>(
@@ -231,7 +241,7 @@ function selectClaims(
       [string | null, string | null]
     >(`SELECT ${columns},request FROM jobs WHERE state='pending' AND (? IS NULL OR lane=?) ORDER BY created,rowid`)
     .all(group ?? null, group ?? null);
-  const selected: { id: string; job: Job }[] = [];
+  const selected: { id: string; job: Job; token: string }[] = [];
   for (const row of rows) {
     const used = running.get(row.lane) ?? 0;
     const cap = limitOf(row.lane);
@@ -246,49 +256,19 @@ function selectClaims(
       deferred.push({ id: row.id, state: "pending", deferred: "capacity" });
       continue;
     }
-    db.run("UPDATE jobs SET state='running',updated=? WHERE id=?", [clock(), row.id]);
-    db.run("INSERT OR REPLACE INTO claims(job,pid) VALUES(?,?)", [row.id, process.pid]);
+    const token = randomUUID();
+    db.run("UPDATE jobs SET state='running',updated=?,dispatching=0 WHERE id=?", [clock(), row.id]);
+    db.run("INSERT OR REPLACE INTO claims(job,pid,max_in_flight,token) VALUES(?,?,?,?)", [
+      row.id,
+      process.pid,
+      cap,
+      token,
+    ]);
+    // Claims made in this loop count toward the group cap immediately.
     running.set(row.lane, used + 1);
-    selected.push({ job, id: row.id });
+    selected.push({ job, id: row.id, token });
   }
   return selected;
-}
-
-// A crashed claimant leaves its claim running. Only multi-claim groups recover:
-// a live owner keeps the claim, a dead owner frees the slot without replaying
-// work that already reached the daemon.
-function claimOwnerAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error: unknown) {
-    return (error as { code?: unknown }).code === "EPERM";
-  }
-}
-
-function releaseDeadClaims(db: Database, clock: () => number, limitOf: ClaimLimit): void {
-  const rows = db
-    .query<
-      { id: string; lane: string; handoff_id: string | null; pid: number },
-      []
-    >("SELECT jobs.id,jobs.lane,jobs.handoff_id,claims.pid FROM jobs JOIN claims ON claims.job=jobs.id WHERE jobs.state='running'")
-    .all();
-  for (const row of rows) {
-    if (limitOf(row.lane) === 1 || !Number.isInteger(row.pid)) continue;
-    if (row.pid > 0 && claimOwnerAlive(row.pid)) continue;
-    if (row.handoff_id === null) {
-      db.run("UPDATE jobs SET state='pending',updated=? WHERE id=? AND state='running'", [
-        clock(),
-        row.id,
-      ]);
-    } else {
-      db.run(
-        "UPDATE jobs SET state='unconfirmed',receipt=?,updated=? WHERE id=? AND state='running'",
-        [JSON.stringify({ failure: "crashed" }), clock(), row.id],
-      );
-    }
-    db.run("DELETE FROM claims WHERE job=?", [row.id]);
-  }
 }
 
 // Claiming behind a live handoff in the same provider pool risks a gateway
@@ -310,6 +290,32 @@ async function probe(
   if (!agents.length) return new Set();
   return await busy(agents).catch(() => new Set(agents));
 }
+function migrateQueueSchema(db: Database, clock: () => number): void {
+  // Groups above one concurrent claim need the per-lane unique index gone;
+  // BEGIN IMMEDIATE fencing counts running claims inside the claim transaction.
+  db.run("DROP INDEX IF EXISTS active_lane");
+  const hasColumn = (table: string, name: string): boolean =>
+    db
+      .query<
+        { one: number },
+        [string, string]
+      >("SELECT 1 AS one FROM pragma_table_info(?1) WHERE name=?2 LIMIT 1")
+      .get(table, name)?.one === 1;
+  if (!hasColumn("jobs", "dispatching"))
+    db.run("ALTER TABLE jobs ADD COLUMN dispatching INTEGER NOT NULL DEFAULT 0");
+  if (!hasColumn("claims", "max_in_flight"))
+    db.run("ALTER TABLE claims ADD COLUMN max_in_flight INTEGER NOT NULL DEFAULT 1");
+  if (!hasColumn("claims", "token"))
+    db.run("ALTER TABLE claims ADD COLUMN token TEXT NOT NULL DEFAULT ''");
+  db.run("DELETE FROM claims WHERE job NOT IN(SELECT id FROM jobs WHERE state='running')");
+  // A running row without a claim predates claim recovery: the daemon may hold
+  // its work, so fence it instead of leaving it invisible to recovery.
+  db.run(
+    "UPDATE jobs SET state='unconfirmed',receipt=?,updated=? WHERE state='running' AND NOT EXISTS(SELECT 1 FROM claims WHERE job=jobs.id)",
+    [JSON.stringify({ failure: "crashed" }), clock()],
+  );
+}
+
 export function openWorkQueue(storageRoot: string, clock: () => number = Date.now): WorkQueue {
   const dir = join(realpathSync(storageRoot), "scoped-work");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -322,10 +328,7 @@ export function openWorkQueue(storageRoot: string, clock: () => number = Date.no
  CREATE TABLE IF NOT EXISTS pickups(rule TEXT NOT NULL,revision TEXT NOT NULL,fingerprint TEXT NOT NULL,job TEXT NOT NULL UNIQUE,PRIMARY KEY(rule,fingerprint));
  CREATE TABLE IF NOT EXISTS claims(job TEXT PRIMARY KEY,pid INTEGER NOT NULL);
  CREATE INDEX IF NOT EXISTS intake ON jobs(state,created);`);
-  // Groups above one concurrent claim need the per-lane unique index gone;
-  // BEGIN IMMEDIATE fencing counts running claims inside the claim transaction.
-  db.run("DROP INDEX IF EXISTS active_lane");
-  db.run("DELETE FROM claims WHERE job NOT IN(SELECT id FROM jobs WHERE state='running')");
+  migrateQueueSchema(db, clock);
   const list = (): Row[] =>
     db.query<Row, []>(`SELECT ${columns} FROM jobs ORDER BY rowid DESC LIMIT 100`).all();
   function detail(id: string): Row & { receipt: unknown } {
@@ -345,7 +348,7 @@ export function openWorkQueue(storageRoot: string, clock: () => number = Date.no
     const id = createHash("sha256").update(request).digest("hex");
     const now = clock();
     db.run(
-      "INSERT INTO jobs VALUES(?,?,?,?,'pending',?,?,?,NULL,NULL) ON CONFLICT(id) DO NOTHING",
+      "INSERT INTO jobs(id,agent,lane,project_id,state,created,updated,request) VALUES(?,?,?,?,'pending',?,?,?) ON CONFLICT(id) DO NOTHING",
       [id, job.agent, group, job.project_id, now, now, request],
     );
     return id;
@@ -428,11 +431,15 @@ export function openWorkQueue(storageRoot: string, clock: () => number = Date.no
 }
 
 type SeatLimits = { capacity_group?: { id: string; max_in_flight: number } };
-function capacityLimits(seats: readonly SeatLimits[]): Map<string, number> {
+export function capacityLimits(seats: readonly SeatLimits[]): Map<string, number> {
   const limits = new Map<string, number>();
   for (const seat of seats) {
     const group = seat.capacity_group;
-    if (group !== undefined) limits.set(group.id, group.max_in_flight);
+    if (group === undefined) continue;
+    const seen = limits.get(group.id);
+    if (seen !== undefined && seen !== group.max_in_flight)
+      throw new Error("Capacity group " + group.id + " mixes seats with different max_in_flight");
+    limits.set(group.id, group.max_in_flight);
   }
   return limits;
 }

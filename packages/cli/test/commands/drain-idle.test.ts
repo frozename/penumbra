@@ -83,6 +83,26 @@ test("a missing, unindexed or unsafe queue falls through to the full path", () =
   expect(idleDrainTick(["chain", "drain", "first"], open)).toBe("full");
 });
 
+test("the idle tick recovers a dead multi-slot claim before deciding", () => {
+  const dir = root();
+  const q = openWorkQueue(dir);
+  const id = q.submit(job, lane);
+  q.close();
+  const db = new Database(join(dir, "scoped-work", "jobs.sqlite"));
+  db.run("UPDATE jobs SET state='running',dispatching=0 WHERE id=?", [id]);
+  db.run("INSERT INTO claims(job,pid,max_in_flight,token) VALUES(?,?,?,?)", [
+    id,
+    2147483646,
+    2,
+    "t",
+  ]);
+  db.close();
+  expect(idleDrainTick(["chain", "drain", "first"], dir)).toBe("full");
+  const check = openWorkQueue(dir);
+  expect(check.detail(id)).toMatchObject({ state: "pending", handoff_id: null });
+  check.close();
+});
+
 test("only a well-formed drain command is eligible", () => {
   const dir = seeded(false);
   for (const args of [

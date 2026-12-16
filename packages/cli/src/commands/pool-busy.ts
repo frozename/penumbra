@@ -6,38 +6,48 @@ import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 
-type Seat = { name: string; capacity_group?: { id: string } };
-type Probe = (members: readonly string[]) => boolean;
+type Seat = { name: string; capacity_group?: { id: string; max_in_flight?: number } };
+type Probe = (members: readonly string[], cap: number) => boolean;
 
 // A handoff queued behind the shared cap starts the moment the pool frees, often
-// before the gateway settles the previous attempt, so any live member handoff defers.
-// Redirects run on redirected_to, and the daemon's own in-flight count adds terminal
-// rows whose worker dispatch is still open.
+// before the gateway settles the previous attempt, so a group with live work defers
+// once its in-flight count reaches the group's max_in_flight. Redirects run on
+// redirected_to, and the daemon's own in-flight count adds dispatched rows and
+// terminal rows whose worker dispatch is still open.
 export function daemonProbe(db: Database): Probe {
-  return (members) => {
+  return (members, cap) => {
     const marks = members.map(() => "?").join(",");
-    const live = db
-      .query<{ one: number }, string[]>(
-        `SELECT 1 AS one FROM handoffs
-          WHERE status IN ('pending', 'approved', 'redirected', 'dispatched')
-            AND (to_agent IN (${marks}) OR redirected_to IN (${marks}))
-          LIMIT 1`,
-      )
-      .get(...members, ...members);
-    return live !== null || countProviderInFlight({ db, providerQuotas: [] }, [...members]) > 0;
+    const queued =
+      db
+        .query<{ n: number }, string[]>(
+          `SELECT COUNT(*) AS n FROM handoffs
+            WHERE status IN ('pending', 'approved', 'redirected')
+              AND (to_agent IN (${marks}) OR redirected_to IN (${marks}))`,
+        )
+        .get(...members, ...members)?.n ?? 0;
+    const rerouted =
+      db
+        .query<{ n: number }, string[]>(
+          `SELECT COUNT(*) AS n FROM handoffs
+            WHERE status='dispatched' AND redirected_to IN (${marks}) AND to_agent NOT IN (${marks})`,
+        )
+        .get(...members, ...members)?.n ?? 0;
+    return (
+      queued + rerouted + countProviderInFlight({ db, providerQuotas: [] }, [...members]) >= cap
+    );
   };
 }
 
 // A drain persists its running claim before the daemon records the handoff.
 function claimProbe(jobs: Database | null): Probe {
-  return (members) =>
+  return (members, cap) =>
     jobs !== null &&
-    jobs
+    (jobs
       .query<
-        { one: number },
+        { n: number },
         string[]
-      >(`SELECT 1 AS one FROM jobs WHERE state='running' AND agent IN (${members.map(() => "?").join(",")}) LIMIT 1`)
-      .get(...members) !== null;
+      >(`SELECT COUNT(*) AS n FROM jobs WHERE state='running' AND agent IN (${members.map(() => "?").join(",")})`)
+      .get(...members)?.n ?? 0) >= cap;
 }
 
 export function busyPools(
@@ -47,9 +57,13 @@ export function busyPools(
 ): Set<string> {
   return new Set(
     agents.filter((agent) => {
-      const group = seats.find((s) => s.name === agent)?.capacity_group?.id;
+      const group = seats.find((s) => s.name === agent)?.capacity_group;
       if (group === undefined) return true;
-      return probe(seats.filter((s) => s.capacity_group?.id === group).map((s) => s.name));
+      const cap = group.max_in_flight ?? 1;
+      return probe(
+        seats.filter((s) => s.capacity_group?.id === group.id).map((s) => s.name),
+        cap,
+      );
     }),
   );
 }
@@ -68,7 +82,11 @@ function readBusy(
     if (existsSync(file)) jobs = new Database(file, { readonly: true });
     const daemon = daemonProbe(db);
     const claims = claimProbe(jobs);
-    return busyPools(agents, (members) => daemon(members) || claims(members), seats());
+    return busyPools(
+      agents,
+      (members, cap) => daemon(members, cap) || claims(members, cap),
+      seats(),
+    );
   } finally {
     jobs?.close();
     db.close();
