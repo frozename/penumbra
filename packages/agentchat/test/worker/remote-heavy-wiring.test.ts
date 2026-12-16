@@ -198,11 +198,18 @@ describe("reconciler shard pilot wiring", () => {
     expect(calls.some((argv) => argv.includes("status"))).toBe(false);
     const probes = calls.filter((argv) => argv[1] === "probe");
     expect(probes).toEqual([["testhost-run-fake", "probe", "--host", "macbook"]]);
-    const lockChecks = calls.filter((argv) => argv.includes("-c"));
+    // Hookless policy: every host-side git call carries `-c core.hooksPath=/dev/null`,
+    // so the slot-lock check is matched by its own `python -I -c` shape, not by any `-c`.
+    const lockChecks = calls.filter((argv) => argv[1] === "-I" && argv[2] === "-c");
     expect(lockChecks).toHaveLength(1);
     expect(lockChecks[0]?.slice(-3)).toEqual(
       [0, 1, 2].map((i) => join(root, ".penumbra", "locks", `remote-macbook-${String(i)}.lock`)),
     );
+    const gitCalls = calls.filter((argv) => argv[0] === "git");
+    expect(gitCalls.length).toBeGreaterThan(0);
+    for (const argv of gitCalls) {
+      expect(argv.slice(0, 3)).toEqual(["git", "-c", "core.hooksPath=/dev/null"]);
+    }
     const runs = calls.filter((argv) => argv[1] === "run");
     expect(runs).toHaveLength(2);
     for (const argv of runs) {
