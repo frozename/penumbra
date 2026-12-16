@@ -29,13 +29,21 @@ Seat-home outputs, mutable during a session:
 | ------------------------------------------------ | ----------------------------------- | ---------------------- |
 | `$HOME/profile/**`                               | Pi agent dir: settings state, auth, caches, `pi-debug.log` | shared by every session of the seat |
 | `$HOME/sessions/**`                              | Pi session dir (`--session-dir`): session-state entries | per-session ids, one shared directory |
-| anything the agent writes under the child cwd    | the agent                           | shared: cwd is `$HOME/work` (offline seat) or the registered worktree (scoped production) |
+| anything the agent writes under the child cwd    | the agent                           | shared: the child cwd is `$HOME/work` in both modes; the scoped launcher records its start directory (the registered checkout) in `PENUMBRA_LAUNCH_ROOT`, then changes to it |
 | `$HOME/jobs/<dispatch-uuid>/claim-<n>`           | preload gate, `O_EXCL` create       | per dispatch           |
 | `$HOME/jobs/<dispatch-uuid>/answer-<n>.tmp` -> `answer-<n>` | preload gate (`work-session.ts`), temp + rename | per dispatch, per turn |
 | `$HOME/jobs/<dispatch-uuid>/permit-<n>`, `stop`  | host coordinator, not the child     | per dispatch           |
 
 State and paths that are not plain seat-home files:
 
+- **The scoped jobs directory is shared.** In scoped mode `$HOME/jobs` is a
+  link to the worker host's shared scoped-jobs directory — the private
+  directory that `sessionDirectory()` in
+  `packages/cli/src/commands/chain-work.ts` resolves — so the `jobs` rows
+  above are the only mutable paths that leave the seat home. Each dispatch
+  still owns its own UUID-named subdirectory and the CLI removes it on
+  ordinary exit, so sibling seats never write the same files; the directory
+  itself is shared state.
 - **Preload nonce state is per process.** The scoped preload
   (`loopback.ts`) installs `__penumbraWorkGate` and a one-shot `sent` flag as
   in-memory closure state in the child; the dispatch nonce arrives in the
@@ -113,8 +121,10 @@ example `included-openai-executor-2-acp` next to
 - passes the same qualification as the first seat (profile content, request
   body approval, health gate).
 
-Because every mutable path above lives inside the seat home, N sibling homes
-give N isolated sessions with no code change.
+Except for the shared scoped-jobs link, every mutable path above lives
+inside the seat home, and the gate writes there only inside each dispatch's
+own UUID-named subdirectory, so N sibling homes give N isolated sessions
+with no code change.
 
 What sibling seats buy depends on the dispatch path. Direct `chain_start`
 scales with the group: the daemon admits in-flight handoffs per capacity
