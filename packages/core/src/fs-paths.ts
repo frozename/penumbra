@@ -222,13 +222,13 @@ const GIT_AUTOMATION_SEGMENT = new Set<string>([
 
 // Prefix/extension families the exact-name set cannot enumerate: every
 // .lintstagedrc* variant, lint-staged.config.<ext>, .simple-git-hooks* and
-// simple-git-hooks.<config ext>, husky v4's .huskyrc[.<ext>] and
-// husky.config.<ext>.
+// simple-git-hooks.<config or script ext> (the tool loads .js/.cjs/.mjs
+// configs too), husky v4's .huskyrc[.<ext>] and husky.config.<ext>.
 const GIT_AUTOMATION_SEGMENT_PATTERNS: readonly RegExp[] = [
   /^\.lintstagedrc.*$/,
   /^lint-staged\.config\..+$/,
   /^\.simple-git-hooks.*$/,
-  /^simple-git-hooks\.(?:json|jsonc|ya?ml|toml)$/,
+  /^simple-git-hooks\.(?:js|cjs|mjs|json|jsonc|ya?ml|toml)$/,
   /^\.huskyrc$/,
   /^\.huskyrc\..+$/,
   /^husky\.config\..+$/,

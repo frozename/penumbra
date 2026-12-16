@@ -380,6 +380,9 @@ describe("isGitAutomationPath", () => {
       ".simple-git-hooks",
       ".simple-git-hooks.json",
       "simple-git-hooks.json",
+      "simple-git-hooks.js",
+      "simple-git-hooks.cjs",
+      "simple-git-hooks.mjs",
       "simple-git-hooks.yml",
       "deep/dir/lint-staged.config.ts",
     ]) {
