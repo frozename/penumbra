@@ -7,7 +7,12 @@ import { createLogger, type Logger } from "../logger.js";
 import { isResourceKill, wrapResourceScopeArgv } from "../process/resource-scope.js";
 import { classifyBranchLandStatus } from "./branch-land-probe.js";
 import { resolveHandoffBranchName } from "./branch-name.js";
-import { classifyGitHooks, detectHookInstallerArgv, type WorktreeGitHooks } from "./git-hooks.js";
+import {
+  classifyGitHooks,
+  detectHookInstallerArgv,
+  hooklessGitEnv,
+  type WorktreeGitHooks,
+} from "./git-hooks.js";
 import {
   assertInstallBinariesOnPath,
   type PackageManager,
@@ -411,6 +416,17 @@ export class WorktreeManager {
     return this.runner("git", args, { ...opts, encoding: "utf8" });
   }
 
+  // Worktree/staging plumbing never executes the host repo's hooks: the refs
+  // it materialises are agent-owned and may carry package.json-embedded hook
+  // configs the path fence cannot see (post-checkout on add/checkout,
+  // reference-transaction on branch -f).
+  private gitHookless(
+    args: string[],
+    opts?: { cwd?: string; timeout?: number },
+  ): Promise<{ stdout: string; stderr: string }> {
+    return this.runner("git", args, { ...opts, encoding: "utf8", env: hooklessGitEnv() });
+  }
+
   private async readHooksPath(wtPath: string): Promise<string | null> {
     try {
       const { stdout } = await this.git(["-C", wtPath, "config", "--get", "core.hooksPath"]);
@@ -512,7 +528,7 @@ export class WorktreeManager {
     while (minSuffix <= 99) {
       const branchName = await this.availableBranchName(repoRoot, requestedName, minSuffix);
       try {
-        await this.git(["-C", wtPath, "checkout", "-b", branchName]);
+        await this.gitHookless(["-C", wtPath, "checkout", "-b", branchName]);
         return branchName;
       } catch (err) {
         if (!this.isBranchAlreadyExistsCheckoutError(err)) throw err;
@@ -710,7 +726,7 @@ export class WorktreeManager {
     // Kept outside the destructive-cleanup try so a `git worktree add`
     // failure does not fall into removePartialWorktree; whatever partial
     // state git left is reaped later by the grace-period GC.
-    await this.git(["worktree", "add", "--detach", wtPath, baseRef], { cwd: repoRoot });
+    await this.gitHookless(["worktree", "add", "--detach", wtPath, baseRef], { cwd: repoRoot });
 
     let createdBranchName: string | null = null;
     try {
@@ -1142,8 +1158,10 @@ export class WorktreeManager {
     // break those reads. The worktree-gc sweeper reaps stage/* refs only
     // once every handoff whose branch_base points at the ref is terminal
     // + past grace.
-    await this.git(["-C", repoRoot, "branch", "-f", stageBranch, firstRef]);
-    await this.git(["-C", repoRoot, "worktree", "add", "--detach", scratchPath, stageBranch]);
+    await this.gitHookless(["-C", repoRoot, "branch", "-f", stageBranch, firstRef]);
+    await this.gitHookless(["worktree", "add", "--detach", scratchPath, stageBranch], {
+      cwd: repoRoot,
+    });
 
     // Agentic branches (deny_sensitive seats) stage-merge with git hooks
     // disabled: package.json-embedded hook configs are invisible to the path
@@ -1171,7 +1189,7 @@ export class WorktreeManager {
       }
       const { stdout } = await this.git(["-C", scratchPath, "rev-parse", "HEAD"]);
       const headSha = stdout.trim();
-      await this.git(["-C", repoRoot, "branch", "-f", stageBranch, headSha]);
+      await this.gitHookless(["-C", repoRoot, "branch", "-f", stageBranch, headSha]);
       return stageBranch;
     } finally {
       try {

@@ -104,3 +104,18 @@ export function classifyGitHooks(wtPath: string, configured: string | null): Wor
   );
   return { status: installed ? "installed" : "empty", configured };
 }
+
+/**
+ * Environment that disables every git hook for the child process through the
+ * GIT_CONFIG_* config-injection mechanism (git >= 2.31). Worktree plumbing
+ * that materialises agent-owned refs uses it instead of an argv `-c` prefix:
+ * the hook fence must not change the argv shape callers and fixtures match.
+ */
+export function hooklessGitEnv(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "core.hooksPath",
+    GIT_CONFIG_VALUE_0: "/dev/null",
+  };
+}
