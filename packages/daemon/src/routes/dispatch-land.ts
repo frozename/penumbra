@@ -232,45 +232,55 @@ function evictTerminalDispatchLandTasks(opts: {
   runDispatchLandCapacitySweep(maxSize);
 }
 
-// Test-only handle: exposes the module-scoped Map and eviction routine so
-// regression tests can exercise the policy without standing up real lands.
+// Test-only handle: exposes the module-scoped Map, the eviction routine and
+// the squash-merge/commit steps so regression tests can exercise the policy
+// without standing up real lands.
 export const __dispatchLandInternalsForTest = {
   tasks: dispatchLandTasks,
   evict: evictTerminalDispatchLandTasks,
   TTL_MS: DISPATCH_LAND_TERMINAL_TTL_MS,
   MAX_SIZE: DISPATCH_LAND_TASKS_MAX,
+  performLandSquashMerge,
+  performLandSquashCommit,
 };
+
+// The production land runner: every git invocation fences repository hooks
+// via the environment, so a landing never runs hook scripts shipped by the
+// target repository, agentic seat or plain seat alike.
+export function hooklessRunGit(repoDir: string): DispatchLandDeps["runGit"] {
+  return (args, opts) =>
+    new Promise((resolve, reject) => {
+      const cwd = opts?.cwd ?? repoDir;
+      const proc = spawn("git", ["-C", cwd, ...args], {
+        shell: false,
+        env: hooklessGitEnv(),
+      });
+      let stdout = "";
+      let stderr = "";
+      proc.stdout.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString();
+      });
+      proc.stderr.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString();
+      });
+      proc.on("error", reject);
+      if (opts?.stdin !== undefined) {
+        proc.stdin.write(opts.stdin);
+      }
+      proc.stdin.end();
+      proc.on("close", (code) => {
+        resolve({
+          code: code ?? -1,
+          stdout,
+          stderr,
+        });
+      });
+    });
+}
 
 function createDefaultDeps(services: Services, repoDir: string): DispatchLandDeps {
   return {
-    runGit: (args, opts) =>
-      new Promise((resolve, reject) => {
-        const cwd = opts?.cwd ?? repoDir;
-        const proc = spawn("git", ["-C", cwd, ...args], {
-          shell: false,
-          env: hooklessGitEnv(),
-        });
-        let stdout = "";
-        let stderr = "";
-        proc.stdout.on("data", (chunk: Buffer) => {
-          stdout += chunk.toString();
-        });
-        proc.stderr.on("data", (chunk: Buffer) => {
-          stderr += chunk.toString();
-        });
-        proc.on("error", reject);
-        if (opts?.stdin !== undefined) {
-          proc.stdin.write(opts.stdin);
-        }
-        proc.stdin.end();
-        proc.on("close", (code) => {
-          resolve({
-            code: code ?? -1,
-            stdout,
-            stderr,
-          });
-        });
-      }),
+    runGit: hooklessRunGit(repoDir),
     gh: createGhCliClient({ repoDir }),
     now: services.clock,
     findConcurrentPrs: landConcurrentPrsFinder({ cwd: repoDir }),
@@ -730,11 +740,13 @@ async function resolveLandCommitMessage(
   return { message: result.stdout.trim() };
 }
 
-// Agentic branches (deny_sensitive seats) run git with hooks disabled: hook
-// configs embedded in package.json (lint-staged, husky v4, simple-git-hooks)
-// are invisible to the path fence, and executing them during landing would
-// run unreviewed code on the host checkout. Non-agentic invocations stay
-// verbatim.
+// Every landing runs hookless: the default runGit factory fences
+// core.hooksPath=/dev/null via the environment for agentic and plain seats
+// alike. Hook configs embedded in package.json (lint-staged, husky v4,
+// simple-git-hooks) are invisible to the path fence, and executing them
+// during landing would run unreviewed code on the host checkout. Agentic
+// branches (deny_sensitive seats) additionally pass the argv prefix and
+// --no-verify as defense in depth.
 const HOOKLESS_GIT_PREFIX = ["-c", "core.hooksPath=/dev/null"] as const;
 
 async function performLandSquashMerge(
