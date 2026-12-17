@@ -471,6 +471,8 @@ async function runCommand(
 ): Promise<CommandResult & { timedOut?: boolean }> {
   const { signal } = options;
   return await whileActive(signal, async () => {
+    // The fence for git argv lives in startCommand's hooklessGitEnv env below;
+    // an injected deps.exec is test-side and must apply its own fence.
     const run: CommandRun = exec
       ? { promise: exec(argv, { cwd, ...(signal ? { signal } : {}) }), cancel: noop }
       : startCommand(argv, cwd, options);
@@ -2165,6 +2167,8 @@ function coreInstallRunner(ctx: ReconcileCtx): WorktreeCommandRunner | undefined
   if (!exec && !ctx.signal) return undefined;
   return async (cmd, args, opts) => {
     const execOpts: ReconcilerExecOptions = { ...opts, cwd: opts?.cwd ?? process.cwd() };
+    // git argv is fenced downstream: startCommand applies hooklessGitEnv when
+    // the binary is git; an injected deps.exec must fence on its own.
     if (exec) return await whileActive(ctx.signal, () => exec([cmd, ...args], execOpts));
 
     const result = await runCommand(

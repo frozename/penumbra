@@ -10,8 +10,12 @@ import { join, resolve } from "node:path";
 //
 // Variable indirection (an execFile(cmd, …) runner whose callers pass "git")
 // is caught two levels down: any scanned file that both contains a git string
-// literal and spawns through a variable binary must carry the fence marker or
-// an allowlist entry, because the binary itself is not visible in the call.
+// literal and spawns through a variable binary must carry the fence marker
+// NEAR THE CALL or an allowlist entry, because the binary itself is not
+// visible in the call. The check is per call site: a fence marker elsewhere
+// in the file (another runner's env, a distant import use) does not exempt
+// this runner. Promisified aliases (execFileAsync, or a promisify(execFile)
+// binding under any name) are indirection too and get the same treatment.
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 
@@ -46,11 +50,18 @@ const GIT_SPAWN_PATTERN =
   /\b(?:Bun\.)?(?:spawn|exec)\w*\s*\(\s*(?:\[\s*)?("|'|`)(?:\/usr\/bin\/)?git(?:\1|\s)|\bcmd:\s*\[\s*("|'|`)(?:\/usr\/bin\/)?git\2|\$\s*`\s*(?:\/usr\/bin\/)?git\b/g;
 
 // Variable indirection: a spawn/exec whose binary arrives as a parameter
-// (execFile(cmd, …), spawn(file, …), Bun.spawnSync([bin, …args])). The first
-// argument must not be a quote-delimited literal (the pattern above covers
-// those) and must not be the bare git binary.
+// (execFile(cmd, …), spawn(file, …), Bun.spawnSync([bin, …args]), or the
+// promisified execFileAsync(cmd, …)). The first argument must not be a
+// quote-delimited literal (the pattern above covers those) and must not be
+// the bare git binary.
 const GIT_INDIRECT_SPAWN_PATTERN =
-  /(?<![.\w$])(?:Bun\.)?(?:spawn|exec)(?:File)?(?:Sync)?\s*\(\s*(?:\[\s*)?(?!(?:"|'|`)(?:\/usr\/bin\/)?git\b)([A-Za-z_$][\w$]*(?:\.[\w$]+)?)\s*(?:,\s*\.\.\.[\w$]+)?\s*[,)\]]/g;
+  /(?<![.\w$])(?:Bun\.)?(?:spawn|exec)(?:File)?(?:Async|Sync)?\s*\(\s*(?:\[\s*)?(?!(?:"|'|`)(?:\/usr\/bin\/)?git\b)([A-Za-z_$][\w$]*(?:\.[\w$]+)?)\s*(?:,\s*\.\.\.[\w$]+)?\s*[,)\]]/g;
+
+// A promisify(spawn|exec…) binding under any name is an indirect runner:
+// every call to the alias is a candidate indirect spawn. Bindings whose name
+// still starts with spawn/exec are already covered by the pattern above.
+const PROMISIFY_ALIAS_PATTERN =
+  /(?<![.\w$])([A-Za-z_$][\w$]*)\s*=\s*promisify(?:Sync)?\s*\(\s*(?:[A-Za-z_$][\w$]*\.)?(?:spawn|exec)\w*\s*\)/g;
 
 // A git binary string literal anywhere in the file marks it as a file whose
 // variable-indirection spawns can receive "git".
@@ -114,12 +125,30 @@ function scanSource(relPath: string, source: string): Violation[] {
     if (FENCE_MARKER_PATTERN.test(window)) continue;
     violations.push(violationAt(relPath, source, start));
   }
-  // Variable indirection: the binary is not visible at the call, so the whole
-  // file is the unit — a runner that can receive "git" must route through the
-  // hookless helpers (or the fence marker must be present) or be allowlisted.
-  if (GIT_LITERAL_PATTERN.test(source) && !FENCE_MARKER_PATTERN.test(source)) {
-    for (const match of source.matchAll(GIT_INDIRECT_SPAWN_PATTERN)) {
-      violations.push(violationAt(relPath, source, match.index ?? 0));
+  // Variable indirection: the binary is not visible at the call, so each
+  // call site that can receive "git" (any file with a git string literal)
+  // must carry the fence marker near the call itself — a marker elsewhere in
+  // the file exempts nothing. Promisified aliases contribute their call sites
+  // as well.
+  if (GIT_LITERAL_PATTERN.test(source)) {
+    const callSites: RegExpMatchArray[] = [...source.matchAll(GIT_INDIRECT_SPAWN_PATTERN)];
+    for (const alias of source.matchAll(PROMISIFY_ALIAS_PATTERN)) {
+      const name = alias[1] ?? "";
+      if (/^(?:Bun\.)?(?:spawn|exec)/.test(name)) continue;
+      const callPattern = new RegExp(`(?<![.\\w$])${name}\\s*\\(`, "g");
+      callSites.push(...source.matchAll(callPattern));
+    }
+    const seen = new Set<number>();
+    for (const match of callSites) {
+      const start = match.index ?? 0;
+      if (seen.has(start)) continue;
+      seen.add(start);
+      const window = source.slice(
+        Math.max(0, start - FENCE_WINDOW_BEFORE_CHARS),
+        start + FENCE_WINDOW_AFTER_CHARS,
+      );
+      if (FENCE_MARKER_PATTERN.test(window)) continue;
+      violations.push(violationAt(relPath, source, start));
     }
   }
   return violations;
@@ -198,6 +227,22 @@ describe("git spawn form detection", () => {
         'runDelivery("git");',
       ].join("\n"),
     ],
+    [
+      "execFileAsync (promisified execFile) through a cmd parameter",
+      [
+        "const execFileAsync = promisify(execFileCb);",
+        "const runTool = (cmd: string, args: string[]): void => execFileAsync(cmd, args);",
+        'runTool("git", ["status"]);',
+      ].join("\n"),
+    ],
+    [
+      "a promisify(execFile) binding under an unrelated name",
+      [
+        "const runGit = promisify(execFileCb);",
+        "const run = (cmd: string, args: string[]): void => runGit(cmd, args);",
+        'runGit("git", ["status"]);',
+      ].join("\n"),
+    ],
     ["simple-git import", 'import { simpleGit } from "simple-git";'],
     ["simple-git side-effect import", 'import "simple-git";'],
     ["simple-git dynamic import", 'const mod = await import("simple-git");'],
@@ -218,6 +263,14 @@ describe("git spawn form detection", () => {
     [
       "a variable-indirection spawn with no git literal in the file",
       "const runTool = (cmd: string, args: string[]): void => execFile(cmd, args);",
+    ],
+    [
+      "a promisify alias in a file with no git literal",
+      [
+        "const runGit = promisify(execFileCb);",
+        "const run = (cmd: string, args: string[]): void => runGit(cmd, args);",
+        'run("rg", ["pattern"]);',
+      ].join("\n"),
     ],
     [
       "a fenced variable-indirection runner",
@@ -268,6 +321,21 @@ describe("fence window behavior", () => {
     const filler = "const note = 1;\n".repeat(200);
     const source = ['execFileSync("git", ["status"]);', filler].join("\n");
     expect(scanSource("packages/core/src/probe.ts", source)).toHaveLength(1);
+  });
+
+  test("a fence marker elsewhere in the file does not exempt another unfenced runner", () => {
+    const filler = "const note = 1;\n".repeat(120);
+    const source = [
+      "const fencedEnv = hooklessGitEnv();",
+      "const runFenced = (cmd: string, args: string[]): void =>",
+      "  execFile(cmd, args, { env: fencedEnv });",
+      filler,
+      "const runRaw = (cmd: string, args: string[]): void => execFile(cmd, args);",
+      'runFenced("git", ["status"]);',
+      'runRaw("git", ["status"]);',
+    ].join("\n");
+    const violations = scanSource("packages/core/src/probe.ts", source);
+    expect(violations.map((v): string => v.snippet)).toEqual(["execFile(cmd, args);"]);
   });
 
   test("a simple-git import is a violation even when the file is otherwise fenced", () => {
