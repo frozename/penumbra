@@ -43,14 +43,19 @@ export function createDispatchEventsRetentionWorker(
         // t1-stamped draft, task or handoff silently become unconstrained, so
         // retention excludes them fail-closed and everything else prunes as
         // before. No schema change and no backfill: the existing rows stay
-        // protected.
+        // protected. The NOT IN list and the LIMIT bind slot are derived from
+        // the array length, so adding an exempt kind can never shift the
+        // batchSize parameter into the kind list.
+        const exemptKinds = ISOLATION_REQUIREMENT_NON_PRUNED_KINDS;
+        const kindPlaceholders = exemptKinds.map((_kind, i) => `?${String(i + 2)}`).join(", ");
+        const limitPlaceholder = `?${String(exemptKinds.length + 2)}`;
         const stmt = opts.services.db.query(`
           DELETE FROM dispatch_events
           WHERE id IN (
             SELECT id FROM dispatch_events
             WHERE ts < ?1
-              AND kind NOT IN (?2, ?3)
-            LIMIT ?4
+              AND kind NOT IN (${kindPlaceholders})
+            LIMIT ${limitPlaceholder}
           )
         `);
         const deleteBatch = opts.services.db.transaction(

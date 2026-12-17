@@ -55,20 +55,23 @@ serviceTest("dispatch-events retention keeps rows within the horizon", async () 
 
 // #713 r12: the isolation stamps are durable security state, not telemetry.
 // Pruning them would let a t1-stamped draft, task or handoff silently become
-// unconstrained once retention runs past the window, so every requirement
-// kind survives regardless of age.
-const STAMP_KINDS = ["dispatch.isolation_requirement", "draft:dispatch.isolation_requirement"];
+// unconstrained once retention runs past the window, so the requirement kind
+// survives regardless of age. Draft stamps carry the same kind under a
+// "draft:"-prefixed handoff_id — the namespace lives on the id, never on the
+// kind — so this seeds the real production shape for both.
+const STAMP_KIND = "dispatch.isolation_requirement";
+const STAMP_DRAFT_HANDOFF_ID = "draft:cccccccc-1111-4222-8333-444444444444";
 
 serviceTest("dispatch-events retention never prunes isolation requirement stamps", async () => {
   const d = makeTempDaemon();
   d.services.supervisor.stopAll();
   try {
     const oldTs = new Date(d.services.clock().getTime() - 40 * 24 * 60 * 60 * 1000).toISOString();
-    for (const kind of STAMP_KINDS) {
+    for (const handoffId of ["h-stamped", STAMP_DRAFT_HANDOFF_ID]) {
       d.services.db.run(
         `INSERT INTO dispatch_events(handoff_id, worker_id, source, kind, ts, meta_json)
-         VALUES ('h-stamped', NULL, 'daemon', ?, ?, '{"requirement":"t1_required"}')`,
-        [kind, oldTs],
+         VALUES (?, NULL, 'daemon', ?, ?, '{"requirement":"t1_required"}')`,
+        [handoffId, STAMP_KIND, oldTs],
       );
     }
     insertDispatchEvent(d, "h-stale-telemetry", oldTs);
@@ -77,10 +80,10 @@ serviceTest("dispatch-events retention never prunes isolation requirement stamps
     await worker.tick();
 
     const remaining = d.services.db
-      .query<{ kind: string }, []>(`SELECT kind FROM dispatch_events`)
+      .query<{ handoff_id: string }, []>(`SELECT handoff_id FROM dispatch_events`)
       .all()
-      .map((row) => row.kind);
-    expect(remaining.sort()).toEqual([...STAMP_KINDS].sort());
+      .map((row) => row.handoff_id);
+    expect(remaining.sort()).toEqual(["draft:cccccccc-1111-4222-8333-444444444444", "h-stamped"]);
   } finally {
     d.stop();
   }

@@ -220,14 +220,15 @@ export function workerHeldRequirement(
 export const DRAFT_REQUIREMENT_ID_PREFIX = "draft:";
 
 /**
- * #713 r12: the requirement kinds. The namespaced form covers drafts (which
- * are stamped under "draft:<id>" with the same event kind). The dispatch
- * retention worker must never prune either — they are durable security state,
- * not telemetry.
+ * #713 r12: the event kind(s) the dispatch retention worker must never prune
+ * — durable security state, not telemetry. Every requirement writer, drafts
+ * included, records this one kind; the "draft:" namespace lives on the
+ * handoff_id of the stamp, never on the kind. Adding a kind here must stay
+ * safe: the retention worker builds its NOT IN placeholders from this array's
+ * length.
  */
 export const ISOLATION_REQUIREMENT_NON_PRUNED_KINDS: readonly string[] = [
   ISOLATION_REQUIREMENT_EVENT_KIND,
-  `${DRAFT_REQUIREMENT_ID_PREFIX}${ISOLATION_REQUIREMENT_EVENT_KIND}`,
 ];
 
 /**
