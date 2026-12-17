@@ -130,11 +130,12 @@ function parseEnvLaunch(args: readonly unknown[]): EnvLaunch | typeof UNKNOWN {
     launch.assignment = arg.slice(POST_WINDOW_ARG.length);
     launch.unsetsWindow = false;
   }
-  // A window assignment after the command word is never applied by env(1);
-  // it would only look like configuration, so it is refused.
+  // After the command word, env(1) applies nothing, but a wrapper it runs
+  // (sh -c, a nested env -S) can still set the window where this rule cannot
+  // see it. Any mention of the key there is refused.
   const late = args
     .slice(index)
-    .some((arg) => typeof arg === "string" && arg.startsWith(POST_WINDOW_ARG));
+    .some((arg) => typeof arg === "string" && arg.includes(POST_WINDOW_KEY));
   return late ? UNKNOWN : launch;
 }
 

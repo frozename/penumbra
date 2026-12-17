@@ -243,6 +243,19 @@ describe("agentic settle-before-kill rule", () => {
       });
     });
 
+    test("an env launch refuses the window key anywhere after the command word", () => {
+      const wrapped = {
+        binary: "/usr/bin/env",
+        args: ["-i", "PATH=/usr/bin:/bin", "/bin/sh", "-c", `exec env ${KEY}=1450000 bun x`],
+      };
+      expect(resolveAgenticPostWindow(wrapped)).toMatchObject({ ok: false });
+      const nested = {
+        binary: "/usr/bin/env",
+        args: ["-i", "/usr/bin/env", "-S", `A=1 ${KEY}=1450000 bun`],
+      };
+      expect(resolveAgenticPostWindow(nested)).toMatchObject({ ok: false });
+    });
+
     test("an assignment env(1) never applies, or unparseable env options, are refused", () => {
       const late = {
         binary: "/usr/bin/env",
