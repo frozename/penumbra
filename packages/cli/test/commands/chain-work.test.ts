@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { rejects } from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   mkdtempSync,
   readdirSync,
@@ -13,7 +14,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { checkCandidate, waitForSeat } from "@src/commands/chain-implement.js";
-import { conduct, createLoop, parseWork, snapshot } from "@src/commands/chain-work.js";
+import {
+  conduct,
+  createLoop,
+  MAX_TURNS,
+  parseWork,
+  snapshot,
+  WORK_DEADLINE_MS,
+} from "@src/commands/chain-work.js";
+import { handoffNonce, nonceLine, withNonce } from "@src/commands/included-nonce.js";
 import { parseScopedSeat, scopedSeatName } from "@src/commands/scoped-seat.js";
 const spec = {
   agent: "included-openai-reviewer-acp",
@@ -32,7 +41,7 @@ test("reject arbitrary workspace paths, unscoped seats, inconsistent permissions
   for (const bad of [
     { agent: "executor" },
     { agent: "included-other-acp" },
-    { maxTurns: 7 },
+    { maxTurns: 13 },
     { maxTurns: 1 },
     { maxTurns: 2.5 },
     { files: ["../foo.ts"] },
@@ -45,6 +54,9 @@ test("reject arbitrary workspace paths, unscoped seats, inconsistent permissions
   ])
     expect(() => parseWork({ ...spec, ...bad })).toThrow();
   expect(parseWork(spec).role).toBe("reviewer");
+  expect(MAX_TURNS).toBe(12);
+  expect(parseWork({ ...spec, maxTurns: 12 }).maxTurns).toBe(12);
+  expect(parseWork({ ...spec, maxTurns: 2 }).maxTurns).toBe(2);
 });
 test("accepts the documented sibling seat name with the role directly before -acp", () => {
   const job = parseWork({
@@ -172,22 +184,22 @@ test("one handoff earns a follow-up only after its acknowledged read and clears 
     const job = parseWork(spec);
     const r = await conduct(job, files, dir, (marker, tick) => {
       const path = join(dir, marker.slice("PENUMBRA_WORK_".length));
-      tick("dispatched");
+      tick("dispatched", "h");
       expect(readdirSync(path)).toEqual(["permit-0"]);
       writeFileSync(join(path, "claim-0"), "");
       writeFileSync(join(path, "answer-0"), '{"op":"read","file":"foo.ts"}');
-      tick("dispatched");
+      tick("dispatched", "h");
       expect(readFileSync(join(path, "permit-1"), "utf8")).toContain("export const x");
       writeFileSync(join(path, "claim-1"), "");
       writeFileSync(join(path, "answer-1"), '{"op":"finish","summary":"ok"}');
-      tick("completed");
+      tick("completed", "h");
       return Promise.resolve({ agent: spec.agent, handoff_id: "h" });
     });
     expect(r.actions).toEqual(["read", "finish"]);
     expect(readdirSync(dir)).toEqual([]);
     await rejects(
       conduct(job, files, dir, (_, tick) => {
-        tick("dispatched");
+        tick("dispatched", "h");
         return Promise.reject(new Error("unknown"));
       }),
       /unknown/,
@@ -304,4 +316,88 @@ test("read and search omit credential-bearing source lines and refuse incomplete
     target: "foo.ts",
   });
   expect(() => createLoop(job, source, () => true)).toThrow("Incomplete edit target");
+});
+
+test("the handoff nonce is the first 12 hex characters of sha256(handoff id)", () => {
+  const nonce = handoffNonce("h-1");
+  expect(nonce).toBe(createHash("sha256").update("h-1").digest("hex").slice(0, 12));
+  expect(handoffNonce("h-1")).toBe(nonce);
+  expect(handoffNonce("h-2")).not.toBe(nonce);
+  expect(nonceLine(nonce)).toBe("[handoff:" + nonce + "]");
+  expect(withNonce("task", nonce)).toBe("task\n[handoff:" + nonce + "]");
+  expect(() => handoffNonce("")).toThrow();
+  expect(() => nonceLine("ABC")).toThrow();
+});
+
+// One dispatch of a single-file review. Returns the first permit as the seat gate reads it.
+async function firstPermit(
+  dir: string,
+  handoff: string,
+): Promise<{ prompt: string; nonce: string; until: number; limit: number }> {
+  let permit = "";
+  await conduct(parseWork(spec), files, dir, (marker, tick) => {
+    const path = join(dir, marker.slice("PENUMBRA_WORK_".length));
+    tick("dispatched", handoff);
+    permit = readFileSync(join(path, "permit-0"), "utf8");
+    writeFileSync(join(path, "claim-0"), "");
+    writeFileSync(join(path, "answer-0"), '{"op":"read","file":"foo.ts"}');
+    tick("running", handoff);
+    writeFileSync(join(path, "claim-1"), "");
+    writeFileSync(join(path, "answer-1"), '{"op":"finish","summary":"ok"}');
+    tick("completed", handoff);
+    return Promise.resolve({ agent: spec.agent, handoff_id: handoff });
+  });
+  return JSON.parse(permit) as { prompt: string; nonce: string; until: number; limit: number };
+}
+// The request body the scoped seat sends for a permit: the gate appends the nonce line.
+const bodyHash = (p: { prompt: string; nonce: string }): string =>
+  createHash("sha256")
+    .update(
+      JSON.stringify({
+        messages: [
+          { role: "user", content: [{ type: "text", text: withNonce(p.prompt, p.nonce) }] },
+        ],
+        max_tokens: 4096,
+      }),
+    )
+    .digest("hex");
+
+test("re-dispatching the same task text yields a different first request body", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "work-nonce-"));
+  try {
+    const first = await firstPermit(dir, "handoff-a");
+    const again = await firstPermit(dir, "handoff-b");
+    const retry = await firstPermit(dir, "handoff-a");
+    expect(again.prompt).toBe(first.prompt);
+    expect(first.nonce).toBe(handoffNonce("handoff-a"));
+    expect(again.nonce).toBe(handoffNonce("handoff-b"));
+    expect(bodyHash(again)).not.toBe(bodyHash(first));
+    expect(bodyHash(retry)).toBe(bodyHash(first));
+    expect(withNonce(first.prompt, first.nonce).length).toBeLessThanOrEqual(85000);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("permits stay inside the 600 s seat horizon and bind one handoff", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "work-deadline-"));
+  try {
+    const before = Date.now();
+    const permit = await firstPermit(dir, "handoff-a");
+    expect(WORK_DEADLINE_MS).toBe(570000);
+    expect(permit.until).toBeGreaterThanOrEqual(before + WORK_DEADLINE_MS);
+    expect(permit.until).toBeLessThanOrEqual(Date.now() + 600000);
+    expect(permit.limit).toBe(spec.maxTurns);
+    await rejects(
+      conduct(parseWork(spec), files, dir, (_, tick) => {
+        tick("dispatched", "handoff-a");
+        tick("running", "handoff-b");
+        return Promise.resolve({ agent: spec.agent, handoff_id: "handoff-a" });
+      }),
+      /Unexpected dispatch identity/,
+    );
+    expect(readdirSync(dir)).toEqual([]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
