@@ -78,6 +78,7 @@ import {
 } from "../src/worker/discord-events.js";
 import { postToDiscord } from "../src/worker/discord-notifier.js";
 import { createDiscordRateLimiter } from "../src/worker/discord-rate-limit.js";
+import { buildDispatchExecutorOptions } from "../src/worker/dispatch-executor.js";
 import { buildDispatchHandoffInput } from "../src/worker/dispatch-handoff-input.js";
 import {
   assertAgenticDispatchIsolation,
@@ -115,7 +116,6 @@ import { resolveDispatchCwdWithReload } from "../src/worker/project-cwd.js";
 import { WorkerProjectRegistry } from "../src/worker/project-registry.js";
 import { RecallEnricher } from "../src/worker/recall-enricher.js";
 import { createAgentchatWorkerRemoteHeavy } from "../src/worker/remote-heavy-wiring.js";
-import { resolveSandboxConfig } from "../src/worker/sandbox-config.js";
 import {
   resolveScratchDispatch,
   type ScratchDispatchResolution,
@@ -1212,18 +1212,6 @@ const reconcileWorktree = createMergeReconciler({
   },
 });
 
-function summarizeAuditPayload(eventType: string, payload: unknown): string {
-  const typed = payload as Record<string, unknown> | null;
-  if (!typed || typeof typed !== "object") {
-    return eventType;
-  }
-  const path = typeof typed.path === "string" ? typed.path : null;
-  const terminalId = typeof typed.terminal_id === "string" ? typed.terminal_id : null;
-  const reason = typeof typed.reason === "string" ? typed.reason : null;
-  const detail = path ?? terminalId ?? reason;
-  return detail ? `${eventType}: ${detail}` : eventType;
-}
-
 function buildDispatchExecutor(
   handoff: HandoffRow,
   agentOptions: AgentOptions,
@@ -1231,38 +1219,24 @@ function buildDispatchExecutor(
   requestPermission: ReturnType<typeof createPermissionCallback>,
   sandboxDenyRoots?: readonly string[],
 ): WriteToolsExecutor {
-  const sandboxConfig = resolveSandboxConfig(agentOptions);
-  return new WriteToolsExecutor({
-    worktreeRoot,
-    sandboxDenyRoots,
-    permissionCallback: requestPermission,
-    auditEmitter: {
-      emit: async (eventType, payload): Promise<void> => {
-        await client.observe({
-          ts: new Date().toISOString(),
-          source: "agentchat",
-          event_type: eventType,
-          lane: "cli-subscription",
-          project_id: handoff.project_id ?? null,
-          user_id: handoff.to_agent,
-          machine_id: "local",
-          session_id: handoff.conversation_id,
-          payload_json: payload,
-          payload_summary: summarizeAuditPayload(eventType, payload).slice(0, 240),
-        });
+  return new WriteToolsExecutor(
+    buildDispatchExecutorOptions(
+      handoff,
+      agentOptions,
+      worktreeRoot,
+      requestPermission,
+      sandboxDenyRoots,
+      {
+        workerId,
+        log,
+        observeAudit: (event) => client.observe(event),
+        postDispatchEvents: (events) => client.postDispatchEvents(events),
+        heavyJobGate: jobResources.heavyStageGate,
+        remoteHeavy: workerRemoteHeavy.terminalConfig,
+        remoteShadow: workerRemoteHeavy.shadow,
       },
-    },
-    sandboxConfig,
-    logger: log,
-    handoffId: handoff.handoff_id,
-    dispatchId: handoff.handoff_id,
-    permissionProfile: handoff.permission_profile ?? null,
-    heavyJobGate: jobResources.heavyStageGate,
-    remoteHeavy: workerRemoteHeavy.terminalConfig,
-    remoteShadow: workerRemoteHeavy.shadow,
-    remoteLog: log,
-    remoteRepo: handoff.project_id ?? undefined,
-  });
+    ),
+  );
 }
 
 async function maybeApplyRecallEnrichment(

@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 import { AgentTaskTypeSchema } from "./agent-performance.js";
-import { HandoffStatusSchema } from "./handoffs.js";
+import { HandoffStatusSchema, IsolationRequirementSchema } from "./handoffs.js";
 import { TaskClassSchema } from "./lanes.js";
 import { PermissionProfileSchema } from "./permissions.js";
 import { SafeProjectIdSchema } from "./project-id.js";
@@ -184,6 +184,9 @@ export const ChainStartRequestSchema = z.object({
   task_class: TaskClassSchema.optional(),
   tool_free: z.boolean().optional(),
   isolated_install: z.boolean().optional(),
+  // #713: set by the dispatcher; propagated to every follow-on hop and never
+  // lowerable by a child request.
+  isolation_requirement: IsolationRequirementSchema.optional(),
   permission_profile: PermissionProfileSchema.optional(),
   /**
    * Absolute cwd of the dispatching caller (MCP server cwd, workflow project

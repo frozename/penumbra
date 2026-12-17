@@ -15,6 +15,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { setPrincipalForTest } from "@src/auth.js";
+import {
+  isolationRequirementOf,
+  recordIsolationRequirement,
+} from "@src/routes/isolation-requirement.js";
 import { plansRegisterRoute } from "@src/routes/plans.js";
 import { createDaemonFetchHandler } from "@src/serve.js";
 
@@ -456,6 +460,48 @@ test("POST /plans still succeeds for shared principal on a normal plan file", as
     expect(res.status).toBe(201);
     const body = (await res.json()) as { plan_id: string; status: string };
     expect(body.status).toBe("running");
+  } finally {
+    daemon.stop();
+  }
+});
+
+// #713: plans are registered synchronously but fired asynchronously by the
+// plan-runtime sweeper, so the filer's ambient isolation requirement rides the
+// event stream on the plan id and the sweeper copies it onto each fired task.
+test("POST /plans records the starter's ambient isolation requirement on the plan id", async () => {
+  const daemon = startTestDaemon();
+  try {
+    recordIsolationRequirement(
+      daemon.services,
+      "h-filer-ambient",
+      "t1_required",
+      daemon.services.clock().toISOString(),
+    );
+    const planPath = writePlanFile(daemon.root, "plan-ambient.md", fixturePlan());
+    const req = makeRegisterRequest(planPath);
+    req.headers.set("x-penumbra-handoff-id", "h-filer-ambient");
+    setPrincipalForTest(req, { kind: "shared", via: "config" });
+
+    const res = await plansRegisterRoute(req, daemon.services);
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { plan_id: string };
+    expect(isolationRequirementOf(daemon.services, body.plan_id)).toBe("t1_required");
+  } finally {
+    daemon.stop();
+  }
+});
+
+test("POST /plans without an ambient dispatch records no requirement", async () => {
+  const daemon = startTestDaemon();
+  try {
+    const planPath = writePlanFile(daemon.root, "plan-no-ambient.md", fixturePlan());
+    const req = makeRegisterRequest(planPath);
+    setPrincipalForTest(req, { kind: "shared", via: "config" });
+
+    const res = await plansRegisterRoute(req, daemon.services);
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { plan_id: string };
+    expect(isolationRequirementOf(daemon.services, body.plan_id)).toBeNull();
   } finally {
     daemon.stop();
   }

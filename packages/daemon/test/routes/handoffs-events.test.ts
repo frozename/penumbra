@@ -3,6 +3,7 @@ import { TestEmbedder } from "@penumbra/core/testing";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
+import { chainStartFromInput } from "@src/routes/chains.js";
 import { handoffsEventsRoute } from "@src/routes/handoffs-events.js";
 import { handoffsApproveRoute, handoffsCreateRoute } from "@src/routes/handoffs.js";
 
@@ -14,7 +15,31 @@ try {
 }
 
 type HandoffCreateBody = { handoff_id: string };
-type HandoffSseEvent = { handoff_id: string; status?: string };
+type HandoffSseEvent = {
+  handoff_id: string;
+  status?: string;
+  isolation_requirement?: string;
+};
+
+function wireChainStartRuntime(services: Services): void {
+  services.watchdog = {
+    recordHeartbeat: (): void => undefined,
+    hasActiveWorker: (): boolean => true,
+    getStaleWorkers: (): string[] => [],
+    getStaleHeartbeatAges: (): { worker_id: string; last_seen_age_ms: number }[] => [],
+    tick: (): Promise<void> => Promise.resolve(),
+  };
+  services.agentchatConfig = {
+    agents: [
+      {
+        name: "fixture-agent",
+        roles: [],
+        adapter: "stdio-acp",
+        enforces_permission_profiles: [],
+      },
+    ],
+  };
+}
 
 function tempServices(): Services {
   const db = new Database(":memory:");
@@ -194,6 +219,70 @@ test("GET /handoffs/events: cancelling the stream unsubscribes from the bus; lat
 
   // The bus is healthy AFTER the cancelled subscriber's enqueue would have been attempted —
   // i.e. unsubscribe ran cleanly rather than crashing on a closed controller.
+});
+
+test("GET /handoffs/events carries the isolation requirement on emitted rows", async () => {
+  const services = tempServices();
+  const res = handoffsEventsRoute(new Request("http://x/handoffs/events"), services);
+
+  const createRes = await handoffsCreateRoute(
+    new Request("http://x/handoffs", {
+      method: "POST",
+      body: JSON.stringify({
+        from: "a",
+        to: "b",
+        message: "m",
+        conversation_id: "c1",
+        triggered_by_event_id: "e1",
+        isolation_requirement: "t1_required",
+      }),
+    }),
+    services,
+  );
+  expect(createRes.status).toBe(200);
+  const create = (await createRes.json()) as HandoffCreateBody;
+
+  await handoffsApproveRoute(
+    new Request(`http://x/handoffs/${create.handoff_id}/approve`, { method: "POST", body: "{}" }),
+    create.handoff_id,
+    services,
+  );
+
+  const [event] = await readSseEvents(requireBody(res), 1);
+  expect(event).toMatchObject({
+    handoff_id: create.handoff_id,
+    status: "approved",
+    isolation_requirement: "t1_required",
+  });
+});
+
+// The worker's SSE fast path dispatches the row chain_start emits and marks the
+// handoff_id seen, so a later poll row is dropped as a duplicate: the emitted
+// row must already carry the requirement, not the one recorded after it.
+test("GET /handoffs/events carries the isolation requirement on the row chain_start emits", async () => {
+  const services = tempServices();
+  wireChainStartRuntime(services);
+  const res = handoffsEventsRoute(new Request("http://x/handoffs/events"), services);
+
+  const start = await chainStartFromInput(
+    {
+      initial_agent: "fixture-agent",
+      message: "run the heavy suite",
+      use_worktree: false,
+      task_type: "implement_substantial",
+      isolation_requirement: "t1_required",
+    },
+    services,
+  );
+  expect(start.status).toBe(200);
+  const startBody = (await start.json()) as { handoff_id: string };
+
+  const [event] = await readSseEvents(requireBody(res), 1);
+  expect(event).toMatchObject({
+    handoff_id: startBody.handoff_id,
+    status: "approved",
+    isolation_requirement: "t1_required",
+  });
 });
 
 test("GET /handoffs/events preserves permission_profile on emitted handoff rows", async () => {

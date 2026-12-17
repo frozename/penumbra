@@ -664,6 +664,11 @@ export const HeavyJobsRemoteConfigSchema = z
     shadow_snapshot_timeout_ms: z.number().int().positive().max(60_000).optional(),
     terminals: z.boolean().optional(),
     reconciler: z.boolean().optional(),
+    // #713: what a sandbox refusal does on a remote-capable terminal command.
+    // "local" (default) keeps the historical host fallback; "block" arms
+    // must-block enforcement for EVERY handoff, including ones that carry no
+    // isolation_requirement (a "t1_required" handoff enforces regardless).
+    on_refusal: z.enum(["local", "block"]).optional(),
     deadline_slack_s: z.number().int().min(0).max(3600).optional(),
     shard_pilot: ShardPilotConfigSchema.optional(),
   })

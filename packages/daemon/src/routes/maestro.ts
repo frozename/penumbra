@@ -14,6 +14,12 @@ import { z } from "zod";
 import { orchestrateOneTask } from "../maestro/orchestrate-one-task.js";
 import { json } from "./_helpers.js";
 import { chainStartInternal } from "./chains.js";
+import {
+  ambientStarterRequirement,
+  recordIsolationRequirement,
+  t1AmbientRouteRefusal,
+  withAmbientIsolationRequirement,
+} from "./isolation-requirement.js";
 
 function isEnvTruthy(value: string | undefined): boolean {
   if (value === undefined) return false;
@@ -108,6 +114,10 @@ export async function maestroSessionStartRoute(
       400,
     );
   }
+  // #713 r16: binding a maestro session to a chain handoff decides which
+  // branch plan-runtime builds downstream work on; a t1 caller may not.
+  const isolationRefusal = t1AmbientRouteRefusal(req, services, "maestro_session_start");
+  if (isolationRefusal) return isolationRefusal;
   const parsed = StartMaestroSessionRequestSchema.safeParse(body);
   if (!parsed.success) {
     return json(
@@ -312,26 +322,50 @@ export async function maestroSessionStartAdhocRoute(
     );
   }
 
-  const created = taskWriter.file({
-    prompt: parsed.data.message,
-    project_id: resolvedProject.project_id,
-    kind: "orchestrate",
-    eligibility: { allow_agents: [parsed.data.agent_id] },
-    bounds: {
-      wall_clock_ms: parsed.data.wall_clock_budget_ms,
-      cost_cents: parsed.data.cost_budget_cents,
-      max_sub_dispatches: parsed.data.sub_dispatch_budget,
-    },
-    created_by_kind: "human",
-    created_by_id: "maestro.session.start_adhoc",
-  });
+  // #713: the adhoc session's chain is started on the caller's behalf, so it
+  // inherits the caller's ambient isolation requirement (worker-held or the
+  // dispatch its MCP declares), strongest-wins.
+  const ambientRequirement = ambientStarterRequirement(req, services);
 
+  const created = taskWriter.file(
+    {
+      prompt: parsed.data.message,
+      project_id: resolvedProject.project_id,
+      kind: "orchestrate",
+      eligibility: { allow_agents: [parsed.data.agent_id] },
+      bounds: {
+        wall_clock_ms: parsed.data.wall_clock_budget_ms,
+        cost_cents: parsed.data.cost_budget_cents,
+        max_sub_dispatches: parsed.data.sub_dispatch_budget,
+      },
+      created_by_kind: "human",
+      created_by_id: "maestro.session.start_adhoc",
+    },
+    {
+      // #713 r15: the filed task must carry the ambient requirement too, not
+      // just the inline chain — a later dispatch of the same task (lease
+      // released, reactor backlog) would otherwise run unconstrained.
+      beforePublish: (filedTaskId): void => {
+        if (ambientRequirement === null || ambientRequirement === "none") return;
+        recordIsolationRequirement(
+          services,
+          filedTaskId,
+          ambientRequirement,
+          services.clock().toISOString(),
+        );
+      },
+    },
+  );
   const dispatched = await orchestrateOneTask(created.task_id, {
     db: services.db,
     sessions: maestroSessions,
     taskWriter,
     chainStart: async (input) => {
-      const response = await chainStartInternal(input, services, { applyMaestroBudgetGate: false });
+      const response = await chainStartInternal(
+        withAmbientIsolationRequirement(input, ambientRequirement),
+        services,
+        { applyMaestroBudgetGate: false },
+      );
       if (!response.ok) {
         const bodyText = await response.text();
         let errorBody: Record<string, unknown> | null = null;

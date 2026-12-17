@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { IsolationRequirementSchema, IsolationStateSchema } from "./handoffs.js";
+
 export const WorkerAdmissionSchema = z.object({
   floor_gib: z.number().nonnegative(),
   available_gib: z.number().nonnegative().nullable(),
@@ -90,11 +92,37 @@ export const DispatchEventKindSchema = z.enum([
   "acp.model_select_failed",
   // #392: capsule shadow compile recorded beside a chain_start dispatch.
   "dispatch.capsule_shadow",
+  // #713: the sandbox refused a command on an isolation-required dispatch,
+  // and the dispatch ended blocked because the refusal could not be retried.
+  "sandbox.refused",
+  "sandbox.blocked",
+  // #713: the dispatcher's isolation requirement for the handoff, recorded at
+  // creation time. The handoffs table has no column for it, so the event stream
+  // is the carrier the daemon hands to each hop and to the claiming worker.
+  "dispatch.isolation_requirement",
   // Agentic (deny_sensitive_reads) cancel/timeout grace: the worker holds the
   // provider slot this long after an abandoned upstream call before ending.
   "acp.cancel_grace_held",
 ]);
 export type DispatchEventKind = z.infer<typeof DispatchEventKindSchema>;
+
+export const SandboxRefusedEventMetaSchema = z.object({
+  reason: z.string().min(1),
+  retry_after_ms: z.number().int().nonnegative().optional(),
+});
+export type SandboxRefusedEventMeta = z.infer<typeof SandboxRefusedEventMetaSchema>;
+
+export const SandboxBlockedEventMetaSchema = z.object({
+  reason: z.string().min(1),
+  // #713: which block marker the worker recorded; absent on older workers.
+  state: IsolationStateSchema.optional(),
+});
+export type SandboxBlockedEventMeta = z.infer<typeof SandboxBlockedEventMetaSchema>;
+
+export const IsolationRequirementEventMetaSchema = z.object({
+  requirement: IsolationRequirementSchema,
+});
+export type IsolationRequirementEventMeta = z.infer<typeof IsolationRequirementEventMetaSchema>;
 
 // Read contract for stored rows. "workflow" marks rows a workflow writes
 // directly (the wait-timeout cancel marker) and "sweeper" marks stale-handoff

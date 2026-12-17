@@ -330,6 +330,10 @@ function makeRegistryDaemon(): DaemonClient {
         if (prop === "resolve") {
           return () => ({ baseUrl: "http://daemon.test", token: "test-token" });
         }
+        if (prop === "fetchDaemon") {
+          // The raw-request boundary every lane tool goes through (#713 r16).
+          return () => Promise.resolve(Response.json(registryDaemonPayload()));
+        }
         if (prop === "maestroCapabilities") {
           return () => ({
             agents: [

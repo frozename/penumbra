@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { IsolationRequirementSchema } from "./handoffs.js";
+
 // Mirrors core's TaskStatusSchema (packages/core/src/tasks/schema.ts) — the
 // daemon returns these values verbatim (no API-boundary translation). Kept in
 // lockstep so the (currently dormant) console validates against reality.
@@ -118,6 +120,11 @@ export const FileTaskInputSchema = z
     requires_review: z.boolean().optional(),
     parent_task_id: z.string().optional(),
     origin: z.string().optional(),
+    // #713: raise-only carry for a caller that knows the filing must meet an
+    // isolation requirement but has no handoff header to declare it with (the
+    // workflow task sink). The daemon merges it strongest-wins with the
+    // ambient and source-draft requirements; it can never lower one.
+    isolation_requirement_raise: IsolationRequirementSchema.optional(),
     created_by_kind: z.enum(["human", "workflow", "agent"]),
     created_by_id: z.string(),
   })

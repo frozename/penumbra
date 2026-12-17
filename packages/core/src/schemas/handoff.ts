@@ -1,4 +1,4 @@
-import { PermissionProfileSchema } from "@penumbra/api-contract";
+import { IsolationRequirementSchema, PermissionProfileSchema } from "@penumbra/api-contract";
 import { z } from "zod";
 
 import { AgentTaskTypeSchema } from "./agent-performance.js";
@@ -66,6 +66,13 @@ export const HandoffRowSchema = z.object({
   permission_profile: PermissionProfileSchema.nullable().optional(),
   caller_cwd: z.string().nullable().optional(),
   cwd_override: z.string().nullable().optional(),
+  /**
+   * #713: NOT a handoffs column. The daemon reconstructs it from the
+   * creation-time `dispatch.isolation_requirement` event and completes the row
+   * on GET /handoffs/:id, which is the payload the claiming worker dispatches
+   * from. Reading it off a HandoffReader row yields undefined (= no requirement).
+   */
+  isolation_requirement: IsolationRequirementSchema.nullable().optional(),
 });
 export type HandoffRow = z.infer<typeof HandoffRowSchema>;
 
@@ -99,5 +106,8 @@ export const CreateHandoffRequestSchema = z.object({
   // Chain hops inherit this from the parent row; a hop that sets a different
   // scratch root than its parent's is rejected at chain_start.
   cwd_override: z.string().min(1).nullable().optional(),
+  // #713: isolation intent. Not a handoffs column: the daemon carries it as a
+  // creation-time dispatch event, copied from the parent and never lowered.
+  isolation_requirement: IsolationRequirementSchema.nullable().optional(),
 });
 export type CreateHandoffRequest = z.infer<typeof CreateHandoffRequestSchema>;

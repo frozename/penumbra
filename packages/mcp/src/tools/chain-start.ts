@@ -1,4 +1,9 @@
-import { type ChainStartResponse, ChainStartResponseSchema } from "@penumbra/api-contract";
+import {
+  type ChainStartResponse,
+  ChainStartResponseSchema,
+  type IsolationRequirement,
+  IsolationRequirementSchema,
+} from "@penumbra/api-contract";
 import { WORKLOADS } from "@penumbra/config";
 import {
   ChainStartRequestSchema,
@@ -10,7 +15,9 @@ import { z } from "zod";
 
 import type { DaemonClient } from "../daemon-client.js";
 
+import { ambientHandoffId } from "../ambient-handoff.js";
 import { formatChainStart, wrapWithSummary } from "../format-summary.js";
+import { ambientIsolationRequirement, strongestIsolationRequirement } from "./ambient-isolation.js";
 
 type ChainStartDaemonBody = Parameters<DaemonClient["startChain"]>[0] & {
   task_class?: z.input<typeof TaskClassSchema>;
@@ -136,6 +143,9 @@ export const ChainStartInputShape = {
   permission_profile: PermissionProfileSchema.optional().describe(
     "Optional closed-enum permission profile for the dispatched seat. review_readonly denies file writes and mutating shell commands end-to-end (tool-call gate, MCP allowlist, sandbox-exec backstop). The daemon rejects profiles no routed seat can enforce with 422.",
   ),
+  isolation_requirement: IsolationRequirementSchema.optional().describe(
+    "Optional isolation intent for the dispatch: t1_required blocks any local route that cannot run the work isolated. Follow-on hops inherit it and cannot lower it.",
+  ),
   task_class: TaskClassSchema.describe("Required task class for dispatch routing"),
   caller_cwd: z
     .string()
@@ -161,6 +171,11 @@ export interface ChainStartHandlerOpts {
    */
   resolveProjectIdFromPath?: (path: string) => string | undefined;
   logger?: ChainStartDeprecationLogger;
+  /**
+   * The dispatch this MCP server runs inside. Defaults to the injected
+   * PENUMBRA_HANDOFF_ID; tests inject their own.
+   */
+  resolveAmbientHandoffId?: () => string | undefined;
 }
 
 export class RegistryUnavailableError extends Error {
@@ -223,6 +238,7 @@ interface ChainStartInput {
   isolated_install?: boolean;
   tool_free?: boolean;
   permission_profile?: PermissionProfile;
+  isolation_requirement?: IsolationRequirement;
   task_class?: z.input<typeof TaskClassSchema>;
   caller_cwd?: string;
 }
@@ -357,6 +373,7 @@ const OPTIONAL_BODY_FIELDS = [
   "isolated_install",
   "tool_free",
   "permission_profile",
+  "isolation_requirement",
   "task_class",
   "caller_cwd",
 ] as const satisfies readonly (keyof ChainStartInput)[];
@@ -441,6 +458,14 @@ export function chainStartHandler(
     }
 
     const body = buildDaemonBody(input, effectiveProjectId, resolvedTaskType);
+    const inherited = await ambientIsolationRequirement(
+      daemon,
+      (opts.resolveAmbientHandoffId ?? ambientHandoffId)(),
+    );
+    const requirement = strongestIsolationRequirement(input.isolation_requirement, inherited);
+    if (requirement !== undefined) {
+      (body as Record<string, unknown>)["isolation_requirement"] = requirement;
+    }
     const res: ChainStartResponse = ChainStartResponseSchema.parse(await daemon.startChain(body));
     if (
       input.permission_profile !== undefined &&

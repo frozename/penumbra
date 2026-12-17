@@ -727,8 +727,10 @@ const NOT_EXPOSED: Record<string, string> = {
   long_lived_tick_id: "server-issued identity",
   permission_profile:
     "native workflows set it via ctx.dispatch internally; no script caller — add on evidence",
+  isolation_requirement:
+    "daemon-side contract: chain_start derives it from the caller's ambient handoff; a script that self-assigns it would break the isolation raise-only guarantee",
 };
-const NOT_EXPOSED_EXPECTED_SIZE = 10;
+const NOT_EXPOSED_EXPECTED_SIZE = 11;
 
 const ALLOWLIST_NAMES = ["topLevelAllowedKeys", "defaultsAllowedKeys", "taskAllowedKeys"] as const;
 

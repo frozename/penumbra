@@ -342,11 +342,18 @@ export class TaskWriter {
     this.maestroSessions = deps.maestroSessions;
   }
 
-  file(input: FileTaskInput): { task_id: string } {
+  file(
+    input: FileTaskInput,
+    opts: { beforePublish?: (task_id: string) => void } = {},
+  ): { task_id: string } {
     const events: TaskEvent[] = [];
     const filed = this.db.transaction(() =>
       this._fileInTransaction(input, { emittedEvents: events }),
     )();
+    // #713: subscribers may read state the filer owes the new row (its
+    // isolation requirement rides the dispatch event stream), so the hook
+    // runs before the bus can surface the filed event.
+    opts.beforePublish?.(filed.task_id);
     publishEvents(this.bus, events);
     return filed;
   }
