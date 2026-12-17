@@ -47,6 +47,7 @@ import {
   isolationStateOf,
   raisedByAmbient,
   recordIsolationRequirement,
+  recordSessionContentProvenance,
   resolveIsolationRequirementForServices,
 } from "./isolation-requirement.js";
 import {
@@ -762,6 +763,12 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
     // resolves the handoff — including one reached through a later emit — sees
     // the same event the daemon wrote beside it.
     recordIsolationRequirement(services, handoff_id, requirement, ts);
+    // #713 r16: the hop's conversation id is caller-supplied and names the
+    // session its content lands under; a t1 hop stamps that session's
+    // provenance like a t1 chain start does.
+    if (requirement === "t1_required") {
+      recordSessionContentProvenance(services, parsed.data.conversation_id, ts);
+    }
     services.handoffWriter.create({
       handoff_id,
       ts,

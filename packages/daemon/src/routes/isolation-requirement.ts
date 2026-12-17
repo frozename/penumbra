@@ -258,10 +258,15 @@ export const DRAFT_REQUIREMENT_ID_PREFIX = "draft:";
 export const SESSION_REQUIREMENT_ID_PREFIX = "session:";
 
 export function recordSessionContentProvenance(
-  services: Pick<Services, "dispatchEventLog">,
+  services: Pick<Services, "dispatchEventLog" | "db">,
   sessionId: string,
   ts: string,
 ): void {
+  // #713 r16: the stamp is retention-exempt, so a t1 caller looping writes
+  // into one session must not grow dispatch_events without bound. The value
+  // only ever escalates to t1_required, so once it is there a second stamp
+  // adds nothing.
+  if (sessionProvenanceRequirement(services, sessionId) === "t1_required") return;
   recordIsolationRequirement(
     services,
     SESSION_REQUIREMENT_ID_PREFIX + sessionId,
@@ -276,6 +281,82 @@ export function sessionProvenanceRequirement(
   sessionId: string,
 ): IsolationRequirement | null {
   return isolationRequirementOf(services, SESSION_REQUIREMENT_ID_PREFIX + sessionId);
+}
+
+function conversationHandoffIds(services: IsolationDb, conversationId: string): string[] {
+  return services.db
+    .query<{ handoff_id: string }, [string]>(
+      `SELECT handoff_id FROM handoffs WHERE conversation_id = ?`,
+    )
+    .all(conversationId)
+    .map((row) => row.handoff_id);
+}
+
+/**
+ * #713 r16: the strongest requirement recorded on any handoff whose
+ * conversation_id is `conversationId`. A chain's conversation id is also the
+ * session id its t0 events land under (chain-start prompts, and the worker's
+ * captured agent responses, which carry no ambient declaration), so this keys
+ * a session's content to the dispatches that wrote into it even where no
+ * provenance stamp was recorded.
+ */
+export function conversationHandoffsRequirement(
+  services: IsolationDb,
+  conversationId: string,
+): IsolationRequirement | null {
+  let strongest: IsolationRequirement | null = null;
+  for (const requirement of isolationRequirementsFor(
+    services,
+    conversationHandoffIds(services, conversationId),
+  ).values()) {
+    strongest = strongestIsolationRequirement(strongest, requirement);
+    if (strongest === "t1_required") break;
+  }
+  return strongest;
+}
+
+/**
+ * #713 r16: what the session-summarize filer stamps on a session's drafts:
+ * the session's provenance stamp merged strongest-wins with every handoff
+ * that names the session as its conversation. The second half is defense in
+ * depth for writers that record no stamp.
+ */
+export function sessionContentRequirement(
+  services: IsolationDb,
+  sessionId: string,
+): IsolationRequirement | null {
+  return strongestIsolationRequirement(
+    sessionProvenanceRequirement(services, sessionId),
+    conversationHandoffsRequirement(services, sessionId),
+  );
+}
+
+/**
+ * #713 r16: a t1 chain start may not join an existing conversation that holds
+ * any handoff without t1_required. Joining would put the constrained caller's
+ * prompt into an unconstrained chain's session, the same cross-strength
+ * injection chain_send_message refuses. A fresh conversation id, or one whose
+ * handoffs are all t1, is allowed.
+ */
+export function conversationJoinIsolationRefusal(
+  services: IsolationDb,
+  conversationId: string,
+): Response | null {
+  const ids = conversationHandoffIds(services, conversationId);
+  if (ids.length === 0) return null;
+  const requirements = isolationRequirementsFor(services, ids);
+  if (ids.every((id) => requirements.get(id) === "t1_required")) return null;
+  return json(
+    {
+      error: {
+        code: "isolation_required",
+        message:
+          "a t1_required chain may not join a conversation that holds dispatches without t1 isolation",
+        conversation_id: conversationId,
+      },
+    },
+    409,
+  );
 }
 
 /**

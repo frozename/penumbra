@@ -51,7 +51,7 @@ import {
   ambientStarterRequirement,
   DRAFT_REQUIREMENT_ID_PREFIX,
   recordIsolationRequirement,
-  sessionProvenanceRequirement,
+  sessionContentRequirement,
   strongestIsolationRequirement,
   withAmbientIsolationRequirement,
 } from "./isolation-requirement.js";
@@ -471,8 +471,12 @@ export async function fileSessionSummarizeStumbles(opts: {
     // unconstrained. The db guard mirrors buildEventReader: Services mocks
     // in tests may carry no db handle.
     const db = (opts.services as { db?: Services["db"] }).db;
+    // #713 r16: sessionContentRequirement also merges every handoff whose
+    // conversation_id is this session, so writers that record no stamp (the
+    // worker's captured agent responses, chains from before the stamp) still
+    // escalate.
     const contentProvenance =
-      db === undefined ? null : sessionProvenanceRequirement(opts.services, opts.sessionId);
+      db === undefined ? null : sessionContentRequirement(opts.services, opts.sessionId);
     const ambientRequirement = strongestIsolationRequirement(
       opts.ambientIsolationRequirement ?? null,
       contentProvenance,
