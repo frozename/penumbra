@@ -1241,7 +1241,7 @@ test("POST /chains/:handoff_id/messages refuses a t1 ambient injecting into an u
   installWorkerManager(services, {
     lookupSession: (): Promise<WorkerSessionMock> =>
       Promise.resolve({
-        adapter: "claude-acp-sonnet",
+        adapter: "stdio-acp",
         inject: (message: { role: string; text: string }): void => {
           injected.push(message);
         },
@@ -1275,7 +1275,7 @@ test("POST /chains/:handoff_id/messages allows same-strength injection into a t1
   installWorkerManager(services, {
     lookupSession: (): Promise<WorkerSessionMock> =>
       Promise.resolve({
-        adapter: "claude-acp-sonnet",
+        adapter: "stdio-acp",
         inject: (message: { role: string; text: string }): void => {
           injected.push(message);
         },
@@ -1306,7 +1306,7 @@ test("POST /chains/:handoff_id/messages allows injection under a 'none' ambient"
   installWorkerManager(services, {
     lookupSession: (): Promise<WorkerSessionMock> =>
       Promise.resolve({
-        adapter: "claude-acp-sonnet",
+        adapter: "stdio-acp",
         inject: (message: { role: string; text: string }): void => {
           injected.push(message);
         },
