@@ -1,4 +1,5 @@
 import { getGithubRepo, loadProjectRegistry, reconcileModeOf, verifyArgvOf } from "@penumbra/core";
+import { hooklessGitArgv } from "@penumbra/core/worktree/git-hooks";
 import {
   closeSync,
   constants,
@@ -135,8 +136,8 @@ export function deliveryPolicies(storageRoot: string): Policy[] {
   return entries;
 }
 
-function git(cwd: string, ...args: string[]): string {
-  const result = Bun.spawnSync(["git", ...args], {
+function runGit(cwd: string, argv: readonly string[]): string {
+  const result = Bun.spawnSync(["git", ...argv], {
     cwd,
     env: { PATH: path, HOME: homedir(), GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
     timeout: 10000,
@@ -144,6 +145,18 @@ function git(cwd: string, ...args: string[]): string {
   });
   if (!result.success) throw new Error("Cannot inspect delivery repository");
   return result.stdout.toString().replace(/\n$/, "");
+}
+
+function git(cwd: string, ...args: string[]): string {
+  return runGit(cwd, hooklessGitArgv(args));
+}
+
+// The delivery lane deliberately keeps the repository's own hooks as a
+// verification gate; the hook fence must not mask the configuration under
+// observation, because a `-c core.hooksPath=/dev/null` prefix would itself
+// become the value `config --get core.hooksPath` reports.
+function gitObserved(cwd: string, ...args: string[]): string {
+  return runGit(cwd, args);
 }
 
 function checkOrigin(p: Policy, cwd: string): void {
@@ -275,7 +288,7 @@ export function verifyHooks(cwd: string): void {
   const tracked = names.filter((name) => paths.has(".githooks/" + name));
   const hooks = [...husky, ...tracked];
   if (!hooks.length) return;
-  const dir = git(cwd, "config", "--get", "core.hooksPath");
+  const dir = gitObserved(cwd, "config", "--get", "core.hooksPath");
   if (
     (husky.length && dir !== ".husky/_" && dir !== ".husky") ||
     (tracked.length && dir !== ".githooks")

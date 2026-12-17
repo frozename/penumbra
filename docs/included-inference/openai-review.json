@@ -1,0 +1,12 @@
+{
+  "providers": {
+    "llamactl": {
+      "baseUrl": "https://llamactl.invalid/included/v1",
+      "api": "openai-responses",
+      "apiKey": "$LLAMACTL_INCLUDED_TOKEN",
+      "models": [
+        { "id": "openai-review", "name": "openai-review", "contextWindow": 81920, "maxTokens": 4096 }
+      ]
+    }
+  }
+}

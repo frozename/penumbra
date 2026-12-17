@@ -14,7 +14,7 @@ import {
 import { TestEmbedder } from "@penumbra/core/testing";
 import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -199,7 +199,7 @@ function services(): Services {
   loadSqliteVec(db);
   migrate(db, { embeddingDim: 384 });
   let n = 0;
-  return buildServices({
+  const svc = buildServices({
     env: {},
     input: {},
     storageRoot: "/tmp/dispatch-land-test",
@@ -208,6 +208,12 @@ function services(): Services {
     clock: () => new Date("2026-05-08T00:00:00.000Z"),
     uuid: () => `id-${String(++n)}`,
   });
+  // Land classifies seats against config; a seat absent from config is
+  // unknown and falls back to the posture persisted on its claim event
+  // (absent => agentic). Declare the seat this file's handoffs use so the
+  // plain paths exercise their live classification.
+  svc.agentchatConfig = { agents: [{ name: "codex", roles: [] }] };
+  return svc;
 }
 
 function seedHandoff(
@@ -298,6 +304,50 @@ function expectGitOk(repoDir: string, args: string[]): string {
   const result = runGitSync(repoDir, args);
   expect(result.code, `git ${args.join(" ")} stderr=${result.stderr}`).toBe(0);
   return result.stdout.trim();
+}
+
+function runGitSyncWithStdin(
+  repoDir: string,
+  args: string[],
+  stdin: string | undefined,
+): { code: number; stdout: string; stderr: string } {
+  const result = Bun.spawnSync({
+    cmd: ["git", "-C", repoDir, ...args],
+    stdin: stdin !== undefined ? new TextEncoder().encode(stdin) : "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  return {
+    code: result.exitCode,
+    stdout: result.stdout.toString(),
+    stderr: result.stderr.toString(),
+  };
+}
+
+// A host repo whose core.hooksPath points at an executable pre-commit hook
+// that records its execution, so a land either triggers the hook or provably
+// does not.
+function makeHookedRepo(handoffId: string): { repoDir: string; marker: string } {
+  const repoDir = mkdtempSync(join(tmpdir(), "dispatch-land-hookrepo-"));
+  expectGitOk(repoDir, ["init", "--initial-branch", "main"]);
+  expectGitOk(repoDir, ["config", "user.email", "penumbra@example.test"]);
+  expectGitOk(repoDir, ["config", "user.name", "Penumbra Test"]);
+  writeFileSync(join(repoDir, "base.txt"), "base\n");
+  expectGitOk(repoDir, ["add", "base.txt"]);
+  expectGitOk(repoDir, ["commit", "-m", "base"]);
+  expectGitOk(repoDir, ["checkout", "-b", `agent/${handoffId}`, "main"]);
+  writeFileSync(join(repoDir, "agent.txt"), "agent\n");
+  expectGitOk(repoDir, ["add", "agent.txt"]);
+  expectGitOk(repoDir, ["commit", "-m", "feat: hooks land"]);
+  expectGitOk(repoDir, ["checkout", "main"]);
+
+  const markerDir = mkdtempSync(join(tmpdir(), "dispatch-land-hookmarker-"));
+  const marker = join(markerDir, "hook-ran");
+  mkdirSync(join(repoDir, ".githooks"));
+  writeFileSync(join(repoDir, ".githooks", "pre-commit"), `#!/bin/sh\necho ran >> "${marker}"\n`);
+  chmodSync(join(repoDir, ".githooks", "pre-commit"), 0o755);
+  expectGitOk(repoDir, ["config", "core.hooksPath", ".githooks"]);
+  return { repoDir, marker };
 }
 
 function writeVerdictEvent(
@@ -3559,6 +3609,354 @@ describe("dispatchLandRoute", () => {
       "merge --ff-only agent/h-regress-ff",
       "rev-parse main",
     ]);
+  });
+});
+
+describe("agentic land hook fence", () => {
+  function servicesWithSeats(seats: { name: string; agentic?: boolean }[]): Services {
+    const svc = services();
+    svc.agentchatConfig = {
+      agents: seats.map((seat) => ({
+        name: seat.name,
+        roles: [],
+        ...(seat.agentic === true ? { read_policy: "deny_sensitive" } : {}),
+      })),
+    };
+    return svc;
+  }
+
+  function seedSquashVerdict(svc: Services, handoffId: string, conversationId: string): void {
+    seedHandoff(svc, handoffId, conversationId);
+    writeVerdictEvent(svc, {
+      eventId: `v-${handoffId}`,
+      ts: "2026-05-08T00:01:00.000Z",
+      handoffId,
+      conversationId,
+      typecheck: "pass",
+      tests: "pass",
+    });
+  }
+
+  async function runRecordingSquashLand(
+    svc: Services,
+    handoffId: string,
+    gitCalls: string[],
+  ): Promise<LandTaskBody> {
+    let revParseCount = 0;
+    const post = await dispatchLandRoute(
+      landReq("http://x/dispatch/land", {
+        method: "POST",
+        body: JSON.stringify({
+          handoff_id: handoffId,
+          commit_message: `feat: ${handoffId}`,
+          mode: "squash",
+          delete_branch: false,
+        }),
+      }),
+      svc,
+      landDeps({
+        runGit: (args: string[]) => {
+          gitCalls.push(args.join(" "));
+          if (args[0] === "rev-parse" && args[1] === "main") {
+            revParseCount += 1;
+            return { code: 0, stdout: revParseCount === 1 ? "before\n" : "after\n", stderr: "" };
+          }
+          if (args[0] === "diff" && args[1] === "--cached") {
+            return { code: 1, stdout: "", stderr: "" };
+          }
+          return { code: 0, stdout: "", stderr: "" };
+        },
+        gh: {
+          listOpenPullRequestsByHead: () => [],
+          closePullRequest: () => {
+            /* no-op */
+          },
+        },
+        now: () => new Date("2026-05-08T00:04:00.000Z"),
+      }),
+    );
+    expect(post.status).toBe(202);
+    const accepted = await readJsonAs<AcceptedBody>(post);
+    return await waitForLandTask(svc, accepted.task_id);
+  }
+
+  test("agentic seat squash land runs merge and commit with hooks disabled", async () => {
+    const svc = servicesWithSeats([{ name: "codex", agentic: true }]);
+    seedSquashVerdict(svc, "h-agentic-squash", "c-agentic-squash");
+    stubTeardownWorktree(svc, () =>
+      Promise.resolve({ worktreeRemoved: true, branchDeleted: true }),
+    );
+    const gitCalls: string[] = [];
+    const body = await runRecordingSquashLand(svc, "h-agentic-squash", gitCalls);
+    expect(body.status).toBe("done");
+    expect(body.result!.commit_sha).toBe("after");
+    expect(gitCalls).toContain(
+      "-c core.hooksPath=/dev/null merge --squash --no-verify agent/h-agentic-squash",
+    );
+    expect(gitCalls).toContain("-c core.hooksPath=/dev/null commit --no-verify -F -");
+    expect(gitCalls).not.toContain("merge --squash agent/h-agentic-squash");
+    expect(gitCalls).not.toContain("commit -F -");
+  });
+
+  test("the handoff's redirected seat decides the agentic policy", async () => {
+    const svc = servicesWithSeats([{ name: "codex" }, { name: "agentic-seat", agentic: true }]);
+    seedSquashVerdict(svc, "h-redirected-agentic", "c-redirected-agentic");
+    svc.db.run("UPDATE handoffs SET redirected_to = ? WHERE handoff_id = ?", [
+      "agentic-seat",
+      "h-redirected-agentic",
+    ]);
+    stubTeardownWorktree(svc, () =>
+      Promise.resolve({ worktreeRemoved: true, branchDeleted: true }),
+    );
+    const gitCalls: string[] = [];
+    const body = await runRecordingSquashLand(svc, "h-redirected-agentic", gitCalls);
+    expect(body.status).toBe("done");
+    expect(gitCalls).toContain(
+      "-c core.hooksPath=/dev/null merge --squash --no-verify agent/h-redirected-agentic",
+    );
+    expect(gitCalls).toContain("-c core.hooksPath=/dev/null commit --no-verify -F -");
+  });
+
+  test("a handoff FROM an agentic seat redirected to a plain seat lands hookless", async () => {
+    const svc = servicesWithSeats([{ name: "codex", agentic: true }, { name: "plain-seat" }]);
+    seedSquashVerdict(svc, "h-agentic-redirected-plain", "c-agentic-redirected-plain");
+    svc.db.run("UPDATE handoffs SET redirected_to = ? WHERE handoff_id = ?", [
+      "plain-seat",
+      "h-agentic-redirected-plain",
+    ]);
+    stubTeardownWorktree(svc, () =>
+      Promise.resolve({ worktreeRemoved: true, branchDeleted: true }),
+    );
+    const gitCalls: string[] = [];
+    const body = await runRecordingSquashLand(svc, "h-agentic-redirected-plain", gitCalls);
+    expect(body.status).toBe("done");
+    expect(gitCalls).toContain(
+      "-c core.hooksPath=/dev/null merge --squash --no-verify agent/h-agentic-redirected-plain",
+    );
+    expect(gitCalls).toContain("-c core.hooksPath=/dev/null commit --no-verify -F -");
+  });
+
+  test("non-agentic seat squash land keeps the unchanged git invocations", async () => {
+    const svc = servicesWithSeats([{ name: "codex" }]);
+    seedSquashVerdict(svc, "h-plain-squash", "c-plain-squash");
+    stubTeardownWorktree(svc, () =>
+      Promise.resolve({ worktreeRemoved: true, branchDeleted: true }),
+    );
+    const gitCalls: string[] = [];
+    const body = await runRecordingSquashLand(svc, "h-plain-squash", gitCalls);
+    expect(body.status).toBe("done");
+    expect(gitCalls).toContain("merge --squash agent/h-plain-squash");
+    expect(gitCalls).toContain("commit -F -");
+    expect(gitCalls.some((call) => call.includes("core.hooksPath"))).toBe(false);
+    expect(gitCalls.some((call) => call.includes("--no-verify"))).toBe(false);
+  });
+
+  // The claim gate persists the posture on the handoff's 'claim' dispatch
+  // event; land reads it back from there (the handoffs table has no posture
+  // column).
+  function seedClaimedPosture(svc: Services, handoffId: string, posture: number): void {
+    svc.db.run(
+      `INSERT INTO dispatch_events (handoff_id, worker_id, source, kind, ts, meta_json)
+       VALUES (?, 'w-claim', 'daemon', 'claim', '2026-05-08T00:00:30.000Z', ?)`,
+      [handoffId, JSON.stringify({ agentic_posture: posture })],
+    );
+  }
+
+  test("a seat that left config falls back to the posture persisted at claim time", async () => {
+    const svc = servicesWithSeats([{ name: "codex" }]);
+    seedSquashVerdict(svc, "h-ghost-agentic", "c-ghost-agentic");
+    svc.db.run("UPDATE handoffs SET to_agent='ghost-seat' WHERE handoff_id='h-ghost-agentic'");
+    seedClaimedPosture(svc, "h-ghost-agentic", 1);
+    stubTeardownWorktree(svc, () =>
+      Promise.resolve({ worktreeRemoved: true, branchDeleted: true }),
+    );
+    const gitCalls: string[] = [];
+    const body = await runRecordingSquashLand(svc, "h-ghost-agentic", gitCalls);
+    expect(body.status).toBe("done");
+    expect(gitCalls).toContain(
+      "-c core.hooksPath=/dev/null merge --squash --no-verify agent/h-ghost-agentic",
+    );
+    expect(gitCalls).toContain("-c core.hooksPath=/dev/null commit --no-verify -F -");
+  });
+
+  test("an unknown seat with no persisted posture fails closed as agentic", async () => {
+    const svc = servicesWithSeats([{ name: "codex" }]);
+    seedSquashVerdict(svc, "h-ghost-noposture", "c-ghost-noposture");
+    svc.db.run("UPDATE handoffs SET to_agent='ghost-seat' WHERE handoff_id='h-ghost-noposture'");
+    stubTeardownWorktree(svc, () =>
+      Promise.resolve({ worktreeRemoved: true, branchDeleted: true }),
+    );
+    const gitCalls: string[] = [];
+    const body = await runRecordingSquashLand(svc, "h-ghost-noposture", gitCalls);
+    expect(body.status).toBe("done");
+    expect(gitCalls).toContain(
+      "-c core.hooksPath=/dev/null merge --squash --no-verify agent/h-ghost-noposture",
+    );
+    expect(gitCalls).toContain("-c core.hooksPath=/dev/null commit --no-verify -F -");
+  });
+
+  test("an unknown seat with a persisted plain posture lands unfenced", async () => {
+    const svc = servicesWithSeats([{ name: "codex" }]);
+    seedSquashVerdict(svc, "h-ghost-plain", "c-ghost-plain");
+    svc.db.run("UPDATE handoffs SET to_agent='ghost-seat' WHERE handoff_id='h-ghost-plain'");
+    seedClaimedPosture(svc, "h-ghost-plain", 0);
+    stubTeardownWorktree(svc, () =>
+      Promise.resolve({ worktreeRemoved: true, branchDeleted: true }),
+    );
+    const gitCalls: string[] = [];
+    const body = await runRecordingSquashLand(svc, "h-ghost-plain", gitCalls);
+    expect(body.status).toBe("done");
+    expect(gitCalls).toContain("merge --squash agent/h-ghost-plain");
+    expect(gitCalls.some((call) => call.includes("core.hooksPath"))).toBe(false);
+    expect(gitCalls.some((call) => call.includes("--no-verify"))).toBe(false);
+  });
+
+  test("a known plain seat keeps its live classification even with a persisted agentic posture", async () => {
+    const svc = servicesWithSeats([{ name: "codex" }]);
+    seedSquashVerdict(svc, "h-downgraded-seat", "c-downgraded-seat");
+    seedClaimedPosture(svc, "h-downgraded-seat", 1);
+    stubTeardownWorktree(svc, () =>
+      Promise.resolve({ worktreeRemoved: true, branchDeleted: true }),
+    );
+    const gitCalls: string[] = [];
+    const body = await runRecordingSquashLand(svc, "h-downgraded-seat", gitCalls);
+    expect(body.status).toBe("done");
+    expect(gitCalls).toContain("merge --squash agent/h-downgraded-seat");
+    expect(gitCalls.some((call) => call.includes("core.hooksPath"))).toBe(false);
+    expect(gitCalls.some((call) => call.includes("--no-verify"))).toBe(false);
+  });
+
+  test("agentic seat ff land runs the fast-forward merge with hooks disabled", async () => {
+    const svc = servicesWithSeats([{ name: "codex", agentic: true }]);
+    seedHandoff(svc, "h-agentic-ff", "c-agentic-ff");
+    writeVerdictEvent(svc, {
+      eventId: "v-agentic-ff",
+      ts: "2026-05-08T00:01:00.000Z",
+      handoffId: "h-agentic-ff",
+      conversationId: "c-agentic-ff",
+      typecheck: "pass",
+      tests: "pass",
+    });
+    stubTeardownWorktree(svc, () =>
+      Promise.resolve({ worktreeRemoved: true, branchDeleted: true }),
+    );
+    const gitCalls: string[] = [];
+    let revParseCount = 0;
+    const post = await dispatchLandRoute(
+      landReq("http://x/dispatch/land", {
+        method: "POST",
+        body: JSON.stringify({
+          handoff_id: "h-agentic-ff",
+          commit_message: "feat: agentic ff",
+          mode: "ff",
+          delete_branch: false,
+        }),
+      }),
+      svc,
+      landDeps({
+        runGit: (args: string[]) => {
+          gitCalls.push(args.join(" "));
+          if (args[0] === "rev-parse" && args[1] === "main") {
+            revParseCount += 1;
+            return { code: 0, stdout: revParseCount === 1 ? "before\n" : "after\n", stderr: "" };
+          }
+          return { code: 0, stdout: "", stderr: "" };
+        },
+        gh: {
+          listOpenPullRequestsByHead: () => [],
+          closePullRequest: () => {
+            /* no-op */
+          },
+        },
+        now: () => new Date("2026-05-08T00:04:00.000Z"),
+      }),
+    );
+    expect(post.status).toBe(202);
+    const accepted = await readJsonAs<AcceptedBody>(post);
+    const body = await waitForLandTask(svc, accepted.task_id);
+    expect(body.status).toBe("done");
+    expect(gitCalls).toContain(
+      "-c core.hooksPath=/dev/null merge --ff-only --no-verify agent/h-agentic-ff",
+    );
+    expect(gitCalls).not.toContain("merge --ff-only agent/h-agentic-ff");
+  });
+
+  test("agentic squash land runs no repo hooks on the host checkout", async () => {
+    const { repoDir, marker } = makeHookedRepo("h-agentic-hooks");
+    const svc = servicesWithSeats([{ name: "codex", agentic: true }]);
+    seedSquashVerdict(svc, "h-agentic-hooks", "c-agentic-hooks");
+    stubProjectRegistry(svc, [["project-hooks", { root_path: repoDir }]]);
+    stubTeardownWorktree(svc, () =>
+      Promise.resolve({ worktreeRemoved: false, branchDeleted: false }),
+    );
+
+    const post = await dispatchLandRoute(
+      landReq("http://x/dispatch/land", {
+        method: "POST",
+        body: JSON.stringify({
+          handoff_id: "h-agentic-hooks",
+          commit_message: "feat: agentic hooks land",
+          mode: "squash",
+          delete_branch: false,
+        }),
+      }),
+      svc,
+      landDeps({
+        runGit: (args: string[], opts?: RunGitOpts) =>
+          runGitSyncWithStdin(repoDir, args, opts?.stdin),
+        gh: {
+          listOpenPullRequestsByHead: () => [],
+          closePullRequest: () => {
+            /* no-op */
+          },
+        },
+        now: () => new Date("2026-05-08T00:04:00.000Z"),
+      }),
+    );
+    expect(post.status).toBe(202);
+    const accepted = await readJsonAs<AcceptedBody>(post);
+    const body = await waitForLandTask(svc, accepted.task_id);
+    expect(body.status).toBe("done");
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  test("non-agentic squash land runs the repo hooks (control)", async () => {
+    const { repoDir, marker } = makeHookedRepo("h-plain-hooks");
+    const svc = servicesWithSeats([{ name: "codex" }]);
+    seedSquashVerdict(svc, "h-plain-hooks", "c-plain-hooks");
+    stubProjectRegistry(svc, [["project-hooks", { root_path: repoDir }]]);
+    stubTeardownWorktree(svc, () =>
+      Promise.resolve({ worktreeRemoved: false, branchDeleted: false }),
+    );
+
+    const post = await dispatchLandRoute(
+      landReq("http://x/dispatch/land", {
+        method: "POST",
+        body: JSON.stringify({
+          handoff_id: "h-plain-hooks",
+          commit_message: "feat: plain hooks land",
+          mode: "squash",
+          delete_branch: false,
+        }),
+      }),
+      svc,
+      landDeps({
+        runGit: (args: string[], opts?: RunGitOpts) =>
+          runGitSyncWithStdin(repoDir, args, opts?.stdin),
+        gh: {
+          listOpenPullRequestsByHead: () => [],
+          closePullRequest: () => {
+            /* no-op */
+          },
+        },
+        now: () => new Date("2026-05-08T00:04:00.000Z"),
+      }),
+    );
+    expect(post.status).toBe(202);
+    const accepted = await readJsonAs<AcceptedBody>(post);
+    const body = await waitForLandTask(svc, accepted.task_id);
+    expect(body.status).toBe("done");
+    expect(existsSync(marker)).toBe(true);
   });
 });
 

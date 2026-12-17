@@ -14,11 +14,13 @@ import { parsePlanMetaFile } from "@penumbra/workflows";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 
+import { handoffAgenticPosture } from "../routes/worker-profile-gate.js";
+
 type StageMergedBaseWorktreeManager = {
   stageMergedBase(
     handoffId: string,
     ancestorRefs: string[],
-    opts?: { project_id?: string },
+    opts?: { project_id?: string; agentic?: boolean },
   ): Promise<string>;
 };
 
@@ -92,6 +94,14 @@ export interface PlanRuntimeSweeperOpts {
     of: (plan_id: string) => IsolationRequirement | null;
     record: (task_id: string, requirement: IsolationRequirement) => void;
   };
+  // Reports whether a seat declares read_policy deny_sensitive. When any
+  // fan-in ancestor came from such a seat, merge staging runs hook-less.
+  isAgenticSeat?: (seatName: string) => boolean;
+  // Reports whether a seat still exists in config. An ancestor seat that can
+  // no longer be classified falls back to the posture persisted on the claim
+  // event; when unwired, every seat counts as known and the live declaration
+  // decides.
+  isKnownSeat?: (seatName: string) => boolean;
 }
 
 const defaultBounds: PlanRuntimeBounds = {
@@ -111,6 +121,8 @@ interface BranchBaseCtx {
   db: Database;
   worktreeManager?: StageMergedBaseWorktreeManager;
   log?: PlanRuntimeLog;
+  isAgenticSeat?: (seatName: string) => boolean;
+  isKnownSeat?: (seatName: string) => boolean;
 }
 
 interface AncestorEntry {
@@ -119,23 +131,55 @@ interface AncestorEntry {
   depth: number;
 }
 
-function resolveHandoff(db: Database, task: PlanTaskRecord | undefined): string | undefined {
+interface TaskHandoffResolution {
+  chain_handoff_id: string | null;
+  branch_name: string | null;
+  to_agent: string | null;
+  redirected_to: string | null;
+  agentic_posture: number | null;
+}
+
+// One deterministic read returns the task's handoff branch and seats together,
+// so the fan-in refs and the agentic posture can never come from two separate
+// queries that could observe different rows. maestro_sessions.task_id is the
+// primary key; the ORDER BY keeps the single-row pick explicit, and the claim
+// posture subquery orders by ts then id so a same-instant re-claim resolves
+// to its newest event.
+function resolveTaskHandoff(
+  db: Database,
+  task: PlanTaskRecord | undefined,
+): TaskHandoffResolution | undefined {
   if (task?.task_id_in_board === null || task?.task_id_in_board === undefined) return undefined;
-  const handoffRow = db
-    .query<{ chain_handoff_id: string; branch_name: string | null }, [string]>(
-      `SELECT m.chain_handoff_id, h.branch_name
+  const row = db
+    .query<TaskHandoffResolution, [string]>(
+      `SELECT m.chain_handoff_id,
+              h.branch_name,
+              h.to_agent,
+              h.redirected_to,
+              (SELECT json_extract(de.meta_json, '$.agentic_posture')
+                 FROM dispatch_events de
+                WHERE de.handoff_id = h.handoff_id
+                  AND de.kind = 'claim'
+                ORDER BY de.ts DESC, de.id DESC
+                LIMIT 1) AS agentic_posture
          FROM maestro_sessions m
          LEFT JOIN handoffs h ON h.handoff_id = m.chain_handoff_id
         WHERE m.task_id = ?
+        ORDER BY m.started_at DESC
         LIMIT 1`,
     )
     .get(task.task_id_in_board);
-  return handoffRow
-    ? resolveHandoffBranchName({
-        handoff_id: handoffRow.chain_handoff_id,
-        branch_name: handoffRow.branch_name,
-      })
-    : undefined;
+  return row ?? undefined;
+}
+
+function resolveHandoffBranch(db: Database, task: PlanTaskRecord | undefined): string | undefined {
+  const resolution = resolveTaskHandoff(db, task);
+  const chainHandoffId = resolution?.chain_handoff_id ?? null;
+  if (chainHandoffId === null) return undefined;
+  return resolveHandoffBranchName({
+    handoff_id: chainHandoffId,
+    branch_name: resolution?.branch_name ?? null,
+  });
 }
 
 function collectSameProjectAncestors(ctx: BranchBaseCtx): AncestorEntry[] {
@@ -183,18 +227,46 @@ async function maybeStageMergedBase(
   const distinct = new Set(ancestors.map((ancestor) => ancestor.canonical));
   if (distinct.size <= 1 || !ctx.worktreeManager) return undefined;
 
-  const ancestorRefs = ancestors
-    .map((ancestor) => resolveHandoff(ctx.db, ancestor.task))
-    .filter((ref): ref is string => Boolean(ref));
+  // One resolution per ancestor feeds both the merge refs and the posture
+  // check, so the two can never disagree about the ancestor's handoff row.
+  const resolutions = ancestors.map((ancestor) => resolveTaskHandoff(ctx.db, ancestor.task));
+  const ancestorRefs = resolutions.flatMap((resolution) => {
+    const chainHandoffId = resolution?.chain_handoff_id ?? null;
+    return chainHandoffId === null
+      ? []
+      : [
+          resolveHandoffBranchName({
+            handoff_id: chainHandoffId,
+            branch_name: resolution?.branch_name ?? null,
+          }),
+        ];
+  });
   if (ancestorRefs.length <= 1) return undefined;
 
   const stageHandoffId = `${ctx.planId}__${ctx.taskMeta.id}`;
+  // Agentic branches (deny_sensitive seats) stage-merge hook-less: the merge
+  // commit would otherwise execute package.json-embedded hook configs that
+  // the path fence cannot see. Plain-seat staging stays verbatim. Either seat
+  // of an ancestor handoff decides (the claim gate's rule), so a redirect to a
+  // plain seat cannot launder an agentic branch's hooks. A seat that left the
+  // config falls back to the posture persisted on the claim event; an absent
+  // persisted posture fails closed as agentic.
+  const agentic = resolutions.some((resolution) => {
+    if (resolution === undefined) return false;
+    return handoffAgenticPosture(
+      (seat: string): boolean => ctx.isAgenticSeat?.(seat) === true,
+      (seat: string): boolean => ctx.isKnownSeat?.(seat) ?? true,
+      resolution,
+      resolution.agentic_posture,
+    );
+  });
   ctx.log?.warn?.(
     `[plan-runtime] leaf ${ctx.taskMeta.id} has multiple same-project ancestors ${[...distinct].join(", ")}; phase 2b will merge-stage.`,
   );
   try {
     return await ctx.worktreeManager.stageMergedBase(stageHandoffId, ancestorRefs, {
       project_id: ctx.effectiveProject,
+      ...(agentic ? { agentic: true } : {}),
     });
   } catch (error: unknown) {
     ctx.log?.warn?.(
@@ -222,7 +294,7 @@ async function computeBranchBase(ctx: BranchBaseCtx): Promise<string | undefined
     }
   }
 
-  return resolveHandoff(ctx.db, ancestors[0]?.task);
+  return resolveHandoffBranch(ctx.db, ancestors[0]?.task);
 }
 
 function deriveLeafPrompt(
@@ -313,6 +385,8 @@ async function fireLeaf(
       db: ctx.opts.db,
       worktreeManager: ctx.opts.worktreeManager,
       log: ctx.opts.log,
+      isAgenticSeat: ctx.opts.isAgenticSeat,
+      isKnownSeat: ctx.opts.isKnownSeat,
     });
     const allowAgents = [taskMeta.preferred_agent, taskMeta.fallback_agent].filter(
       (agent): agent is string => Boolean(agent),

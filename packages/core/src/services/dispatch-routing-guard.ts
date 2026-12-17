@@ -5,6 +5,8 @@ import { promisify } from "node:util";
 
 import type { ResolvedProjectEntry } from "../projects/schema.js";
 
+import { hooklessGitEnv } from "../worktree/git-hooks.js";
+
 const execFile = promisify(execFileCb);
 
 const GIT_LOOKUP_TIMEOUT_MS = 2_000;
@@ -103,6 +105,7 @@ async function runGit(root: string, args: string[]): Promise<string | null> {
     const { stdout } = await execFile("git", ["-C", root, ...args], {
       encoding: "utf8",
       timeout: GIT_LOOKUP_TIMEOUT_MS,
+      env: hooklessGitEnv(),
     });
     return stdout.trim();
   } catch {

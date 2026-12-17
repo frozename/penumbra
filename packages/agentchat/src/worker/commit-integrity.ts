@@ -7,6 +7,7 @@ import {
   type WorktreeCommandRunnerOptions,
   type WorktreeHandle,
 } from "@penumbra/core";
+import { hooklessGitEnv } from "@penumbra/core/worktree/git-hooks";
 import { execFile as execFileCb } from "node:child_process";
 import { promisify } from "node:util";
 
@@ -243,7 +244,10 @@ export async function probeCommitIntegrity(
   deps: CommitIntegrityProbeDeps = {},
 ): Promise<CommitIntegrityEvidence | null> {
   const baseRunner = deps.runner ?? defaultRunner;
-  const env = withoutIdentityEnv(deps.env ?? process.env);
+  // The default env carries the hook fence: the defaultRunner may be called
+  // with no runner of its own in an agent worktree, where git log/diff refresh
+  // could fire agent-authored hooks.
+  const env = withoutIdentityEnv(deps.env ?? hooklessGitEnv());
   // isAncestorOf passes only cwd, so the env is applied here: every git call,
   // the shared ancestry helper included, sees the same environment.
   const runner: WorktreeCommandRunner = (cmd, args, runOpts) =>

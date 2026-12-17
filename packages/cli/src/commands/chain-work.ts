@@ -1,5 +1,6 @@
 import { getScopedWorkEnv } from "@penumbra/config";
 import { loadProjectRegistry } from "@penumbra/core";
+import { hooklessGitArgv } from "@penumbra/core/worktree/git-hooks";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -21,6 +22,7 @@ import {
   executeImplementation,
   type ImplementationPin,
 } from "./chain-implement.js";
+import { parseScopedSeat, type ScopedRole } from "./scoped-seat.js";
 
 interface Work {
   project_id: string;
@@ -32,7 +34,6 @@ interface Work {
   target?: string;
   acceptance?: string;
 }
-type Role = "executor" | "reviewer" | "planner";
 const text = (s: unknown, n: number): s is string =>
   typeof s === "string" && s.trim().length > 0 && !s.includes("\0") && Buffer.byteLength(s) <= n;
 function shape(o: object, keys: string): boolean {
@@ -41,12 +42,7 @@ function shape(o: object, keys: string): boolean {
 export function parseWork(value: unknown): Job {
   if (!value || typeof value !== "object") throw new Error("Invalid scoped work specification");
   const j = value as Work;
-  const role =
-    typeof j.agent === "string"
-      ? (/^included-[a-z0-9-]+-(executor|reviewer|planner)-acp$/.exec(j.agent)?.[1] as
-          | Role
-          | undefined)
-      : undefined;
+  const role = typeof j.agent === "string" ? parseScopedSeat(j.agent)?.role : undefined;
   const edit = role === "executor";
   if (
     !role ||
@@ -83,7 +79,7 @@ export function parseWork(value: unknown): Job {
     throw new Error("Invalid scoped work specification");
   return { ...j, role };
 }
-type Job = Work & { role: Role };
+type Job = Work & { role: ScopedRole };
 
 export function snapshot(
   root: string,
@@ -91,7 +87,7 @@ export function snapshot(
   sourceRef: boolean | ImplementationPin = false,
 ): Map<string, string> {
   function git(...args: string[]): string {
-    const r = Bun.spawnSync(["/usr/bin/git", "-C", root, ...args], {
+    const r = Bun.spawnSync(["/usr/bin/git", "-C", root, ...hooklessGitArgv(args)], {
       env: { PATH: "/usr/bin:/bin", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
       timeout: 5000,
       maxBuffer: 131072,

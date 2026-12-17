@@ -58,15 +58,10 @@ function queueSubmit(db: Database, value: unknown, lane: string): string {
   const request = JSON.stringify(value, Object.keys(value as object).sort());
   const id = Bun.SHA256.hash(request, "hex");
   const now = Date.now();
-  db.run("INSERT INTO jobs VALUES(?,?,?,?,'pending',?,?,?,NULL,NULL) ON CONFLICT(id) DO NOTHING", [
-    id,
-    job.agent,
-    lane,
-    job.project_id,
-    now,
-    now,
-    request,
-  ]);
+  db.run(
+    "INSERT INTO jobs(id,agent,lane,project_id,state,created,updated,request) VALUES(?,?,?,?,'pending',?,?,?) ON CONFLICT(id) DO NOTHING",
+    [id, job.agent, lane, job.project_id, now, now, request],
+  );
   return id;
 }
 

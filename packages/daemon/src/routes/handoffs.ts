@@ -55,9 +55,13 @@ import {
   RoutingBiasExhaustedError,
 } from "./role-routing.js";
 import {
+  agenticSeatLiveWorkerGateResponse,
+  agenticSeatPredicate,
+  handoffSeatRequiresDenySensitive,
   profiledLiveWorkerGateResponse,
   scopedSeatGate,
   workerCanClaimProject,
+  workerTokenMetadataDeclaresAgentic,
   workerTokenMetadataDeclaresProfile,
   workerTokenMetadataDeclaresScratch,
 } from "./worker-profile-gate.js";
@@ -125,6 +129,10 @@ function workerDeclaresProfileEnforcement(
 // declared scratch support.
 function workerDeclaresScratchSupport(services: Services, token_hash: string): boolean {
   return workerTokenMetadataDeclaresScratch(presentingTokenMetadata(services, token_hash));
+}
+
+function workerDeclaresAgenticEnforcement(services: Services, token_hash: string): boolean {
+  return workerTokenMetadataDeclaresAgentic(presentingTokenMetadata(services, token_hash));
 }
 
 // A chain hop inherits the parent's permission profile unless the hop names
@@ -664,12 +672,16 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
   const routedRole = route?.role ?? parsed.data.to_role ?? null;
   const routingTaskType = route?.taskType ?? parsed.data.chain_task_type ?? null;
 
-  const profileGateResponse = profiledDispatchGateResponse(
-    services,
-    routedAgent,
-    effectiveProfile,
-    parsed.data.project_id ?? null,
-  );
+  // read_policy seats additionally need a live worker that declared agentic
+  // enforcement: the health probe only proves model discovery, and the claim
+  // gate would refuse every candidate later.
+  const profileGateResponse =
+    profiledDispatchGateResponse(
+      services,
+      routedAgent,
+      effectiveProfile,
+      parsed.data.project_id ?? null,
+    ) ?? agenticSeatLiveWorkerGateResponse(services, routedAgent, parsed.data.project_id ?? null);
   if (profileGateResponse) return profileGateResponse;
 
   const cwdOverrideResponse = cwdOverrideGateResponse(parsed.data, services);
@@ -1179,6 +1191,7 @@ function recordClaimDispatchEvent(
   services: DaemonServices,
   handoff_id: string,
   worker_id: string,
+  posture: boolean,
 ): void {
   const claimedRoot = services.db
     .query<
@@ -1206,6 +1219,10 @@ function recordClaimDispatchEvent(
     meta: {
       root_handoff_id: claimedRoot.root_handoff_id ?? handoff_id,
       per_root_top3: perRootTop3,
+      // The posture the claim gate computed, persisted so land and fan-in
+      // staging keep the classification after the seat's config entry
+      // disappears. 1 = deny_sensitive required, 0 = explicitly plain.
+      agentic_posture: posture ? 1 : 0,
     },
   });
 }
@@ -1357,6 +1374,21 @@ function claimCapabilityGateResponse(
       403,
     );
   }
+  if (
+    handoffSeatRequiresDenySensitive(agenticSeatPredicate(services), cur) &&
+    !workerDeclaresAgenticEnforcement(services, tokenHash)
+  ) {
+    return json(
+      {
+        error: {
+          code: "read_policy_unenforceable",
+          message: `worker '${workerId}' does not declare agentic enforcement (read_policy seat)`,
+          worker_id: workerId,
+        },
+      },
+      403,
+    );
+  }
   return null;
 }
 
@@ -1459,6 +1491,7 @@ export async function handoffsClaimRoute(
   if (caps.response) return caps.response;
   const { providerDecision, seatDecision, groupDecision } = caps;
 
+  const posture = handoffSeatRequiresDenySensitive(agenticSeatPredicate(services), cur);
   const won = services.handoffWriter.claimDispatch(handoff_id, body.data.worker_id, {
     workflow_run_id: spreadDecision?.workflow_run_id,
     maxWorkflowSiblingsPerWorker: spreadDecision?.max_per_worker,
@@ -1483,7 +1516,7 @@ export async function handoffsClaimRoute(
     );
   }
 
-  recordClaimDispatchEvent(services, handoff_id, body.data.worker_id);
+  recordClaimDispatchEvent(services, handoff_id, body.data.worker_id, posture);
   noteFleetReceiptClaim(
     services,
     fleetReceiptAuthority,
@@ -1491,18 +1524,38 @@ export async function handoffsClaimRoute(
     handoff_id,
     cur.dispatch_attempts + 1,
   );
-  return json(claimedResponseBody(services, handoff_id, cur.dispatch_attempts));
+  return json(claimedResponseBody(services, handoff_id, cur.dispatch_attempts, posture));
 }
 
+// The claim response also states the seat's required read policy, so the
+// worker enforces the daemon's decision instead of its own (possibly stale)
+// local config: a worker that does not declare the policy fails the dispatch
+// closed rather than running the seat un-fenced. The same posture is persisted
+// on the handoff at claim time for land and fan-in staging to read back.
 function claimedResponseBody(
   services: DaemonServices,
   handoff_id: string,
   priorAttempts: number,
-): { handoff_id: string; status: "dispatched"; prior_attempt_dead?: boolean } {
-  if (priorAttempts === 0) return { handoff_id, status: "dispatched" };
+  requiresDenySensitive: boolean,
+): {
+  handoff_id: string;
+  status: "dispatched";
+  prior_attempt_dead?: boolean;
+  seat_read_policy?: "deny_sensitive";
+} {
+  if (priorAttempts === 0) {
+    return requiresDenySensitive
+      ? { handoff_id, status: "dispatched", seat_read_policy: "deny_sensitive" }
+      : { handoff_id, status: "dispatched" };
+  }
   // A re-claim may adopt the prior attempt's worktree only with this proof.
   const evidence = priorAttemptEvidence(services, handoff_id, workerHeartbeatStaleMs());
-  return { handoff_id, status: "dispatched", prior_attempt_dead: evidence.dead };
+  return {
+    handoff_id,
+    status: "dispatched",
+    prior_attempt_dead: evidence.dead,
+    ...(requiresDenySensitive ? { seat_read_policy: "deny_sensitive" as const } : {}),
+  };
 }
 
 export async function handoffsRecordBranchRoute(

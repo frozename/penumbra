@@ -34,8 +34,17 @@ test("operator must select a pinned file and scoped implementation lane", () => 
     "a\n.ts",
   ])
     expect(() => parseImplementation({ ...example, target })).toThrow();
-  for (const agent of ["devin", "included-reviewer", "agent:x", "executor"])
+  for (const agent of [
+    "devin",
+    "included-reviewer",
+    "agent:x",
+    "executor",
+    "included-openai-2-reviewer-acp",
+  ])
     expect(() => parseImplementation({ ...example, agent })).toThrow();
+  expect(parseImplementation({ ...example, agent: "included-openai-2-executor-acp" }).agent).toBe(
+    "included-openai-2-executor-acp",
+  );
   expect(() => parseImplementation({ ...example, base: "HEAD" })).toThrow();
 });
 test("verified edits stay detached and do not expose private acceptance code", async () => {

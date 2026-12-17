@@ -18,6 +18,7 @@ import {
   type WorktreeManager,
   wrapResourceScopeArgv,
 } from "@penumbra/core";
+import { hooklessGitEnv } from "@penumbra/core/worktree/git-hooks";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -391,9 +392,12 @@ function startCommand(argv: CommandArgs, cwd: string, options: LocalCommandOptio
     file === "git" || options.skipResourceScope
       ? argv
       : wrapResourceScopeArgv(argv, { label: `reconcile-${file}` });
+  // Penumbra's own host-side git never runs repository hooks: the reconciler
+  // checks out, rebases and pushes agent-owned refs whose trees may carry
+  // package.json-embedded hook configs the path fence cannot see.
   const proc = spawn(spawnArgv[0] ?? file, spawnArgv.slice(1), {
     cwd,
-    env: options.env,
+    env: file === "git" ? hooklessGitEnv() : options.env,
     shell: false,
     detached: process.platform !== "win32",
   });

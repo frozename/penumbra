@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 
 import { SCHEMA_VERSION } from "@penumbra/core/db/schema";
+import { hooklessGitEnv } from "@penumbra/core/worktree/git-hooks";
 import { execFile as execFileCb } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
@@ -105,7 +106,7 @@ export function startBuildInfoProbe(probe: Promise<BuildInfo>): () => BuildInfoS
 
 async function resolveGitHead(root: string): Promise<string | null> {
   const gitEnv = {
-    ...process.env,
+    ...hooklessGitEnv(),
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_CONFIG_NOSYSTEM: "1",
   };

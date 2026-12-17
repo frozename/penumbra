@@ -100,6 +100,9 @@ export const DispatchEventKindSchema = z.enum([
   // creation time. The handoffs table has no column for it, so the event stream
   // is the carrier the daemon hands to each hop and to the claiming worker.
   "dispatch.isolation_requirement",
+  // Agentic (deny_sensitive_reads) cancel/timeout grace: the worker holds the
+  // provider slot this long after an abandoned upstream call before ending.
+  "acp.cancel_grace_held",
 ]);
 export type DispatchEventKind = z.infer<typeof DispatchEventKindSchema>;
 

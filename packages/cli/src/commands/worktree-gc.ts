@@ -12,6 +12,7 @@ import {
   type WorktreeHandle,
   WorktreeManager,
 } from "@penumbra/core";
+import { hooklessGitArgv } from "@penumbra/core/worktree/git-hooks";
 import { Database } from "bun:sqlite";
 import { execFile } from "node:child_process";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
@@ -169,7 +170,7 @@ export async function defaultUnlandedWorkProbe(
   let head: string;
   try {
     head = (
-      await execFileAsync("git", ["-C", worktreePath, "rev-parse", "HEAD"], {
+      await execFileAsync("git", hooklessGitArgv(["-C", worktreePath, "rev-parse", "HEAD"]), {
         maxBuffer: 1024 * 1024,
         timeout: timeoutMs,
       })
@@ -184,10 +185,14 @@ export async function defaultUnlandedWorkProbe(
   let currentBranch: string;
   try {
     currentBranch = (
-      await execFileAsync("git", ["-C", worktreePath, "branch", "--show-current"], {
-        maxBuffer: 1024 * 1024,
-        timeout: timeoutMs,
-      })
+      await execFileAsync(
+        "git",
+        hooklessGitArgv(["-C", worktreePath, "branch", "--show-current"]),
+        {
+          maxBuffer: 1024 * 1024,
+          timeout: timeoutMs,
+        },
+      )
     ).stdout.trim();
   } catch (err) {
     throw new GcProbeError(`git branch --show-current failed for ${worktreePath}: ${String(err)}`);
@@ -198,7 +203,7 @@ export async function defaultUnlandedWorkProbe(
     containing = (
       await execFileAsync(
         "git",
-        [
+        hooklessGitArgv([
           "-C",
           worktreePath,
           "for-each-ref",
@@ -208,7 +213,7 @@ export async function defaultUnlandedWorkProbe(
           "refs/heads",
           "refs/tags",
           "refs/remotes",
-        ],
+        ]),
         { maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs },
       )
     ).stdout;
@@ -413,7 +418,7 @@ export async function gitStatusIsDirty(
   try {
     ({ stdout } = await execFileAsync(
       "git",
-      [
+      hooklessGitArgv([
         "--no-optional-locks",
         "-c",
         "status.showUntrackedFiles=all",
@@ -423,7 +428,7 @@ export async function gitStatusIsDirty(
         "--porcelain",
         "--untracked-files=all",
         "--ignore-submodules=none",
-      ],
+      ]),
       { maxBuffer: STATUS_PROBE_MAX_BUFFER, timeout: timeoutMs },
     ));
   } catch (err) {
@@ -434,7 +439,7 @@ export async function gitStatusIsDirty(
   try {
     ({ stdout: ignoredStdout } = await execFileAsync(
       "git",
-      [
+      hooklessGitArgv([
         "--no-optional-locks",
         "-C",
         worktreePath,
@@ -442,7 +447,7 @@ export async function gitStatusIsDirty(
         "--porcelain",
         "--ignored=traditional",
         "--untracked-files=normal",
-      ],
+      ]),
       { maxBuffer: STATUS_PROBE_MAX_BUFFER, timeout: timeoutMs },
     ));
   } catch (err) {
@@ -455,7 +460,7 @@ export async function gitStatusIsDirty(
   try {
     ({ stdout: lsFiles } = await execFileAsync(
       "git",
-      ["--no-optional-locks", "-C", worktreePath, "ls-files", "-v", "-z"],
+      hooklessGitArgv(["--no-optional-locks", "-C", worktreePath, "ls-files", "-v", "-z"]),
       { maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs },
     ));
   } catch (err) {

@@ -1,7 +1,9 @@
+import { isShipExcludedContent } from "@penumbra/core/redaction/secret-shapes";
 import { createHash } from "node:crypto";
 
 import { createScopedDispatcher } from "./chain-implement.js";
 import { conduct, parseWork, sessionDirectory } from "./chain-work.js";
+import { deliveryProviders, parseScopedSeat } from "./scoped-seat.js";
 
 interface Review {
   project_id: string;
@@ -26,9 +28,7 @@ export function excluded(value: string): boolean {
     !value.trim() ||
     value.includes("\0") ||
     value.includes("\uFFFD") ||
-    /-----BEGIN [^\n]*PRIVATE KEY|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]{12,}|\b(?:authorization|bearer|password|api[_-]?key|access[_-]?token|client[_-]?secret)\b|[\w.+-]+@[\w.-]+\.[a-z]{2,}/i.test(
-      value,
-    )
+    isShipExcludedContent(value)
   );
 }
 
@@ -56,8 +56,10 @@ function append(files: Map<string, string>, label: string, source: string): void
 
 export function reviewFiles(input: Review): Map<string, string> {
   const { agent, diff, context, digest, instruction } = input;
+  const seat = parseScopedSeat(agent);
   if (
-    !/^included-(?:openai|anthropic)-reviewer-acp$/.test(agent) ||
+    seat?.role !== "reviewer" ||
+    !deliveryProviders.has(seat.provider) ||
     Buffer.byteLength(diff) + Buffer.byteLength(context) > 48000 ||
     Buffer.byteLength(instruction) > 3000 ||
     createHash("sha256").update(diff).digest("hex") !== digest ||

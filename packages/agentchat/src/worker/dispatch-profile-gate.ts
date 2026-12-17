@@ -4,6 +4,7 @@ import {
   type PermissionProfileSeatLike,
   seatAllowsProject,
 } from "@penumbra/core";
+import * as path from "node:path";
 
 export class ProfileEnforcementError extends Error {
   constructor(
@@ -12,6 +13,118 @@ export class ProfileEnforcementError extends Error {
   ) {
     super(`agent '${agentName}' cannot enforce permission_profile '${profile}'`);
     this.name = "ProfileEnforcementError";
+  }
+}
+
+// Adapters that implement the delegated sensitive-read gate (fs/read_text_file
+// denial in stdio-acp). A seat declaring read_policy on any other adapter would
+// advertise enforcement nothing implements, so dispatch is refused instead.
+const READ_POLICY_ADAPTERS: ReadonlySet<string> = new Set(["stdio-acp"]);
+
+export class ReadPolicyUnsupportedError extends Error {
+  constructor(
+    readonly agentName: string,
+    readonly adapter: string,
+  ) {
+    super(
+      `agent '${agentName}' declares read_policy but adapter '${adapter}' does not implement it`,
+    );
+    this.name = "ReadPolicyUnsupportedError";
+  }
+}
+
+export interface SeatReadPolicyLike {
+  name: string;
+  adapter: string;
+  read_policy?: "deny_sensitive";
+}
+
+export function assertSeatReadPolicySupported(seat: SeatReadPolicyLike): void {
+  if (seat.read_policy === "deny_sensitive" && !READ_POLICY_ADAPTERS.has(seat.adapter)) {
+    throw new ReadPolicyUnsupportedError(seat.name, seat.adapter);
+  }
+}
+
+export class AgenticTrustPostureError extends Error {
+  constructor(readonly agentName: string) {
+    super(`agent '${agentName}' declares read_policy and cannot dispatch under trust_mode 'all'`);
+    this.name = "AgenticTrustPostureError";
+  }
+}
+
+// trust_mode=all short-circuits the permission round-trip the delegated
+// gates depend on; a sensitive-read seat must never run under it.
+export function assertAgenticTrustPosture(
+  seat: Pick<SeatReadPolicyLike, "name" | "read_policy">,
+  trustMode: string | undefined,
+): void {
+  if (seat.read_policy === "deny_sensitive" && trustMode === "all") {
+    throw new AgenticTrustPostureError(seat.name);
+  }
+}
+
+// The daemon's claim response states the seat's required read policy. A
+// worker whose local config disagrees (stale or different agents.yaml) would
+// otherwise pass the registration-declared handshake and run the seat with no
+// fences, so the dispatch fails closed instead — before any prompt is sent.
+export class DaemonReadPolicyMismatchError extends Error {
+  constructor(readonly agentName: string) {
+    super(
+      `daemon_read_policy_mismatch: agent '${agentName}' cannot run: the daemon requires read_policy 'deny_sensitive' but the worker's local seat config does not declare it`,
+    );
+    this.name = "DaemonReadPolicyMismatchError";
+  }
+}
+
+export function assertDaemonRequiredReadPolicy(opts: {
+  agentName: string;
+  seatReadPolicy: "deny_sensitive" | undefined;
+  daemonRequiredReadPolicy: "deny_sensitive" | null | undefined;
+}): void {
+  if (
+    opts.daemonRequiredReadPolicy === "deny_sensitive" &&
+    opts.seatReadPolicy !== "deny_sensitive"
+  ) {
+    throw new DaemonReadPolicyMismatchError(opts.agentName);
+  }
+}
+
+export class AgenticIsolationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AgenticIsolationError";
+  }
+}
+
+// Sensitive-read seats accept worktree dispatches only: a dispatch rooted at a
+// registered project checkout would let the agent read the shared checkout's
+// git metadata and working state directly, defeating the delegated fs gate.
+export function assertAgenticDispatchIsolation(opts: {
+  agentName: string;
+  read_policy?: "deny_sensitive";
+  useWorktree: boolean | number | null | undefined;
+  hasWorktreeHandle: boolean;
+  dispatchRoot: string;
+  projectRoot: string | undefined;
+}): void {
+  if (opts.read_policy !== "deny_sensitive") return;
+  if (!opts.useWorktree) {
+    throw new AgenticIsolationError(
+      `agent '${opts.agentName}' declares read_policy: use_worktree=false dispatch is refused`,
+    );
+  }
+  if (!opts.hasWorktreeHandle) {
+    throw new AgenticIsolationError(
+      `agent '${opts.agentName}' declares read_policy: no isolated worktree was created`,
+    );
+  }
+  if (
+    opts.projectRoot !== undefined &&
+    path.resolve(opts.dispatchRoot) === path.resolve(opts.projectRoot)
+  ) {
+    throw new AgenticIsolationError(
+      `agent '${opts.agentName}' declares read_policy: dispatch cwd resolves to a registered project root`,
+    );
   }
 }
 

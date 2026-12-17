@@ -1,5 +1,6 @@
 import { getScopedWorkEnv } from "@penumbra/config";
 import { loadProjectRegistry } from "@penumbra/core";
+import { hooklessGitArgv } from "@penumbra/core/worktree/git-hooks";
 import { loadAgentChatConfig } from "@penumbra/daemon/agentchat-config";
 import {
   lstatSync,
@@ -15,6 +16,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { resolveDaemon } from "./chain.js";
+import { parseScopedSeat } from "./scoped-seat.js";
 import { buildMatches } from "./verify-build-identity.js";
 
 interface Job {
@@ -40,7 +42,6 @@ interface Answer {
   agent: string;
   handoff_id: string;
 }
-const exact = /^included-[a-z0-9-]+-executor-acp$/;
 const text = (v: unknown, max: number): v is string =>
   typeof v === "string" && v.trim().length > 0 && Buffer.byteLength(v) <= max && !v.includes("\0");
 
@@ -73,7 +74,7 @@ export function parseImplementation(value: unknown): Job {
     !text(j.project_id, 100) ||
     !/^[a-z0-9_-]+$/.test(j.project_id) ||
     !text(j.agent, 100) ||
-    !(exact.test(j.agent) || j.agent === "included-executor") ||
+    !(parseScopedSeat(j.agent)?.role === "executor" || j.agent === "included-executor") ||
     !text(j.base, 40) ||
     !/^[0-9a-f]{40}$/.test(j.base) ||
     !text(j.target, 240) ||
@@ -86,7 +87,7 @@ export function parseImplementation(value: unknown): Job {
   return j as Job;
 }
 function git(root: string, args: string[]): string {
-  const result = Bun.spawnSync(["/usr/bin/git", "-C", root, ...args], {
+  const result = Bun.spawnSync(["/usr/bin/git", "-C", root, ...hooklessGitArgv(args)], {
     env: { PATH: "/usr/bin:/bin", GIT_TERMINAL_PROMPT: "0" },
     timeout: 60000,
     maxBuffer: 1024 * 1024,
@@ -115,7 +116,7 @@ export function checkPinnedBase(root: string, base: string, pin: ImplementationP
 
 // Large checkouts must not starve permit polling for a concurrent session.
 async function changeWorktree(root: string, args: string[]): Promise<void> {
-  const child = Bun.spawn(["/usr/bin/git", "-C", root, "worktree", ...args], {
+  const child = Bun.spawn(["/usr/bin/git", "-C", root, ...hooklessGitArgv(["worktree", ...args])], {
     env: { PATH: "/usr/bin:/bin", GIT_TERMINAL_PROMPT: "0" },
     stdin: "ignore",
     stdout: "ignore",
@@ -254,7 +255,7 @@ function verifyTarget(j: Job, target: string): void {
 type Propose = (message: string, pin?: string) => Promise<Answer>;
 function checkResponse(j: Job, answer: Answer, pin: string | undefined, ids: string[]): void {
   if (
-    !exact.test(answer.agent) ||
+    parseScopedSeat(answer.agent)?.role !== "executor" ||
     (pin !== undefined && answer.agent !== pin) ||
     !text(answer.handoff_id, 100) ||
     ids.includes(answer.handoff_id) ||
@@ -412,7 +413,7 @@ export async function createScopedDispatcher(
     !seats.length ||
     !seats.every(
       (a) =>
-        (role === "executor" ? exact.test(a.name) : a.name.endsWith("-" + role + "-acp")) &&
+        parseScopedSeat(a.name)?.role === role &&
         a.adapter === "stdio-acp" &&
         a.roles.includes(role) &&
         a.allowed_project_ids?.includes(job.project_id),

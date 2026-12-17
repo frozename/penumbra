@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 
 import { HandoffReader, isAncestorOf, isThreeDotDiffEmpty } from "@penumbra/core";
+import { hooklessGitEnv } from "@penumbra/core/worktree/git-hooks";
 import { spawn } from "node:child_process";
 
 import {
@@ -150,7 +151,7 @@ function formatUnknownError(error: unknown): string {
 
 function run(file: string, args: string[], cwd: string): Promise<ExecResult> {
   return new Promise((resolve, reject) => {
-    const proc = spawn(file, args, { cwd, shell: false });
+    const proc = spawn(file, args, { cwd, shell: false, env: hooklessGitEnv() });
     let stdout = "";
     let stderr = "";
     proc.stdout.on("data", (chunk: Uint8Array | string) => {
