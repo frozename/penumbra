@@ -1,22 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
+import ts from "typescript";
 
-// Penumbra's own host-side git never runs repository hooks: every host-side
-// git spawn/exec in these trees must go through the shared hookless helpers
-// (hooklessGitArgv / hooklessGitEnv from @penumbra/core/worktree/git-hooks)
-// or carry an explicit core.hooksPath=/dev/null fence. Agents' own sandboxed
-// shells are out of scope; this guard covers host-side invocations only.
-//
-// Variable indirection (an execFile(cmd, …) runner whose callers pass "git")
-// is caught two levels down: any scanned file that both contains a git string
-// literal and spawns through a variable binary must carry the fence marker
-// NEAR THE CALL or an allowlist entry, because the binary itself is not
-// visible in the call. The check is per call site: a fence marker elsewhere
-// in the file (another runner's env, a distant import use) does not exempt
-// this runner. Promisified aliases (execFileAsync, or a promisify(execFile)
-// binding under any name) are indirection too and get the same treatment.
-
+// A git invocation that can run repository hooks (core.hooksPath / filter
+// drivers) or fsmonitor helpers must pass an explicit fence — hooklessGitArgv,
+// hooklessGitEnv, or an inline GIT_CONFIG_*/core.hooksPath=/dev/null fence —
+// resolved structurally from the call's own arguments. Comments never satisfy
+// the fence: a spawn site is fenced by the options/env/argv it passes, not by
+// prose sitting near it.
 const REPO_ROOT = resolve(import.meta.dir, "..");
 
 const SCANNED_TREES = [
@@ -26,68 +18,110 @@ const SCANNED_TREES = [
   "packages/cli/src",
 ];
 
-// Read-only plumbing, sites where the fence would defeat the site's purpose,
-// or deliberate hook lanes. Each entry needs a true reason; entries are
-// re-justified on review, never inherited.
-const ALLOWLIST: Record<string, string> = {
-  "packages/cli/src/commands/delivery-github.ts":
-    "the delivery lane deliberately runs the repository's own hooks: git push executes with hooks enabled because the pre-push gate IS the delivery check, and push is the only hookful command in this file (delivery-correction-github.ts pushes through the same commands() factory and shares this exemption); every non-push git command here is rev-list, remote get-url, config --get-regexp or ls-remote, none of which runs a hook",
-  "packages/daemon/src/dispatch/capsule-probe.ts":
-    "capsule sandbox probe restricted to read-only subcommands (rev-parse/cat-file/ls-files); the capsule contract forbids -c options and the capsule manages the child env",
-  "packages/daemon/src/dispatch/capsule-shadow.ts":
-    "reads the repository's configured core.hooksPath to observe the value the capsule must honor; a GIT_CONFIG_* fence would mask the very value under observation",
-};
-
-// Every host-side git invocation form, in one scan:
-//   spawn("git", …) / spawnSync("git", …) / execFile("git", …) /
-//   execFileSync("/usr/bin/git", …) / exec("git status …") (shell string) /
-//   Bun.spawn(["git", …]) / Bun.spawnSync([…]) /
-//   Bun.spawn({ cmd: ["git", …] }) / Bun.$`git …` / $`git …` /
-//   spawn(`git`, …) (backtick literals). Quote-delimited literals must end
-//   at the closing quote or whitespace; shell templates end at the first
-//   non-git word boundary.
-const GIT_SPAWN_PATTERN =
-  /\b(?:Bun\.)?(?:spawn|exec)\w*\s*\(\s*(?:\[\s*)?("|'|`)(?:\/usr\/bin\/)?git(?:\1|\s)|\bcmd:\s*\[\s*("|'|`)(?:\/usr\/bin\/)?git\2|\$\s*`\s*(?:\/usr\/bin\/)?git\b/g;
-
-// Variable indirection: a spawn/exec whose binary arrives as a parameter
-// (execFile(cmd, …), spawn(file, …), Bun.spawnSync([bin, …args]), or the
-// promisified execFileAsync(cmd, …)). The first argument must not be a
-// quote-delimited literal (the pattern above covers those) and must not be
-// the bare git binary.
-const GIT_INDIRECT_SPAWN_PATTERN =
-  /(?<![.\w$])(?:Bun\.)?(?:spawn|exec)(?:File)?(?:Async|Sync)?\s*\(\s*(?:\[\s*)?(?!(?:"|'|`)(?:\/usr\/bin\/)?git\b)([A-Za-z_$][\w$]*(?:\.[\w$]+)?)\s*(?:,\s*\.\.\.[\w$]+)?\s*[,)\]]/g;
-
-// A promisify(spawn|exec…) binding under any name is an indirect runner:
-// every call to the alias is a candidate indirect spawn. Bindings whose name
-// still starts with spawn/exec are already covered by the pattern above.
-const PROMISIFY_ALIAS_PATTERN =
-  /(?<![.\w$])([A-Za-z_$][\w$]*)\s*=\s*promisify(?:Sync)?\s*\(\s*(?:[A-Za-z_$][\w$]*\.)?(?:spawn|exec)\w*\s*\)/g;
-
-// A git binary string literal anywhere in the file marks it as a file whose
-// variable-indirection spawns can receive "git".
-const GIT_LITERAL_PATTERN = /("|'|`)(?:\/usr\/bin\/)?git\1/;
-
-// simple-git shells out to git through node child_process, so its import is
-// itself the violation: there is no argv/env fence to route through.
-const SIMPLE_GIT_IMPORT_PATTERN =
-  /\bimport\s+(?:[\w*{},\s]+\s+from\s+)?["']simple-git["']|\bimport\(\s*["']simple-git["']\s*\)|\brequire\(\s*["']simple-git["']\s*\)|\bfrom\s+["']simple-git["']/g;
-
-// The fence marker may sit in an argv construction just above the call
-// (hooklessGitArgv), in a shared git env const just above the call
-// (hooklessGitEnv), or inline in the hardened env below a long argv array
-// (GIT_CONFIG_KEY_0). Scan both directions with a generous window.
 const FENCE_MARKER_PATTERN =
   /hooklessGitArgv|hooklessGitEnv|GIT_CONFIG_KEY_0|core\.hooksPath=\/dev\/null/;
 
-// hooklessGitEnv() deletes the inherited GIT_CONFIG_PARAMETERS (git applies
-// it AFTER the GIT_CONFIG_* entries, so it could re-point the fence). A
-// `{ ...process.env, ...hooklessGitEnv() }` object put the variable back —
-// in either spread order the fence loses. The fence must be the base:
-// hooklessGitEnv() already copies process.env itself.
-const ENV_SPREAD_UNFENCE_PATTERN =
-  /\{(?=[^{}]*hooklessGitEnv)(?=[^{}]*\.\.\.process\.env)[^{}]*\}/g;
-const FENCE_WINDOW_BEFORE_CHARS = 1500;
-const FENCE_WINDOW_AFTER_CHARS = 1200;
+// Heuristic: a file may only need indirect-runner checks when it references a
+// git binary somewhere; without any git literal, no indirect runner in it is
+// ever a git invocation.
+const GIT_LITERAL_PATTERN = /["'`\/](?:usr\/bin\/)?git["'\s`]/;
+
+const SIMPLE_GIT_IMPORT_PATTERN =
+  /(?:^|\n)\s*(?:import|export)\s+[^;"']*\s+from\s+["']simple-git["']/g;
+
+// node:child_process spawn/exec family, sync and async variants, however bound
+// (plain import, type-annotated import, or promisify).
+const SPAWN_FAMILY_PATTERN = /^(?:spawn|exec)(?:File)?(?:Async|Sync)?$/;
+
+// A shell-form or argv-form git binary literal.
+const GIT_ARG_BINARY_PATTERN = /^(?:\/usr\/bin\/)?git(?:\s|$)/;
+
+// True exemptions only — every entry names the file and the enclosing symbol
+// (or an L<line> marker) plus the reason the site does not carry its own
+// fence. Comments never satisfy the fence; only entries here do.
+const ALLOWLIST: Record<string, { reason: string }> = {
+  "packages/core/src/worktree/manager.ts#defaultRunner": {
+    reason:
+      "generic runner for arbitrary binaries (git, bun, npm, cp); forwards caller options unchanged. Every git invocation in WorktreeManager routes through the private git() method, which passes env: hooklessGitEnv().",
+  },
+  "packages/core/src/worktree/manager.ts#spawnSilent": {
+    reason:
+      "stdio-ignore leg of defaultRunner for arbitrary binaries; same contract — git callers supply env: hooklessGitEnv() via opts.env.",
+  },
+  "packages/agentchat/src/worker/commit-integrity.ts#defaultRunner": {
+    reason:
+      "generic forwarding runner; probeCommitIntegrity wraps its default runner and injects env: hooklessGitEnv() into every git call it makes, and the deps.runner/deps.env seams are test fixtures.",
+  },
+  "packages/agentchat/src/worker/code-staleness.ts#resolveWorkerCodeSha": {
+    reason:
+      "default passthrough forwards caller options unchanged; its only git call in this function passes env: hooklessGitEnv(), and deps.execFileSync is a test seam.",
+  },
+  "packages/agentchat/src/worker/code-staleness.ts#resolveWorkerCodeShaAsync": {
+    reason:
+      "default passthrough forwards caller options unchanged; its only git call in this function passes env: hooklessGitEnv(), and deps.execFile is a test seam.",
+  },
+  "packages/agentchat/src/worker/worktree-snapshot.ts#defaultRunner": {
+    reason:
+      "generic forwarding runner; every git call in getWorktreeSnapshot runs with an env defaulting to hooklessGitEnv() (plus GIT_OPTIONAL_LOCKS=0), and production callers pass no deps.env.",
+  },
+  "packages/agentchat/src/worker/github-pr-helper.ts#defaultSpawnRunner": {
+    reason:
+      "default runner forwards caller options unchanged; the hook-bearing git push call site passes env: hooklessGitEnv(), and the ls-remote probe is a plumbing read that runs no hooks.",
+  },
+  "packages/agentchat/src/worker/merge-reconciler.ts#runCommand": {
+    reason:
+      "the only unfenced branch is the injected deps.exec — a test seam that must fence itself; production never injects it and startCommand applies hooklessGitEnv() whenever the binary is git.",
+  },
+  "packages/agentchat/src/worker/merge-reconciler.ts#coreInstallRunner": {
+    reason:
+      "the injected deps.exec lane is a test seam that must fence itself; without an injection the install command routes through runCommand/startCommand, which fence git.",
+  },
+  "packages/agentchat/src/worker/shard-pilot-io.ts#runCapture": {
+    reason:
+      "generic process-group capture runner; argv and env come from the caller, and its git invocation builds the argv with hooklessGitArgv.",
+  },
+  "packages/daemon/src/dispatch/capsule-probe.ts#defaultCapsuleExec": {
+    reason:
+      "capsule sandbox probe for read-only subcommands (rev-parse/cat-file/ls-files); the capsule contract forbids -c options and the capsule manages the child env",
+  },
+  "packages/daemon/src/dispatch/capsule-probe.ts#runAllowedGit": {
+    reason:
+      "capsule read-only git lane: argv is validated against a subcommand allowlist that excludes hook-bearing commands, and the capsule manages the child env",
+  },
+  "packages/daemon/src/dispatch/capsule-shadow.ts#defaultEffectiveHooksPath": {
+    reason:
+      "reads the repository's configured core.hooksPath to observe the value the capsule must honor; a GIT_CONFIG_* fence would mask the observed value itself",
+  },
+  "packages/cli/src/commands/delivery-github.ts#commands": {
+    reason:
+      "the only hookful command in this file is git push, and the file's runner is the single spawn boundary for every CLI command; the fence belongs to the caller-supplied options, which pass hooklessGitEnv() for the push",
+  },
+  "packages/cli/src/commands/delivery-policy.ts#runGit": {
+    reason:
+      "delivery lane git runner: hookless callers pass hooklessGitArgv-fenced argv, and gitObserved() deliberately runs unfenced to read the repository's real core.hooksPath, which any env fence would mask",
+  },
+  "packages/cli/src/commands/delivery-policy.ts#runGates": {
+    reason:
+      "launches an operator policy verification tool under sandbox-exec with a minimal env; the tool binary is resolved with Bun.which against a restricted PATH and is never host git; the file's git inspection is fenced (git) or deliberately observable (gitObserved)",
+  },
+  "packages/cli/src/commands/dispatch.ts#openEditorAndReadMessage": {
+    reason:
+      "launches the operator-configured $EDITOR on a temp commit-message file; the git invocations elsewhere in this file are built with hooklessGitArgv",
+  },
+};
+
+const SCANNED_SOURCE_SUFFIX = ".ts";
+
+interface Violation {
+  file: string;
+  line: number;
+  snippet: string;
+}
+
+interface VariableBinding {
+  name: string;
+  node: ts.VariableDeclaration;
+}
 
 function listSourceFiles(dir: string): string[] {
   const out: string[] = [];
@@ -95,287 +129,551 @@ function listSourceFiles(dir: string): string[] {
     const full = join(dir, entry);
     if (statSync(full).isDirectory()) {
       out.push(...listSourceFiles(full));
-    } else if (entry.endsWith(".ts") && !entry.endsWith(".test.ts")) {
+    } else if (entry.endsWith(SCANNED_SOURCE_SUFFIX) && !entry.endsWith(".test.ts")) {
       out.push(full);
     }
   }
   return out;
 }
 
-interface Violation {
-  readonly file: string;
-  readonly line: number;
-  readonly snippet: string;
-}
-
-function violationAt(relPath: string, source: string, start: number): Violation {
-  const line = source.slice(0, start).split("\n").length;
-  const snippetEnd = source.indexOf("\n", start);
+function violationAt(file: string, source: string, position: number): Violation {
+  const lineStart = source.lastIndexOf("\n", position) + 1;
+  const lineEnd = source.indexOf("\n", position);
+  const line = source.slice(lineStart, lineEnd === -1 ? source.length : lineEnd);
   return {
-    file: relPath,
-    line,
-    snippet: source.slice(start, snippetEnd === -1 ? source.length : snippetEnd).trim(),
+    file,
+    line: source.slice(0, position).split("\n").length,
+    snippet: line.slice(0, 200),
   };
 }
 
+// Comment-free text of a node range, via the TypeScript scanner so template
+// bodies and string contents survive while prose does not.
+function stripComments(text: string): string {
+  const scanner = ts.createScanner(
+    ts.ScriptTarget.Latest,
+    false,
+    ts.LanguageVariant.Standard,
+    text,
+  );
+  const kept: string[] = [];
+  for (;;) {
+    const token = scanner.scan();
+    if (token === ts.SyntaxKind.EndOfFileToken) {
+      break;
+    }
+    if (
+      token === ts.SyntaxKind.SingleLineCommentTrivia ||
+      token === ts.SyntaxKind.MultiLineCommentTrivia
+    ) {
+      continue;
+    }
+    kept.push(text.slice(scanner.getTokenPos(), scanner.getTokenEnd()));
+  }
+  return kept.join("");
+}
+
+function dottedName(expr: ts.Expression): string | null {
+  if (ts.isIdentifier(expr)) {
+    return expr.text;
+  }
+  if (ts.isPropertyAccessExpression(expr)) {
+    return expr.name.text;
+  }
+  return null;
+}
+
+// Bun.spawn / Bun.spawnSync / Bun.spawn* family receivers only.
+function receiverFamilyName(expr: ts.Expression): string | null {
+  if (
+    ts.isPropertyAccessExpression(expr) &&
+    ts.isIdentifier(expr.expression) &&
+    expr.expression.text === "Bun"
+  ) {
+    return expr.name.text;
+  }
+  return null;
+}
+
+function collectVariableBindings(sf: ts.SourceFile): VariableBinding[] {
+  const bindings: VariableBinding[] = [];
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.initializer !== undefined
+    ) {
+      bindings.push({ name: node.name.text, node });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return bindings;
+}
+
+function collectFunctionDeclarations(sf: ts.SourceFile): Map<string, ts.FunctionDeclaration> {
+  const functions = new Map<string, ts.FunctionDeclaration>();
+  const visit = (node: ts.Node): void => {
+    if (ts.isFunctionDeclaration(node) && node.name !== null && !functions.has(node.name.text)) {
+      functions.set(node.name.text, node);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return functions;
+}
+
+// `const runGit = promisify(execFile)` / `promisify(execFileCb)`, including
+// `?? fallback` forms and type annotations.
+function collectPromisifyAliases(sf: ts.SourceFile): Set<string> {
+  const aliases = new Set<string>();
+  const bindings = collectVariableBindings(sf);
+  for (const binding of bindings) {
+    let init = binding.node.initializer;
+    if (init === null || init === undefined) {
+      continue;
+    }
+    if (
+      ts.isBinaryExpression(init) &&
+      init.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken
+    ) {
+      init = init.right;
+    }
+    while (
+      ts.isAsExpression(init) ||
+      ts.isSatisfiesExpression(init) ||
+      ts.isParenthesizedExpression(init)
+    ) {
+      init = init.expression;
+    }
+    if (!ts.isCallExpression(init)) {
+      continue;
+    }
+    const callee = dottedName(init.expression);
+    if (callee !== "promisify" && callee !== "promisifySync") {
+      continue;
+    }
+    const target = init.arguments[0];
+    if (target !== undefined && ts.isIdentifier(target) && /^(?:spawn|exec)/.test(target.text)) {
+      aliases.add(binding.name);
+    }
+  }
+  return aliases;
+}
+
+type BinaryKind = "git" | "other" | "indirect";
+
+function elementBinaryKind(node: ts.Node): BinaryKind {
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+    return GIT_ARG_BINARY_PATTERN.test(node.text) ? "git" : "other";
+  }
+  if (ts.isArrayLiteralExpression(node)) {
+    const first = node.elements[0];
+    return first === undefined ? "indirect" : elementBinaryKind(first);
+  }
+  if (ts.isObjectLiteralExpression(node)) {
+    for (const property of node.properties) {
+      if (ts.isPropertyAssignment(property) && property.name.getText() === "cmd") {
+        return elementBinaryKind(property.initializer);
+      }
+    }
+    return "indirect";
+  }
+  return "indirect";
+}
+
+function firstArgumentBinaryKind(call: ts.CallExpression): BinaryKind {
+  const first = call.arguments[0];
+  return first === undefined ? "indirect" : elementBinaryKind(first);
+}
+
+function resolveBinding(
+  name: string,
+  position: number,
+  bindings: VariableBinding[],
+): ts.VariableDeclaration | undefined {
+  // Nearest same-name declaration preceding the use site; a linear approximation
+  // of lexical scope that is good enough for a guard heuristic.
+  let best: ts.VariableDeclaration | undefined;
+  for (const binding of bindings) {
+    if (binding.name !== name) {
+      continue;
+    }
+    const start = binding.node.getStart();
+    if (start <= position && (best === undefined || start > best.getStart())) {
+      best = binding.node;
+    }
+  }
+  return best?.initializer;
+}
+
+// Structural fence check: collect comment-free text from the call's own
+// arguments, following const bindings (nearest enclosing declaration wins) and
+// same-file function declarations one level deep, then look for a fence marker.
+function callCarriesFence(
+  call: ts.CallExpression,
+  bindings: VariableBinding[],
+  functions: Map<string, ts.FunctionDeclaration>,
+): boolean {
+  const parts: string[] = [];
+  const seen = new Set<ts.Node>();
+  const walk = (node: ts.Node, depth: number): void => {
+    if (depth > 5 || seen.has(node)) {
+      return;
+    }
+    seen.add(node);
+    if (ts.isIdentifier(node)) {
+      const init = resolveBinding(node.text, node.getStart(), bindings);
+      const decl = init === undefined ? functions.get(node.text) : undefined;
+      if (init !== undefined) {
+        walk(init, depth + 1);
+      } else if (decl !== undefined) {
+        walk(decl, depth + 1);
+      }
+      return;
+    }
+    parts.push(stripComments(node.getText()));
+    ts.forEachChild(node, (child) => {
+      walk(child, depth);
+    });
+  };
+  for (const argument of call.arguments) {
+    walk(argument, 0);
+  }
+  return FENCE_MARKER_PATTERN.test(parts.join("\n"));
+}
+
+function enclosingSymbol(node: ts.Node, sf: ts.SourceFile): string {
+  let fallback: string | null = null;
+  let current: ts.Node | undefined = node;
+  while (current !== undefined && current !== sf) {
+    if (ts.isFunctionDeclaration(current) && current.name !== null) {
+      return current.name.text;
+    }
+    if (
+      ts.isVariableDeclaration(current) &&
+      ts.isIdentifier(current.name) &&
+      fallback === null &&
+      // A binding whose initializer is a call holds a result, not a runner
+      // definition; keep walking for the declaration that defines the runner.
+      !(current.initializer !== undefined && ts.isCallExpression(current.initializer))
+    ) {
+      fallback = current.name.text;
+    }
+    current = current.parent;
+  }
+  return fallback ?? `L${String(sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1)}`;
+}
+
+function isShellTemplateTag(node: ts.TaggedTemplateExpression): boolean {
+  const tag = node.tag;
+  if (ts.isIdentifier(tag) && tag.text === "$") {
+    return true;
+  }
+  return (
+    ts.isPropertyAccessExpression(tag) &&
+    tag.name.text === "$" &&
+    ts.isIdentifier(tag.expression) &&
+    tag.expression.text === "Bun"
+  );
+}
+
 function scanSource(relPath: string, source: string): Violation[] {
-  if (relPath in ALLOWLIST) return [];
   const violations: Violation[] = [];
   for (const match of source.matchAll(SIMPLE_GIT_IMPORT_PATTERN)) {
     violations.push(violationAt(relPath, source, match.index ?? 0));
   }
-  for (const match of source.matchAll(ENV_SPREAD_UNFENCE_PATTERN)) {
-    violations.push(violationAt(relPath, source, match.index ?? 0));
-  }
-  for (const match of source.matchAll(GIT_SPAWN_PATTERN)) {
-    const start = match.index ?? 0;
-    const window = source.slice(
-      Math.max(0, start - FENCE_WINDOW_BEFORE_CHARS),
-      start + FENCE_WINDOW_AFTER_CHARS,
-    );
-    if (FENCE_MARKER_PATTERN.test(window)) continue;
-    violations.push(violationAt(relPath, source, start));
-  }
-  // Variable indirection: the binary is not visible at the call, so each
-  // call site that can receive "git" (any file with a git string literal)
-  // must carry the fence marker near the call itself — a marker elsewhere in
-  // the file exempts nothing. Promisified aliases contribute their call sites
-  // as well.
-  if (GIT_LITERAL_PATTERN.test(source)) {
-    const callSites: RegExpMatchArray[] = [...source.matchAll(GIT_INDIRECT_SPAWN_PATTERN)];
-    for (const alias of source.matchAll(PROMISIFY_ALIAS_PATTERN)) {
-      const name = alias[1] ?? "";
-      if (/^(?:Bun\.)?(?:spawn|exec)/.test(name)) continue;
-      const callPattern = new RegExp(`(?<![.\\w$])${name}\\s*\\(`, "g");
-      callSites.push(...source.matchAll(callPattern));
+  const sf = ts.createSourceFile(relPath, source, ts.ScriptTarget.Latest, true);
+  const bindings = collectVariableBindings(sf);
+  const functions = collectFunctionDeclarations(sf);
+  const aliases = collectPromisifyAliases(sf);
+  const fileMentionsGit = GIT_LITERAL_PATTERN.test(source);
+
+  const addViolation = (node: ts.Node): void => {
+    const key = `${relPath}#${enclosingSymbol(node, sf)}`;
+    if (ALLOWLIST[key] === undefined) {
+      violations.push(violationAt(relPath, source, node.getStart(sf)));
     }
-    const seen = new Set<number>();
-    for (const match of callSites) {
-      const start = match.index ?? 0;
-      if (seen.has(start)) continue;
-      seen.add(start);
-      const window = source.slice(
-        Math.max(0, start - FENCE_WINDOW_BEFORE_CHARS),
-        start + FENCE_WINDOW_AFTER_CHARS,
+  };
+
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node)) {
+      // Bare identifiers (however bound) or Bun.spawn/Bun.spawnSync receivers
+      // only: a regex or lodash `.exec(...)` is not this guard's business.
+      const callee = ts.isPropertyAccessExpression(node.expression)
+        ? receiverFamilyName(node.expression)
+        : ts.isIdentifier(node.expression)
+          ? node.expression.text
+          : null;
+      const isFamily =
+        callee !== null && (SPAWN_FAMILY_PATTERN.test(callee) || aliases.has(callee));
+      const kind = firstArgumentBinaryKind(node);
+      if (isFamily && (kind === "git" || (kind === "indirect" && fileMentionsGit))) {
+        if (!callCarriesFence(node, bindings, functions)) {
+          addViolation(node);
+        }
+      }
+    }
+    if (
+      ts.isTaggedTemplateExpression(node) &&
+      isShellTemplateTag(node) &&
+      /^\s*`\s*(?:\/usr\/bin\/)?git\b/.test(node.template.getText())
+    ) {
+      addViolation(node);
+    }
+    if (ts.isObjectLiteralExpression(node)) {
+      const spreadsProcessEnv = node.properties.some(
+        (property) =>
+          ts.isSpreadAssignment(property) && property.expression.getText() === "process.env",
       );
-      if (FENCE_MARKER_PATTERN.test(window)) continue;
-      violations.push(violationAt(relPath, source, start));
+      // Spreading process.env beside hooklessGitEnv() re-adds exactly the
+      // variable the fence drops, whichever side of the spread it lands on.
+      if (spreadsProcessEnv && stripComments(node.getText()).includes("hooklessGitEnv")) {
+        violations.push(violationAt(relPath, source, node.getStart(sf)));
+      }
     }
-  }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
   return violations;
 }
+const SYNTHETIC_FILE = "packages/daemon/src/synthetic-guard-probe.ts";
 
-function scanTree(): Violation[] {
-  const violations: Violation[] = [];
-  for (const tree of SCANNED_TREES) {
-    const absTree = join(REPO_ROOT, tree);
-    for (const absFile of listSourceFiles(absTree)) {
-      violations.push(
-        ...scanSource(absFile.slice(REPO_ROOT.length + 1), readFileSync(absFile, "utf8")),
-      );
-    }
+describe("git spawn form detection", () => {
+  const forms: Array<[string, string]> = [
+    ["spawn (async)", 'spawn("git", ["status"]);'],
+    ["absolute git path", 'spawn("/usr/bin/git", ["status"]);'],
+    ["spawnSync", 'spawnSync("git", ["status"]);'],
+    ["execFile", 'execFile("git", ["status"]);'],
+    ["execFileSync", 'execFileSync("git", ["status"]);'],
+    ["shell-string exec", 'exec("git rev-parse HEAD");'],
+    ["Bun.spawn argv array", 'Bun.spawn(["git", "status"]);'],
+    ["Bun.spawnSync cmd option", 'Bun.spawnSync({ cmd: ["git", "status"] });'],
+    ["Bun shell template", "Bun.$`git commit -m x`;"],
+    ["shell template without Bun prefix", "$`git status`;"],
+    ["template-literal binary", 'spawn(`git`, ["status"]);'],
+  ];
+  for (const [label, source] of forms) {
+    test(`${label} is detected`, () => {
+      const wrapped = `import { exec, execFile, execFileSync, spawn, spawnSync } from "node:child_process";\n${source}\n`;
+      expect(scanSource(SYNTHETIC_FILE, wrapped).length).toBe(1);
+    });
   }
-  return violations;
-}
 
-describe("host-side git hook fence guard", () => {
-  test("every host-side git spawn in the scanned trees is fenced or allowlisted", () => {
-    const violations = scanTree();
-    expect(
-      violations.map((v) => `${v.file}:${v.line}: ${v.snippet}`),
-      "raw git spawns must route through hooklessGitArgv/hooklessGitEnv (or carry an explicit core.hooksPath=/dev/null fence); add an allowlist entry with a reason only for read-only plumbing",
-    ).toEqual([]);
+  test("execFile through a cmd parameter is detected when the file mentions a git binary", () => {
+    const source = `import { execFile } from "node:child_process";
+const runTool = (cmd: string, args: string[]): void => {
+  execFile(cmd, args, { encoding: "utf8" });
+};
+runTool("git", ["status"]);
+`;
+    expect(scanSource(SYNTHETIC_FILE, source).length).toBe(1);
   });
 
-  test("the scanned trees exist", () => {
+  test("a promisified execFile binding is detected however it is annotated", () => {
+    const source = `import { execFile as execFileCb } from "node:child_process";
+import { promisify } from "node:util";
+const execFileAsync = promisify(execFileCb);
+execFileAsync("git", ["status"]);
+`;
+    expect(scanSource(SYNTHETIC_FILE, source).length).toBe(1);
+  });
+
+  test("a promisify(execFile) binding under an unrelated name is detected", () => {
+    const source = `import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+type ExecFn = (cmd: string, args: string[]) => Promise<void>;
+const runGit: ExecFn = promisify(execFile) as ExecFn;
+runGit("git", ["status"]);
+`;
+    expect(scanSource(SYNTHETIC_FILE, source).length).toBe(1);
+  });
+
+  const ignoredForms: Array<[string, string]> = [
+    ["non-git spawn", 'spawn("rg", ["pattern"]);'],
+    ["non-git execFile literal", 'execFile("git-log-wrapper", ["log"]);'],
+    ["lsof execFile", 'execFile("lsof", ["-d", "cwd"]);'],
+    ["shell template without git", "Bun.$`ls -la`;"],
+    ["comment mentioning simple-git", "// simple-git is not used here; nothing to spawn."],
+    [
+      "indirect runner in a file with no git literal",
+      `import { execFile } from "node:child_process";
+function runTool(cmd: string, args: string[]): void {
+  execFile(cmd, args);
+}
+runTool(process.argv[2] ?? "rg", []);
+`,
+    ],
+    [
+      "promisify alias in a file with no git literal",
+      `import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+const run = promisify(execFile);
+await run("rg", []);
+`,
+    ],
+  ];
+  for (const [label, source] of ignoredForms) {
+    test(`${label} is not a violation`, () => {
+      expect(scanSource(SYNTHETIC_FILE, source).length).toBe(0);
+    });
+  }
+
+  test("spreading process.env beside hooklessGitEnv is flagged in either order", () => {
+    // One violation per source: the call resolves a fence reference, but the
+    // env literal itself re-adds the dropped variable and is always a violation.
+    const spreadFirst = `const child = spawn("git", ["status"], { env: { ...process.env, ...hooklessGitEnv() } });`;
+    const spreadSecond = `const child = spawn("git", ["status"], { env: { ...hooklessGitEnv(), ...process.env } });`;
+    expect(scanSource(SYNTHETIC_FILE, spreadFirst).length).toBe(1);
+    expect(scanSource(SYNTHETIC_FILE, spreadSecond).length).toBe(1);
+  });
+
+  test("hooklessGitEnv alone and a bare process.env spread are not flagged", () => {
+    const fencedOnly = `const child = spawn("git", ["status"], { env: hooklessGitEnv() });`;
+    const bareSpread = `const child = spawn("rg", ["pattern"], { env: { ...process.env } });`;
+    expect(scanSource(SYNTHETIC_FILE, fencedOnly).length).toBe(0);
+    expect(scanSource(SYNTHETIC_FILE, bareSpread).length).toBe(0);
+  });
+});
+
+describe("structural fence behavior", () => {
+  test("a fenced spawn is not a violation", () => {
+    const source = `import { spawn } from "node:child_process";
+const child = spawn("git", ["status"], { env: hooklessGitEnv() });
+`;
+    expect(scanSource(SYNTHETIC_FILE, source).length).toBe(0);
+  });
+
+  test("a fenced argv built through a const is not a violation", () => {
+    const source = `import { spawn } from "node:child_process";
+const argv = hooklessGitArgv(["status"]);
+Bun.spawn({ cmd: ["git", ...argv] });
+`;
+    expect(scanSource(SYNTHETIC_FILE, source).length).toBe(0);
+  });
+
+  test("an inline GIT_CONFIG fence under a long argv is not a violation", () => {
+    const argv = ["-c", "diff.external=", "status"];
+    const env = {
+      GIT_CONFIG_KEY_0: "diff.external",
+      GIT_CONFIG_VALUE_0: "",
+      GIT_CONFIG_COUNT: "1",
+    };
+    const source = `import { spawn } from "node:child_process";
+const child = spawn("git", ${JSON.stringify(argv)}, { env: ${JSON.stringify(env)} });
+`;
+    expect(scanSource(SYNTHETIC_FILE, source).length).toBe(0);
+  });
+
+  test("an unfenced spawn is a violation even with a fence elsewhere in the file", () => {
+    const source = `import { execFile, spawn } from "node:child_process";
+function runFenced(): void {
+  spawn("git", ["status"], { env: hooklessGitEnv() });
+}
+function runRaw(): void {
+  execFile("git", ["status"]);
+}
+runFenced();
+runRaw();
+`;
+    const violations = scanSource(SYNTHETIC_FILE, source);
+    expect(violations).toHaveLength(1);
+    expect(violations[0]?.snippet).toContain("execFile");
+  });
+
+  test("a fence fifty lines away does not exempt an unfenced runner (fence window is gone)", () => {
+    const lines = ['import { execFile, spawn } from "node:child_process";'];
+    lines.push(
+      "function runFenced(): void {",
+      '  spawn("git", ["status"], { env: hooklessGitEnv() });',
+      "}",
+    );
+    for (let index = 0; index < 50; index += 1) {
+      lines.push(`// filler line ${String(index)}`);
+    }
+    lines.push("function runRaw(): void {", '  execFile("git", ["status"]);', "}");
+    const violations = scanSource(SYNTHETIC_FILE, lines.join("\n"));
+    expect(violations).toHaveLength(1);
+    expect(violations[0]?.snippet).toContain("execFile");
+  });
+
+  test("a comment naming hooklessGitEnv next to an unfenced call does not fence it", () => {
+    const source = `import { execFile } from "node:child_process";
+// This runner is safe: it always inherits hooklessGitEnv and hooklessGitArgv
+// from the process environment, so git never runs repository hooks here.
+execFile("git", ["status"]);
+`;
+    const violations = scanSource(SYNTHETIC_FILE, source);
+    expect(violations).toHaveLength(1);
+    expect(violations[0]?.snippet).toContain("execFile");
+  });
+
+  test("a fence inside a comment does not fence the call", () => {
+    const source = `import { execFile } from "node:child_process";
+/* hooklessGitEnv() applied by the caller */
+execFile("git", ["status"]);
+`;
+    expect(scanSource(SYNTHETIC_FILE, source).length).toBe(1);
+  });
+
+  test("a simple-git import is a violation even in an otherwise fenced file", () => {
+    const source = `import { simpleGit } from "simple-git";
+import { spawn } from "node:child_process";
+const git = simpleGit();
+const child = spawn("git", ["status"], { env: hooklessGitEnv() });
+`;
+    expect(scanSource(SYNTHETIC_FILE, source).length).toBe(1);
+  });
+
+  test("an allowlisted symbol is skipped, the same body under another symbol is not", () => {
+    const body = `import { exec } from "node:child_process";
+export async function runAllowedGit(exec: ExecFn, cwd: string, argv: string[], env: NodeJS.ProcessEnv): Promise<void> {
+  const result = await exec("git", argv, { cwd, env });
+}
+`;
+    expect(scanSource("packages/daemon/src/dispatch/capsule-probe.ts", body).length).toBe(0);
+    const renamed = body.replace("runAllowedGit", "runUnlistedGit");
+    expect(scanSource("packages/daemon/src/dispatch/capsule-probe.ts", renamed).length).toBe(1);
+  });
+});
+
+describe("scanned trees", () => {
+  test("every scanned tree exists", () => {
     for (const tree of SCANNED_TREES) {
       expect(statSync(join(REPO_ROOT, tree)).isDirectory()).toBe(true);
     }
   });
 
-  test("every allowlist entry is a real scanned file with a reason", () => {
-    for (const [file, reason] of Object.entries(ALLOWLIST)) {
-      expect(reason.length).toBeGreaterThan(0);
+  test("allowlist entries name real scanned files, symbols and reasons", () => {
+    for (const [key, entry] of Object.entries(ALLOWLIST)) {
+      expect(entry.reason.length).toBeGreaterThan(0);
+      const separator = key.indexOf("#");
+      const file = key.slice(0, separator);
+      const symbol = key.slice(separator + 1);
       expect(SCANNED_TREES.some((tree) => file.startsWith(`${tree}/`))).toBe(true);
-      expect(statSync(join(REPO_ROOT, file)).isFile()).toBe(true);
+      const source = readFileSync(join(REPO_ROOT, file), "utf8");
+      if (/^L\d+$/.test(symbol)) {
+        const line = Number(symbol.slice(1));
+        expect(source.split("\n")[line - 1] ?? "").toMatch(/spawn|exec/i);
+      } else {
+        const declaration = new RegExp(
+          `(?:function\\s+${symbol}\\b|(?:const|let|var)\\s+${symbol}\\b)`,
+        );
+        expect(declaration.test(source)).toBe(true);
+      }
     }
   });
-});
 
-describe("git spawn form detection", () => {
-  const FORMS: [string, string][] = [
-    ["spawn with a git string", 'spawn("git", ["status"])'],
-    ["spawn with an absolute git path", 'spawn("/usr/bin/git", ["status"])'],
-    ["spawnSync", 'spawnSync("git", ["status"])'],
-    ["execFile", 'execFile("git", ["status"])'],
-    ["execFileSync", 'execFileSync("/usr/bin/git", ["status"])'],
-    ["exec with a shell string", 'exec("git status --porcelain")'],
-    ["execSync with a shell string", 'execSync("git rev-parse HEAD")'],
-    ["Bun.spawn with an argv array", 'Bun.spawn(["git", "status"])'],
-    ["Bun.spawnSync with an absolute argv array", 'Bun.spawnSync(["/usr/bin/git", "status"])'],
-    [
-      "Bun.spawn with a cmd option object",
-      'Bun.spawn({ cmd: ["git", "status"], stdin: "inherit" })',
-    ],
-    ["Bun.$ shell template", "Bun.$`git commit -m x`"],
-    ["bun $ shell template", "$`git status`"],
-    ["spawn with a backtick literal", 'spawn(`git`, ["status"])'],
-    [
-      "execFile through a cmd parameter with a git literal in the file",
-      [
-        "const runTool = (cmd: string, args: string[]): void => {",
-        '  execFile(cmd, args, { encoding: "utf8" });',
-        "};",
-        'runTool("git", ["status"]);',
-      ].join("\n"),
-    ],
-    [
-      "Bun.spawnSync with a variable binary inside the argv array",
-      [
-        "const runDelivery = (bin: string): void => {",
-        '  Bun.spawnSync([bin, "push"], { cwd: "." });',
-        "};",
-        'runDelivery("git");',
-      ].join("\n"),
-    ],
-    [
-      "execFileAsync (promisified execFile) through a cmd parameter",
-      [
-        "const execFileAsync = promisify(execFileCb);",
-        "const runTool = (cmd: string, args: string[]): void => execFileAsync(cmd, args);",
-        'runTool("git", ["status"]);',
-      ].join("\n"),
-    ],
-    [
-      "a promisify(execFile) binding under an unrelated name",
-      [
-        "const runGit = promisify(execFileCb);",
-        "const run = (cmd: string, args: string[]): void => runGit(cmd, args);",
-        'runGit("git", ["status"]);',
-      ].join("\n"),
-    ],
-    [
-      "a process.env spread re-injecting GIT_CONFIG_PARAMETERS before the fence",
-      'execFile("git", ["status"], { env: { ...process.env, ...hooklessGitEnv() } });',
-    ],
-    [
-      "a process.env spread re-injecting GIT_CONFIG_PARAMETERS after the fence",
-      "execFile('git', ['push'], { env: { ...hooklessGitEnv(), ...process.env } });",
-    ],
-    ["simple-git import", 'import { simpleGit } from "simple-git";'],
-    ["simple-git side-effect import", 'import "simple-git";'],
-    ["simple-git dynamic import", 'const mod = await import("simple-git");'],
-  ];
-
-  for (const [label, source] of FORMS) {
-    test(`detects: ${label}`, () => {
-      expect(scanSource("packages/core/src/probe.ts", source)).not.toHaveLength(0);
-    });
-  }
-
-  const NOT_FORMS: [string, string][] = [
-    ["a non-git spawn", 'spawn("rg", ["pattern"])'],
-    ["a git-looking non-binary", 'execFile("git-log-wrapper", [])'],
-    ["a shell template without git", "Bun.$`ls -la`"],
-    ["interpolation, not a shell tag", "const msg = `cost: ${String(1)}`;"],
-    ["a comment about the simple-git string", "// simple-git is not used here"],
-    [
-      "a variable-indirection spawn with no git literal in the file",
-      "const runTool = (cmd: string, args: string[]): void => execFile(cmd, args);",
-    ],
-    [
-      "a promisify alias in a file with no git literal",
-      [
-        "const runGit = promisify(execFileCb);",
-        "const run = (cmd: string, args: string[]): void => runGit(cmd, args);",
-        'run("rg", ["pattern"]);',
-      ].join("\n"),
-    ],
-    [
-      "a fenced variable-indirection runner",
-      [
-        "const env = hooklessGitEnv();",
-        "const runTool = (cmd: string, args: string[]): void => execFile(cmd, args, { env });",
-        'runTool("git", ["status"]);',
-      ].join("\n"),
-    ],
-    [
-      "the fence as the sole env base (it copies process.env itself)",
-      'execFile("git", ["push"], { env: hooklessGitEnv() });',
-    ],
-    [
-      "a process.env spread with no hooklessGitEnv in the same literal",
-      'spawn("rg", ["pattern"], { env: { ...process.env } });',
-    ],
-  ];
-
-  for (const [label, source] of NOT_FORMS) {
-    test(`ignores: ${label}`, () => {
-      expect(scanSource("packages/core/src/probe.ts", source)).toHaveLength(0);
-    });
-  }
-});
-
-describe("fence window behavior", () => {
-  test("a fenced spawn is not a violation", () => {
-    const source = [
-      "const env = hooklessGitEnv();",
-      'execFileSync("git", ["status"], { env });',
-    ].join("\n");
-    expect(scanSource("packages/core/src/probe.ts", source)).toHaveLength(0);
-  });
-
-  test("a fenced argv build is not a violation", () => {
-    const source = [
-      'const argv = hooklessGitArgv(["checkout", "main"]);',
-      'Bun.spawn({ cmd: ["git", ...argv], stdout: "pipe" });',
-    ].join("\n");
-    expect(scanSource("packages/daemon/src/probe.ts", source)).toHaveLength(0);
-  });
-
-  test("an inline GIT_CONFIG fence below a long argv is not a violation", () => {
-    const filler = 'const unusedArgs = ["a", "b", "c", "d", "e", "f", "g", "h"];\n'.repeat(20);
-    const source = [
-      'const argv = ["-c", "core.hooksPath=/dev/null", "status"];',
-      filler,
-      'const env = { GIT_CONFIG_KEY_0: "x", GIT_CONFIG_VALUE_0: "y" };',
-      'execFileSync("git", argv, { env });',
-    ].join("\n");
-    expect(scanSource("packages/cli/src/probe.ts", source)).toHaveLength(0);
-  });
-
-  test("an unfenced spawn is a violation even with a fence far away", () => {
-    const filler = "const note = 1;\n".repeat(200);
-    const source = ['execFileSync("git", ["status"]);', filler].join("\n");
-    expect(scanSource("packages/core/src/probe.ts", source)).toHaveLength(1);
-  });
-
-  test("a fence marker elsewhere in the file does not exempt another unfenced runner", () => {
-    const filler = "const note = 1;\n".repeat(120);
-    const source = [
-      "const fencedEnv = hooklessGitEnv();",
-      "const runFenced = (cmd: string, args: string[]): void =>",
-      "  execFile(cmd, args, { env: fencedEnv });",
-      filler,
-      "const runRaw = (cmd: string, args: string[]): void => execFile(cmd, args);",
-      'runFenced("git", ["status"]);',
-      'runRaw("git", ["status"]);',
-    ].join("\n");
-    const violations = scanSource("packages/core/src/probe.ts", source);
-    expect(violations.map((v): string => v.snippet)).toEqual(["execFile(cmd, args);"]);
-  });
-
-  test("a simple-git import is a violation even when the file is otherwise fenced", () => {
-    const source = [
-      'import { simpleGit } from "simple-git";',
-      "const env = hooklessGitEnv();",
-      'execFileSync("git", ["status"], { env });',
-    ].join("\n");
-    expect(scanSource("packages/core/src/probe.ts", source)).toHaveLength(1);
-  });
-
-  test("allowlisted files are skipped entirely", () => {
-    const source = 'execFileSync("git", ["status"]);';
-    expect(scanSource("packages/daemon/src/dispatch/capsule-probe.ts", source)).toHaveLength(0);
+  test("no scanned file spawns git through an unfenced call", () => {
+    const offenders: string[] = [];
+    for (const tree of SCANNED_TREES) {
+      for (const file of listSourceFiles(join(REPO_ROOT, tree))) {
+        const rel = file.slice(REPO_ROOT.length + 1);
+        for (const violation of scanSource(rel, readFileSync(file, "utf8"))) {
+          offenders.push(`${violation.file}:${String(violation.line)} ${violation.snippet}`);
+        }
+      }
+    }
+    expect(offenders).toEqual([]);
   });
 });

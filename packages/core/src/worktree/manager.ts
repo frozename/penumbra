@@ -178,10 +178,6 @@ interface WorktreeManagerOpts {
   now?: () => number;
 }
 
-// Generic runner for any binary (git, bun, npm): it forwards the caller's env
-// untouched. The git callers supply the hooklessGitEnv() fence through opts.env
-// (see the private git() method), so the fence is defined once at the call
-// site and never here — this is not a git-only path and must not re-fence.
 function defaultRunner(
   cmd: string,
   args: string[],

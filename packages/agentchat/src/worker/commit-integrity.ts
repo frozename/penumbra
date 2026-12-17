@@ -57,9 +57,6 @@ export interface CommitIntegrityProbeDeps {
   env?: NodeJS.ProcessEnv;
 }
 
-// Forwards the caller's env untouched: probeCommitIntegrity supplies the
-// hooklessGitEnv() fence (or a test fixture env) through deps.env, so the
-// fence stays defined at the call site rather than inside this runner.
 const defaultRunner: WorktreeCommandRunner = (cmd, args, opts) =>
   execFile(cmd, args, { ...opts, encoding: "utf8" });
 
