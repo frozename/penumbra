@@ -45,10 +45,18 @@ export { isAgyQuotaFailure };
 
 export const MIN_RESPONSE_CHARS = 40;
 
-// usage-update events carry per-turn delta usage, not running totals
-// — taking MAX within a (provider, model) group loses every turn except
-// the largest. SUM aggregates the deltas correctly across multiple
-// turns of the same dispatch. The CASE/json_valid handoff_id predicate
+// `used` on a handoff-attributed usage-update row is a context-occupancy
+// snapshot (the ACP wire reports occupancy, not a per-turn delta), so
+// summing it across a dispatch's turns counts the same context once per
+// turn. Each (provider, model) group keeps its peak snapshot, MAX(used),
+// matching recentCost's per-handoff tokens_used; groups are then summed.
+// cost_usd keeps its existing per-group SUM.
+// Known edge case: the OpenAI-compatible HTTP adapter reports `used` as the
+// call's total_tokens, a per-call delta rather than a snapshot. A handoff that
+// makes more than one such call is undercounted (MAX keeps the largest call).
+// Dispatches there are normally one call, so this is accepted alongside the
+// poller/OTLP rows, which carry no handoff_id and never reach this query.
+// The CASE/json_valid handoff_id predicate
 // must match the t0_events_usage_update_handoff expression index
 // verbatim; an unguarded json_extract misses the index and throws on
 // malformed payloads.
@@ -58,7 +66,7 @@ export const AGGREGATE_HANDOFF_USAGE_SQL = `
         provider,
         model,
         SUM(cost_usd) AS group_cost,
-        SUM(CAST(json_extract(payload_json, '$.used') AS INTEGER)) AS group_tokens
+        MAX(CAST(json_extract(payload_json, '$.used') AS INTEGER)) AS group_tokens
       FROM t0_events
       WHERE event_type = 'usage-update'
         AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.handoff_id') END = ?

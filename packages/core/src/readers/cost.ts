@@ -16,6 +16,7 @@ export interface RecentCostOutput {
   total_cost_usd_billed: number | null;
   total_cost_usd_synth: number | null;
   total_tokens_used: number;
+  total_tokens_output: number;
   handoff_count: number;
   by_provider: {
     provider: string | null;
@@ -23,6 +24,7 @@ export interface RecentCostOutput {
     cost_usd_billed: number | null;
     cost_usd_synth: number | null;
     tokens_used: number;
+    tokens_output: number;
     tokens_cache_read: number;
     tokens_cache_write: number;
     cache_read_pct: number | null;
@@ -36,6 +38,7 @@ export interface RecentCostOutput {
     cost_usd_billed: number | null;
     cost_usd_synth: number | null;
     tokens_used: number;
+    tokens_output: number;
     tokens_cache_read: number;
     tokens_cache_write: number;
     cache_read_pct: number | null;
@@ -115,6 +118,7 @@ interface PerHandoffModelRow {
   handoff_cost_usd_synth: number | null;
   handoff_tokens: number | null;
   handoff_input_tokens: number | null;
+  handoff_tokens_output: number;
   handoff_tokens_cache_read: number | null;
   handoff_tokens_cache_write: number | null;
 }
@@ -126,6 +130,7 @@ interface PerHandoffProviderRow {
   handoff_cost_usd_synth: number | null;
   handoff_tokens: number | null;
   handoff_input_tokens: number;
+  handoff_tokens_output: number;
   handoff_tokens_cache_read: number;
   handoff_tokens_cache_write: number;
 }
@@ -139,6 +144,7 @@ interface ProviderAgg {
   has_cost_billed: boolean;
   has_cost_synth: boolean;
   tokens_used: number;
+  tokens_output: number;
   tokens_cache_read: number;
   tokens_cache_write: number;
   input_tokens: number;
@@ -181,6 +187,7 @@ function emptyProviderAgg(provider: string | null): ProviderAgg {
     has_cost_billed: false,
     has_cost_synth: false,
     tokens_used: 0,
+    tokens_output: 0,
     tokens_cache_read: 0,
     tokens_cache_write: 0,
     input_tokens: 0,
@@ -202,10 +209,10 @@ function emptyProviderAgg(provider: string | null): ProviderAgg {
 // tokens_in column, tokens_cache_read, tokens_cache_write) are increments:
 // per call on the ACP wire and the OpenAI-compatible adapter, per window
 // delta from the usage pollers. They are therefore SUMmed per handoff; MAX
-// kept only the largest call. Per-call tokens_output is read per handoff by
-// readHandoffTokenUsage (handoff-token-usage.ts): adding it here would need a
-// new column in this covering index, which an existing store only gets by
-// rebuilding the index.
+// kept only the largest call. Per-call tokens_output is not in this query:
+// adding it would need a new column in this covering index, which an existing
+// store only gets by rebuilding the index over the whole table. It is read by
+// OUTPUT_TOKENS_ROLLUP_SQL below, a range search over the same window.
 export const PER_HANDOFF_COST_ROLLUP_SQL = `
     SELECT
       MAX(CASE WHEN json_valid(payload_json) THEN COALESCE(json_extract(payload_json, '$.handoff_id'), event_id) ELSE event_id END) AS handoff_key,
@@ -228,14 +235,79 @@ export const PER_HANDOFF_COST_ROLLUP_SQL = `
       model
   `;
 
+// Output tokens per rollup group, read by a second query over the same window
+// rather than per rollup key. The group key repeats the rollup's handoff-key
+// expression verbatim, so every row lands in exactly the group the rollup put
+// it in (handoff_id when present, else event_id; malformed payloads fall back
+// to event_id). The event_type = 'usage-update' AND ts >= ? filter is a range
+// search on an (event_type, ts) index, never a scan of t0_events: it reads only
+// the window's usage-update rows, as the rollup does, plus one table fetch per
+// row for payload_json. A per-key lookup design cost two seeks per key, and
+// poller/OTLP rows (no handoff_id) are each their own key, which made it 7-10x
+// slower on a window with many such rows.
+export const OUTPUT_TOKENS_ROLLUP_SQL = `
+    SELECT
+      MAX(CASE WHEN json_valid(payload_json) THEN COALESCE(json_extract(payload_json, '$.handoff_id'), event_id) ELSE event_id END) AS handoff_key,
+      provider,
+      model,
+      SUM(CASE WHEN json_valid(payload_json) THEN COALESCE(CAST(json_extract(payload_json, '$.tokens_output') AS INTEGER), tokens_out, 0) ELSE COALESCE(tokens_out, 0) END) AS tokens_output
+    FROM t0_events
+    WHERE event_type = 'usage-update'
+      AND ts >= ?
+      AND (? IS NULL OR project_id = ?)
+    GROUP BY
+      CASE WHEN json_valid(payload_json) THEN COALESCE(json_extract(payload_json, '$.handoff_id'), event_id) ELSE event_id END,
+      provider,
+      model
+  `;
+
+type RollupKey = string | number;
+
+function groupKey(handoffKey: RollupKey, provider: string | null, model: string | null): string {
+  return `${String(handoffKey)}\u0000${provider ?? NULL_KEY}\u0000${model ?? NULL_KEY}`;
+}
+
+function readOutputTokensByGroup(
+  db: Database,
+  since: string,
+  projectId: string | null,
+): Map<string, number> {
+  type Row = {
+    handoff_key: RollupKey;
+    provider: string | null;
+    model: string | null;
+    tokens_output: number | null;
+  };
+  const rows = db
+    .prepare<Row, [string, string | null, string | null]>(OUTPUT_TOKENS_ROLLUP_SQL)
+    .all(since, projectId, projectId);
+  const out = new Map<string, number>();
+  for (const row of rows) {
+    const gk = groupKey(row.handoff_key, row.provider, row.model);
+    out.set(gk, (out.get(gk) ?? 0) + (row.tokens_output ?? 0));
+  }
+  return out;
+}
+
 function fetchPerHandoffModelRows(
   db: Database,
   since: string,
   projectId: string | null,
 ): (PerHandoffModelRow & { handoff_key: string })[] {
-  return db
-    .prepare(PER_HANDOFF_COST_ROLLUP_SQL)
-    .all(since, projectId, projectId) as (PerHandoffModelRow & { handoff_key: string })[];
+  // No explicit transaction wraps the two reads: bun's db.transaction() fails
+  // on wrapped (proxied) handles. A usage-update row committed between them can
+  // add its tokens_output to a group the rollup already returned; a row whose
+  // group the rollup did not return is dropped. Both resolve on the next read.
+  const rows = db.prepare(PER_HANDOFF_COST_ROLLUP_SQL).all(since, projectId, projectId) as (Omit<
+    PerHandoffModelRow,
+    "handoff_tokens_output"
+  > & { handoff_key: string })[];
+  const outputByGroup = readOutputTokensByGroup(db, since, projectId);
+  return rows.map((row) => ({
+    ...row,
+    handoff_tokens_output:
+      outputByGroup.get(groupKey(row.handoff_key, row.provider, row.model)) ?? 0,
+  }));
 }
 
 function mergePerHandoffProvider(
@@ -253,6 +325,7 @@ function mergePerHandoffProvider(
         handoff_cost_usd_synth: row.handoff_cost_usd_synth,
         handoff_tokens: row.handoff_tokens,
         handoff_input_tokens: row.handoff_input_tokens ?? 0,
+        handoff_tokens_output: row.handoff_tokens_output,
         handoff_tokens_cache_read: row.handoff_tokens_cache_read ?? 0,
         handoff_tokens_cache_write: row.handoff_tokens_cache_write ?? 0,
       });
@@ -269,6 +342,7 @@ function mergePerHandoffProvider(
     );
     existing.handoff_tokens = maxNullable(existing.handoff_tokens, row.handoff_tokens);
     existing.handoff_input_tokens += row.handoff_input_tokens ?? 0;
+    existing.handoff_tokens_output += row.handoff_tokens_output;
     existing.handoff_tokens_cache_read += row.handoff_tokens_cache_read ?? 0;
     existing.handoff_tokens_cache_write += row.handoff_tokens_cache_write ?? 0;
   }
@@ -280,6 +354,7 @@ interface Totals {
   sumCostBilled: number;
   sumCostSynth: number;
   sumTokens: number;
+  sumTokensOutput: number;
   totalHandoffs: number;
   totalWithCost: number;
   totalWithCostBilled: number;
@@ -292,6 +367,7 @@ function emptyTotals(): Totals {
     sumCostBilled: 0,
     sumCostSynth: 0,
     sumTokens: 0,
+    sumTokensOutput: 0,
     totalHandoffs: 0,
     totalWithCost: 0,
     totalWithCostBilled: 0,
@@ -314,6 +390,7 @@ function tallyHandoffTotals(totals: Totals, v: PerHandoffProviderRow): void {
     totals.totalWithCostSynth += 1;
   }
   totals.sumTokens += v.handoff_tokens ?? 0;
+  totals.sumTokensOutput += v.handoff_tokens_output;
 }
 
 function accumulateProvider(pa: ProviderAgg, v: PerHandoffProviderRow): void {
@@ -332,6 +409,7 @@ function accumulateProvider(pa: ProviderAgg, v: PerHandoffProviderRow): void {
   }
   pa.tokens_used += v.handoff_tokens ?? 0;
   pa.input_tokens += v.handoff_input_tokens;
+  pa.tokens_output += v.handoff_tokens_output;
   pa.tokens_cache_read += v.handoff_tokens_cache_read;
   pa.tokens_cache_write += v.handoff_tokens_cache_write;
 }
@@ -352,6 +430,7 @@ function accumulateProviderModel(pma: ProviderModelAgg, row: PerHandoffModelRow)
   }
   pma.tokens_used += row.handoff_tokens ?? 0;
   pma.input_tokens += row.handoff_input_tokens ?? 0;
+  pma.tokens_output += row.handoff_tokens_output;
   pma.tokens_cache_read += row.handoff_tokens_cache_read ?? 0;
   pma.tokens_cache_write += row.handoff_tokens_cache_write ?? 0;
 }
@@ -425,6 +504,7 @@ export function recentCostWithPressure(
     total_cost_usd_billed: totals.totalWithCostBilled > 0 ? totals.sumCostBilled : null,
     total_cost_usd_synth: totals.totalWithCostSynth > 0 ? totals.sumCostSynth : null,
     total_tokens_used: totals.sumTokens,
+    total_tokens_output: totals.sumTokensOutput,
     handoff_count: totals.totalHandoffs,
     by_provider: byProviderSorted.map((r) => ({
       provider: r.provider,
@@ -432,6 +512,7 @@ export function recentCostWithPressure(
       cost_usd_billed: r.has_cost_billed ? r.cost_usd_billed_sum : null,
       cost_usd_synth: r.has_cost_synth ? r.cost_usd_synth_sum : null,
       tokens_used: r.tokens_used,
+      tokens_output: r.tokens_output,
       tokens_cache_read: r.tokens_cache_read,
       tokens_cache_write: r.tokens_cache_write,
       cache_read_pct: cacheReadPct(r.tokens_cache_read, r.input_tokens),
@@ -445,6 +526,7 @@ export function recentCostWithPressure(
       cost_usd_billed: r.has_cost_billed ? r.cost_usd_billed_sum : null,
       cost_usd_synth: r.has_cost_synth ? r.cost_usd_synth_sum : null,
       tokens_used: r.tokens_used,
+      tokens_output: r.tokens_output,
       tokens_cache_read: r.tokens_cache_read,
       tokens_cache_write: r.tokens_cache_write,
       cache_read_pct: cacheReadPct(r.tokens_cache_read, r.input_tokens),
