@@ -501,7 +501,12 @@ test("an ambient header for a none handoff cannot lower a worker-held requiremen
 // id, or picking a draft id that collides with a victim handoff, must not be
 // able to mint or raise requirements.
 
-test("re-posting an existing draft id under a t1 ambient cannot stamp it", async () => {
+// #713 r10: create-only stamping alone left a takeover hole — listPending
+// returns the LATEST payload per draft id, so a t1 caller re-posting an
+// existing pending draft replaced its prompt while the stamp was skipped, and
+// a header-less promotion then filed an unconstrained task with the t1
+// agent's prompt. The re-post is now refused before any write happens.
+test("re-posting an existing draft id under a t1 ambient is refused with 409", async () => {
   const ctx = setup();
   seedTaskDraft(ctx.db, DRAFT_ID);
   recordRequirement(ctx.services, "h-ambient", "t1_required");
@@ -510,9 +515,82 @@ test("re-posting an existing draft id under a t1 ambient cannot stamp it", async
     taskDraftObserveRequest(DRAFT_ID, { "x-penumbra-handoff-id": "h-ambient" }),
     ctx.services,
   );
+  expect(res.status).toBe(409);
+  const body = (await res.json()) as { error?: { code?: string } };
+  expect(body.error?.code).toBe("isolation_required");
+
+  // The refusal fails closed: no second t0 row landed, so the pending draft
+  // list still surfaces the ORIGINAL prompt, not the attacker's text.
+  const rows = ctx.db
+    .query<{ count: number }, [string]>(
+      `SELECT COUNT(*) AS count FROM t0_events
+        WHERE event_type = 'task_draft'
+          AND json_extract(payload_json, '$.draft_id') = ?`,
+    )
+    .all(DRAFT_ID);
+  expect(rows[0]?.count).toBe(1);
+  const pending = ctx.services.taskDraftReader.listPending({
+    latest_event_type: "task_draft",
+    project_id: "penumbra",
+  });
+  const entry = pending.find((draft) => draft.draft_id === DRAFT_ID);
+  expect(entry?.prompt).toBe("refined task idea");
+  expect(isolationRequirementOf(ctx.services, `draft:${DRAFT_ID}`)).toBeNull();
+  expect(isolationRequirementOf(ctx.services, DRAFT_ID)).toBeNull();
+});
+
+test("an unconstrained caller can still re-post an existing draft id", async () => {
+  const ctx = setup();
+  seedTaskDraft(ctx.db, DRAFT_ID);
+  recordRequirement(ctx.services, "h-ambient", "t1_required");
+
+  const res = await observationsRoute(taskDraftObserveRequest(DRAFT_ID), ctx.services);
   expect(res.status).toBe(200);
   expect(isolationRequirementOf(ctx.services, `draft:${DRAFT_ID}`)).toBeNull();
   expect(isolationRequirementOf(ctx.services, DRAFT_ID)).toBeNull();
+
+  const rows = ctx.db
+    .query<{ count: number }, [string]>(
+      `SELECT COUNT(*) AS count FROM t0_events
+        WHERE event_type = 'task_draft'
+          AND json_extract(payload_json, '$.draft_id') = ?`,
+    )
+    .all(DRAFT_ID);
+  expect(rows[0]?.count).toBe(2);
+});
+
+// #713 r9 finding (r10 review): the draft:<id> stamp must be recorded only
+// AFTER the t0 write succeeds, so a failed write leaves no requirement behind.
+test("a failed t0 write leaves no draft requirement stamp", async () => {
+  const ctx = setup();
+  recordRequirement(ctx.services, "h-ambient", "t1_required");
+  const originalWriter = ctx.services.t0Writer;
+  ctx.services.t0Writer = {
+    write(): string {
+      throw new Error("t0 write exploded");
+    },
+  } as unknown as typeof originalWriter;
+
+  let thrown: unknown;
+  try {
+    await observationsRoute(
+      taskDraftObserveRequest(DRAFT_ID, { "x-penumbra-handoff-id": "h-ambient" }),
+      ctx.services,
+    );
+  } catch (err) {
+    thrown = err;
+  }
+  expect(thrown).toBeInstanceOf(Error);
+  expect((thrown as Error).message).toBe("t0 write exploded");
+
+  expect(isolationRequirementOf(ctx.services, `draft:${DRAFT_ID}`)).toBeNull();
+  const rows = ctx.db
+    .query<
+      { count: number },
+      []
+    >(`SELECT COUNT(*) AS count FROM t0_events WHERE event_type = 'task_draft'`)
+    .all();
+  expect(rows[0]?.count).toBe(0);
 });
 
 test("a draft id colliding with a victim handoff cannot stamp the handoff", async () => {

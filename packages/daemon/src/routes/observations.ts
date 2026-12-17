@@ -62,13 +62,14 @@ export async function observationsRoute(req: Request, services: Services): Promi
     redactor: services.redactor,
   };
   const event = normalize({ ...rewritten.data, ingest_ts: undefined }, ctx);
-  const draftStampId = pendingDraftIsolationStamp(event, req, services);
+  const draftHandling = taskDraftAmbientHandling(event, req, services);
+  if (draftHandling.kind === "refuse") return draftHandling.response;
   try {
     const eventId = services.t0Writer.write(event);
-    if (draftStampId !== null) {
+    if (draftHandling.kind === "stamp") {
       recordIsolationRequirement(
         services,
-        DRAFT_REQUIREMENT_ID_PREFIX + draftStampId,
+        DRAFT_REQUIREMENT_ID_PREFIX + draftHandling.draftId,
         "t1_required",
         services.clock().toISOString(),
       );
@@ -113,20 +114,49 @@ export async function observationsRoute(req: Request, services: Services): Promi
  * draft id, or choosing a draft id that collides with a victim handoff, must
  * not be able to mint or raise requirements. The stamp itself is recorded
  * only after the t0 write succeeds.
+ *
+ * #713 r10: create-only stamping alone left a takeover hole: listPending
+ * returns the LATEST task_draft payload per draft id, so a t1_required
+ * caller re-posting an existing pending draft replaced its prompt while the
+ * draft:<id> stamp was skipped, and a header-less refiner promotion then
+ * filed an unconstrained orchestrate task running the t1 agent's prompt.
+ * The fix refuses the overwrite instead of stamping it: refusing fails
+ * closed against both the prompt-content takeover and the promotion
+ * bypass, while stamp-on-overwrite would still let a constrained caller
+ * rewrite what an unconstrained refiner later reads and files.
  */
-function pendingDraftIsolationStamp(
+type TaskDraftAmbientHandling =
+  | { kind: "no_stamp" }
+  | { kind: "stamp"; draftId: string }
+  | { kind: "refuse"; response: Response };
+
+function taskDraftAmbientHandling(
   event: T0EventInput,
   req: Request,
   services: Services,
-): string | null {
-  if (event.event_type !== "task_draft") return null;
+): TaskDraftAmbientHandling {
+  if (event.event_type !== "task_draft") return { kind: "no_stamp" };
   const payload = TaskDraftPayloadSchema.safeParse(event.payload_json);
-  if (!payload.success) return null;
+  if (!payload.success) return { kind: "no_stamp" };
   const ambient = ambientStarterRequirement(req, services);
-  if (ambient !== "t1_required") return null;
+  if (ambient !== "t1_required") return { kind: "no_stamp" };
   const draftId = payload.data.draft_id;
-  if (services.taskDraftReader.getPromotionInfo(draftId).exists) return null;
-  return draftId;
+  if (services.taskDraftReader.getPromotionInfo(draftId).exists) {
+    return {
+      kind: "refuse",
+      response: json(
+        {
+          error: {
+            code: "isolation_required",
+            message:
+              "a t1_required ambient caller cannot overwrite an existing task draft; re-posting an already-filed draft id would replace its prompt without carrying the draft's requirement",
+          },
+        },
+        409,
+      ),
+    };
+  }
+  return { kind: "stamp", draftId };
 }
 
 function isTaskDraftLifecycleEventType(
