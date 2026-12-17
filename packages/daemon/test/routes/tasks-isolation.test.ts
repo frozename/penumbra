@@ -19,6 +19,7 @@ import { join } from "node:path";
 import { setPrincipalForTest } from "@src/auth.js";
 import { createOrchestrateReactor } from "@src/reactors/orchestrate-reactor.js";
 import { isolationRequirementOf } from "@src/routes/isolation-requirement.js";
+import { observationsRoute } from "@src/routes/observations.js";
 import { tasksFileRoute } from "@src/routes/tasks.js";
 import { chainStartForOrchestrate } from "@src/serve.js";
 
@@ -342,6 +343,79 @@ test("a raise field cannot lower a worker-held requirement", async () => {
   expect(res.status).toBe(201);
   const body = (await res.json()) as { task_id: string };
   expect(isolationRequirementOf(ctx.services, body.task_id)).toBe("t1_required");
+});
+
+// #713 r8: the draft-side inheritance was dead in production — nothing ever
+// recorded a requirement on a draft id. The task_draft write path now records
+// the ambient requirement during a constrained dispatch, so a promotion by a
+// header-less caller inherits it.
+function taskDraftObserveRequest(draftId: string, headers: Record<string, string> = {}): Request {
+  const req = new Request("http://x/observations", {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify({
+      ts: new Date(START_MS).toISOString(),
+      source: "mcp",
+      user_id: "mcp-client",
+      machine_id: "mcp-client",
+      event_type: "task_draft",
+      lane: "unknown",
+      payload_json: {
+        draft_id: draftId,
+        prompt: "stumbled into during a constrained dispatch",
+        affects_projects: ["penumbra"],
+        evidence: {},
+        auto_ok: false,
+        filed_by_agent: "agent-under-dispatch",
+        filed_via: "stop_hook",
+        parent_draft_id: null,
+      },
+    }),
+  });
+  setPrincipalForTest(req, { kind: "shared", via: "config" });
+  return req;
+}
+
+test("a task draft written under an ambient t1_required dispatch records the requirement on the draft", async () => {
+  const ctx = setup();
+  recordRequirement(ctx.services, "h-ambient", "t1_required");
+
+  const res = await observationsRoute(
+    taskDraftObserveRequest(DRAFT_ID, { "x-penumbra-handoff-id": "h-ambient" }),
+    ctx.services,
+  );
+  expect(res.status).toBe(200);
+  expect(isolationRequirementOf(ctx.services, DRAFT_ID)).toBe("t1_required");
+
+  // A promotion by a caller with no ambient header inherits the draft's
+  // recorded requirement.
+  const { req, file } = fileTaskRequest({
+    origin: `draft:${DRAFT_ID}`,
+    kind: "orchestrate",
+    eligibility: { allow_agents: ["codex"] },
+  });
+  const promoted = await file(ctx);
+  expect(promoted.status).toBe(201);
+  const body = (await promoted.json()) as { task_id: string };
+  expect(isolationRequirementOf(ctx.services, body.task_id)).toBe("t1_required");
+});
+
+test("a task draft written with no ambient header records no requirement", async () => {
+  const ctx = setup();
+
+  const res = await observationsRoute(taskDraftObserveRequest(DRAFT_ID), ctx.services);
+  expect(res.status).toBe(200);
+  expect(isolationRequirementOf(ctx.services, DRAFT_ID)).toBeNull();
+
+  const { req, file } = fileTaskRequest({
+    origin: `draft:${DRAFT_ID}`,
+    kind: "orchestrate",
+    eligibility: { allow_agents: ["codex"] },
+  });
+  const promoted = await file(ctx);
+  expect(promoted.status).toBe(201);
+  const body = (await promoted.json()) as { task_id: string };
+  expect(isolationRequirementOf(ctx.services, body.task_id)).toBeNull();
 });
 
 test("an ambient header for an unknown handoff leaves no requirement on the task", async () => {
