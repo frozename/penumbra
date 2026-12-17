@@ -486,10 +486,12 @@ describe("permissions decide — #713 self-approval refusal", () => {
     // chain_start inherits the parent's requirement onto the child, so the
     // child ambient is t1 too.
     recordRequirement(services, "h-child", "t1_required");
+    // The row's conversation is the PARENT's, not the ambient's own, so the
+    // lineage walk — not sameConversation — is what refuses this decision.
     seedPermission(services, {
       permission_id: "perm-1",
       parent_handoff_id: "h-parent",
-      conversation_id: "conv-child",
+      conversation_id: "conv-parent",
     });
 
     const res = await permissionsDecideRoute(
@@ -540,6 +542,49 @@ describe("permissions decide — #713 self-approval refusal", () => {
     );
 
     expect(res.status).toBe(409);
+    expect(services.permissionReader.get("perm-1")?.status).toBe("pending");
+  });
+
+  // #713 r11: siblings share the chain root even though neither is an
+  // ancestor of the other — a sibling must not decide the other's row.
+  it("refuses a t1 ambient deciding a permission for a sibling handoff in another conversation", async () => {
+    const { db, services } = makeSetup();
+    insertHandoff(db, {
+      handoff_id: "h-parent",
+      to_agent: "test-acp-agent",
+      status: "dispatched",
+      conversation_id: "conv-parent",
+    });
+    insertHandoff(db, {
+      handoff_id: "h-sib-a",
+      to_agent: "test-acp-agent",
+      status: "dispatched",
+      conversation_id: "conv-a",
+      parent_handoff_id: "h-parent",
+    });
+    insertHandoff(db, {
+      handoff_id: "h-sib-b",
+      to_agent: "test-acp-agent",
+      status: "dispatched",
+      conversation_id: "conv-b",
+      parent_handoff_id: "h-parent",
+    });
+    recordRequirement(services, "h-sib-a", "t1_required");
+    seedPermission(services, {
+      permission_id: "perm-1",
+      parent_handoff_id: "h-sib-b",
+      conversation_id: "conv-b",
+    });
+
+    const res = await permissionsDecideRoute(
+      decideRequest({ "x-penumbra-handoff-id": "h-sib-a" }),
+      "perm-1",
+      services,
+    );
+
+    expect(res.status).toBe(409);
+    const body = await readError<ShellErrorBody>(res);
+    expect(body.error.code).toBe("isolation_required");
     expect(services.permissionReader.get("perm-1")?.status).toBe("pending");
   });
 

@@ -305,10 +305,31 @@ function isAncestorHandoff(services: IsolationLineageDb, id: string, start: stri
 }
 
 /**
+ * The root of the parent_handoff_id chain: the last handoff whose parent is
+ * null or missing. A cycle stops at the seen set and falls back to the start
+ * id rather than looping forever.
+ */
+function chainRootHandoff(services: IsolationLineageDb, id: string): string {
+  const seen = new Set<string>();
+  let current = id;
+  for (;;) {
+    seen.add(current);
+    const parent = services.handoffReader.get(current)?.parent_handoff_id ?? null;
+    if (parent === null) return current;
+    if (seen.has(parent)) return id;
+    current = parent;
+  }
+}
+
+/**
  * #713 r10: two handoff ids share a lineage when one is the other's ancestor
  * (or both are the same). chain_start gives each child a fresh conversation,
  * so a conversation-only self-approval check misses parent/child handoffs;
  * this walks the parent_handoff_id chain in both directions.
+ *
+ * #713 r11: siblings and cousins share the chain root even though neither is
+ * an ancestor of the other, so the root comparison closes the self-approval
+ * gap for handoffs in the same dispatch family.
  */
 export function handoffsShareLineage(
   services: IsolationLineageDb,
@@ -317,6 +338,7 @@ export function handoffsShareLineage(
 ): boolean {
   if (b === null) return false;
   if (a === b) return true;
+  if (chainRootHandoff(services, a) === chainRootHandoff(services, b)) return true;
   return isAncestorHandoff(services, a, b) || isAncestorHandoff(services, b, a);
 }
 
