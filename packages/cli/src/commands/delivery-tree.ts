@@ -36,7 +36,9 @@ export function git(cwd: string, ...args: string[]): string {
 
 export function commitWithHooks(cwd: string, bin: string, title: string): void {
   // The delivery lane deliberately runs the repository's own hooks as a
-  // verification gate; every other delivery Git call goes through the fence.
+  // verification gate; the `git push` in delivery-github.ts commands() is the
+  // other explicit exemption (its pre-push gate is the delivery check), and
+  // every other delivery Git call goes through the fence.
   withHookPath(bin, (path) => runGit(cwd, path, ["commit", "-m", title], { hooks: true }));
 }
 

@@ -1,5 +1,6 @@
 import type { Services, WorktreeHandle } from "@penumbra/core";
 
+import { hooklessGitEnv } from "@penumbra/core/worktree/git-hooks";
 import { execFile as execFileCb } from "node:child_process";
 import { realpath } from "node:fs/promises";
 import { promisify } from "node:util";
@@ -108,7 +109,15 @@ function boundInspectionBudget(
 }
 
 const defaultRunGit: WorktreeInspectionCommandRunner = async (args, opts) => {
-  return await execFile("git", [...args], { ...opts, encoding: "utf8" });
+  // Inspection runs `git status` inside the agent worktree, which refreshes a
+  // stale index and can fire post-index-change, so the default env carries
+  // the hook fence; optional locks are skipped to not block on a concurrent
+  // agent write.
+  return await execFile("git", [...args], {
+    ...opts,
+    encoding: "utf8",
+    env: { ...hooklessGitEnv(), GIT_OPTIONAL_LOCKS: "0" },
+  });
 };
 
 class InspectionDeadlineError extends Error {

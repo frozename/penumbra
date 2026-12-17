@@ -111,12 +111,17 @@ export function classifyGitHooks(wtPath: string, configured: string | null): Wor
  * that materialises agent-owned refs uses it instead of an argv `-c` prefix:
  * the hook fence must not change the argv shape callers and fixtures match.
  */
-export function hooklessGitEnv(): NodeJS.ProcessEnv {
+export function hooklessGitEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  // An inherited GIT_CONFIG_COUNT (operator credential or safe.directory
+  // injection) must survive: the fence appends one entry after the inherited
+  // ones instead of resetting the count and dropping them.
+  const inherited = Number(env.GIT_CONFIG_COUNT ?? "");
+  const startIndex = Number.isInteger(inherited) && inherited >= 0 ? inherited : 0;
   return {
-    ...process.env,
-    GIT_CONFIG_COUNT: "1",
-    GIT_CONFIG_KEY_0: "core.hooksPath",
-    GIT_CONFIG_VALUE_0: "/dev/null",
+    ...env,
+    GIT_CONFIG_COUNT: String(startIndex + 1),
+    [`GIT_CONFIG_KEY_${String(startIndex)}`]: "core.hooksPath",
+    [`GIT_CONFIG_VALUE_${String(startIndex)}`]: "/dev/null",
   };
 }
 

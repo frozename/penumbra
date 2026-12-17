@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { classifyGitHooks, resolveGitHooksDir } from "@src/worktree/git-hooks.js";
+import { classifyGitHooks, hooklessGitEnv, resolveGitHooksDir } from "@src/worktree/git-hooks.js";
 
 describe("worktree git hooks classification", () => {
   let dir: string;
@@ -137,5 +138,75 @@ describe("worktree git hooks classification", () => {
       status: "installed",
       configured: ".husky/_",
     });
+  });
+});
+
+describe("hooklessGitEnv config injection", () => {
+  it("fences hooks when no GIT_CONFIG_* injection is inherited", (): void => {
+    const env = hooklessGitEnv({ PATH: "/usr/bin:/bin" });
+    expect(env).toMatchObject({
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "core.hooksPath",
+      GIT_CONFIG_VALUE_0: "/dev/null",
+      PATH: "/usr/bin:/bin",
+    });
+  });
+
+  it("appends at the existing GIT_CONFIG_COUNT index instead of dropping inherited entries", (): void => {
+    const env = hooklessGitEnv({
+      GIT_CONFIG_COUNT: "2",
+      GIT_CONFIG_KEY_0: "credential.helper",
+      GIT_CONFIG_VALUE_0: "",
+      GIT_CONFIG_KEY_1: "safe.directory",
+      GIT_CONFIG_VALUE_1: "/srv/shared-repo",
+    });
+    expect(env).toMatchObject({
+      GIT_CONFIG_COUNT: "3",
+      GIT_CONFIG_KEY_0: "credential.helper",
+      GIT_CONFIG_VALUE_0: "",
+      GIT_CONFIG_KEY_1: "safe.directory",
+      GIT_CONFIG_VALUE_1: "/srv/shared-repo",
+      GIT_CONFIG_KEY_2: "core.hooksPath",
+      GIT_CONFIG_VALUE_2: "/dev/null",
+    });
+  });
+
+  it("falls back to index zero when the inherited count is missing or malformed", (): void => {
+    expect(hooklessGitEnv({}).GIT_CONFIG_COUNT).toBe("1");
+    expect(hooklessGitEnv({ GIT_CONFIG_COUNT: "many" }).GIT_CONFIG_COUNT).toBe("1");
+    expect(hooklessGitEnv({ GIT_CONFIG_COUNT: "-2" }).GIT_CONFIG_COUNT).toBe("1");
+    expect(hooklessGitEnv({ GIT_CONFIG_COUNT: "1.5" }).GIT_CONFIG_COUNT).toBe("1");
+  });
+
+  it("keeps an inherited injection intact while the hooksPath fence still applies", (): void => {
+    const dir = fs.mkdtempSync(
+      path.join(fs.realpathSync.native(os.tmpdir()), "penumbra-git-hooks-env-"),
+    );
+    try {
+      const repoDir = path.join(dir, "repo");
+      fs.mkdirSync(repoDir);
+      execFileSync("git", ["init", "-q", repoDir], { encoding: "utf8" });
+      const env = hooklessGitEnv({
+        ...process.env,
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "user.name",
+        GIT_CONFIG_VALUE_0: "Inherited Operator",
+      });
+      // The inherited entry survives (git still reads user.name from it) and
+      // the appended fence wins for core.hooksPath, so a hook-bearing run is
+      // harmless while the operator's injection is not silently dropped.
+      const userName = execFileSync("git", ["-C", repoDir, "config", "--get", "user.name"], {
+        encoding: "utf8",
+        env,
+      });
+      expect(userName.trim()).toBe("Inherited Operator");
+      const hooksPath = execFileSync("git", ["-C", repoDir, "config", "--get", "core.hooksPath"], {
+        encoding: "utf8",
+        env,
+      });
+      expect(hooksPath.trim()).toBe("/dev/null");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

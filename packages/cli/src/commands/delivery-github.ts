@@ -54,6 +54,10 @@ export function commands(cwd: string, bin?: string): Run {
       if (!result.success) throw new Error("Delivery " + file + " operation failed");
       return result.stdout.toString().replace(/\n$/, "");
     };
+    // Deliberate hook exemption: the delivery lane runs the repository's own
+    // hooks on push because the pre-push gate IS the delivery check. This is
+    // the only hookful command in this file and the only one listed in the
+    // host-git guard allowlist (test/git-hookless-spawn-guard.test.ts).
     return pushing
       ? withHookPath(bin ?? home + "/.bun/bin", execute)
       : execute("/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");

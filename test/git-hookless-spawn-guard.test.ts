@@ -8,9 +8,10 @@ import { join, resolve } from "node:path";
 // or carry an explicit core.hooksPath=/dev/null fence. Agents' own sandboxed
 // shells are out of scope; this guard covers host-side invocations only.
 //
-// Variable indirection (a `const GIT = "git"` passed to spawn) is not
-// catchable by source scanning; the converted call sites keep the helper
-// next to the binary path for exactly this reason.
+// Variable indirection (an execFile(cmd, …) runner whose callers pass "git")
+// is caught two levels down: any scanned file that both contains a git string
+// literal and spawns through a variable binary must carry the fence marker or
+// an allowlist entry, because the binary itself is not visible in the call.
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 
@@ -21,12 +22,12 @@ const SCANNED_TREES = [
   "packages/cli/src",
 ];
 
-// Read-only plumbing with no hook execution point, or sites where the fence
-// would defeat the site's purpose. Each entry needs a reason; new entries
-// must be read-only git plumbing or a hooksPath observation.
+// Read-only plumbing, sites where the fence would defeat the site's purpose,
+// or deliberate hook lanes. Each entry needs a true reason; entries are
+// re-justified on review, never inherited.
 const ALLOWLIST: Record<string, string> = {
-  "packages/daemon/src/routes/worktree-inspection.ts":
-    "runs read-only git plumbing (rev-parse/status/diff/log); these subcommands have no hook execution point, and callers may inject the command runner",
+  "packages/cli/src/commands/delivery-github.ts":
+    "the delivery lane deliberately runs the repository's own hooks: git push executes with hooks enabled because the pre-push gate IS the delivery check, and push is the only hookful command in this file; every other command is gh plumbing or git plumbing on the hookless PATH",
   "packages/daemon/src/dispatch/capsule-probe.ts":
     "capsule sandbox probe restricted to read-only subcommands (rev-parse/cat-file/ls-files); the capsule contract forbids -c options and the capsule manages the child env",
   "packages/daemon/src/dispatch/capsule-shadow.ts":
@@ -43,6 +44,17 @@ const ALLOWLIST: Record<string, string> = {
 //   non-git word boundary.
 const GIT_SPAWN_PATTERN =
   /\b(?:Bun\.)?(?:spawn|exec)\w*\s*\(\s*(?:\[\s*)?("|'|`)(?:\/usr\/bin\/)?git(?:\1|\s)|\bcmd:\s*\[\s*("|'|`)(?:\/usr\/bin\/)?git\2|\$\s*`\s*(?:\/usr\/bin\/)?git\b/g;
+
+// Variable indirection: a spawn/exec whose binary arrives as a parameter
+// (execFile(cmd, …), spawn(file, …), Bun.spawnSync([bin, …args])). The first
+// argument must not be a quote-delimited literal (the pattern above covers
+// those) and must not be the bare git binary.
+const GIT_INDIRECT_SPAWN_PATTERN =
+  /(?<![.\w$])(?:Bun\.)?(?:spawn|exec)(?:File)?(?:Sync)?\s*\(\s*(?:\[\s*)?(?!(?:"|'|`)(?:\/usr\/bin\/)?git\b)([A-Za-z_$][\w$]*(?:\.[\w$]+)?)\s*(?:,\s*\.\.\.[\w$]+)?\s*[,)\]]/g;
+
+// A git binary string literal anywhere in the file marks it as a file whose
+// variable-indirection spawns can receive "git".
+const GIT_LITERAL_PATTERN = /("|'|`)(?:\/usr\/bin\/)?git\1/;
 
 // simple-git shells out to git through node child_process, so its import is
 // itself the violation: there is no argv/env fence to route through.
@@ -102,6 +114,14 @@ function scanSource(relPath: string, source: string): Violation[] {
     if (FENCE_MARKER_PATTERN.test(window)) continue;
     violations.push(violationAt(relPath, source, start));
   }
+  // Variable indirection: the binary is not visible at the call, so the whole
+  // file is the unit — a runner that can receive "git" must route through the
+  // hookless helpers (or the fence marker must be present) or be allowlisted.
+  if (GIT_LITERAL_PATTERN.test(source) && !FENCE_MARKER_PATTERN.test(source)) {
+    for (const match of source.matchAll(GIT_INDIRECT_SPAWN_PATTERN)) {
+      violations.push(violationAt(relPath, source, match.index ?? 0));
+    }
+  }
   return violations;
 }
 
@@ -160,6 +180,24 @@ describe("git spawn form detection", () => {
     ["Bun.$ shell template", "Bun.$`git commit -m x`"],
     ["bun $ shell template", "$`git status`"],
     ["spawn with a backtick literal", 'spawn(`git`, ["status"])'],
+    [
+      "execFile through a cmd parameter with a git literal in the file",
+      [
+        "const runTool = (cmd: string, args: string[]): void => {",
+        '  execFile(cmd, args, { encoding: "utf8" });',
+        "};",
+        'runTool("git", ["status"]);',
+      ].join("\n"),
+    ],
+    [
+      "Bun.spawnSync with a variable binary inside the argv array",
+      [
+        "const runDelivery = (bin: string): void => {",
+        '  Bun.spawnSync([bin, "push"], { cwd: "." });',
+        "};",
+        'runDelivery("git");',
+      ].join("\n"),
+    ],
     ["simple-git import", 'import { simpleGit } from "simple-git";'],
     ["simple-git side-effect import", 'import "simple-git";'],
     ["simple-git dynamic import", 'const mod = await import("simple-git");'],
@@ -177,6 +215,18 @@ describe("git spawn form detection", () => {
     ["a shell template without git", "Bun.$`ls -la`"],
     ["interpolation, not a shell tag", "const msg = `cost: ${String(1)}`;"],
     ["a comment about the simple-git string", "// simple-git is not used here"],
+    [
+      "a variable-indirection spawn with no git literal in the file",
+      "const runTool = (cmd: string, args: string[]): void => execFile(cmd, args);",
+    ],
+    [
+      "a fenced variable-indirection runner",
+      [
+        "const env = hooklessGitEnv();",
+        "const runTool = (cmd: string, args: string[]): void => execFile(cmd, args, { env });",
+        'runTool("git", ["status"]);',
+      ].join("\n"),
+    ],
   ];
 
   for (const [label, source] of NOT_FORMS) {
@@ -231,6 +281,6 @@ describe("fence window behavior", () => {
 
   test("allowlisted files are skipped entirely", () => {
     const source = 'execFileSync("git", ["status"]);';
-    expect(scanSource("packages/daemon/src/routes/worktree-inspection.ts", source)).toHaveLength(0);
+    expect(scanSource("packages/daemon/src/dispatch/capsule-probe.ts", source)).toHaveLength(0);
   });
 });
