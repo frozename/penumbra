@@ -6,7 +6,7 @@
   "subscription_model": "@ALIAS@",
   "roles": [],
   "max_in_flight": 1,
-  "max_wall_clock_ms": 130000,
+  "max_wall_clock_ms": 660000,
   "options": {
     "binary": "/usr/bin/env",
     "args": [

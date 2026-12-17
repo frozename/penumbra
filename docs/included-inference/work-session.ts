@@ -2,12 +2,20 @@ import { existsSync, readFileSync, writeFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 
 export const marker = "PENUMBRA_WORK_";
+// Caps for one scoped job. The CLI enforces the same values when it writes permits.
+export const permitHorizonMs = 600000;
+export const maxTurns = 12;
+export const maxPrompt = 85000;
+// The first 12 hex characters of sha256(handoff id), supplied by the CLI per handoff.
+const nonceShape = /^[a-f0-9]{12}$/;
+export const withNonce = (prompt: string, nonce: string) => prompt + "\n[handoff:" + nonce + "]";
 export function sessionGate(root: string, project: string, seat: string) {
   let dir = "",
     until = 0,
     limit = 0,
     index = 0,
     prompt = "",
+    nonce = "",
     pending = false,
     sent = false;
   async function permit() {
@@ -22,14 +30,16 @@ export function sessionGate(root: string, project: string, seat: string) {
           p.seat !== seat ||
           !Number.isSafeInteger(p.until) ||
           p.until <= Date.now() ||
-          p.until > Date.now() + 180000 ||
+          p.until > Date.now() + permitHorizonMs ||
           !Number.isInteger(p.limit) ||
           p.limit < 2 ||
-          p.limit > 6 ||
+          p.limit > maxTurns ||
           typeof p.prompt !== "string" ||
           !p.prompt ||
-          p.prompt.length > 85000 ||
-          (index > 0 && (limit !== p.limit || until !== p.until))
+          typeof p.nonce !== "string" ||
+          !nonceShape.test(p.nonce) ||
+          withNonce(p.prompt, p.nonce).length > maxPrompt ||
+          (index > 0 && (limit !== p.limit || until !== p.until || nonce !== p.nonce))
         )
           return false;
         try {
@@ -39,7 +49,9 @@ export function sessionGate(root: string, project: string, seat: string) {
         }
         until = p.until;
         limit = p.limit;
-        prompt = p.prompt;
+        nonce = p.nonce;
+        // The nonce line ends the message; the exact-prompt check covers it.
+        prompt = withNonce(p.prompt, p.nonce);
         pending = true;
         return true;
       }
