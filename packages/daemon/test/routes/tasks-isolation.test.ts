@@ -495,3 +495,37 @@ test("an ambient header for a none handoff cannot lower a worker-held requiremen
   const body = (await res.json()) as { task_id: string };
   expect(isolationRequirementOf(ctx.services, body.task_id)).toBe("t1_required");
 });
+
+// #713 r9: the draft stamp is namespaced under "draft:" and only the write
+// that CREATES a draft may carry it — a caller re-posting an existing draft
+// id, or picking a draft id that collides with a victim handoff, must not be
+// able to mint or raise requirements.
+
+test("re-posting an existing draft id under a t1 ambient cannot stamp it", async () => {
+  const ctx = setup();
+  seedTaskDraft(ctx.db, DRAFT_ID);
+  recordRequirement(ctx.services, "h-ambient", "t1_required");
+
+  const res = await observationsRoute(
+    taskDraftObserveRequest(DRAFT_ID, { "x-penumbra-handoff-id": "h-ambient" }),
+    ctx.services,
+  );
+  expect(res.status).toBe(200);
+  expect(isolationRequirementOf(ctx.services, `draft:${DRAFT_ID}`)).toBeNull();
+  expect(isolationRequirementOf(ctx.services, DRAFT_ID)).toBeNull();
+});
+
+test("a draft id colliding with a victim handoff cannot stamp the handoff", async () => {
+  const ctx = setup();
+  const victim = "33333333-4444-4555-8666-777777777777";
+  recordRequirement(ctx.services, "h-ambient", "t1_required");
+
+  const res = await observationsRoute(
+    taskDraftObserveRequest(victim, { "x-penumbra-handoff-id": "h-ambient" }),
+    ctx.services,
+  );
+  expect(res.status).toBe(200);
+  expect(isolationRequirementOf(ctx.services, victim)).toBeNull();
+  // The namespaced draft key may carry the requirement; the handoff may not.
+  expect(isolationRequirementOf(ctx.services, `draft:${victim}`)).toBe("t1_required");
+});
