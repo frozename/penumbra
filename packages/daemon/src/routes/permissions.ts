@@ -12,6 +12,7 @@ import {
   ambientHandoffIdFromRequest,
   ambientStarterRequirement,
   handoffsShareLineage,
+  isolationRequirementOf,
   workerHoldsHandoff,
 } from "./isolation-requirement.js";
 
@@ -27,6 +28,13 @@ const DEFAULT_TTL_SECONDS = 300;
  * handoff the worker principal holds. The constraint also counts a
  * worker-held requirement, not just the declared ambient handoff's.
  * Operators (no ambient declaration, no held dispatch) still decide freely.
+ *
+ * #713 r12: chain_start.parent_handoff_id is caller-chosen, so a t1 ambient
+ * could unlink its own child and approve its permission through the side
+ * door. The check now also refuses whenever the permission row's own handoff
+ * records a t1 requirement, whatever the lineage: an operator (no ambient
+ * declaration) and a t0 ambient — the maestro approving its fleet — still
+ * decide t1 rows.
  */
 function selfPermissionDecisionRefusal(
   req: Request,
@@ -37,6 +45,20 @@ function selfPermissionDecisionRefusal(
   const row = services.permissionReader.get(permission_id);
   if (row === null) return null;
   const ambientId = ambientHandoffIdFromRequest(req);
+  const rowHandoffRequirement =
+    row.parent_handoff_id === null ? null : isolationRequirementOf(services, row.parent_handoff_id);
+  if (rowHandoffRequirement === "t1_required") {
+    return json(
+      {
+        error: {
+          code: "isolation_required",
+          message:
+            "a t1_required ambient caller cannot decide a permission row whose handoff requires t1 isolation",
+        },
+      },
+      409,
+    );
+  }
   const ambientHandoff = ambientId === undefined ? null : services.handoffReader.get(ambientId);
   const principal = getPrincipal(req);
   const workerId = principal?.kind === "worker" ? principal.worker_id : null;

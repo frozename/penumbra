@@ -737,4 +737,118 @@ describe("permissions decide — #713 self-approval refusal", () => {
     expect(res.status).toBe(200);
     expect(services.permissionReader.get("perm-1")?.status).toBe("approved");
   });
+
+  // #713 r12: chain_start.parent_handoff_id is caller-chosen, so a t1 ambient
+  // could unlink its own child and approve its permission through the side
+  // door. The row's own recorded requirement now decides, whatever the
+  // lineage.
+  it("refuses a t1 ambient deciding an unlinked t1 child's permission", async () => {
+    const { db, services } = makeSetup();
+    insertHandoff(db, {
+      handoff_id: "h-amb",
+      to_agent: "test-acp-agent",
+      status: "dispatched",
+      conversation_id: "conv-amb",
+    });
+    // The child deliberately carries no parent link — chain_start accepts
+    // that, and the lineage walk cannot see it.
+    insertHandoff(db, {
+      handoff_id: "h-unlinked",
+      to_agent: "test-acp-agent",
+      status: "dispatched",
+      conversation_id: "conv-unlinked",
+      parent_handoff_id: null,
+    });
+    recordRequirement(services, "h-amb", "t1_required");
+    recordRequirement(services, "h-unlinked", "t1_required");
+    seedPermission(services, {
+      permission_id: "perm-1",
+      parent_handoff_id: "h-unlinked",
+      conversation_id: "conv-unlinked",
+    });
+
+    const res = await permissionsDecideRoute(
+      decideRequest({ "x-penumbra-handoff-id": "h-amb" }),
+      "perm-1",
+      services,
+    );
+
+    expect(res.status).toBe(409);
+    const body = await readError<ShellErrorBody>(res);
+    expect(body.error.code).toBe("isolation_required");
+    expect(services.permissionReader.get("perm-1")?.status).toBe("pending");
+  });
+
+  it("refuses a t1 ambient deciding a t1 row under an unrelated parent", async () => {
+    const { db, services } = makeSetup();
+    insertHandoff(db, {
+      handoff_id: "h-amb",
+      to_agent: "test-acp-agent",
+      status: "dispatched",
+      conversation_id: "conv-amb",
+    });
+    insertHandoff(db, {
+      handoff_id: "h-t0-parent",
+      to_agent: "test-acp-agent",
+      status: "dispatched",
+      conversation_id: "conv-t0-parent",
+    });
+    insertHandoff(db, {
+      handoff_id: "h-t1-child",
+      to_agent: "test-acp-agent",
+      status: "dispatched",
+      conversation_id: "conv-t1-child",
+      parent_handoff_id: "h-t0-parent",
+    });
+    recordRequirement(services, "h-amb", "t1_required");
+    recordRequirement(services, "h-t1-child", "t1_required");
+    seedPermission(services, {
+      permission_id: "perm-1",
+      parent_handoff_id: "h-t1-child",
+      conversation_id: "conv-t1-child",
+    });
+
+    const res = await permissionsDecideRoute(
+      decideRequest({ "x-penumbra-handoff-id": "h-amb" }),
+      "perm-1",
+      services,
+    );
+
+    expect(res.status).toBe(409);
+    expect(services.permissionReader.get("perm-1")?.status).toBe("pending");
+  });
+
+  it("control: a t0 ambient still approves a t1 child's permission", async () => {
+    const { db, services } = makeSetup();
+    insertHandoff(db, {
+      handoff_id: "h-maestro",
+      to_agent: "test-acp-agent",
+      status: "dispatched",
+      conversation_id: "conv-maestro",
+    });
+    insertHandoff(db, {
+      handoff_id: "h-child",
+      to_agent: "test-acp-agent",
+      status: "dispatched",
+      conversation_id: "conv-child",
+      parent_handoff_id: "h-maestro",
+    });
+    // The maestro's own ambient records no requirement (t0); only its child
+    // is constrained.
+    recordRequirement(services, "h-child", "t1_required");
+    seedPermission(services, {
+      permission_id: "perm-1",
+      parent_handoff_id: "h-child",
+      conversation_id: "conv-child",
+    });
+
+    const res = await permissionsDecideRoute(
+      decideRequest({ "x-penumbra-handoff-id": "h-maestro" }),
+      "perm-1",
+      services,
+    );
+
+    expect(res.status).toBe(200);
+    expect(services.permissionReader.get("perm-1")?.status).toBe("approved");
+  });
 });
