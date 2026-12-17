@@ -9,6 +9,7 @@ import { join } from "node:path";
 
 import { setPrincipalForTest } from "@src/auth.js";
 import { isolationRequirementOf } from "@src/routes/isolation-requirement.js";
+import { observationsRoute } from "@src/routes/observations.js";
 import { tasksFileRoute } from "@src/routes/tasks.js";
 import { workflowsRunRoute, workflowsTriggerRoute } from "@src/routes/workflows.js";
 import { createWorkflowRunsRegistry } from "@src/services/workflow-runs-registry.js";
@@ -41,6 +42,7 @@ interface Ctx {
   capture: SinkCapture;
   root: string;
   storageRoot: string;
+  db: Database;
 }
 
 // #713 r8: the daemon-side ambient forwarding (workflowsRunRoute -> exec opts
@@ -113,6 +115,11 @@ export const fn: WorkflowFn = async () => ({ outcome: 'success' });
     join(root, "workflows/session-handoff/workflow.ts"),
     triggerSinkWorkflowSource("session-handoff", "stop"),
   );
+  mkdirSync(join(root, "workflows/session-summarize"), { recursive: true });
+  writeFileSync(
+    join(root, "workflows/session-summarize/workflow.ts"),
+    triggerSinkWorkflowSource("session-summarize", "stop"),
+  );
 
   const reg = await buildRegistry({
     playbooksDir: join(root, "playbooks"),
@@ -129,7 +136,8 @@ export const fn: WorkflowFn = async () => ({ outcome: 'success' });
     db,
     embedder: new TestEmbedder({ dim: 384 }),
     clock: (): Date => new Date(START_MS),
-    uuid: (): string => `id-${String(++n)}`,
+    // Valid-UUID shape: the task-draft payload schema rejects non-UUID draft ids.
+    uuid: (): string => `00000000-0000-4000-8000-${String(++n).padStart(12, "0")}`,
     agentRegistry: ["codex"],
   });
   services.agentchatConfig = {
@@ -188,7 +196,7 @@ export const fn: WorkflowFn = async () => ({ outcome: 'success' });
     rmSync(storageRoot, { recursive: true, force: true });
   });
 
-  return { services, capture, root, storageRoot };
+  return { services, capture, root, storageRoot, db };
 }
 
 test("a workflow run under an ambient t1_required dispatch files a constrained task", async () => {
@@ -315,6 +323,94 @@ test("a detached /workflows/trigger under a t1 ambient files a constrained task"
   expect(capture.handoffHeader).toBe("h-ambient");
   expect(capture.body?.["isolation_requirement_raise"]).toBe("t1_required");
   expect(isolationRequirementOf(services, capture.taskId as string)).toBe("t1_required");
+});
+
+function latestDraftId(db: Database): string | null {
+  const row = db
+    .query<{ draft_id: string | null }, []>(
+      `SELECT json_extract(payload_json, '$.draft_id') AS draft_id
+         FROM t0_events
+        WHERE event_type = 'task_draft'
+        ORDER BY ts DESC, event_id DESC
+        LIMIT 1`,
+    )
+    .get();
+  return row?.draft_id ?? null;
+}
+
+async function fileStumbleEvent(services: Services, sessionId: string): Promise<void> {
+  const req = new Request("http://x/observations", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      ts: new Date().toISOString(),
+      source: "mcp",
+      user_id: "mcp-client",
+      machine_id: "mcp-client",
+      session_id: sessionId,
+      event_type: "agent-prompt",
+      lane: "unknown",
+      payload_json: { prompt: "revisit the auth flow next time" },
+    }),
+  });
+  setPrincipalForTest(req, { kind: "shared", via: "config" });
+  const out = await observationsRoute(req, services);
+  expect(out.status).toBe(200);
+}
+
+async function triggerSessionSummarize(
+  services: Services,
+  root: string,
+  sessionId: string,
+  headers: Record<string, string>,
+): Promise<void> {
+  const req = new Request("http://x/workflows/trigger", {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify({
+      event: { kind: "lifecycle", event: "stop" },
+      cwd: root,
+      session_id: sessionId,
+    }),
+  });
+  setPrincipalForTest(req, { kind: "shared", via: "config" });
+  const res = await workflowsTriggerRoute(req, services);
+  expect(res.status).toBe(200);
+  expect(((await res.json()) as { matched: string[] }).matched).toContain("session-summarize");
+}
+
+// #713 r9: session-summarize stumble drafts must carry the trigger caller's
+// ambient requirement under the namespaced draft key.
+test("session-summarize stumble drafts inherit the trigger's t1 ambient", async () => {
+  const { services, root, db } = await setup();
+
+  services.dispatchEventLog.record({
+    handoff_id: "h-ambient",
+    source: "daemon",
+    kind: "dispatch.isolation_requirement",
+    ts: new Date(START_MS).toISOString(),
+    meta: { requirement: "t1_required" },
+  });
+  await fileStumbleEvent(services, "sess-stumble-t1");
+
+  await triggerSessionSummarize(services, root, "sess-stumble-t1", {
+    "x-penumbra-handoff-id": "h-ambient",
+  });
+
+  const draftId = latestDraftId(db);
+  expect(draftId).not.toBeNull();
+  expect(isolationRequirementOf(services, `draft:${draftId as string}`)).toBe("t1_required");
+});
+
+test("session-summarize stumble drafts with no ambient carry no requirement", async () => {
+  const { services, root, db } = await setup();
+
+  await fileStumbleEvent(services, "sess-stumble-none");
+  await triggerSessionSummarize(services, root, "sess-stumble-none", {});
+
+  const draftId = latestDraftId(db);
+  expect(draftId).not.toBeNull();
+  expect(isolationRequirementOf(services, `draft:${draftId as string}`)).toBeNull();
 });
 
 test("a workflow run with no ambient declaration files an unconstrained task", async () => {
