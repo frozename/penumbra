@@ -78,6 +78,14 @@ const SIMPLE_GIT_IMPORT_PATTERN =
 // (GIT_CONFIG_KEY_0). Scan both directions with a generous window.
 const FENCE_MARKER_PATTERN =
   /hooklessGitArgv|hooklessGitEnv|GIT_CONFIG_KEY_0|core\.hooksPath=\/dev\/null/;
+
+// hooklessGitEnv() deletes the inherited GIT_CONFIG_PARAMETERS (git applies
+// it AFTER the GIT_CONFIG_* entries, so it could re-point the fence). A
+// `{ ...process.env, ...hooklessGitEnv() }` object put the variable back —
+// in either spread order the fence loses. The fence must be the base:
+// hooklessGitEnv() already copies process.env itself.
+const ENV_SPREAD_UNFENCE_PATTERN =
+  /\{(?=[^{}]*hooklessGitEnv)(?=[^{}]*\.\.\.process\.env)[^{}]*\}/g;
 const FENCE_WINDOW_BEFORE_CHARS = 1500;
 const FENCE_WINDOW_AFTER_CHARS = 1200;
 
@@ -114,6 +122,9 @@ function scanSource(relPath: string, source: string): Violation[] {
   if (relPath in ALLOWLIST) return [];
   const violations: Violation[] = [];
   for (const match of source.matchAll(SIMPLE_GIT_IMPORT_PATTERN)) {
+    violations.push(violationAt(relPath, source, match.index ?? 0));
+  }
+  for (const match of source.matchAll(ENV_SPREAD_UNFENCE_PATTERN)) {
     violations.push(violationAt(relPath, source, match.index ?? 0));
   }
   for (const match of source.matchAll(GIT_SPAWN_PATTERN)) {
@@ -243,6 +254,14 @@ describe("git spawn form detection", () => {
         'runGit("git", ["status"]);',
       ].join("\n"),
     ],
+    [
+      "a process.env spread re-injecting GIT_CONFIG_PARAMETERS before the fence",
+      'execFile("git", ["status"], { env: { ...process.env, ...hooklessGitEnv() } });',
+    ],
+    [
+      "a process.env spread re-injecting GIT_CONFIG_PARAMETERS after the fence",
+      "execFile('git', ['push'], { env: { ...hooklessGitEnv(), ...process.env } });",
+    ],
     ["simple-git import", 'import { simpleGit } from "simple-git";'],
     ["simple-git side-effect import", 'import "simple-git";'],
     ["simple-git dynamic import", 'const mod = await import("simple-git");'],
@@ -279,6 +298,14 @@ describe("git spawn form detection", () => {
         "const runTool = (cmd: string, args: string[]): void => execFile(cmd, args, { env });",
         'runTool("git", ["status"]);',
       ].join("\n"),
+    ],
+    [
+      "the fence as the sole env base (it copies process.env itself)",
+      'execFile("git", ["push"], { env: hooklessGitEnv() });',
+    ],
+    [
+      "a process.env spread with no hooklessGitEnv in the same literal",
+      'spawn("rg", ["pattern"], { env: { ...process.env } });',
     ],
   ];
 

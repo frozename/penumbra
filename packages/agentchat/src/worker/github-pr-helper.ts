@@ -145,7 +145,11 @@ export async function createDispatchPR(
     // agent-owned branch must not execute repo hook code (pre-push, etc.).
     const push = await runner.run("git", ["push", "-u", "origin", args.branch], {
       cwd: args.cwd,
-      env: { ...process.env, ...hooklessGitEnv() },
+      // hooklessGitEnv() IS the env base: it copies process.env itself and drops
+      // the inherited GIT_CONFIG_PARAMETERS; spreading process.env beside it
+      // would put that variable back (git applies it after the GIT_CONFIG_*
+      // fence entries).
+      env: hooklessGitEnv(),
     });
     if (push.code !== 0) {
       throw new Error(`git push failed (${String(push.code)}): ${push.stderr.slice(0, 500)}`);

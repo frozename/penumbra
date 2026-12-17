@@ -75,7 +75,11 @@ export function resolveWorkerCodeSha(
       stdio: ["ignore", "pipe", "pipe"],
       timeout: WORKER_CODE_SHA_GIT_TIMEOUT_MS,
       killSignal: "SIGKILL",
-      env: { ...process.env, ...hooklessGitEnv() },
+      // hooklessGitEnv() IS the env base: it copies process.env itself and drops
+      // the inherited GIT_CONFIG_PARAMETERS; spreading process.env beside it
+      // would put that variable back (git applies it after the GIT_CONFIG_*
+      // fence entries).
+      env: hooklessGitEnv(),
     });
     const sha = normalizeSha(output);
     if (sha === null) {
@@ -104,7 +108,11 @@ export async function resolveWorkerCodeShaAsync(
         encoding: "utf8",
         timeout: WORKER_CODE_SHA_GIT_TIMEOUT_MS,
         killSignal: "SIGKILL",
-        env: { ...process.env, ...hooklessGitEnv() },
+        // hooklessGitEnv() IS the env base: it copies process.env itself and
+        // drops the inherited GIT_CONFIG_PARAMETERS; spreading process.env
+        // beside it would put that variable back (git applies it after the
+        // GIT_CONFIG_* fence entries).
+        env: hooklessGitEnv(),
       },
       (err, stdout) => {
         if (err) {
