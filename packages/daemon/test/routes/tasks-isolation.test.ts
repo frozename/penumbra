@@ -19,8 +19,9 @@ import { join } from "node:path";
 import { setPrincipalForTest } from "@src/auth.js";
 import { createOrchestrateReactor } from "@src/reactors/orchestrate-reactor.js";
 import { isolationRequirementOf } from "@src/routes/isolation-requirement.js";
+import { maestroSessionStartRoute } from "@src/routes/maestro.js";
 import { observationsRoute } from "@src/routes/observations.js";
-import { tasksFileRoute } from "@src/routes/tasks.js";
+import { tasksCompleteRoute, tasksFileRoute } from "@src/routes/tasks.js";
 import { chainStartForOrchestrate } from "@src/serve.js";
 import { createRefiningStuckRecoverySweeper } from "@src/sweepers/refining-stuck-recovery.js";
 import { createDispatchEventsRetentionWorker } from "@src/workers/dispatch-events-retention.js";
@@ -1015,4 +1016,123 @@ test("a draft id colliding with a victim handoff cannot stamp the handoff", asyn
   expect(isolationRequirementOf(ctx.services, victim)).toBeNull();
   // The namespaced draft key may carry the requirement; the handoff may not.
   expect(isolationRequirementOf(ctx.services, `draft:${victim}`)).toBe("t1_required");
+});
+
+// #713 r16: a leaseless completion accepts any pending task and a
+// caller-chosen chain_id, and maestro_session_start then binds a session to
+// that chain's handoff, so plan-runtime could build unconstrained downstream
+// work on a t1 caller's branch. Both are refused from a t1 ambient.
+async function filePendingTask(ctx: Ctx): Promise<string> {
+  const res = await fileTaskRequest(ORCHESTRATE_BODY).file(ctx);
+  expect(res.status).toBe(201);
+  return ((await res.json()) as { task_id: string }).task_id;
+}
+
+function leaselessComplete(
+  ctx: Ctx,
+  taskId: string,
+  headers: Record<string, string>,
+  opts: { withIsolation: boolean } = { withIsolation: true },
+): Promise<Response> {
+  const req = new Request(`http://x/tasks/${taskId}/complete`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify({ result_summary: "done", chain_id: "conv-t1-caller" }),
+  });
+  setPrincipalForTest(req, { kind: "shared", via: "config" });
+  return tasksCompleteRoute(
+    req,
+    taskId,
+    ctx.taskWriter,
+    undefined,
+    opts.withIsolation ? ctx.services : undefined,
+  );
+}
+
+function taskStatus(ctx: Ctx, taskId: string): string | null {
+  return (
+    ctx.db.query<{ status: string }, [string]>(`SELECT status FROM tasks WHERE id = ?`).get(taskId)
+      ?.status ?? null
+  );
+}
+
+test("a leaseless task completion from a t1 ambient is refused with 409", async () => {
+  const ctx = setup();
+  recordRequirement(ctx.services, "h-t1-caller", "t1_required");
+  const taskId = await filePendingTask(ctx);
+
+  const res = await leaselessComplete(ctx, taskId, { "x-penumbra-handoff-id": "h-t1-caller" });
+
+  expect(res.status).toBe(409);
+  expect(((await res.json()) as { error: { code: string } }).error.code).toBe("isolation_required");
+  expect(taskStatus(ctx, taskId)).toBe("pending");
+});
+
+test("a leaseless task completion with no ambient still completes", async () => {
+  const ctx = setup();
+  const taskId = await filePendingTask(ctx);
+
+  const res = await leaselessComplete(ctx, taskId, {});
+
+  expect(res.status).toBe(200);
+  expect(taskStatus(ctx, taskId)).toBe("done");
+});
+
+test("a leaseless completion declaring an ambient fails closed without the isolation surface", async () => {
+  const ctx = setup();
+  const taskId = await filePendingTask(ctx);
+
+  const res = await leaselessComplete(
+    ctx,
+    taskId,
+    { "x-penumbra-handoff-id": "h-anything" },
+    { withIsolation: false },
+  );
+
+  expect(res.status).toBe(409);
+  expect(taskStatus(ctx, taskId)).toBe("pending");
+});
+
+function maestroStart(
+  ctx: Ctx,
+  taskId: string,
+  headers: Record<string, string>,
+): Promise<Response> {
+  const req = new Request("http://x/maestro/sessions", {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify({
+      task_id: taskId,
+      agent_id: "fixture-agent",
+      wall_clock_budget_ms: 60_000,
+      cost_budget_cents: 100,
+      sub_dispatch_budget: 3,
+    }),
+  });
+  setPrincipalForTest(req, { kind: "shared", via: "config" });
+  return maestroSessionStartRoute(req, ctx.services);
+}
+
+test("maestro_session_start from a t1 ambient is refused with 409", async () => {
+  const ctx = setup();
+  recordRequirement(ctx.services, "h-t1-caller", "t1_required");
+  const taskId = await filePendingTask(ctx);
+
+  const res = await maestroStart(ctx, taskId, { "x-penumbra-handoff-id": "h-t1-caller" });
+
+  expect(res.status).toBe(409);
+  expect(((await res.json()) as { error: { code: string } }).error.code).toBe("isolation_required");
+  const sessions = ctx.db
+    .query<{ n: number }, [string]>(`SELECT COUNT(*) AS n FROM maestro_sessions WHERE task_id = ?`)
+    .get(taskId);
+  expect(sessions?.n ?? 0).toBe(0);
+});
+
+test("maestro_session_start with no ambient still starts a session", async () => {
+  const ctx = setup();
+  const taskId = await filePendingTask(ctx);
+
+  const res = await maestroStart(ctx, taskId, {});
+
+  expect(res.status).toBe(201);
 });

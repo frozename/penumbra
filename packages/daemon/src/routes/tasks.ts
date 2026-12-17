@@ -34,9 +34,12 @@ import type { GhTaskSyncService, GhTaskSyncSummary } from "../sweepers/gh-task-s
 import { getPrincipal } from "../auth.js";
 import { bodyJson, json } from "./_helpers.js";
 import {
+  ambientHandoffIdFromRequest,
   recordIsolationRequirement,
   strongestIsolationRequirement,
+  t1AmbientRouteRefusal,
   taskFileRequirement,
+  type WorkerHoldDb,
 } from "./isolation-requirement.js";
 import { emitTaskDraftPromotedEvent } from "./tasks-draft-promoted.js";
 const TaskIncludeSchema = z.enum(["lease", "events", "descendants"]);
@@ -624,6 +627,7 @@ export async function tasksCompleteRoute(
   task_id: string,
   writer: TaskWriter,
   ghSync?: GhTaskSyncService,
+  isolation?: WorkerHoldDb,
 ): Promise<Response> {
   const raw = await bodyJson(req);
   if (raw === null) return invalidInput([{ message: "request body was not valid JSON" }]);
@@ -639,6 +643,8 @@ export async function tasksCompleteRoute(
     // Positive allowlist: only the shared (operator/maestro) principal may
     // complete without a lease; any future principal kind must opt in here.
     if (principal.kind === "shared" && parsed.data.lease_id === undefined) {
+      const refusal = leaselessCompleteIsolationRefusal(req, isolation);
+      if (refusal) return refusal;
       const result = writer.completeWithoutLease(
         { task_id, ...parsed.data },
         principalActor(principal),
@@ -660,6 +666,31 @@ export async function tasksCompleteRoute(
   } catch (err) {
     return mapTaskError(err);
   }
+}
+
+/**
+ * #713 r16: a leaseless completion is refused from a t1 ambient (see
+ * t1AmbientRouteRefusal). Without the isolation read surface the route cannot
+ * resolve the ambient, so a request that declares one fails closed.
+ */
+function leaselessCompleteIsolationRefusal(
+  req: Request,
+  isolation: WorkerHoldDb | undefined,
+): Response | null {
+  if (isolation !== undefined) {
+    return t1AmbientRouteRefusal(req, isolation, "a leaseless task completion");
+  }
+  if (ambientHandoffIdFromRequest(req) === undefined) return null;
+  return json(
+    {
+      error: {
+        code: "isolation_required",
+        message:
+          "a leaseless task completion that declares an ambient handoff cannot be checked here",
+      },
+    },
+    409,
+  );
 }
 
 export async function tasksFailRoute(

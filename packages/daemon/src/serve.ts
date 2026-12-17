@@ -1104,7 +1104,7 @@ const ROUTES: Route[] = [
     tasksHeartbeatRoute(req, id, ctx.taskWriter),
   ),
   regexRoute("POST", /^\/tasks\/([^/]+)\/complete$/, (req, ctx, id) =>
-    tasksCompleteRoute(req, id, ctx.taskWriter, ctx.ghTaskSyncService),
+    tasksCompleteRoute(req, id, ctx.taskWriter, ctx.ghTaskSyncService, ctx.services),
   ),
   regexRoute("POST", /^\/tasks\/([^/]+)\/fail$/, (req, ctx, id) =>
     tasksFailRoute(req, id, ctx.taskWriter, ctx.ghTaskSyncService),

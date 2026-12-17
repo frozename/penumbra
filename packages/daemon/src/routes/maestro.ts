@@ -17,6 +17,7 @@ import { chainStartInternal } from "./chains.js";
 import {
   ambientStarterRequirement,
   recordIsolationRequirement,
+  t1AmbientRouteRefusal,
   withAmbientIsolationRequirement,
 } from "./isolation-requirement.js";
 
@@ -113,6 +114,10 @@ export async function maestroSessionStartRoute(
       400,
     );
   }
+  // #713 r16: binding a maestro session to a chain handoff decides which
+  // branch plan-runtime builds downstream work on; a t1 caller may not.
+  const isolationRefusal = t1AmbientRouteRefusal(req, services, "maestro_session_start");
+  if (isolationRefusal) return isolationRefusal;
   const parsed = StartMaestroSessionRequestSchema.safeParse(body);
   if (!parsed.success) {
     return json(

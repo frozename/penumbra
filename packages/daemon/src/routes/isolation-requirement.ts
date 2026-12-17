@@ -596,6 +596,30 @@ export function dispatchLandIsolationRefusal(req: Request, services: IsolationDb
 }
 
 /**
+ * #713 r16: routes that let a caller bind the dispatch graph to work of its
+ * choosing are refused from a t1 ambient. A leaseless task completion accepts
+ * any pending task and a caller-chosen chain_id, and maestro_session_start
+ * then binds a session to that chain's handoff, so plan-runtime could take
+ * the t1 caller's branch as the base for unconstrained downstream work.
+ */
+export function t1AmbientRouteRefusal(
+  req: Request,
+  services: WorkerHoldDb,
+  route: string,
+): Response | null {
+  if (ambientStarterRequirement(req, services) !== "t1_required") return null;
+  return json(
+    {
+      error: {
+        code: "isolation_required",
+        message: `${route} is refused from a t1_required ambient; an operator or an unconstrained caller must run it`,
+      },
+    },
+    409,
+  );
+}
+
+/**
  * The raw chain-start body form of the ambient raise, strongest-wins: an
  * ambient requirement is never weakened by an absent or weaker explicit field.
  * This subsumes the old root-only worker raise and covers parented starts too,
