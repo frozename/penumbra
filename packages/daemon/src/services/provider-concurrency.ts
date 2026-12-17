@@ -220,6 +220,29 @@ export function releaseSweptDrainHolds(
   return released;
 }
 
+function liveTerminalParams(
+  services: ConcurrencyServices,
+  providerSeatNames: string[],
+): (string | number)[] {
+  const now = services.clock?.() ?? new Date();
+  const cutoffIso = sweeperDrainCutoffIso(now);
+  const workerLiveSinceMs = now.getTime() - workerHeartbeatStaleMs();
+  const workerEventSinceIso = new Date(workerLiveSinceMs).toISOString();
+  const liveDispatchHardBoundCutoffIso = new Date(
+    now.getTime() - WORKTREE_GC_LIVE_DISPATCH_HARD_BOUND_MS,
+  ).toISOString();
+  return [
+    cutoffIso,
+    ...providerSeatNames,
+    workerLiveSinceMs,
+    workerLiveSinceMs,
+    ...providerSeatNames,
+    liveDispatchHardBoundCutoffIso,
+    workerEventSinceIso,
+    ...providerSeatNames,
+  ];
+}
+
 export function countProviderInFlight(
   services: ConcurrencyServices,
   providerSeatNames: string[],
@@ -234,26 +257,42 @@ export function countProviderInFlight(
           AND to_agent IN (${placeholders})`,
     )
     .get(...providerSeatNames);
-  const now = services.clock?.() ?? new Date();
-  const cutoffIso = sweeperDrainCutoffIso(now);
-  const workerLiveSinceMs = now.getTime() - workerHeartbeatStaleMs();
-  const workerEventSinceIso = new Date(workerLiveSinceMs).toISOString();
-  const liveDispatchHardBoundCutoffIso = new Date(
-    now.getTime() - WORKTREE_GC_LIVE_DISPATCH_HARD_BOUND_MS,
-  ).toISOString();
   const liveTerminal = services.db
     .query<{ n: number }, (string | number)[]>(liveTerminalInFlightCountSql(placeholders))
-    .get(
-      cutoffIso,
-      ...providerSeatNames,
-      workerLiveSinceMs,
-      workerLiveSinceMs,
-      ...providerSeatNames,
-      liveDispatchHardBoundCutoffIso,
-      workerEventSinceIso,
-      ...providerSeatNames,
-    );
+    .get(...liveTerminalParams(services, providerSeatNames));
   return (dispatched?.n ?? 0) + (liveTerminal?.n ?? 0);
+}
+
+export interface InFlightHandoffRow {
+  handoff_id: string;
+  to_agent: string | null;
+  redirected_to: string | null;
+}
+
+// The rows countProviderInFlight counts, itemised: dispatched rows plus the
+// live-terminal rows (open worker dispatches on failed/expired handoffs, e.g.
+// an agentic cancel grace). Both arms key on to_agent, exactly like the count,
+// so a caller attributing occupancy (routing visibility) cannot drift from
+// the claim gate. Its length equals countProviderInFlight for the same seats.
+export function listProviderInFlightHandoffs(
+  services: ConcurrencyServices,
+  providerSeatNames: string[],
+): InFlightHandoffRow[] {
+  if (providerSeatNames.length === 0) return [];
+  const placeholders = providerSeatNames.map(() => "?").join(",");
+  return services.db
+    .query<InFlightHandoffRow, (string | number)[]>(
+      `SELECT h.handoff_id AS handoff_id, h.to_agent AS to_agent, h.redirected_to AS redirected_to
+         FROM handoffs h
+        WHERE h.handoff_id IN (
+          SELECT handoff_id FROM handoffs
+           WHERE status='dispatched' AND to_agent IN (${placeholders})
+          UNION
+${liveTerminalInFlightRowsSql(placeholders)}
+        )
+        ORDER BY h.ts, h.handoff_id`,
+    )
+    .all(...providerSeatNames, ...liveTerminalParams(services, providerSeatNames));
 }
 
 export function resolveProviderConcurrencyDecision(

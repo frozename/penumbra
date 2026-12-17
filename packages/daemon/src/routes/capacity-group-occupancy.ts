@@ -1,6 +1,9 @@
 import type { RoutingDecision, Services } from "@penumbra/core";
 
-import { listCappedGroups } from "../services/provider-concurrency.js";
+import {
+  listCappedGroups,
+  listProviderInFlightHandoffs,
+} from "../services/provider-concurrency.js";
 import { agenticSeatPredicate, handoffSeatRequiresDenySensitive } from "./worker-profile-gate.js";
 
 /**
@@ -13,6 +16,13 @@ import { agenticSeatPredicate, handoffSeatRequiresDenySensitive } from "./worker
  * a slot, and annotates a routing decision so the routing_decisions row and
  * each affected alternative name the holder. It only annotates: routing
  * selection and the claim-time capacity gate are unchanged.
+ *
+ * Occupancy comes from the claim gate's own source
+ * (listProviderInFlightHandoffs, the itemised countProviderInFlight): the
+ * dispatched rows plus the live-terminal rows, which is where a cancelled or
+ * timed-out agentic dispatch sits during its cancel grace. A slot is
+ * attributed to to_agent, the column the claim gate counts; a redirected
+ * handoff is still agentic if either seat declares the policy.
  */
 
 export const CAPACITY_GROUP_BUSY = "capacity_group_busy";
@@ -30,34 +40,20 @@ export interface AgenticCapacityGroupHold {
   holders: AgenticSlotHolder[];
 }
 
-interface DispatchedRow {
-  handoff_id: string;
-  to_agent: string | null;
-  redirected_to: string | null;
-}
-
 export function agenticCapacityGroupHolds(
-  services: Pick<Services, "db" | "agentchatConfig">,
+  services: Pick<Services, "db" | "agentchatConfig" | "providerQuotas" | "clock">,
 ): AgenticCapacityGroupHold[] {
   const groups = listCappedGroups(services);
   if (groups.length === 0) return [];
-  const rows = services.db
-    .query<DispatchedRow, []>(
-      `SELECT handoff_id, to_agent, redirected_to FROM handoffs
-       WHERE status = 'dispatched' ORDER BY ts, handoff_id`,
-    )
-    .all();
   const isAgenticSeat = agenticSeatPredicate(services as Services);
   const holds: AgenticCapacityGroupHold[] = [];
   for (const group of groups) {
-    const members = new Set(group.seatNames);
-    const occupying = rows.flatMap((row) => {
-      const seat = row.redirected_to ?? row.to_agent;
-      return seat !== null && members.has(seat) ? [{ row, seat }] : [];
-    });
+    const occupying = listProviderInFlightHandoffs(services, group.seatNames);
     const holders = occupying
-      .filter(({ row }) => handoffSeatRequiresDenySensitive(isAgenticSeat, row))
-      .map(({ row, seat }) => ({ seat, handoff_id: row.handoff_id }));
+      .filter((row) => handoffSeatRequiresDenySensitive(isAgenticSeat, row))
+      .flatMap((row) =>
+        row.to_agent === null ? [] : [{ seat: row.to_agent, handoff_id: row.handoff_id }],
+      );
     if (holders.length === 0 || occupying.length < group.max_in_flight) continue;
     holds.push({
       group: group.group,
