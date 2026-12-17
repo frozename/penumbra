@@ -3,8 +3,8 @@ import { describe, expect, test } from "bun:test";
 import {
   AGENTIC_SETTLE_MARGIN_MS,
   evaluateAgenticSettleRule,
-} from "../../src/files/agentic-settle-rule.js";
-import { AgentConfigSchema } from "../../src/files/agents.js";
+} from "@src/files/agentic-settle-rule.js";
+import { AgentConfigSchema } from "@src/files/agents.js";
 
 // The documented included-agentic seat shape (agentic-seats.yaml): 20 min
 // post window, 85 s wire watchdog, 25 min wall clock.
