@@ -73,16 +73,22 @@ export async function observationsRoute(req: Request, services: Services): Promi
   const draftHandling = taskDraftAmbientHandling(event, ambient, services);
   if (draftHandling.kind === "refuse") return draftHandling.response;
   try {
-    const eventId = services.t0Writer.write(event);
-    if (draftHandling.kind === "stamp") {
-      recordIsolationRequirement(
-        services,
-        DRAFT_REQUIREMENT_ID_PREFIX + draftHandling.draftId,
-        "t1_required",
-        services.clock().toISOString(),
-      );
-    }
-    maybeRecordSessionProvenance(event, ambient, services);
+    // #713 r16: the t0 write and its stamps commit together. A stamp that
+    // fails rolls the event back and fails the request, so planted content
+    // can never persist without its provenance.
+    const eventId = services.db.transaction((): string => {
+      const written = services.t0Writer.write(event);
+      if (draftHandling.kind === "stamp") {
+        recordIsolationRequirement(
+          services,
+          DRAFT_REQUIREMENT_ID_PREFIX + draftHandling.draftId,
+          "t1_required",
+          services.clock().toISOString(),
+        );
+      }
+      maybeRecordSessionProvenance(event, ambient, services);
+      return written;
+    })();
     return json({ event_id: eventId });
   } catch (err) {
     if (isSqliteError(err)) {

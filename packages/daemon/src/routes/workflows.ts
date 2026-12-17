@@ -317,17 +317,24 @@ function fileTaskDraftObservation(
     payload_summary: input.prompt.slice(0, 240),
     origin: "unknown" as const,
   };
-  services.t0Writer.write(event);
   // #713 r9: the trigger caller's ambient requirement rides onto the fresh
   // draft under the namespaced draft key, matching the observations route.
-  if (input.ambientIsolationRequirement === "t1_required") {
-    recordIsolationRequirement(
-      services,
-      DRAFT_REQUIREMENT_ID_PREFIX + draftId,
-      "t1_required",
-      services.clock().toISOString(),
-    );
-  }
+  // #713 r16: the draft and its stamp commit together, so a failed stamp
+  // never leaves an unstamped draft behind.
+  const writeDraft = (): void => {
+    services.t0Writer.write(event);
+    if (input.ambientIsolationRequirement === "t1_required") {
+      recordIsolationRequirement(
+        services,
+        DRAFT_REQUIREMENT_ID_PREFIX + draftId,
+        "t1_required",
+        services.clock().toISOString(),
+      );
+    }
+  };
+  const db = (services as { db?: Services["db"] }).db;
+  if (db === undefined) writeDraft();
+  else db.transaction(writeDraft)();
   return Promise.resolve();
 }
 

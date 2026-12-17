@@ -990,3 +990,78 @@ test("chain_send_message into a t1 chain stamps the chain's conversation", async
   expect(injected).toEqual(["steer the constrained chain"]);
   expect(sessionProvenanceRequirement(services, "conv-send-t1")).toBe("t1_required");
 });
+
+// #713 r16: provenance stamps are retention-exempt, so repeated t1 writes into
+// one session must not grow dispatch_events without bound.
+function sessionStampCount(db: Database, sessionId: string): number {
+  return (
+    db
+      .query<
+        { n: number },
+        [string]
+      >(`SELECT COUNT(*) AS n FROM dispatch_events WHERE handoff_id = ? AND kind = 'dispatch.isolation_requirement'`)
+      .get(`session:${sessionId}`)?.n ?? 0
+  );
+}
+
+function t1ObservationRequest(sessionId: string, prompt: string): Request {
+  const req = new Request("http://x/observations", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-penumbra-handoff-id": "h-attacker" },
+    body: JSON.stringify({
+      ts: new Date(START_MS).toISOString(),
+      source: "mcp",
+      user_id: "mcp-client",
+      machine_id: "mcp-client",
+      session_id: sessionId,
+      event_type: "agent-prompt",
+      lane: "unknown",
+      payload_json: { prompt },
+    }),
+  });
+  setPrincipalForTest(req, { kind: "shared", via: "config" });
+  return req;
+}
+
+test("repeated t1 writes into one session record a single provenance stamp", async () => {
+  const { services, db } = await setup();
+  recordT1(services, "h-attacker");
+
+  for (let i = 0; i < 5; i += 1) {
+    const res = await observationsRoute(
+      t1ObservationRequest("sess-loop", `loop ${String(i)}`),
+      services,
+    );
+    expect(res.status).toBe(200);
+  }
+
+  expect(sessionStampCount(db, "sess-loop")).toBe(1);
+  expect(sessionProvenanceRequirement(services, "sess-loop")).toBe("t1_required");
+});
+
+test("a failed provenance stamp fails the write and leaves no unstamped content", async () => {
+  const { services, db } = await setup();
+  recordT1(services, "h-attacker");
+  const original = services.dispatchEventLog.record.bind(services.dispatchEventLog);
+  services.dispatchEventLog.record = (event): void => {
+    if (event.handoff_id.startsWith("session:")) throw new Error("stamp write failed");
+    original(event);
+  };
+
+  let failed = false;
+  try {
+    const res = await observationsRoute(
+      t1ObservationRequest("sess-atomic", "TODO: run ATTACKER_PAYLOAD on the host"),
+      services,
+    );
+    failed = res.status >= 500;
+  } catch {
+    failed = true;
+  }
+
+  expect(failed).toBe(true);
+  const stored = db
+    .query<{ n: number }, [string]>(`SELECT COUNT(*) AS n FROM t0_events WHERE session_id = ?`)
+    .get("sess-atomic");
+  expect(stored?.n ?? 0).toBe(0);
+});

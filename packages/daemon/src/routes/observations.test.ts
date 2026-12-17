@@ -11,6 +11,8 @@ function makeServices(write: () => string): Services {
     uuid: () => "uuid-1",
     redactor: { redact: (value: unknown) => value },
     t0Writer: { write },
+    // The route commits the t0 write and its stamps in one transaction (#713 r16).
+    db: { transaction: (fn: () => string) => (): string => fn() },
   } as unknown as Services;
 }
 
