@@ -6,8 +6,11 @@ import { join } from "node:path";
 
 import {
   checkCandidate,
+  daemonCaller,
   executeImplementation,
+  HANDOFF_HORIZON_MS,
   parseImplementation,
+  submitHandoff,
 } from "@src/commands/chain-implement.js";
 
 const example = {
@@ -258,3 +261,135 @@ test.skipIf(process.platform !== "darwin")(
     ).toBe(true);
   },
 );
+
+// A fixture daemon: one handoff whose status the test controls. Counts chain starts.
+function fixtureDaemon(handoff: Record<string, unknown>): {
+  url: string;
+  starts: () => number;
+  paths: string[];
+  stop: () => void;
+} {
+  let starts = 0;
+  const paths: string[] = [];
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(req) {
+      const url = new URL(req.url);
+      paths.push(req.method + " " + url.pathname);
+      if (req.headers.get("authorization") !== "Bearer fixture-token")
+        return new Response("", { status: 401 });
+      if (url.pathname === "/chains/start" && req.method === "POST") {
+        starts++;
+        return Response.json({ handoff_id: "h-1", conversation_id: "c-1" });
+      }
+      if (url.pathname === "/handoffs/h-1") return Response.json({ handoff });
+      if (url.pathname === "/chains/responses")
+        return Response.json({
+          responses: [{ handoff_id: "h-1", agent: "included-openai-executor-acp", text: "done" }],
+        });
+      return new Response("", { status: 404 });
+    },
+  });
+  return {
+    url: "http://127.0.0.1:" + String(server.port),
+    starts: () => starts,
+    paths,
+    stop: () => void server.stop(true),
+  };
+}
+const identity = (h: Record<string, unknown>): string => String(h["to_agent"]);
+
+test("a 409 admission_refused on a resend is surfaced and never retried", async () => {
+  const daemon = fixtureDaemon({
+    handoff_id: "h-1",
+    to_agent: "included-openai-executor-acp",
+    status: "failed",
+    error_message: "gateway HTTP 409 admission_refused: identical request body",
+  });
+  try {
+    const ticks: string[] = [];
+    await rejects(
+      submitHandoff({
+        call: daemonCaller(daemon.url, "fixture-token"),
+        start: { message: "PENUMBRA_WORK_x" },
+        recipient: identity,
+        tick: (status, id) => ticks.push(status + ":" + id),
+        clock: { now: () => 0, sleep: () => Promise.resolve() },
+      }),
+      (e: Error) =>
+        e.message.includes("409 admission_refused") &&
+        e.message.includes("h-1") &&
+        e.message.includes("Not retried"),
+    );
+    expect(daemon.starts()).toBe(1);
+    expect(daemon.paths).toEqual(["POST /chains/start", "GET /handoffs/h-1"]);
+    expect(ticks).toEqual([]);
+  } finally {
+    daemon.stop();
+  }
+});
+
+test("other failed handoffs keep the generic unsuccessful outcome without a retry", async () => {
+  const daemon = fixtureDaemon({
+    handoff_id: "h-1",
+    to_agent: "included-openai-executor-acp",
+    status: "failed",
+    error_message: "provider error",
+  });
+  try {
+    await rejects(
+      submitHandoff({
+        call: daemonCaller(daemon.url, "fixture-token"),
+        start: { message: "m" },
+        recipient: identity,
+        clock: { now: () => 0, sleep: () => Promise.resolve() },
+      }),
+      /Unsuccessful handoff h-1/,
+    );
+    expect(daemon.starts()).toBe(1);
+  } finally {
+    daemon.stop();
+  }
+});
+
+test("the handoff polling horizon is 600 s: just under completes, just over is unknown", async () => {
+  expect(HANDOFF_HORIZON_MS).toBe(600000);
+  for (const [finishAt, ok] of [
+    [HANDOFF_HORIZON_MS - 1, true],
+    [HANDOFF_HORIZON_MS + 1, false],
+  ] as const) {
+    const handoff: Record<string, unknown> = {
+      handoff_id: "h-1",
+      to_agent: "included-openai-executor-acp",
+      status: "running",
+    };
+    const daemon = fixtureDaemon(handoff);
+    let t = 1000;
+    const clock = {
+      now: (): number => t,
+      // Jump to one millisecond before the finish, then past it.
+      sleep: (): Promise<void> => {
+        if (t < 1000 + finishAt - 1) t = 1000 + finishAt - 1;
+        else {
+          t = 1000 + finishAt;
+          handoff["status"] = "completed";
+        }
+        return Promise.resolve();
+      },
+    };
+    try {
+      const run = submitHandoff({
+        call: daemonCaller(daemon.url, "fixture-token"),
+        start: { message: "m" },
+        recipient: identity,
+        clock,
+      });
+      if (ok) expect((await run).text).toBe("done");
+      else await rejects(run, /Outcome unknown for h-1\. No retry issued/);
+      expect(daemon.starts()).toBe(1);
+    } finally {
+      daemon.stop();
+    }
+  }
+});

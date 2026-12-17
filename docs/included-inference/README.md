@@ -34,7 +34,7 @@ Keep live use on hold until the agent endpoint and TLS identity are certified, t
 
 ## Split installation and timing
 
-The bridge and Pi SDK resolve independently. For a checkout, the SDK is normally under the bridge's node_modules. For the mini fleet layout, use separate bridge and runtime directories as above. No package installation is attempted. The seat permits 110 seconds of wire inactivity, above the 90-second Sirius and 100-second relay deadlines. The independent 130-second dispatch wall limit includes startup. The synthetic test keeps its own 16-second watchdog. No long live response has been qualified.
+The bridge and Pi SDK resolve independently. For a checkout, the SDK is normally under the bridge's node_modules. For the mini fleet layout, use separate bridge and runtime directories as above. No package installation is attempted. The seat permits 110 seconds of wire inactivity, above the 90-second Sirius and 100-second relay deadlines. The independent 660-second dispatch wall limit includes startup and stays above the 600-second scoped permit horizon plus a 30-second margin. The synthetic test keeps its own 16-second watchdog. No long live response has been qualified.
 
 Before registering either seat, test the rendered entries against both AgentChat AgentConfigSchema and the complete AgentsConfigSchema including all existing names and capacity groups. Use the isolated single-turn public flow only. Disable project context, worktree overrides, automatic retries, fallback and recall for that dispatch. Validate the actual request body before granting it access. Neither the local adapter tests nor the mini launcher test submits a production handoff. The worker may augment its prompt or options, invalidating an approval.
 
