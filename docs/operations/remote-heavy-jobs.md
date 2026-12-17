@@ -61,7 +61,9 @@ When a handoff carries the requirement:
 - Only `backend: llamactl` leases satisfy the requirement; `testhost` and `shadow` block with `no_t1_backend`.
 - Build-class commands, including `tsc -b`, block with `no_build_class_offered` until the sandbox offers a build class.
 - Refusals carrying `retry_after` retry inside the attempt's wall-clock budget. When the budget runs out, the handoff reports `isolation_state: "blocked_isolation_timeout"`.
-- Host-spawning routes (`shell_run`, `fs_exec`, the host-exec handoff routes, and `dispatch_land`) refuse a t1 caller or a t1 target with 409 `isolation_required`. An operator or the t0 maestro — a caller with no t1 ambient — still lands t1 work on its behalf.
+- Host-spawning routes (`shell_run`, `fs_exec` and the host-exec handoff routes) refuse a t1 caller or a t1 target with 409 `isolation_required`.
+- `dispatch_land` refuses a t1 **caller** only, with 409 `isolation_required`. A t1 target is landable by design: an operator or the t0 maestro (a caller with no t1 ambient) lands t1 work on its behalf. The MCP client sends the ambient header on every daemon request, `dispatch_land` and its status poll included.
+- A t1 caller also gets 409 `isolation_required` from a leaseless `POST /tasks/:id/complete`, from `maestro_session_start`, and from a `chain_start` that names an existing `conversation_id` holding any dispatch without `t1_required`.
 
 ### Seeing that enforcement happens
 
@@ -71,10 +73,17 @@ Three dispatch-event kinds record it. Query one handoff's stream with `GET /disp
 - `sandbox.refused` — a sandbox refusal inside a t1 attempt, with the refusal reason and any `retry_after`.
 - `sandbox.blocked` — the command ended blocked without a local fallback, with the block reason (`no_t1_backend`, `no_build_class_offered`, kill switch, and so on).
 
+Two more records come from the same kind and are easy to miss:
+
+- **Worker-held requirement.** A worker credential that served a t1 handoff keeps raising the chain starts and hops it makes to `t1_required`, and keeps getting 409 from the host-exec routes on its other dispatches, while it holds that handoff and for a window after the handoff resolves. The window is the daemon setting `workerHeldCooldownMinutes` (`PENUMBRA_WORKER_HELD_COOLDOWN_MINUTES`, default 15 minutes), measured on the daemon clock. A longer window closes more of the gap between a t1 dispatch ending and its worker opening an unconstrained sibling; a shorter one returns the worker to unconstrained work sooner. `0` keeps only the hold on dispatched rows, which always applies. A terminal row with no `resolved_at` holds indefinitely. Workers use the shared token for hops in normal operation, so the hold mainly affects callers that present the worker token directly.
+- **Session provenance stamp.** Any write naming a session or conversation from a t1 context records `dispatch.isolation_requirement` under `session:<id>`: an observation made under a t1 ambient, a t1 `chain_start` or hop (the conversation id), and `chain_send_message` into or from a t1 chain. Hooks running inside a dispatch declare the ambient handoff, so their writes count too. The session-summarize filer merges that stamp, and the requirement of every handoff whose `conversation_id` is the session, strongest-wins onto the drafts it files. This fails closed: any t1 write naming a session escalates that session's summary drafts to `t1_required` for good, including a session the caller does not own. That is an accepted denial of service on the operator's drafts; it can escalate a draft, never launder one. The stamp is written once per session and in the same transaction as the content it covers, so a failed stamp fails the write.
+
 ### Fleet-wide switch: `heavy_jobs.remote.on_refusal`
 
 - `local` (the default, and the value when unset): a refusal falls back to the local heavy path as today, unless the handoff itself carries the requirement.
 - `block`: a refusal never falls back to the host for any handoff. Handoffs without `t1_required` can still use a non-T1 remote backend.
+
+`block` is broader than refusals. It turns on must-block enforcement for every handoff, so every heavy command that would otherwise stay local blocks fleet-wide, whether or not a refusal happened: build-class commands and `tsc -b` (`no_build_class_offered`), and the `env_not_forwarded`, `argv_not_remote_safe`, `cwd_outside_worktree`, `bun_unavailable` and kill-switch reasons. Only `not_heavy` commands stay local. `on_refusal` is read only while `heavy_jobs.remote.enabled` is `true`; with remote heavy jobs disabled, `block` has no effect.
 
 To roll back the fleet-wide switch, remove `on_refusal: block` and reload the daemon config. Requirements already recorded on in-flight handoffs keep applying to those handoffs.
 
@@ -87,7 +96,7 @@ Two hardening changes are not gated on the requirement:
 
 ### Rollback
 
-The feature is additive and off by default. With default config and no requirement set, heavy-command routing behaves exactly as before. To revert behaviour without reverting code, leave `isolation_requirement` unset and `on_refusal` at `local`. Reverting the feature's commits is safe: no schema migration was added, and the extra dispatch-event kinds left in storage are ignored by older daemons.
+The feature is additive and off by default. With default config and no requirement set, heavy-command routing behaves exactly as before. To revert behaviour without reverting code, leave `isolation_requirement` unset and `on_refusal` at `local`. Reverting the feature's commits is safe: no schema migration was added, and older daemons ignore the extra dispatch-event kinds (`sandbox.refused`, `sandbox.blocked`, `dispatch.isolation_requirement`) left in storage. One exception: the offline evals ingest script parses dispatch-event kinds strictly and rejects those rows after a code rollback, as it already does for some existing source values. Exclude those kinds from its query before running it on a rolled-back install.
 
 ## Backgrounded commands
 
