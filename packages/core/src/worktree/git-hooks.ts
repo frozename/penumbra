@@ -106,22 +106,27 @@ export function classifyGitHooks(wtPath: string, configured: string | null): Wor
 }
 
 /**
- * Environment that disables every git hook for the child process through the
- * GIT_CONFIG_* config-injection mechanism (git >= 2.31). Worktree plumbing
- * that materialises agent-owned refs uses it instead of an argv `-c` prefix:
- * the hook fence must not change the argv shape callers and fixtures match.
+ * Environment that disables every git hook AND any fsmonitor helper for the
+ * child process through the GIT_CONFIG_* config-injection mechanism (git >=
+ * 2.31). Worktree plumbing that materialises agent-owned refs uses it instead
+ * of an argv `-c` prefix: the hook fence must not change the argv shape
+ * callers and fixtures match. core.fsmonitor is fenced with the hooksPath
+ * entry because git executes a configured fsmonitor command (agent-writable
+ * and possibly relative to the worktree) on every status/diff.
  */
 export function hooklessGitEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   // An inherited GIT_CONFIG_COUNT (operator credential or safe.directory
-  // injection) must survive: the fence appends one entry after the inherited
-  // ones instead of resetting the count and dropping them.
+  // injection) must survive: the fence appends its entries after the
+  // inherited ones instead of resetting the count and dropping them.
   const inherited = Number(env.GIT_CONFIG_COUNT ?? "");
   const startIndex = Number.isInteger(inherited) && inherited >= 0 ? inherited : 0;
   return {
     ...env,
-    GIT_CONFIG_COUNT: String(startIndex + 1),
+    GIT_CONFIG_COUNT: String(startIndex + 2),
     [`GIT_CONFIG_KEY_${String(startIndex)}`]: "core.hooksPath",
     [`GIT_CONFIG_VALUE_${String(startIndex)}`]: "/dev/null",
+    [`GIT_CONFIG_KEY_${String(startIndex + 1)}`]: "core.fsmonitor",
+    [`GIT_CONFIG_VALUE_${String(startIndex + 1)}`]: "false",
   };
 }
 

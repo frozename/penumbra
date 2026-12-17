@@ -142,12 +142,14 @@ describe("worktree git hooks classification", () => {
 });
 
 describe("hooklessGitEnv config injection", () => {
-  it("fences hooks when no GIT_CONFIG_* injection is inherited", (): void => {
+  it("fences hooks and fsmonitor when no GIT_CONFIG_* injection is inherited", (): void => {
     const env = hooklessGitEnv({ PATH: "/usr/bin:/bin" });
     expect(env).toMatchObject({
-      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_COUNT: "2",
       GIT_CONFIG_KEY_0: "core.hooksPath",
       GIT_CONFIG_VALUE_0: "/dev/null",
+      GIT_CONFIG_KEY_1: "core.fsmonitor",
+      GIT_CONFIG_VALUE_1: "false",
       PATH: "/usr/bin:/bin",
     });
   });
@@ -161,21 +163,57 @@ describe("hooklessGitEnv config injection", () => {
       GIT_CONFIG_VALUE_1: "/srv/shared-repo",
     });
     expect(env).toMatchObject({
-      GIT_CONFIG_COUNT: "3",
+      GIT_CONFIG_COUNT: "4",
       GIT_CONFIG_KEY_0: "credential.helper",
       GIT_CONFIG_VALUE_0: "",
       GIT_CONFIG_KEY_1: "safe.directory",
       GIT_CONFIG_VALUE_1: "/srv/shared-repo",
       GIT_CONFIG_KEY_2: "core.hooksPath",
       GIT_CONFIG_VALUE_2: "/dev/null",
+      GIT_CONFIG_KEY_3: "core.fsmonitor",
+      GIT_CONFIG_VALUE_3: "false",
     });
   });
 
   it("falls back to index zero when the inherited count is missing or malformed", (): void => {
-    expect(hooklessGitEnv({}).GIT_CONFIG_COUNT).toBe("1");
-    expect(hooklessGitEnv({ GIT_CONFIG_COUNT: "many" }).GIT_CONFIG_COUNT).toBe("1");
-    expect(hooklessGitEnv({ GIT_CONFIG_COUNT: "-2" }).GIT_CONFIG_COUNT).toBe("1");
-    expect(hooklessGitEnv({ GIT_CONFIG_COUNT: "1.5" }).GIT_CONFIG_COUNT).toBe("1");
+    expect(hooklessGitEnv({}).GIT_CONFIG_COUNT).toBe("2");
+    expect(hooklessGitEnv({ GIT_CONFIG_COUNT: "many" }).GIT_CONFIG_COUNT).toBe("2");
+    expect(hooklessGitEnv({ GIT_CONFIG_COUNT: "-2" }).GIT_CONFIG_COUNT).toBe("2");
+    expect(hooklessGitEnv({ GIT_CONFIG_COUNT: "1.5" }).GIT_CONFIG_COUNT).toBe("2");
+  });
+
+  it("fences a repository-configured core.fsmonitor command", (): void => {
+    const dir = fs.mkdtempSync(
+      path.join(fs.realpathSync.native(os.tmpdir()), "penumbra-git-hooks-fsmon-"),
+    );
+    try {
+      const repoDir = path.join(dir, "repo");
+      fs.mkdirSync(repoDir);
+      execFileSync("git", ["init", "-q", repoDir], { encoding: "utf8" });
+      const marker = path.join(dir, "fsmon-ran");
+      const helperDir = path.join(repoDir, "tools");
+      fs.mkdirSync(helperDir);
+      const helper = path.join(helperDir, "fsmon");
+      fs.writeFileSync(helper, `#!/bin/sh\nprintf 'x\\n' >> "${marker}"\n`);
+      fs.chmodSync(helper, 0o755);
+      execFileSync("git", ["-C", repoDir, "config", "core.fsmonitor", "tools/fsmon"], {
+        encoding: "utf8",
+      });
+
+      // Control: an unfenced git status executes the agent-authored helper.
+      execFileSync("git", ["-C", repoDir, "status", "--short"], { encoding: "utf8" });
+      expect(fs.existsSync(marker)).toBe(true);
+
+      // Fenced: the same status must not run the helper.
+      fs.rmSync(marker, { force: true });
+      execFileSync("git", ["-C", repoDir, "status", "--short"], {
+        encoding: "utf8",
+        env: hooklessGitEnv({ ...process.env }),
+      });
+      expect(fs.existsSync(marker)).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("keeps an inherited injection intact while the hooksPath fence still applies", (): void => {

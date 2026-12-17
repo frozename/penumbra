@@ -68,30 +68,63 @@ function staleTheIndex(worktreePath: string): void {
   utimesSync(join(worktreePath, "tracked.txt"), future, future);
 }
 
+interface SnapshotDeps {
+  getWorktree: (id: string) => { path: string; branchName: string };
+}
+
+function depsFor(repo: ProbeRepo): SnapshotDeps {
+  return {
+    getWorktree: (id: string): { path: string; branchName: string } => ({
+      path: repo.worktreePath,
+      branchName: `agent/${id}`,
+    }),
+  };
+}
+
 describe("getWorktreeSnapshot never runs agent-authored hooks", () => {
   test("the default fenced run does not fire a relative-hooksPath post-index-change hook", async () => {
     const repo = await setupProbeRepo();
     try {
-      const deps = {
-        getWorktree: (id: string): { path: string; branchName: string } => ({
-          path: repo.worktreePath,
-          branchName: `agent/${id}`,
-        }),
-      };
-
       // Control: unfenced (the pre-fix behavior, a bare process env) must
       // fire the hook, proving the probe is meaningful.
       staleTheIndex(repo.worktreePath);
-      await getWorktreeSnapshot(HANDOFF_ID, { ...deps, env: { ...process.env } });
+      await getWorktreeSnapshot(HANDOFF_ID, { ...depsFor(repo), env: { ...process.env } });
       expect(existsSync(repo.marker)).toBe(true);
 
       // Fenced default run: same stale-index condition, no marker may appear.
       rmSync(repo.marker, { force: true });
       staleTheIndex(repo.worktreePath);
-      const result = await getWorktreeSnapshot(HANDOFF_ID, deps);
+      const result = await getWorktreeSnapshot(HANDOFF_ID, depsFor(repo));
       expect(existsSync(repo.marker)).toBe(false);
       // The untracked hook file itself makes the status dirty; the point is
       // the snapshot ran at all without firing the hook.
+      expect(result.dirty).toBe(true);
+    } finally {
+      rmSync(repo.base, { recursive: true, force: true });
+    }
+  });
+
+  test("the default fenced run does not execute a relative core.fsmonitor command", async () => {
+    const repo = await setupProbeRepo();
+    try {
+      // The agent also points core.fsmonitor at an executable it wrote inside
+      // the worktree; git runs that command on every status, so an unfenced
+      // snapshot executes agent code on the host even with hooks disabled.
+      git(repo.worktreePath, ["config", "core.fsmonitor", "tools/fsmon"]);
+      const helperDir = join(repo.worktreePath, "tools");
+      mkdirSync(helperDir, { recursive: true });
+      const helper = join(helperDir, "fsmon");
+      writeFileSync(helper, `#!/bin/sh\nprintf 'HOST RAN FSMON\\n' >> "${repo.marker}"\n`);
+      chmodSync(helper, 0o755);
+
+      // Control: unfenced must run the helper, proving the probe is meaningful.
+      await getWorktreeSnapshot(HANDOFF_ID, { ...depsFor(repo), env: { ...process.env } });
+      expect(existsSync(repo.marker)).toBe(true);
+
+      // Fenced default run: no marker may appear.
+      rmSync(repo.marker, { force: true });
+      const result = await getWorktreeSnapshot(HANDOFF_ID, depsFor(repo));
+      expect(existsSync(repo.marker)).toBe(false);
       expect(result.dirty).toBe(true);
     } finally {
       rmSync(repo.base, { recursive: true, force: true });
