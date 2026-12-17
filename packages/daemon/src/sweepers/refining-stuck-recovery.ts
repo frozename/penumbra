@@ -2,6 +2,7 @@ import type { T0Writer } from "@penumbra/core";
 import type { Database } from "bun:sqlite";
 
 import { TaskDraftPayloadSchema, TaskDraftStalePayloadSchema } from "@penumbra/core";
+import { canonicalizeTaskDraftId } from "@penumbra/core/schemas/task-draft";
 
 interface StuckRow {
   event_id: string;
@@ -240,12 +241,12 @@ function getCurrentRecoveryCount(db: Database, draftId: string): number {
     .query<{ recovery_count: number | null }, [string]>(
       `SELECT json_extract(payload_json, '$.recovery_count') AS recovery_count
        FROM t0_events
-       WHERE json_extract(payload_json, '$.draft_id') = ?
+       WHERE lower(json_extract(payload_json, '$.draft_id')) = ?
          AND event_type = 'task_draft'
        ORDER BY ingest_ts DESC, ts DESC, event_id DESC
        LIMIT 1`,
     )
-    .get(draftId);
+    .get(canonicalizeTaskDraftId(draftId));
   return row?.recovery_count ?? 0;
 }
 
@@ -255,11 +256,11 @@ function getOriginalDraftEvent(db: Database, draftId: string): DraftEventRow | n
       .query<DraftEventRow, [string]>(
         `SELECT event_id, ts, ingest_ts, project_id, payload_json
          FROM t0_events
-         WHERE json_extract(payload_json, '$.draft_id') = ?
+         WHERE lower(json_extract(payload_json, '$.draft_id')) = ?
            AND event_type = 'task_draft'
          ORDER BY ts ASC, ingest_ts ASC, event_id ASC
          LIMIT 1`,
       )
-      .get(draftId) ?? null
+      .get(canonicalizeTaskDraftId(draftId)) ?? null
   );
 }

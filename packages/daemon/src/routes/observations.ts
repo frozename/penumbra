@@ -9,12 +9,14 @@ import {
   type TaskDraftLifecycleEventType,
   TaskDraftPayloadSchema,
 } from "@penumbra/core";
+import { canonicalizeTaskDraftId } from "@penumbra/core/schemas/task-draft";
 import { ZodError } from "zod";
 
 import { json } from "./_helpers.js";
 import {
   ambientStarterRequirement,
   DRAFT_REQUIREMENT_ID_PREFIX,
+  isolationRequirementOf,
   recordIsolationRequirement,
 } from "./isolation-requirement.js";
 export async function observationsRoute(req: Request, services: Services): Promise<Response> {
@@ -142,19 +144,27 @@ function taskDraftAmbientHandling(
   if (ambient !== "t1_required") return { kind: "no_stamp" };
   const draftId = payload.data.draft_id;
   if (services.taskDraftReader.getPromotionInfo(draftId).exists) {
-    return {
-      kind: "refuse",
-      response: json(
-        {
-          error: {
-            code: "isolation_required",
-            message:
-              "a t1_required ambient caller cannot overwrite an existing task draft; re-posting an already-filed draft id would replace its prompt without carrying the draft's requirement",
+    // #713 r11 nit: a draft whose <draft:> stamp is already t1_required
+    // cannot escape t1 through a promotion no matter what prompt it carries
+    // (taskFileRequirement merges the stamp strongest-wins), so a t1 ambient
+    // overwriting it is safe and allowed; every other existing draft stays
+    // refused.
+    const stamped = isolationRequirementOf(services, DRAFT_REQUIREMENT_ID_PREFIX + draftId);
+    if (stamped !== "t1_required") {
+      return {
+        kind: "refuse",
+        response: json(
+          {
+            error: {
+              code: "isolation_required",
+              message:
+                "a t1_required ambient caller cannot overwrite an existing task draft; re-posting an already-filed draft id would replace its prompt without carrying the draft's requirement",
+            },
           },
-        },
-        409,
-      ),
-    };
+          409,
+        ),
+      };
+    }
   }
   return { kind: "stamp", draftId };
 }
@@ -188,11 +198,41 @@ function rewriteOrValidateObservation(
   }
   try {
     parseTaskDraftLifecyclePayload(event.event_type, event.payload_json);
-    return { ok: true, data: event };
+    return { ok: true, data: canonicalizeTaskDraftIdPayload(event) };
   } catch (error) {
     if (error instanceof ZodError) return { ok: false, error };
     throw error;
   }
+}
+
+/**
+ * #713 r11: z.uuid() accepts uppercase, but every draft lookup compares
+ * json_extract(...) case-sensitively, so an uppercase variant of a pending
+ * draft id used to skip the existence check and the <draft:> stamp alike.
+ * Canonicalize the ids in the payload before the t0 write so every caller —
+ * not just t1 ambients — stores the one canonical form.
+ */
+function canonicalizeTaskDraftIdPayload(event: T0EventInput): T0EventInput {
+  const payload = event.payload_json;
+  const draftId = payload["draft_id"];
+  const parentId = payload["parent_draft_id"];
+  let changed = false;
+  const next: Record<string, unknown> = { ...payload };
+  if (typeof draftId === "string") {
+    const canonical = canonicalizeTaskDraftId(draftId);
+    if (canonical !== draftId) {
+      next["draft_id"] = canonical;
+      changed = true;
+    }
+  }
+  if (typeof parentId === "string") {
+    const canonical = canonicalizeTaskDraftId(parentId);
+    if (canonical !== parentId) {
+      next["parent_draft_id"] = canonical;
+      changed = true;
+    }
+  }
+  return changed ? { ...event, payload_json: next } : event;
 }
 
 async function safeJson(req: Request): Promise<unknown> {

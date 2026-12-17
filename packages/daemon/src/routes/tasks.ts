@@ -26,6 +26,7 @@ import {
 // Deep import (core/src, not the @penumbra/core barrel): the barrel's built .d.ts
 // lags newly-added exports, so the daemon typecheck wouldn't see this function.
 import { getTaskDraftPromotionInfo } from "@penumbra/core";
+import { canonicalizeTaskDraftId } from "@penumbra/core/schemas/task-draft";
 import { z } from "zod";
 
 import type { GhTaskSyncService, GhTaskSyncSummary } from "../sweepers/gh-task-sync.js";
@@ -337,7 +338,7 @@ function resolveFileTaskInput(
   let inputForFile = parsedInput;
   let draftId: string | null = null;
   if (isRefinerPromotion) {
-    draftId = origin.slice("draft:".length).toLowerCase();
+    draftId = canonicalizeTaskDraftId(origin.slice("draft:".length));
     const refined = processRefinerPromotionInput(parsedInput, draftId, services);
     if ("error" in refined) return refined;
     inputForFile = refined.inputForFile;

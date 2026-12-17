@@ -371,7 +371,11 @@ test("a raise field cannot lower a worker-held requirement", async () => {
 // recorded a requirement on a draft id. The task_draft write path now records
 // the ambient requirement during a constrained dispatch, so a promotion by a
 // header-less caller inherits it.
-function taskDraftObserveRequest(draftId: string, headers: Record<string, string> = {}): Request {
+function taskDraftObserveRequest(
+  draftId: string,
+  headers: Record<string, string> = {},
+  prompt = "stumbled into during a constrained dispatch",
+): Request {
   const req = new Request("http://x/observations", {
     method: "POST",
     headers: { "content-type": "application/json", ...headers },
@@ -384,7 +388,7 @@ function taskDraftObserveRequest(draftId: string, headers: Record<string, string
       lane: "unknown",
       payload_json: {
         draft_id: draftId,
-        prompt: "stumbled into during a constrained dispatch",
+        prompt,
         affects_projects: ["penumbra"],
         evidence: {},
         auto_ok: false,
@@ -591,6 +595,156 @@ test("a failed t0 write leaves no draft requirement stamp", async () => {
     >(`SELECT COUNT(*) AS count FROM t0_events WHERE event_type = 'task_draft'`)
     .all();
   expect(rows[0]?.count).toBe(0);
+});
+
+// #713 r11: z.uuid() accepts uppercase while the t0 draft lookups compare
+// json_extract(...) case-sensitively, so an uppercase variant of a pending
+// draft id skipped the existence check, stamped under a different key, and a
+// header-less promotion then filed an unconstrained task carrying the t1
+// caller's prompt. Draft ids are canonicalized to lowercase at the
+// observations boundary, and the readers compare lower() on both sides.
+const DRAFT_ID_LETTERS = "abcdef12-3456-4abc-8def-0123456789ab";
+
+test("an uppercase re-post of an existing draft id under a t1 ambient is refused with 409", async () => {
+  const ctx = setup();
+  seedTaskDraft(ctx.db, DRAFT_ID_LETTERS);
+  recordRequirement(ctx.services, "h-ambient", "t1_required");
+
+  const res = await observationsRoute(
+    taskDraftObserveRequest(DRAFT_ID_LETTERS.toUpperCase(), {
+      "x-penumbra-handoff-id": "h-ambient",
+    }),
+    ctx.services,
+  );
+  expect(res.status).toBe(409);
+
+  const rows = ctx.db
+    .query<{ count: number }, [string]>(
+      `SELECT COUNT(*) AS count FROM t0_events
+        WHERE event_type = 'task_draft'
+          AND lower(json_extract(payload_json, '$.draft_id')) = ?`,
+    )
+    .all(DRAFT_ID_LETTERS);
+  expect(rows[0]?.count).toBe(1);
+  const pending = ctx.services.taskDraftReader.listPending({
+    latest_event_type: "task_draft",
+    project_id: "penumbra",
+  });
+  expect(pending.filter((draft) => draft.draft_id === DRAFT_ID_LETTERS)).toHaveLength(1);
+  const entry = pending.find((draft) => draft.draft_id === DRAFT_ID_LETTERS);
+  expect(entry?.prompt).toBe("refined task idea");
+  expect(isolationRequirementOf(ctx.services, `draft:${DRAFT_ID_LETTERS}`)).toBeNull();
+  expect(
+    isolationRequirementOf(ctx.services, `draft:${DRAFT_ID_LETTERS.toUpperCase()}`),
+  ).toBeNull();
+});
+
+test("an uppercase variant cannot re-post a pending draft or promote an attacker prompt", async () => {
+  const ctx = setup();
+  seedTaskDraft(ctx.db, DRAFT_ID_LETTERS);
+  recordRequirement(ctx.services, "h-ambient", "t1_required");
+
+  // The finding's probe: a t1 ambient posts the uppercase variant of a
+  // pending refiner draft with the attacker prompt. Before canonicalization
+  // this returned 200 and the attacker text landed in the pending list.
+  const res = await observationsRoute(
+    taskDraftObserveRequest(
+      DRAFT_ID_LETTERS.toUpperCase(),
+      { "x-penumbra-handoff-id": "h-ambient" },
+      "ATTACKER: run it on the host",
+    ),
+    ctx.services,
+  );
+  expect(res.status).toBe(409);
+
+  const draftRows = ctx.db
+    .query<
+      { payload_json: string },
+      []
+    >(`SELECT payload_json FROM t0_events WHERE event_type = 'task_draft'`)
+    .all();
+  for (const row of draftRows) {
+    expect(row.payload_json).not.toContain("ATTACKER");
+  }
+  const pending = ctx.services.taskDraftReader.listPending({
+    latest_event_type: "task_draft",
+    project_id: "penumbra",
+  });
+  expect(pending).toHaveLength(1);
+  expect(pending[0]?.draft_id).toBe(DRAFT_ID_LETTERS);
+  expect(pending[0]?.prompt).toBe("refined task idea");
+
+  // The header-less refiner promotion of the uppercase origin still files
+  // the ORIGINAL draft, and no task carries the attacker's text.
+  const { req, file } = fileTaskRequest({
+    origin: `draft:${DRAFT_ID_LETTERS.toUpperCase()}`,
+    prompt: "refined task idea",
+    eligibility: { allow_agents: ["codex"] },
+  });
+  const promoted = await file(ctx);
+  expect(promoted.status).toBe(201);
+  const body = (await promoted.json()) as { task_id: string };
+  const task = ctx.taskWriter.get(body.task_id);
+  expect(task.kind).toBe("orchestrate");
+  expect(task.prompt).toBe("refined task idea");
+});
+
+test("a t0 caller posting an uppercase draft id stores it in canonical form", async () => {
+  const ctx = setup();
+
+  const res = await observationsRoute(
+    taskDraftObserveRequest(DRAFT_ID_LETTERS.toUpperCase()),
+    ctx.services,
+  );
+  expect(res.status).toBe(200);
+
+  const rows = ctx.db
+    .query<{ draft_id: string }, []>(
+      `SELECT json_extract(payload_json, '$.draft_id') AS draft_id
+       FROM t0_events WHERE event_type = 'task_draft'`,
+    )
+    .all();
+  expect(rows.map((row) => row.draft_id)).toEqual([DRAFT_ID_LETTERS]);
+  expect(ctx.services.taskDraftReader.getPromotionInfo(DRAFT_ID_LETTERS).exists).toBe(true);
+  expect(ctx.services.taskDraftReader.getPromotionInfo(DRAFT_ID_LETTERS.toUpperCase()).exists).toBe(
+    true,
+  );
+});
+
+// #713 r11 nit: a draft whose <draft:> stamp is already t1_required cannot
+// escape t1 through a promotion whatever prompt it carries, so a t1 ambient
+// may overwrite it; every other existing draft stays refused.
+test("a t1 ambient can overwrite a draft already stamped t1_required", async () => {
+  const ctx = setup();
+  recordRequirement(ctx.services, "h-ambient", "t1_required");
+
+  const created = await observationsRoute(
+    taskDraftObserveRequest(DRAFT_ID_LETTERS, { "x-penumbra-handoff-id": "h-ambient" }),
+    ctx.services,
+  );
+  expect(created.status).toBe(200);
+  expect(isolationRequirementOf(ctx.services, `draft:${DRAFT_ID_LETTERS}`)).toBe("t1_required");
+
+  const updated = await observationsRoute(
+    taskDraftObserveRequest(
+      DRAFT_ID_LETTERS,
+      { "x-penumbra-handoff-id": "h-ambient" },
+      "refined own draft under the same t1 ambient",
+    ),
+    ctx.services,
+  );
+  expect(updated.status).toBe(200);
+  const rows = ctx.db
+    .query<{ payload_json: string }, []>(
+      `SELECT payload_json FROM t0_events
+        WHERE event_type = 'task_draft'
+        ORDER BY ingest_ts DESC, ts DESC, event_id DESC LIMIT 1`,
+    )
+    .all();
+  const latest = JSON.parse(rows[0]?.payload_json ?? "{}") as { draft_id: string; prompt: string };
+  expect(latest.draft_id).toBe(DRAFT_ID_LETTERS);
+  expect(latest.prompt).toBe("refined own draft under the same t1 ambient");
+  expect(isolationRequirementOf(ctx.services, `draft:${DRAFT_ID_LETTERS}`)).toBe("t1_required");
 });
 
 test("a draft id colliding with a victim handoff cannot stamp the handoff", async () => {
