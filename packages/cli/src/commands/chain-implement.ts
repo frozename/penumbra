@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { resolveDaemon } from "./chain.js";
+import { parseScopedSeat } from "./scoped-seat.js";
 import { buildMatches } from "./verify-build-identity.js";
 
 interface Job {
@@ -41,7 +42,6 @@ interface Answer {
   agent: string;
   handoff_id: string;
 }
-const exact = /^included-[a-z0-9-]+-executor-acp$/;
 const text = (v: unknown, max: number): v is string =>
   typeof v === "string" && v.trim().length > 0 && Buffer.byteLength(v) <= max && !v.includes("\0");
 
@@ -74,7 +74,7 @@ export function parseImplementation(value: unknown): Job {
     !text(j.project_id, 100) ||
     !/^[a-z0-9_-]+$/.test(j.project_id) ||
     !text(j.agent, 100) ||
-    !(exact.test(j.agent) || j.agent === "included-executor") ||
+    !(parseScopedSeat(j.agent)?.role === "executor" || j.agent === "included-executor") ||
     !text(j.base, 40) ||
     !/^[0-9a-f]{40}$/.test(j.base) ||
     !text(j.target, 240) ||
@@ -255,7 +255,7 @@ function verifyTarget(j: Job, target: string): void {
 type Propose = (message: string, pin?: string) => Promise<Answer>;
 function checkResponse(j: Job, answer: Answer, pin: string | undefined, ids: string[]): void {
   if (
-    !exact.test(answer.agent) ||
+    parseScopedSeat(answer.agent)?.role !== "executor" ||
     (pin !== undefined && answer.agent !== pin) ||
     !text(answer.handoff_id, 100) ||
     ids.includes(answer.handoff_id) ||
@@ -413,7 +413,7 @@ export async function createScopedDispatcher(
     !seats.length ||
     !seats.every(
       (a) =>
-        (role === "executor" ? exact.test(a.name) : a.name.endsWith("-" + role + "-acp")) &&
+        parseScopedSeat(a.name)?.role === role &&
         a.adapter === "stdio-acp" &&
         a.roles.includes(role) &&
         a.allowed_project_ids?.includes(job.project_id),

@@ -102,7 +102,15 @@ const OPEN_WORKER_DISPATCH_SQL = `EXISTS (
 export function liveTerminalInFlightCountSql(placeholders: string): string {
   return `SELECT COUNT(*) AS n
             FROM (
-              SELECT h.handoff_id AS handoff_id
+${liveTerminalInFlightRowsSql(placeholders)}
+            )`;
+}
+
+// The same live-terminal rows, unaggregated, so a caller can apply its own
+// exclusion — handoffs another process's running claims already own, for
+// example — before counting. Params: as liveTerminalInFlightCountSql.
+export function liveTerminalInFlightRowsSql(placeholders: string): string {
+  return `SELECT h.handoff_id AS handoff_id
                 FROM dispatch_events s
                CROSS JOIN handoffs h
                WHERE s.kind = 'dispatch.end'
@@ -149,8 +157,7 @@ export function liveTerminalInFlightCountSql(placeholders: string): string {
                  AND activity.kind NOT IN ('cancel.received', 'cancel.dispatched')
                  AND h.status IN ('expired', 'failed')
                  AND h.to_agent IN (${placeholders})
-                 AND ${OPEN_WORKER_DISPATCH_SQL}
-            )`;
+                 AND ${OPEN_WORKER_DISPATCH_SQL}`;
 }
 
 // A worker reconciles with claimed_before = its boot instant, so every session claimed

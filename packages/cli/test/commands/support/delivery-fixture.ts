@@ -46,6 +46,8 @@ export async function fixture(
   target = "src/value.ts",
   project = "one",
   shared?: string,
+  agent = "included-openai-executor-acp",
+  reviewer = "included-anthropic-reviewer-acp",
 ): Promise<Fixture> {
   const storage = shared ?? realpathSync(mkdtempSync(join(tmpdir(), "delivery-")));
   if (!shared) dirs.push(storage);
@@ -69,7 +71,7 @@ export async function fixture(
   writeFileSync(join(worktree, target), code);
   const job = {
     project_id: project,
-    agent: "included-openai-executor-acp",
+    agent,
     base,
     target,
     files: ["src/input.ts"],
@@ -126,7 +128,7 @@ export async function fixture(
     review: (_, input, link) => {
       counts.review++;
       link("review");
-      expect(input.agent).toBe("included-anthropic-reviewer-acp");
+      expect(input.agent).toBe(reviewer);
       expect(input.diff).toContain("+" + code.trim());
       expect(input.context).toContain("export const input");
       return Promise.resolve({

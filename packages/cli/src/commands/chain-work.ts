@@ -22,6 +22,7 @@ import {
   executeImplementation,
   type ImplementationPin,
 } from "./chain-implement.js";
+import { parseScopedSeat, type ScopedRole } from "./scoped-seat.js";
 
 interface Work {
   project_id: string;
@@ -33,7 +34,6 @@ interface Work {
   target?: string;
   acceptance?: string;
 }
-type Role = "executor" | "reviewer" | "planner";
 const text = (s: unknown, n: number): s is string =>
   typeof s === "string" && s.trim().length > 0 && !s.includes("\0") && Buffer.byteLength(s) <= n;
 function shape(o: object, keys: string): boolean {
@@ -42,12 +42,7 @@ function shape(o: object, keys: string): boolean {
 export function parseWork(value: unknown): Job {
   if (!value || typeof value !== "object") throw new Error("Invalid scoped work specification");
   const j = value as Work;
-  const role =
-    typeof j.agent === "string"
-      ? (/^included-[a-z0-9-]+-(executor|reviewer|planner)-acp$/.exec(j.agent)?.[1] as
-          | Role
-          | undefined)
-      : undefined;
+  const role = typeof j.agent === "string" ? parseScopedSeat(j.agent)?.role : undefined;
   const edit = role === "executor";
   if (
     !role ||
@@ -84,7 +79,7 @@ export function parseWork(value: unknown): Job {
     throw new Error("Invalid scoped work specification");
   return { ...j, role };
 }
-type Job = Work & { role: Role };
+type Job = Work & { role: ScopedRole };
 
 export function snapshot(
   root: string,

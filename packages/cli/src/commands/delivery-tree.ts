@@ -1,4 +1,5 @@
 import { hooklessGitArgv } from "@penumbra/core/worktree/git-hooks";
+import { loadAgentChatConfig } from "@penumbra/daemon/agentchat-config";
 import {
   existsSync,
   lstatSync,
@@ -15,6 +16,12 @@ import type { Policy } from "./delivery-policy.js";
 import { checkSources } from "./chain-watch.js";
 import { parseWork } from "./chain-work.js";
 import { withHookPath } from "./delivery-github.js";
+import {
+  deliveryProviders,
+  parseScopedSeat,
+  type ScopedSeat,
+  scopedSeatName,
+} from "./scoped-seat.js";
 
 export const hash = (s: string): string => Bun.SHA256.hash(s, "hex");
 export function requireProof(condition: unknown): asserts condition {
@@ -164,7 +171,7 @@ export interface Candidate {
   b: Bundle;
   hasCompanion: boolean;
   watch: boolean;
-  reviewer: string;
+  seat: ScopedSeat;
   sha: string;
   binding: string;
 }
@@ -183,11 +190,12 @@ export function candidate(storage: string, q: Queued, p: Policy): Candidate {
     actions: string[];
   };
   const { target, acceptance } = j;
-  const provider = /^included-(openai|anthropic)-executor-acp$/.exec(q.agent)?.[1];
+  const seat = parseScopedSeat(q.agent);
   requireProof(
     hash(q.request) === q.id &&
-      provider &&
-      q.lane === "included-" + provider &&
+      seat?.role === "executor" &&
+      deliveryProviders.has(seat.provider) &&
+      q.lane === "included-" + seat.provider &&
       j.role === "executor" &&
       target &&
       acceptance &&
@@ -231,7 +239,6 @@ export function candidate(storage: string, q: Queued, p: Policy): Candidate {
     ["title.ts", b.title],
     ...b.files.map((f): [string, string] => [f.path, f.content]),
   ]);
-  const reviewer = "included-" + (provider === "openai" ? "anthropic" : "openai") + "-reviewer-acp";
   return {
     job: j,
     code,
@@ -240,7 +247,7 @@ export function candidate(storage: string, q: Queued, p: Policy): Candidate {
     b,
     hasCompanion: companion !== undefined,
     watch: companion?.target !== undefined,
-    reviewer,
+    seat,
     sha: r.sha256,
     binding: hash(
       JSON.stringify([
@@ -258,6 +265,35 @@ export function candidate(storage: string, q: Queued, p: Policy): Candidate {
       ]),
     ),
   };
+}
+
+// A sibling executor is reviewed by the opposite provider's sibling reviewer
+// of the same index when that seat is registered; otherwise it falls back to
+// the opposite provider's primary reviewer, exactly as the primary executor
+// seat is reviewed today. An unreadable config throws: a silent fallback to
+// the primary would misattribute a registered sibling's review.
+export function reviewSeat(seat: ScopedSeat): string {
+  const other = seat.provider === "openai" ? "anthropic" : "openai";
+  const primary = scopedSeatName(other, "reviewer");
+  if (seat.index === undefined) return primary;
+  const sibling = scopedSeatName(other, "reviewer", seat.index);
+  if (loadAgentChatConfig().agents.some((a) => a.name === sibling)) return sibling;
+  return primary;
+}
+
+// Later ticks validate the reviewer recorded with the review evidence against
+// this static rule instead of recomputing selection from live config: a seat
+// registered after review start, or a config outage, must neither re-route nor
+// fence a recorded delivery. A recorded reviewer must be the opposite
+// provider's reviewer with no ordinal (the primary fallback) or the seat's own
+// sibling ordinal.
+export function recordedReviewer(seat: ScopedSeat, reviewer: string): boolean {
+  const recorded = parseScopedSeat(reviewer);
+  return (
+    recorded?.role === "reviewer" &&
+    recorded.provider === (seat.provider === "openai" ? "anthropic" : "openai") &&
+    (recorded.index === undefined || recorded.index === seat.index)
+  );
 }
 
 export function prepare(

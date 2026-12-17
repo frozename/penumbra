@@ -31,6 +31,7 @@ import {
   hash,
   intact,
   type Queued,
+  recordedReviewer,
   requireProof,
   stageCorrection,
 } from "./delivery-tree.js";
@@ -203,7 +204,7 @@ export function bound(s: Step): Bound {
       child.target === original.target &&
       child.job.base === original.job.base &&
       childQ.agent === s.q.agent &&
-      child.reviewer === s.e.reviewer &&
+      recordedReviewer(original.seat, String(s.e.reviewer)) &&
       (s.e.binding === undefined || s.e.binding === child.binding) &&
       requestId(correctionRequest(s.q.request, original.code, live[0])) === s.child,
   );

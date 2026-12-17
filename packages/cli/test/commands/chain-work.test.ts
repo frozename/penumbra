@@ -14,6 +14,7 @@ import { join } from "node:path";
 
 import { checkCandidate, waitForSeat } from "@src/commands/chain-implement.js";
 import { conduct, createLoop, parseWork, snapshot } from "@src/commands/chain-work.js";
+import { parseScopedSeat, scopedSeatName } from "@src/commands/scoped-seat.js";
 const spec = {
   agent: "included-openai-reviewer-acp",
   project_id: "demo",
@@ -44,6 +45,56 @@ test("reject arbitrary workspace paths, unscoped seats, inconsistent permissions
   ])
     expect(() => parseWork({ ...spec, ...bad })).toThrow();
   expect(parseWork(spec).role).toBe("reviewer");
+});
+test("accepts the documented sibling seat name with the role directly before -acp", () => {
+  const job = parseWork({
+    ...spec,
+    agent: "included-openai-2-executor-acp",
+    target: "foo.ts",
+    acceptance: "private-test-code",
+  });
+  expect(job.role).toBe("executor");
+});
+test("the shared seat parser splits provider, sibling ordinal and role", () => {
+  expect(parseScopedSeat("included-openai-executor-acp")).toEqual({
+    provider: "openai",
+    index: undefined,
+    role: "executor",
+  });
+  expect(parseScopedSeat("included-anthropic-2-reviewer-acp")).toEqual({
+    provider: "anthropic",
+    index: 2,
+    role: "reviewer",
+  });
+  expect(parseScopedSeat("included-openai-12-planner-acp")).toEqual({
+    provider: "openai",
+    index: 12,
+    role: "planner",
+  });
+  expect(scopedSeatName("openai", "reviewer", 2)).toBe("included-openai-2-reviewer-acp");
+  expect(scopedSeatName("anthropic", "executor")).toBe("included-anthropic-executor-acp");
+  for (const bad of [
+    "included-executor-acp",
+    "included-openai-executor",
+    "included-openai-executor-2-acp",
+    "included-OpenAI-executor-acp",
+    "included-openai-2-executor-acpx",
+  ])
+    expect(parseScopedSeat(bad)).toBeUndefined();
+});
+test("the shared seat parser takes a sibling ordinal only for delivery providers from 2 up", () => {
+  // A trailing number off a delivery provider stays part of the provider name.
+  expect(parseScopedSeat("included-acme-4-executor-acp")).toEqual({
+    provider: "acme-4",
+    index: undefined,
+    role: "executor",
+  });
+  for (const bad of [
+    "included-openai-1-executor-acp",
+    "included-anthropic-1-reviewer-acp",
+    "included-openai-1-planner-acp",
+  ])
+    expect(parseScopedSeat(bad)).toBeUndefined();
 });
 test("read and search expose only the operator's immutable snapshot and stop at the budget", () => {
   for (const action of [
