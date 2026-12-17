@@ -8,7 +8,10 @@ import ts from "typescript";
 // hooklessGitEnv, or an inline GIT_CONFIG_*/core.hooksPath=/dev/null fence —
 // resolved structurally from the call's own arguments. Comments never satisfy
 // the fence: a spawn site is fenced by the options/env/argv it passes, not by
-// prose sitting near it.
+// prose sitting near it. Identifier resolution is lexical: a binding fences a
+// call only when its declaring scope encloses the use and no parameter
+// shadows it, and a same-file function contributes its returned value, not
+// its whole body.
 const REPO_ROOT = resolve(import.meta.dir, "..");
 
 const SCANNED_TREES = [
@@ -18,16 +21,15 @@ const SCANNED_TREES = [
   "packages/cli/src",
 ];
 
-const FENCE_MARKER_PATTERN =
-  /hooklessGitArgv|hooklessGitEnv|GIT_CONFIG_KEY_0|core\.hooksPath=\/dev\/null/;
-
 // Heuristic: a file may only need indirect-runner checks when it references a
 // git binary somewhere; without any git literal, no indirect runner in it is
 // ever a git invocation.
 const GIT_LITERAL_PATTERN = /["'`\/](?:usr\/bin\/)?git["'\s`]/;
 
+// simple-git in any import form: static (value or type), side-effect,
+// dynamic, require, or re-export.
 const SIMPLE_GIT_IMPORT_PATTERN =
-  /(?:^|\n)\s*(?:import|export)\s+[^;"']*\s+from\s+["']simple-git["']/g;
+  /\bimport\s+(?:[\w*{},\s]+\s+from\s+)?["']simple-git["']|\bimport\(\s*["']simple-git["']\s*\)|\brequire\(\s*["']simple-git["']\s*\)|\bfrom\s+["']simple-git["']/g;
 
 // node:child_process spawn/exec family, sync and async variants, however bound
 // (plain import, type-annotated import, or promisify).
@@ -35,6 +37,15 @@ const SPAWN_FAMILY_PATTERN = /^(?:spawn|exec)(?:File)?(?:Async|Sync)?$/;
 
 // A shell-form or argv-form git binary literal.
 const GIT_ARG_BINARY_PATTERN = /^(?:\/usr\/bin\/)?git(?:\s|$)/;
+
+// Inline env fences are GIT_CONFIG_KEY/VALUE/COUNT property names; the argv
+// fence is the hooksPath string inside an argv array. The same text inside a
+// string literal elsewhere in the arguments is prose or data, never a fence.
+const GIT_CONFIG_PROPERTY_PATTERN = /^GIT_CONFIG_(?:KEY|VALUE|COUNT)/;
+
+const HOOKLESS_ENV_HELPER = "hooklessGitEnv";
+const HOOKLESS_ARGV_HELPER = "hooklessGitArgv";
+const HOOKLESS_PATH_ARGV = "core.hooksPath=/dev/null";
 
 // True exemptions only — every entry names the file and the enclosing symbol
 // (or an L<line> marker) plus the reason the site does not carry its own
@@ -147,32 +158,6 @@ function violationAt(file: string, source: string, position: number): Violation 
   };
 }
 
-// Comment-free text of a node range, via the TypeScript scanner so template
-// bodies and string contents survive while prose does not.
-function stripComments(text: string): string {
-  const scanner = ts.createScanner(
-    ts.ScriptTarget.Latest,
-    false,
-    ts.LanguageVariant.Standard,
-    text,
-  );
-  const kept: string[] = [];
-  for (;;) {
-    const token = scanner.scan();
-    if (token === ts.SyntaxKind.EndOfFileToken) {
-      break;
-    }
-    if (
-      token === ts.SyntaxKind.SingleLineCommentTrivia ||
-      token === ts.SyntaxKind.MultiLineCommentTrivia
-    ) {
-      continue;
-    }
-    kept.push(text.slice(scanner.getTokenPos(), scanner.getTokenEnd()));
-  }
-  return kept.join("");
-}
-
 function dottedName(expr: ts.Expression): string | null {
   if (ts.isIdentifier(expr)) {
     return expr.text;
@@ -183,14 +168,32 @@ function dottedName(expr: ts.Expression): string | null {
   return null;
 }
 
-// Bun.spawn / Bun.spawnSync / Bun.spawn* family receivers only.
-function receiverFamilyName(expr: ts.Expression): string | null {
-  if (
-    ts.isPropertyAccessExpression(expr) &&
-    ts.isIdentifier(expr.expression) &&
-    expr.expression.text === "Bun"
-  ) {
-    return expr.name.text;
+// The spawn/exec family name a callee resolves to, or null. Bare identifiers
+// resolve through import renames and promisify aliases; receiver calls cover
+// namespaces (cp.execFile), module identifiers (child_process.spawnSync),
+// injected deps objects, and Bun receivers. A bare `exec` on any other
+// receiver is a RegExp match, not a runner.
+function calleeFamilyName(
+  expr: ts.Expression,
+  importAliases: Map<string, string>,
+  promisifyAliases: Set<string>,
+): string | null {
+  if (ts.isIdentifier(expr)) {
+    if (promisifyAliases.has(expr.text)) {
+      return expr.text;
+    }
+    const name = importAliases.get(expr.text) ?? expr.text;
+    return SPAWN_FAMILY_PATTERN.test(name) ? name : null;
+  }
+  if (ts.isPropertyAccessExpression(expr)) {
+    const name = expr.name.text;
+    if (!SPAWN_FAMILY_PATTERN.test(name)) {
+      return null;
+    }
+    if (name === "exec" && !ts.isThis(expr.expression) && !ts.isSuperKeyword(expr.expression)) {
+      return null;
+    }
+    return name;
   }
   return null;
 }
@@ -223,9 +226,33 @@ function collectFunctionDeclarations(sf: ts.SourceFile): Map<string, ts.Function
   return functions;
 }
 
-// `const runGit = promisify(execFile)` / `promisify(execFileCb)`, including
-// `?? fallback` forms and type annotations.
-function collectPromisifyAliases(sf: ts.SourceFile): Set<string> {
+// `import { execFile as execFileCb }` maps the local name back to the
+// imported one so renamed callees stay recognizable.
+function collectImportAliases(sf: ts.SourceFile): Map<string, string> {
+  const aliases = new Map<string, string>();
+  for (const statement of sf.statements) {
+    if (
+      !ts.isImportDeclaration(statement) ||
+      statement.importClause === undefined ||
+      statement.importClause.namedBindings === undefined ||
+      !ts.isNamedImports(statement.importClause.namedBindings)
+    ) {
+      continue;
+    }
+    for (const spec of statement.importClause.namedBindings.elements) {
+      aliases.set(spec.name.text, spec.propertyName?.text ?? spec.name.text);
+    }
+  }
+  return aliases;
+}
+
+// `const runGit = promisify(execFile)` / `promisify(execFileCb)` /
+// `promisify(cp.execFile)`, including `?? fallback` forms and type
+// annotations.
+function collectPromisifyAliases(
+  sf: ts.SourceFile,
+  importAliases: Map<string, string>,
+): Set<string> {
   const aliases = new Set<string>();
   const bindings = collectVariableBindings(sf);
   for (const binding of bindings) {
@@ -254,7 +281,16 @@ function collectPromisifyAliases(sf: ts.SourceFile): Set<string> {
       continue;
     }
     const target = init.arguments[0];
-    if (target !== undefined && ts.isIdentifier(target) && /^(?:spawn|exec)/.test(target.text)) {
+    if (target === undefined) {
+      continue;
+    }
+    let targetName: string | null = null;
+    if (ts.isIdentifier(target)) {
+      targetName = importAliases.get(target.text) ?? target.text;
+    } else if (ts.isPropertyAccessExpression(target)) {
+      targetName = target.name.text;
+    }
+    if (targetName !== null && /^(?:spawn|exec)/.test(targetName)) {
       aliases.add(binding.name);
     }
   }
@@ -287,60 +323,305 @@ function firstArgumentBinaryKind(call: ts.CallExpression): BinaryKind {
   return first === undefined ? "indirect" : elementBinaryKind(first);
 }
 
+function isScopeContainer(node: ts.Node): boolean {
+  return (
+    ts.isBlock(node) ||
+    ts.isCaseBlock(node) ||
+    ts.isForInStatement(node) ||
+    ts.isForOfStatement(node) ||
+    ts.isSwitchStatement(node) ||
+    ts.isDoStatement(node) ||
+    ts.isWhileStatement(node) ||
+    ts.isClassStaticBlockDeclaration(node) ||
+    ts.isSourceFile(node)
+  );
+}
+
+// The first scope-like ancestor of a declaration: the block (or module scope)
+// its name is actually visible in.
+function scopeContainerOf(node: ts.Node): ts.Node | undefined {
+  for (let parent = node.parent; parent !== undefined; parent = parent.parent) {
+    if (isScopeContainer(parent)) {
+      return parent;
+    }
+  }
+  return undefined;
+}
+
+function hasParameterNamed(node: ts.Node, name: string): boolean {
+  return (
+    ts.isFunctionLike(node) &&
+    node.parameters.some((param) => ts.isIdentifier(param.name) && param.name.text === name)
+  );
+}
+
+// The initializer a same-name identifier actually refers to at `use`: the
+// declaration whose scope container encloses the use, preferring the
+// innermost, and undefined when a parameter between the use and that
+// declaration shadows the name.
 function resolveBinding(
   name: string,
-  position: number,
+  use: ts.Node,
   bindings: VariableBinding[],
-): ts.VariableDeclaration | undefined {
-  // Nearest same-name declaration preceding the use site; a linear approximation
-  // of lexical scope that is good enough for a guard heuristic.
+): ts.Expression | undefined {
+  const path: ts.Node[] = [];
+  for (let parent = use.parent; parent !== undefined; parent = parent.parent) {
+    path.push(parent);
+  }
   let best: ts.VariableDeclaration | undefined;
+  let bestDepth = -1;
   for (const binding of bindings) {
     if (binding.name !== name) {
       continue;
     }
-    const start = binding.node.getStart();
-    if (start <= position && (best === undefined || start > best.getStart())) {
+    const container = scopeContainerOf(binding.node);
+    if (container === undefined) {
+      continue;
+    }
+    const depth = path.indexOf(container);
+    if (depth === -1) {
+      continue;
+    }
+    if (
+      best === undefined ||
+      depth < bestDepth ||
+      (depth === bestDepth && binding.node.getStart() > best.getStart())
+    ) {
       best = binding.node;
+      bestDepth = depth;
     }
   }
-  return best?.initializer;
+  if (best === undefined) {
+    return undefined;
+  }
+  for (const ancestor of path.slice(0, bestDepth + 1)) {
+    if (hasParameterNamed(ancestor, name)) {
+      return undefined;
+    }
+  }
+  return best.initializer;
 }
 
-// Structural fence check: collect comment-free text from the call's own
-// arguments, following const bindings (nearest enclosing declaration wins) and
-// same-file function declarations one level deep, then look for a fence marker.
+interface FenceScan {
+  bindings: VariableBinding[];
+  functions: Map<string, ts.FunctionDeclaration>;
+  importAliases: Map<string, string>;
+  seen: Set<ts.Node>;
+}
+
+// The two shared fence helpers, however referenced: a direct identifier, an
+// import rename, or an object member (utils.hooklessGitEnv).
+function isHelperReference(expr: ts.Expression, scan: FenceScan): boolean {
+  if (ts.isIdentifier(expr)) {
+    const name = scan.importAliases.get(expr.text) ?? expr.text;
+    return name === HOOKLESS_ENV_HELPER || name === HOOKLESS_ARGV_HELPER;
+  }
+  if (ts.isPropertyAccessExpression(expr)) {
+    return expr.name.text === HOOKLESS_ENV_HELPER || expr.name.text === HOOKLESS_ARGV_HELPER;
+  }
+  return false;
+}
+
+function isGitConfigPropertyName(name: ts.Node): boolean {
+  return (
+    (ts.isIdentifier(name) || ts.isStringLiteral(name)) &&
+    GIT_CONFIG_PROPERTY_PATTERN.test(name.text)
+  );
+}
+
+// Only inside an argv array does a string count as the hooksPath fence.
+function isHooksPathArgvElement(node: ts.Node): boolean {
+  return (
+    (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) &&
+    node.text.includes(HOOKLESS_PATH_ARGV)
+  );
+}
+
+function walkFunctionFence(
+  fn: ts.FunctionDeclaration,
+  walk: (node: ts.Node, depth: number) => boolean,
+  depth: number,
+): boolean {
+  const body = fn.body;
+  if (body === undefined) {
+    return false;
+  }
+  if (!ts.isBlock(body)) {
+    return walk(body, depth);
+  }
+  // Only the returned value counts: statements inside the body (a dead
+  // hooklessGitEnv() call, say) never reach the caller.
+  for (const statement of body.statements) {
+    if (ts.isReturnStatement(statement) && statement.expression !== undefined) {
+      if (walk(statement.expression, depth)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Structural fence check over the call's own arguments: const bindings resolve
+// only when their scope encloses the use and nothing shadows them; same-file
+// functions contribute their returned value; markers are real helper
+// references, GIT_CONFIG_* property names, or argv-array hooksPath strings —
+// never string literals, comments, or unrelated function bodies.
 function callCarriesFence(
   call: ts.CallExpression,
   bindings: VariableBinding[],
   functions: Map<string, ts.FunctionDeclaration>,
+  importAliases: Map<string, string>,
 ): boolean {
-  const parts: string[] = [];
-  const seen = new Set<ts.Node>();
-  const walk = (node: ts.Node, depth: number): void => {
-    if (depth > 5 || seen.has(node)) {
-      return;
+  const scan: FenceScan = { bindings, functions, importAliases, seen: new Set<ts.Node>() };
+  const walk = (node: ts.Node, depth: number): boolean => {
+    if (depth > 5 || scan.seen.has(node)) {
+      return false;
     }
-    seen.add(node);
+    scan.seen.add(node);
+    if (ts.isTypeNode(node)) {
+      return false;
+    }
+    if (isHelperReference(node, scan)) {
+      return true;
+    }
     if (ts.isIdentifier(node)) {
-      const init = resolveBinding(node.text, node.getStart(), bindings);
-      const decl = init === undefined ? functions.get(node.text) : undefined;
+      const init = resolveBinding(node.text, node, scan.bindings);
       if (init !== undefined) {
-        walk(init, depth + 1);
-      } else if (decl !== undefined) {
-        walk(decl, depth + 1);
+        return walk(init, depth + 1);
       }
-      return;
+      const fn = scan.functions.get(node.text);
+      if (fn !== undefined) {
+        return walkFunctionFence(fn, walk, depth + 1);
+      }
+      return false;
     }
-    parts.push(stripComments(node.getText()));
+    if (ts.isCallExpression(node)) {
+      if (isHelperReference(node.expression, scan)) {
+        return true;
+      }
+      for (const argument of node.arguments) {
+        if (walk(argument, depth)) {
+          return true;
+        }
+      }
+      if (ts.isIdentifier(node.expression)) {
+        const fn = scan.functions.get(node.expression.text);
+        if (fn !== undefined) {
+          return walkFunctionFence(fn, walk, depth + 1);
+        }
+      }
+      return false;
+    }
+    if (ts.isPropertyAccessExpression(node)) {
+      // The receiver chain is the value; the property name is not.
+      return walk(node.expression, depth);
+    }
+    if (ts.isPropertyAssignment(node)) {
+      if (isGitConfigPropertyName(node.name)) {
+        return true;
+      }
+      return walk(node.initializer, depth);
+    }
+    if (ts.isShorthandPropertyAssignment(node)) {
+      return walk(node.name, depth);
+    }
+    if (ts.isArrayLiteralExpression(node)) {
+      for (const element of node.elements) {
+        if (isHooksPathArgvElement(element)) {
+          return true;
+        }
+      }
+    }
+    let found = false;
     ts.forEachChild(node, (child) => {
-      walk(child, depth);
+      if (walk(child, depth)) {
+        found = true;
+      }
     });
+    return found;
   };
   for (const argument of call.arguments) {
-    walk(argument, 0);
+    if (walk(argument, 0)) {
+      return true;
+    }
   }
-  return FENCE_MARKER_PATTERN.test(parts.join("\n"));
+  return false;
+}
+
+function isProcessEnvReference(expr: ts.Expression): boolean {
+  return (
+    ts.isPropertyAccessExpression(expr) &&
+    ts.isIdentifier(expr.expression) &&
+    expr.expression.text === "process" &&
+    expr.name.text === "env"
+  );
+}
+
+// Whether an expression reconstitutes process.env, directly or through a
+// same-file object-literal binding (`const base = process.env`).
+function spreadsProcessEnv(
+  expr: ts.Expression,
+  bindings: VariableBinding[],
+  seen: Set<ts.Node>,
+): boolean {
+  if (isProcessEnvReference(expr)) {
+    return true;
+  }
+  if (!ts.isIdentifier(expr)) {
+    return false;
+  }
+  const init = resolveBinding(expr.text, expr, bindings);
+  if (init === undefined) {
+    return false;
+  }
+  if (isProcessEnvReference(init)) {
+    return true;
+  }
+  return ts.isObjectLiteralExpression(init) && objectLiteralSpreadsProcessEnv(init, bindings, seen);
+}
+
+function objectLiteralSpreadsProcessEnv(
+  obj: ts.ObjectLiteralExpression,
+  bindings: VariableBinding[],
+  seen: Set<ts.Node>,
+): boolean {
+  if (seen.has(obj)) {
+    return false;
+  }
+  seen.add(obj);
+  for (const property of obj.properties) {
+    if (ts.isSpreadAssignment(property) && spreadsProcessEnv(property.expression, bindings, seen)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Whether a node references hooklessGitEnv anywhere (import renames included).
+function mentionsEnvHelper(node: ts.Node, importAliases: Map<string, string>): boolean {
+  let found = false;
+  const visit = (current: ts.Node): void => {
+    if (
+      ts.isIdentifier(current) &&
+      (importAliases.get(current.text) ?? current.text) === HOOKLESS_ENV_HELPER
+    ) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(current, visit);
+  };
+  visit(node);
+  return found;
+}
+
+function isObjectAssignCall(node: ts.CallExpression): boolean {
+  const callee = node.expression;
+  return (
+    ts.isPropertyAccessExpression(callee) &&
+    ts.isIdentifier(callee.expression) &&
+    callee.expression.text === "Object" &&
+    callee.name.text === "assign"
+  );
 }
 
 function enclosingSymbol(node: ts.Node, sf: ts.SourceFile): string {
@@ -386,7 +667,8 @@ function scanSource(relPath: string, source: string): Violation[] {
   const sf = ts.createSourceFile(relPath, source, ts.ScriptTarget.Latest, true);
   const bindings = collectVariableBindings(sf);
   const functions = collectFunctionDeclarations(sf);
-  const aliases = collectPromisifyAliases(sf);
+  const importAliases = collectImportAliases(sf);
+  const promisifyAliases = collectPromisifyAliases(sf, importAliases);
   const fileMentionsGit = GIT_LITERAL_PATTERN.test(source);
 
   const addViolation = (node: ts.Node): void => {
@@ -398,19 +680,21 @@ function scanSource(relPath: string, source: string): Violation[] {
 
   const visit = (node: ts.Node): void => {
     if (ts.isCallExpression(node)) {
-      // Bare identifiers (however bound) or Bun.spawn/Bun.spawnSync receivers
-      // only: a regex or lodash `.exec(...)` is not this guard's business.
-      const callee = ts.isPropertyAccessExpression(node.expression)
-        ? receiverFamilyName(node.expression)
-        : ts.isIdentifier(node.expression)
-          ? node.expression.text
-          : null;
-      const isFamily =
-        callee !== null && (SPAWN_FAMILY_PATTERN.test(callee) || aliases.has(callee));
+      const family = calleeFamilyName(node.expression, importAliases, promisifyAliases);
       const kind = firstArgumentBinaryKind(node);
-      if (isFamily && (kind === "git" || (kind === "indirect" && fileMentionsGit))) {
-        if (!callCarriesFence(node, bindings, functions)) {
+      if (family !== null && (kind === "git" || (kind === "indirect" && fileMentionsGit))) {
+        if (!callCarriesFence(node, bindings, functions, importAliases)) {
           addViolation(node);
+        }
+      }
+      if (isObjectAssignCall(node)) {
+        const seen = new Set<ts.Node>();
+        // Object.assign({}, process.env, hooklessGitEnv()) re-adds exactly the
+        // variable the fence drops, same as the spread form.
+        const taints = node.arguments.some((arg) => spreadsProcessEnv(arg, bindings, seen));
+        const mentions = node.arguments.some((arg) => mentionsEnvHelper(arg, importAliases));
+        if (taints && mentions) {
+          violations.push(violationAt(relPath, source, node.getStart(sf)));
         }
       }
     }
@@ -422,13 +706,14 @@ function scanSource(relPath: string, source: string): Violation[] {
       addViolation(node);
     }
     if (ts.isObjectLiteralExpression(node)) {
-      const spreadsProcessEnv = node.properties.some(
-        (property) =>
-          ts.isSpreadAssignment(property) && property.expression.getText() === "process.env",
-      );
-      // Spreading process.env beside hooklessGitEnv() re-adds exactly the
-      // variable the fence drops, whichever side of the spread it lands on.
-      if (spreadsProcessEnv && stripComments(node.getText()).includes("hooklessGitEnv")) {
+      const seen = new Set<ts.Node>();
+      // Spreading process.env (directly or through a same-file binding) beside
+      // hooklessGitEnv() re-adds exactly the variable the fence drops,
+      // whichever side of the spread it lands on.
+      if (
+        objectLiteralSpreadsProcessEnv(node, bindings, seen) &&
+        mentionsEnvHelper(node, importAliases)
+      ) {
         violations.push(violationAt(relPath, source, node.getStart(sf)));
       }
     }
