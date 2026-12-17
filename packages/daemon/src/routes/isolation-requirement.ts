@@ -220,6 +220,17 @@ export function workerHeldRequirement(
 export const DRAFT_REQUIREMENT_ID_PREFIX = "draft:";
 
 /**
+ * #713 r12: the requirement kinds. The namespaced form covers drafts (which
+ * are stamped under "draft:<id>" with the same event kind). The dispatch
+ * retention worker must never prune either — they are durable security state,
+ * not telemetry.
+ */
+export const ISOLATION_REQUIREMENT_NON_PRUNED_KINDS: readonly string[] = [
+  ISOLATION_REQUIREMENT_EVENT_KIND,
+  `${DRAFT_REQUIREMENT_ID_PREFIX}${ISOLATION_REQUIREMENT_EVENT_KIND}`,
+];
+
+/**
  * #713: the requirement a task-file filing must record on its own id: the
  * starter's ambient requirement (declared handoff or worker-held) merged
  * strongest-wins with the source draft's recorded requirement, so a

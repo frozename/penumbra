@@ -53,6 +53,39 @@ serviceTest("dispatch-events retention keeps rows within the horizon", async () 
   }
 });
 
+// #713 r12: the isolation stamps are durable security state, not telemetry.
+// Pruning them would let a t1-stamped draft, task or handoff silently become
+// unconstrained once retention runs past the window, so every requirement
+// kind survives regardless of age.
+const STAMP_KINDS = ["dispatch.isolation_requirement", "draft:dispatch.isolation_requirement"];
+
+serviceTest("dispatch-events retention never prunes isolation requirement stamps", async () => {
+  const d = makeTempDaemon();
+  d.services.supervisor.stopAll();
+  try {
+    const oldTs = new Date(d.services.clock().getTime() - 40 * 24 * 60 * 60 * 1000).toISOString();
+    for (const kind of STAMP_KINDS) {
+      d.services.db.run(
+        `INSERT INTO dispatch_events(handoff_id, worker_id, source, kind, ts, meta_json)
+         VALUES ('h-stamped', NULL, 'daemon', ?, ?, '{"requirement":"t1_required"}')`,
+        [kind, oldTs],
+      );
+    }
+    insertDispatchEvent(d, "h-stale-telemetry", oldTs);
+
+    const worker = createDispatchEventsRetentionWorker({ services: d.services, retentionDays: 14 });
+    await worker.tick();
+
+    const remaining = d.services.db
+      .query<{ kind: string }, []>(`SELECT kind FROM dispatch_events`)
+      .all()
+      .map((row) => row.kind);
+    expect(remaining.sort()).toEqual([...STAMP_KINDS].sort());
+  } finally {
+    d.stop();
+  }
+});
+
 // NOTE: the batched-loop behavior (multiple DELETE rounds when rows exceed
 // batchSize) is identical to and covered by t0-retention.test.ts. A
 // dispatch-events variant here is omitted because makeTempDaemon also registers

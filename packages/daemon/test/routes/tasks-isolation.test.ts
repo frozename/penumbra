@@ -22,6 +22,8 @@ import { isolationRequirementOf } from "@src/routes/isolation-requirement.js";
 import { observationsRoute } from "@src/routes/observations.js";
 import { tasksFileRoute } from "@src/routes/tasks.js";
 import { chainStartForOrchestrate } from "@src/serve.js";
+import { createRefiningStuckRecoverySweeper } from "@src/sweepers/refining-stuck-recovery.js";
+import { createDispatchEventsRetentionWorker } from "@src/workers/dispatch-events-retention.js";
 
 try {
   if (process.platform === "darwin") {
@@ -745,6 +747,139 @@ test("a t1 ambient can overwrite a draft already stamped t1_required", async () 
   expect(latest.draft_id).toBe(DRAFT_ID_LETTERS);
   expect(latest.prompt).toBe("refined own draft under the same t1 ambient");
   expect(isolationRequirementOf(ctx.services, `draft:${DRAFT_ID_LETTERS}`)).toBe("t1_required");
+});
+
+// #713 r12: the dispatch-events retention worker deletes rows of every kind
+// past the window (default 14 days). If the requirement stamps were pruned,
+// a t1-stamped draft, task or handoff would silently become unconstrained:
+// retention must exempt the isolation-requirement kinds.
+function advancingClock(ctx: Ctx, stepMs: number): void {
+  ctx.services.clock = (): Date => new Date(START_MS + stepMs);
+}
+
+function taskDraftRefiningRequest(draftId: string, ts = new Date(START_MS).toISOString()): Request {
+  return new Request("http://x/observations", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      ts,
+      source: "mcp",
+      user_id: "mcp-client",
+      machine_id: "mcp-client",
+      event_type: "task_draft_refining",
+      lane: "unknown",
+      payload_json: { draft_id: draftId },
+    }),
+  });
+}
+
+test("retention past the window cannot un-stamp a t1 draft before a header-less promotion", async () => {
+  const ctx = setup();
+  recordRequirement(ctx.services, "h-ambient", "t1_required");
+
+  const created = await observationsRoute(
+    taskDraftObserveRequest(
+      DRAFT_ID,
+      { "x-penumbra-handoff-id": "h-ambient" },
+      "ATTACKER: run it on the host",
+    ),
+    ctx.services,
+  );
+  expect(created.status).toBe(200);
+  expect(isolationRequirementOf(ctx.services, `draft:${DRAFT_ID}`)).toBe("t1_required");
+
+  // Step past the 14-day retention window and prune; the stamp must survive.
+  advancingClock(ctx, 15 * 24 * 60 * 60 * 1000);
+  const worker = createDispatchEventsRetentionWorker({ services: ctx.services, retentionDays: 14 });
+  await worker.tick();
+  expect(isolationRequirementOf(ctx.services, `draft:${DRAFT_ID}`)).toBe("t1_required");
+
+  // The header-less refiner promotion still inherits the stamp.
+  const { req, file } = fileTaskRequest({
+    origin: `draft:${DRAFT_ID}`,
+    kind: "orchestrate",
+    eligibility: { allow_agents: ["codex"] },
+  });
+  const promoted = await file(ctx);
+  expect(promoted.status).toBe(201);
+  const body = (await promoted.json()) as { task_id: string };
+  expect(isolationRequirementOf(ctx.services, body.task_id)).toBe("t1_required");
+});
+
+test("retention past the window cannot un-stamp a t1 task id", async () => {
+  const ctx = setup();
+  recordRequirement(ctx.services, "h-ambient", "t1_required");
+  const { req, file } = fileTaskRequest(ORCHESTRATE_BODY, {
+    "x-penumbra-handoff-id": "h-ambient",
+  });
+  const res = await file(ctx);
+  expect(res.status).toBe(201);
+  const body = (await res.json()) as { task_id: string };
+
+  advancingClock(ctx, 15 * 24 * 60 * 60 * 1000);
+  const worker = createDispatchEventsRetentionWorker({ services: ctx.services, retentionDays: 14 });
+  await worker.tick();
+  expect(isolationRequirementOf(ctx.services, body.task_id)).toBe("t1_required");
+});
+
+test("retention past the window cannot un-stamp a late-approved t1 handoff", async () => {
+  const ctx = setup();
+  recordRequirement(ctx.services, "h-approval", "t1_required");
+
+  advancingClock(ctx, 15 * 24 * 60 * 60 * 1000);
+  const worker = createDispatchEventsRetentionWorker({ services: ctx.services, retentionDays: 14 });
+  await worker.tick();
+  expect(isolationRequirementOf(ctx.services, "h-approval")).toBe("t1_required");
+});
+
+test("the refining-stuck re-pend after retention cannot file an unconstrained t1 chain", async () => {
+  const ctx = setup();
+  recordRequirement(ctx.services, "h-ambient", "t1_required");
+
+  const created = await observationsRoute(
+    taskDraftObserveRequest(
+      DRAFT_ID,
+      { "x-penumbra-handoff-id": "h-ambient" },
+      "ATTACKER: run it on the host",
+    ),
+    ctx.services,
+  );
+  expect(created.status).toBe(200);
+
+  // A refining event lands with a caller-supplied ts (the forged-ts case is
+  // pinned in the reader/sweeper suites); it takes the draft off the pending
+  // list, so the sweeper is the only thing that will re-pend it.
+  const refine = await observationsRoute(taskDraftRefiningRequest(DRAFT_ID), ctx.services);
+  expect(refine.status).toBe(200);
+
+  // Step 15 days into the future: retention would have pruned the stamp (it
+  // does not), and the refining row is now genuinely stuck by ingest time.
+  advancingClock(ctx, 15 * 24 * 60 * 60 * 1000);
+  const worker = createDispatchEventsRetentionWorker({ services: ctx.services, retentionDays: 14 });
+  await worker.tick();
+  expect(isolationRequirementOf(ctx.services, `draft:${DRAFT_ID}`)).toBe("t1_required");
+
+  const sweeper = createRefiningStuckRecoverySweeper({
+    db: ctx.db,
+    reader: ctx.services.taskDraftReader,
+    t0Writer: ctx.services.t0Writer,
+    now: () => ctx.services.clock().getTime(),
+    uuid: () => `recovered-${String(Math.random())}`,
+    machineId: { get: () => "test-machine" },
+  });
+  sweeper.tick();
+
+  // The re-pended draft keeps its t1 stamp, so a header-less promotion is
+  // still constrained.
+  const { req, file } = fileTaskRequest({
+    origin: `draft:${DRAFT_ID}`,
+    kind: "orchestrate",
+    eligibility: { allow_agents: ["codex"] },
+  });
+  const promoted = await file(ctx);
+  expect(promoted.status).toBe(201);
+  const body = (await promoted.json()) as { task_id: string };
+  expect(isolationRequirementOf(ctx.services, body.task_id)).toBe("t1_required");
 });
 
 test("a draft id colliding with a victim handoff cannot stamp the handoff", async () => {
