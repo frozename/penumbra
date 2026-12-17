@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import {
   AGENTIC_SETTLE_MARGIN_MS,
   evaluateAgenticSettleRule,
+  resolveAgenticPostWindow,
 } from "@src/files/agentic-settle-rule.js";
 import { AgentConfigSchema } from "@src/files/agents.js";
 
@@ -90,6 +91,82 @@ describe("agentic settle-before-kill rule", () => {
     expect(evaluateAgenticSettleRule(agenticSeat({ read_policy: null }))).toEqual({
       ok: true,
       applies: false,
+    });
+  });
+
+  describe("the post window is read from every place it can be set", () => {
+    const KEY = "PENUMBRA_AGENTIC_POST_WINDOW_MS";
+
+    test("env -i clears the spawn environment: only the leading assignment counts", () => {
+      const options = {
+        binary: "/usr/bin/env",
+        args: ["-i", "HOME=/nonexistent", `${KEY}=1000000`, "/bin/sh", "launch.sh"],
+        env: { [KEY]: "9999999" },
+        env_by_project: { p: { [KEY]: "9999999" } },
+      };
+      expect(resolveAgenticPostWindow(options, { [KEY]: "9999999" })).toEqual({
+        ok: true,
+        windowMs: 1_000_000,
+      });
+      // No assignment under env -i: the preload default, whatever the worker env holds.
+      expect(
+        resolveAgenticPostWindow(
+          { binary: "/usr/bin/env", args: ["-i", "/bin/sh"] },
+          {
+            [KEY]: "9999999",
+          },
+        ),
+      ).toEqual({ ok: true, windowMs: 1_200_000 });
+    });
+
+    test("a window in options.env or any env_by_project overlay is checked, widest wins", () => {
+      const viaEnv = agenticSeat({ window: null });
+      const viaEnvOptions = viaEnv["options"] as Record<string, unknown>;
+      viaEnvOptions["args"] = ["HOME=/nonexistent", "/bin/sh", "launch.sh"];
+      viaEnvOptions["env"] = { [KEY]: "1450000" };
+      expect(issues(viaEnv).join("\n")).toContain("settle-before-kill");
+      viaEnvOptions["env"] = { [KEY]: "1000000" };
+      expect(issues(viaEnv)).toEqual([]);
+      viaEnvOptions["env_by_project"] = { a: { [KEY]: "900000" }, b: { [KEY]: "1450000" } };
+      expect(issues(viaEnv).join("\n")).toContain("settle-before-kill");
+      expect(evaluateAgenticSettleRule(viaEnv)).toMatchObject({ ok: false });
+    });
+
+    test("a window that could come from the inherited worker environment is refused at load", () => {
+      const inheriting = agenticSeat({ window: null });
+      const options = inheriting["options"] as Record<string, unknown>;
+      options["args"] = ["HOME=/nonexistent", "/bin/sh", "launch.sh"];
+      expect(issues(inheriting).join("\n")).toContain("cannot be determined");
+      // At dispatch time the inherited environment is known and is checked.
+      expect(evaluateAgenticSettleRule(inheriting, { [KEY]: "1450000" })).toMatchObject({
+        ok: false,
+      });
+      expect(evaluateAgenticSettleRule(inheriting, {})).toMatchObject({
+        ok: true,
+        windowMs: 1_200_000,
+      });
+      // A non-env binary never applies an argv assignment, so one is refused.
+      const nonEnv = agenticSeat();
+      (nonEnv["options"] as Record<string, unknown>)["binary"] = "/bin/sh";
+      expect(issues(nonEnv).join("\n")).toContain(
+        "only applied when the seat launches through env",
+      );
+    });
+
+    test("an assignment env(1) never applies, or unparseable env options, are refused", () => {
+      const late = {
+        binary: "/usr/bin/env",
+        args: ["-i", "/bin/sh", "launch.sh", `${KEY}=1000000`],
+      };
+      expect(resolveAgenticPostWindow(late)).toMatchObject({ ok: false });
+      const split = { binary: "/usr/bin/env", args: ["-S", `${KEY}=1 /bin/sh`] };
+      expect(resolveAgenticPostWindow(split)).toMatchObject({ ok: false });
+      // Last leading assignment wins, as in env(1).
+      const twice = {
+        binary: "env",
+        args: ["-i", `${KEY}=1000000`, `${KEY}=1100000`, "/bin/sh"],
+      };
+      expect(resolveAgenticPostWindow(twice)).toEqual({ ok: true, windowMs: 1_100_000 });
     });
   });
 });

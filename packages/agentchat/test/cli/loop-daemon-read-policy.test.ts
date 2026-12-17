@@ -4,7 +4,18 @@ import { createStdioAcpAdapter, registerAdapter } from "@src/adapters/registry.j
 import { runChatTurn } from "@src/cli/loop.js";
 import type { AgentChatConfig } from "@src/config/types.js";
 import type { DispatchInput } from "@src/sdk/adapter.js";
-import { DaemonReadPolicyMismatchError } from "@src/worker/dispatch-profile-gate.js";
+import {
+  AgenticSettleRuleError,
+  DaemonReadPolicyMismatchError,
+} from "@src/worker/dispatch-profile-gate.js";
+
+// A read_policy seat that satisfies the settle-before-kill rule: env -i launch
+// with no window assignment (preload default 1,200,000 ms), 85 s watchdog,
+// 25 min wall clock.
+const SETTLED_AGENTIC = {
+  options: { binary: "/usr/bin/env", args: ["-i", "/bin/true"], requestTimeoutMs: 85_000 },
+  max_wall_clock_ms: 1_500_000,
+};
 
 let eventCounter = 0;
 const countingObserve = (): {
@@ -81,7 +92,7 @@ test("runChatTurn forces deny_sensitive_reads on when the daemon requires it and
       {
         name: "sensitive-seat",
         adapter: "stdio-acp",
-        options: {},
+        ...SETTLED_AGENTIC,
         roles: [],
         read_policy: "deny_sensitive",
       },
@@ -111,7 +122,7 @@ test("runChatTurn drives deny_sensitive_reads from the seat config without a dae
       {
         name: "sensitive-seat",
         adapter: "stdio-acp",
-        options: {},
+        ...SETTLED_AGENTIC,
         roles: [],
         read_policy: "deny_sensitive",
       },
@@ -159,4 +170,81 @@ test("runChatTurn without a daemon requirement runs a seat that does not declare
 
   expect(result.error).toBeUndefined();
   expect(seen.at(-1)?.deny_sensitive_reads).toBeUndefined();
+});
+
+test("runChatTurn re-checks the settle-before-kill rule at dispatch for a read_policy seat", async () => {
+  const seen: DispatchInput[] = [];
+  captureAdapter("stdio-acp", seen);
+  // The wall clock leaves no room after window + watchdog + margin.
+  const config: AgentChatConfig = {
+    agents: [
+      {
+        name: "sensitive-seat",
+        adapter: "stdio-acp",
+        ...SETTLED_AGENTIC,
+        max_wall_clock_ms: 1_200_000,
+        roles: [],
+        read_policy: "deny_sensitive",
+      },
+    ],
+    default_roles: {},
+  };
+  const observe = countingObserve();
+  let caught: unknown;
+  try {
+    await runChatTurn({
+      config,
+      initialAgent: "sensitive-seat",
+      userMessage: "hello",
+      conversation: { id: "c-rp-6", project_id: null },
+      observe: observe.observe,
+      daemon_required_read_policy: "deny_sensitive",
+    });
+  } catch (err) {
+    caught = err;
+  }
+  expect(caught).toBeInstanceOf(AgenticSettleRuleError);
+  expect(observe.calls()).toBe(0);
+  expect(seen).toHaveLength(0);
+});
+
+test("runChatTurn checks a window the seat inherits from the worker environment", async () => {
+  const seen: DispatchInput[] = [];
+  captureAdapter("stdio-acp", seen);
+  // No env -i: the child inherits the worker's own environment.
+  const config: AgentChatConfig = {
+    agents: [
+      {
+        name: "sensitive-seat",
+        adapter: "stdio-acp",
+        options: { binary: "/bin/true", requestTimeoutMs: 85_000 },
+        max_wall_clock_ms: 1_500_000,
+        roles: [],
+        read_policy: "deny_sensitive",
+      },
+    ],
+    default_roles: {},
+  };
+  // The preload's own variable, set only in the seat child's environment.
+  const key = "PENUMBRA_AGENTIC_POST_WINDOW_MS";
+  const previous = process.env[key];
+  process.env[key] = "1450000";
+  const observe = countingObserve();
+  let caught: unknown;
+  try {
+    await runChatTurn({
+      config,
+      initialAgent: "sensitive-seat",
+      userMessage: "hello",
+      conversation: { id: "c-rp-7", project_id: null },
+      observe: observe.observe,
+    });
+  } catch (err) {
+    caught = err;
+  } finally {
+    if (previous === undefined) Reflect.deleteProperty(process.env, key);
+    else process.env[key] = previous;
+  }
+  expect(caught).toBeInstanceOf(AgenticSettleRuleError);
+  expect(seen).toHaveLength(0);
 });

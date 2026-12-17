@@ -1,3 +1,4 @@
+import { evaluateAgenticSettleRule } from "@penumbra/config";
 import {
   agentEnforcesPermissionProfile,
   type PermissionProfile,
@@ -87,6 +88,43 @@ export function assertDaemonRequiredReadPolicy(opts: {
   ) {
     throw new DaemonReadPolicyMismatchError(opts.agentName);
   }
+}
+
+export class AgenticSettleRuleError extends Error {
+  constructor(
+    readonly agentName: string,
+    detail: string,
+  ) {
+    super(`agentic_settle_rule: agent '${agentName}' cannot run: ${detail}`);
+    this.name = "AgenticSettleRuleError";
+  }
+}
+
+// The config schemas check settle-before-kill only for seats whose LOCAL
+// config declares read_policy. A dispatch runs with deny_sensitive_reads when
+// either the local seat or the daemon's claim response requires it, and its
+// wall clock comes from the local seat, so the rule is re-evaluated here for
+// every such dispatch, against the environment the seat will inherit. Fails
+// closed before any spawn.
+export function assertAgenticSettleRule(opts: {
+  seat: {
+    name: string;
+    read_policy?: "deny_sensitive";
+    max_wall_clock_ms?: number;
+    options?: Record<string, unknown>;
+  };
+  daemonRequiredReadPolicy: "deny_sensitive" | null | undefined;
+  inheritedEnv: Readonly<Record<string, string | undefined>>;
+}): void {
+  const { seat } = opts;
+  if (seat.read_policy !== "deny_sensitive" && opts.daemonRequiredReadPolicy !== "deny_sensitive") {
+    return;
+  }
+  const verdict = evaluateAgenticSettleRule(
+    { ...seat, read_policy: "deny_sensitive" },
+    opts.inheritedEnv,
+  );
+  if (!verdict.ok) throw new AgenticSettleRuleError(seat.name, verdict.message);
 }
 
 export class AgenticIsolationError extends Error {
