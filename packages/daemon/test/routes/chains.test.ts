@@ -1217,6 +1217,119 @@ test("POST /chains/:handoff_id/messages returns 400 for missing content", async 
   expect(res.status).toBe(400);
 });
 
+function recordChainTestRequirement(
+  services: Services,
+  handoff_id: string,
+  requirement: "none" | "t1_required",
+): void {
+  services.dispatchEventLog.record({
+    handoff_id,
+    source: "daemon",
+    kind: "dispatch.isolation_requirement",
+    ts: "2026-04-26T00:00:00Z",
+    meta: { requirement },
+  });
+}
+
+test("POST /chains/:handoff_id/messages refuses a t1 ambient injecting into an unconstrained chain", async () => {
+  const services = tempServices();
+  const caller = await createHandoff(services, "conv-t1-caller");
+  const target = await createHandoff(services, "conv-free-target");
+  recordChainTestRequirement(services, caller, "t1_required");
+
+  const injected: { role: string; text: string }[] = [];
+  installWorkerManager(services, {
+    lookupSession: (): Promise<WorkerSessionMock> =>
+      Promise.resolve({
+        adapter: "claude-acp-sonnet",
+        inject: (message: { role: string; text: string }): void => {
+          injected.push(message);
+        },
+      }),
+  });
+
+  const res = await chainSendMessageRoute(
+    new Request(`http://x/chains/${target}/messages`, {
+      method: "POST",
+      headers: { "x-penumbra-handoff-id": caller },
+      body: JSON.stringify({ content: "answer the question" }),
+    }),
+    target,
+    services,
+  );
+
+  expect(res.status).toBe(409);
+  expect(await readJsonBody<ChainResponseBody>(res)).toEqual(
+    expect.objectContaining({
+      error: expect.objectContaining({ code: "isolation_required" }),
+    }),
+  );
+  expect(injected).toEqual([]);
+});
+
+test("POST /chains/:handoff_id/messages allows same-strength injection into a t1 chain", async () => {
+  const services = tempServices();
+  const caller = await createHandoff(services, "conv-t1-caller");
+  const target = await createHandoff(services, "conv-t1-target");
+  recordChainTestRequirement(services, caller, "t1_required");
+  recordChainTestRequirement(services, target, "t1_required");
+
+  const injected: { role: string; text: string }[] = [];
+  installWorkerManager(services, {
+    lookupSession: (): Promise<WorkerSessionMock> =>
+      Promise.resolve({
+        adapter: "claude-acp-sonnet",
+        inject: (message: { role: string; text: string }): void => {
+          injected.push(message);
+        },
+      }),
+  });
+
+  const res = await chainSendMessageRoute(
+    new Request(`http://x/chains/${target}/messages`, {
+      method: "POST",
+      headers: { "x-penumbra-handoff-id": caller },
+      body: JSON.stringify({ content: "answer the question" }),
+    }),
+    target,
+    services,
+  );
+
+  expect(res.status).toBe(200);
+  expect(injected).toEqual([{ role: "user", text: "answer the question" }]);
+});
+
+test("POST /chains/:handoff_id/messages allows injection under a 'none' ambient", async () => {
+  const services = tempServices();
+  const caller = await createHandoff(services, "conv-none-caller");
+  const target = await createHandoff(services, "conv-free-target");
+  recordChainTestRequirement(services, caller, "none");
+
+  const injected: { role: string; text: string }[] = [];
+  installWorkerManager(services, {
+    lookupSession: (): Promise<WorkerSessionMock> =>
+      Promise.resolve({
+        adapter: "claude-acp-sonnet",
+        inject: (message: { role: string; text: string }): void => {
+          injected.push(message);
+        },
+      }),
+  });
+
+  const res = await chainSendMessageRoute(
+    new Request(`http://x/chains/${target}/messages`, {
+      method: "POST",
+      headers: { "x-penumbra-handoff-id": caller },
+      body: JSON.stringify({ content: "answer the question" }),
+    }),
+    target,
+    services,
+  );
+
+  expect(res.status).toBe(200);
+  expect(injected).toEqual([{ role: "user", text: "answer the question" }]);
+});
+
 test("POST /chains/start succeeds if initial_agent is in registry", async () => {
   const services = tempServices({ agentRegistry: ["planner", "executor"] });
   const res = await chainsStartRoute(
