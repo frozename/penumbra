@@ -53,7 +53,7 @@ const HOOKLESS_PATH_ARGV = "core.hooksPath=/dev/null";
 const ALLOWLIST: Record<string, { reason: string }> = {
   "packages/core/src/worktree/manager.ts#defaultRunner": {
     reason:
-      "generic runner for arbitrary binaries (git, bun, npm, cp); forwards caller options unchanged. Every git invocation in WorktreeManager routes through the private git() method, which passes env: hooklessGitEnv().",
+      "generic runner for arbitrary binaries (git, bun, npm, cp); forwards caller options unchanged. Most WorktreeManager git calls route through the private git() method, which passes env: hooklessGitEnv(); the two direct this.runner calls are readHooksPath's config --get core.hooksPath read, which deliberately observes the repository's real configured value and has no hook execution point, and var GIT_AUTHOR_IDENT, which passes an inline env built on hooklessGitEnv().",
   },
   "packages/core/src/worktree/manager.ts#spawnSilent": {
     reason:
@@ -113,7 +113,7 @@ const ALLOWLIST: Record<string, { reason: string }> = {
   },
   "packages/cli/src/commands/delivery-policy.ts#runGates": {
     reason:
-      "launches an operator policy verification tool under sandbox-exec with a minimal env; the tool binary is resolved with Bun.which against a restricted PATH and is never host git; the file's git inspection is fenced (git) or deliberately observable (gitObserved)",
+      "launches operator policy verification tools under /usr/bin/sandbox-exec with a scratch HOME and minimal env; a policy command named git can resolve through the inherited PATH, but the sandbox profile and scratch env confine it; the file's own git inspection is fenced (runGit) or deliberately observable (gitObserved)",
   },
   "packages/cli/src/commands/dispatch.ts#openEditorAndReadMessage": {
     reason:
