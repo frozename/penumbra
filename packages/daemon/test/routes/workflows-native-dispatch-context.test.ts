@@ -171,6 +171,17 @@ async function setupHarness(
       ? [{ name: "http-seat", adapter: "openai-compat-http", roles: ["executor"] }]
       : [{ name: "codex", adapter: "codex-cli", roles: [] }],
   };
+  if (!opts.toolFreeRole) {
+    // #713: a neutral seat for the isolation test below, added beside the
+    // harness's existing seat so earlier tests are unchanged.
+    services.agentRegistry = [...(services.agentRegistry ?? []), "fixture-agent"];
+    services.agentchatConfig = {
+      agents: [
+        ...(services.agentchatConfig.agents ?? []),
+        { name: "fixture-agent", adapter: "stdio-acp", roles: [] },
+      ],
+    };
+  }
   if (opts.toolFreeRole) {
     services.taskRouterConfig = TaskRouterConfigSchema.parse({ mode: "auto" });
     services.modelAliasMap = {};
@@ -404,7 +415,7 @@ test("a worker holding a constrained dispatch raises its workflow's child chains
   try {
     const held = await chainStartFromInput(
       {
-        initial_agent: "codex",
+        initial_agent: "fixture-agent",
         message: "run the heavy suite",
         use_worktree: false,
         task_type: "implement_substantial",
