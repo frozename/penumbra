@@ -32,7 +32,11 @@ import type { GhTaskSyncService, GhTaskSyncSummary } from "../sweepers/gh-task-s
 
 import { getPrincipal } from "../auth.js";
 import { bodyJson, json } from "./_helpers.js";
-import { recordIsolationRequirement, taskFileRequirement } from "./isolation-requirement.js";
+import {
+  recordIsolationRequirement,
+  strongestIsolationRequirement,
+  taskFileRequirement,
+} from "./isolation-requirement.js";
 import { emitTaskDraftPromotedEvent } from "./tasks-draft-promoted.js";
 const TaskIncludeSchema = z.enum(["lease", "events", "descendants"]);
 
@@ -376,7 +380,12 @@ export async function tasksFileRoute(
       // surfaces the filed task, so the orchestrate reactor never sees an
       // unconstrained orchestrate task filed from inside a constrained one.
       beforePublish: (filedTaskId): void => {
-        const requirement = taskFileRequirement(req, draftId, services);
+        // #713 r8: the raise-only body field is a raise like any other — it
+        // merges strongest-wins and never lowers the ambient or draft value.
+        const requirement = strongestIsolationRequirement(
+          taskFileRequirement(req, draftId, services),
+          parsed.data.isolation_requirement_raise ?? null,
+        );
         if (requirement === null || requirement === "none") return;
         recordIsolationRequirement(
           services,

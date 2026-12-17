@@ -100,6 +100,13 @@ export async function taskOutput(
     origin: ctx.workflow.origin ?? undefined,
   };
 
+  // #713 r8: the header can be weak ('none' or an unknown id), so the run's
+  // resolved requirement also rides as a raise-only body field; the daemon
+  // merges it strongest-wins and it can never lower a requirement.
+  if (ctx.ambientIsolationRequirement === "t1_required") {
+    payload.isolation_requirement_raise = "t1_required";
+  }
+
   const headers: Record<string, string> = {
     authorization: `Bearer ${daemon.token}`,
     "content-type": "application/json",
