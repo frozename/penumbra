@@ -211,9 +211,8 @@ function emptyProviderAgg(provider: string | null): ProviderAgg {
 // delta from the usage pollers. They are therefore SUMmed per handoff; MAX
 // kept only the largest call. Per-call tokens_output is not in this query:
 // adding it would need a new column in this covering index, which an existing
-// store only gets by rebuilding the index over the whole table. It is read
-// afterwards, bounded by the handoff keys this query returns, through
-// HANDOFF_OUTPUT_TOKENS_SQL and EVENT_OUTPUT_TOKENS_SQL below.
+// store only gets by rebuilding the index over the whole table. It is read by
+// OUTPUT_TOKENS_ROLLUP_SQL below, a range search over the same window.
 export const PER_HANDOFF_COST_ROLLUP_SQL = `
     SELECT
       MAX(CASE WHEN json_valid(payload_json) THEN COALESCE(json_extract(payload_json, '$.handoff_id'), event_id) ELSE event_id END) AS handoff_key,
@@ -236,42 +235,30 @@ export const PER_HANDOFF_COST_ROLLUP_SQL = `
       model
   `;
 
-const OUTPUT_TOKENS_EXPR = `CASE WHEN json_valid(payload_json) THEN COALESCE(CAST(json_extract(payload_json, '$.tokens_output') AS INTEGER), tokens_out, 0) ELSE COALESCE(tokens_out, 0) END`;
-
-// Output tokens for one rollup handoff key whose rows carry a payload
-// handoff_id. The handoff predicate matches the t0_events_usage_update_handoff
-// expression index verbatim, so each lookup seeks that index and reads only
-// the handoff's own rows. The unary plus on ts keeps the planner from
-// preferring a ts-range index over the handoff seek; the window and project
-// filters then apply to the handoff's rows, matching the rollup's filters.
-export const HANDOFF_OUTPUT_TOKENS_SQL = `
+// Output tokens per rollup group, read by a second query over the same window
+// rather than per rollup key. The group key repeats the rollup's handoff-key
+// expression verbatim, so every row lands in exactly the group the rollup put
+// it in (handoff_id when present, else event_id; malformed payloads fall back
+// to event_id). The event_type = 'usage-update' AND ts >= ? filter is a range
+// search on an (event_type, ts) index, never a scan of t0_events: it reads only
+// the window's usage-update rows, as the rollup does, plus one table fetch per
+// row for payload_json. A per-key lookup design cost two seeks per key, and
+// poller/OTLP rows (no handoff_id) are each their own key, which made it 7-10x
+// slower on a window with many such rows.
+export const OUTPUT_TOKENS_ROLLUP_SQL = `
     SELECT
+      MAX(CASE WHEN json_valid(payload_json) THEN COALESCE(json_extract(payload_json, '$.handoff_id'), event_id) ELSE event_id END) AS handoff_key,
       provider,
       model,
-      SUM(${OUTPUT_TOKENS_EXPR}) AS tokens_output
+      SUM(CASE WHEN json_valid(payload_json) THEN COALESCE(CAST(json_extract(payload_json, '$.tokens_output') AS INTEGER), tokens_out, 0) ELSE COALESCE(tokens_out, 0) END) AS tokens_output
     FROM t0_events
     WHERE event_type = 'usage-update'
-      AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.handoff_id') END = ?
-      AND +ts >= ?
-      AND (? IS NULL OR project_id = ?)
-    GROUP BY provider, model
-  `;
-
-// Output tokens for a rollup key that fell back to event_id (no payload
-// handoff_id, or a malformed payload). A primary-key lookup; the handoff_id
-// IS NULL guard keeps a row that carries a handoff_id equal to some other
-// row's event_id from being counted twice.
-export const EVENT_OUTPUT_TOKENS_SQL = `
-    SELECT
-      provider,
-      model,
-      ${OUTPUT_TOKENS_EXPR} AS tokens_output
-    FROM t0_events
-    WHERE event_id = ?
-      AND event_type = 'usage-update'
-      AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.handoff_id') END IS NULL
       AND ts >= ?
       AND (? IS NULL OR project_id = ?)
+    GROUP BY
+      CASE WHEN json_valid(payload_json) THEN COALESCE(json_extract(payload_json, '$.handoff_id'), event_id) ELSE event_id END,
+      provider,
+      model
   `;
 
 type RollupKey = string | number;
@@ -282,27 +269,22 @@ function groupKey(handoffKey: RollupKey, provider: string | null, model: string 
 
 function readOutputTokensByGroup(
   db: Database,
-  handoffKeys: readonly RollupKey[],
   since: string,
   projectId: string | null,
 ): Map<string, number> {
-  type Row = { provider: string | null; model: string | null; tokens_output: number | null };
-  const byHandoff = db.prepare<Row, [RollupKey, string, string | null, string | null]>(
-    HANDOFF_OUTPUT_TOKENS_SQL,
-  );
-  const byEvent = db.prepare<Row, [RollupKey, string, string | null, string | null]>(
-    EVENT_OUTPUT_TOKENS_SQL,
-  );
+  type Row = {
+    handoff_key: RollupKey;
+    provider: string | null;
+    model: string | null;
+    tokens_output: number | null;
+  };
+  const rows = db
+    .prepare<Row, [string, string | null, string | null]>(OUTPUT_TOKENS_ROLLUP_SQL)
+    .all(since, projectId, projectId);
   const out = new Map<string, number>();
-  for (const key of new Set(handoffKeys)) {
-    const rows = [
-      ...byHandoff.all(key, since, projectId, projectId),
-      ...byEvent.all(key, since, projectId, projectId),
-    ];
-    for (const row of rows) {
-      const gk = groupKey(key, row.provider, row.model);
-      out.set(gk, (out.get(gk) ?? 0) + (row.tokens_output ?? 0));
-    }
+  for (const row of rows) {
+    const gk = groupKey(row.handoff_key, row.provider, row.model);
+    out.set(gk, (out.get(gk) ?? 0) + (row.tokens_output ?? 0));
   }
   return out;
 }
@@ -312,16 +294,15 @@ function fetchPerHandoffModelRows(
   since: string,
   projectId: string | null,
 ): (PerHandoffModelRow & { handoff_key: string })[] {
+  // No explicit transaction wraps the two reads: bun's db.transaction() fails
+  // on wrapped (proxied) handles. A usage-update row committed between them can
+  // add its tokens_output to a group the rollup already returned; a row whose
+  // group the rollup did not return is dropped. Both resolve on the next read.
   const rows = db.prepare(PER_HANDOFF_COST_ROLLUP_SQL).all(since, projectId, projectId) as (Omit<
     PerHandoffModelRow,
     "handoff_tokens_output"
   > & { handoff_key: string })[];
-  const outputByGroup = readOutputTokensByGroup(
-    db,
-    rows.map((row) => row.handoff_key),
-    since,
-    projectId,
-  );
+  const outputByGroup = readOutputTokensByGroup(db, since, projectId);
   return rows.map((row) => ({
     ...row,
     handoff_tokens_output:

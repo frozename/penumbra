@@ -4,11 +4,7 @@ import { resolve } from "node:path";
 
 import { applySchema } from "@src/db/schema.js";
 import { loadSqliteVec } from "@src/db/sqlite-vec.js";
-import {
-  EVENT_OUTPUT_TOKENS_SQL,
-  HANDOFF_OUTPUT_TOKENS_SQL,
-  recentCost,
-} from "@src/readers/cost.js";
+import { OUTPUT_TOKENS_ROLLUP_SQL, recentCost } from "@src/readers/cost.js";
 
 if (process.platform === "darwin") {
   try {
@@ -386,8 +382,8 @@ test("every guarded expression in the shipped query appears verbatim in the inde
 });
 
 // tokens_output is not a column of the covering rollup index (adding one would
-// rebuild the index over the whole table at boot). recentCost reads it after
-// the rollup, one bounded lookup per returned handoff key.
+// rebuild the index over the whole table at boot). recentCost reads it with a
+// second range search over the same window, grouped by the same key.
 function seedOutputMatrix(db: Database): void {
   seedRollupMatrix(db);
   // h1 anthropic/claude: per-call output 30 + 70.
@@ -534,48 +530,69 @@ function expectNoT0Scan(details: string[]): void {
   }
 }
 
-test("the tokens_output lookups seek an index and never scan t0_events", () => {
+test("the tokens_output query range-searches the window and never scans t0_events", () => {
   for (const populated of [false, true]) {
     const db = freshDb();
     if (populated) {
       seedOutputMatrix(db);
       const insert = db.prepare(
         `INSERT INTO t0_events (event_id, ts, ingest_ts, source, user_id, machine_id, event_type, lane, provider, model, payload_json)
-         VALUES (?, ?, ?, 'agentchat', 'u', 'm', 'usage-update', 'cloud', 'anthropic', 'claude', ?)`,
+         VALUES (?, ?, ?, 'agentchat', 'u', 'm', ?, 'cloud', 'anthropic', 'claude', ?)`,
       );
       for (let i = 0; i < 200; i++) {
         insert.run(
           `bulk-${String(i)}`,
           `2026-10-05T10:${String(i % 60).padStart(2, "0")}:00Z`,
           "2026-10-05T10:00:00Z",
+          // Other event types dominate a real store; the plan must still
+          // range-search the usage-update rows of the window.
+          i % 4 === 0 ? "usage-update" : "request",
           `{"handoff_id":"h-bulk-${String(i % 7)}","used":${String(i)},"tokens_output":1}`,
         );
       }
       db.run("ANALYZE");
     }
     for (const projectId of [null, "pa"]) {
-      const handoff = planDetails(db, HANDOFF_OUTPUT_TOKENS_SQL, [
-        "h1",
-        SINCE,
-        projectId,
-        projectId,
-      ]);
-      expectNoT0Scan(handoff);
-      expect(handoff.join(" ")).toContain("USING INDEX t0_events_usage_update_handoff");
-
-      const byEvent = planDetails(db, EVENT_OUTPUT_TOKENS_SQL, ["e4", SINCE, projectId, projectId]);
-      expectNoT0Scan(byEvent);
-      expect(byEvent.join(" ")).toContain("USING INDEX sqlite_autoindex_t0_events_1");
+      const details = planDetails(db, OUTPUT_TOKENS_ROLLUP_SQL, [SINCE, projectId, projectId]);
+      expectNoT0Scan(details);
+      const search = details.find((d) => d.startsWith("SEARCH t0_events"));
+      expect(search, details.join(" | ")).toBeDefined();
+      expect(search).toMatch(/\(event_type=\? AND ts>\?\)/);
     }
   }
 });
 
-test("the shipped reader prepares the planned tokens_output statements", async () => {
+test("the shipped reader prepares the planned tokens_output statement", async () => {
   const costSource = await Bun.file(resolve(import.meta.dir, "../../src/readers/cost.ts")).text();
-  expect(costSource).toMatch(/\(\s*HANDOFF_OUTPUT_TOKENS_SQL,?\s*\)/);
-  expect(costSource).toMatch(/\(\s*EVENT_OUTPUT_TOKENS_SQL,?\s*\)/);
-  // The handoff predicate must match the expression index verbatim.
-  expect(HANDOFF_OUTPUT_TOKENS_SQL).toContain(
-    "CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.handoff_id') END = ?",
-  );
+  expect(costSource).toMatch(/\(\s*OUTPUT_TOKENS_ROLLUP_SQL,?\s*\)/);
+  // The group key must be the rollup's handoff-key expression verbatim, so a
+  // row's tokens_output lands in the same group as the rest of its usage.
+  const normalized = OUTPUT_TOKENS_ROLLUP_SQL.replaceAll(/\s+/g, " ");
+  expect(normalized).toContain(`GROUP BY ${HANDOFF_KEY_EXPR}, provider, model`);
+  expect(normalized).toContain(`MAX(${HANDOFF_KEY_EXPR}) AS handoff_key`);
+});
+
+test("tokens_output sums across models of one provider within one handoff", () => {
+  const db = freshDb();
+  const rows: [string, string, number][] = [
+    ["m1", "sonnet", 40],
+    ["m2", "sonnet", 60],
+    ["m3", "haiku", 7],
+  ];
+  for (const [id, model, out] of rows) {
+    insertT0(db, {
+      event_id: id,
+      ts: "2026-10-05T08:00:00Z",
+      provider: "anthropic",
+      model,
+      project_id: "pa",
+      payload_json: JSON.stringify({ handoff_id: "hx", used: 10, tokens_output: out }),
+    });
+  }
+  const out = recentCost(db, { since: SINCE }, () => new Date("2026-10-06T00:00:00Z"));
+  expect(out.by_provider.find((r) => r.provider === "anthropic")?.tokens_output).toBe(107);
+  expect(out.by_provider_model.find((r) => r.model === "sonnet")?.tokens_output).toBe(100);
+  expect(out.by_provider_model.find((r) => r.model === "haiku")?.tokens_output).toBe(7);
+  expect(out.total_tokens_output).toBe(107);
+  expect(out.handoff_count).toBe(1);
 });

@@ -50,7 +50,13 @@ export const MIN_RESPONSE_CHARS = 40;
 // summing it across a dispatch's turns counts the same context once per
 // turn. Each (provider, model) group keeps its peak snapshot, MAX(used),
 // matching recentCost's per-handoff tokens_used; groups are then summed.
-// cost_usd keeps its existing per-group SUM. The CASE/json_valid handoff_id predicate
+// cost_usd keeps its existing per-group SUM.
+// Known edge case: the OpenAI-compatible HTTP adapter reports `used` as the
+// call's total_tokens, a per-call delta rather than a snapshot. A handoff that
+// makes more than one such call is undercounted (MAX keeps the largest call).
+// Dispatches there are normally one call, so this is accepted alongside the
+// poller/OTLP rows, which carry no handoff_id and never reach this query.
+// The CASE/json_valid handoff_id predicate
 // must match the t0_events_usage_update_handoff expression index
 // verbatim; an unguarded json_extract misses the index and throws on
 // malformed payloads.
