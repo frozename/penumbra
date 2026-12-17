@@ -79,6 +79,12 @@ export interface DaemonRequestOptions {
   timeoutMs?: number;
 }
 
+export interface DaemonFetchOptions extends DaemonRequestOptions {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: BodyInit;
+}
+
 /**
  * Build the AbortSignal for a daemon request, or undefined when the caller
  * declared no deadline. Mirrors packages/core/src/routing/aa-client.ts:112.
@@ -109,6 +115,26 @@ export class DaemonClient {
       const cached = { baseUrl: opts.baseUrl.replace(/\/$/, ""), token: opts.token };
       this.resolve = (): { baseUrl: string; token: string } => cached;
     }
+  }
+
+  /**
+   * The one outbound HTTP boundary for the daemon. Every request — including
+   * streaming-independent one-offs that cannot use get/post because they
+   * accept 202 or 204 — goes through here so the ambient handoff declaration
+   * cannot be dropped by a hand-written fetch.
+   */
+  async fetchDaemon(path: string, opts: DaemonFetchOptions = {}): Promise<Response> {
+    const { baseUrl, token } = this.resolve();
+    return await fetch(`${baseUrl}${path}`, {
+      ...(opts.method === undefined ? {} : { method: opts.method }),
+      headers: {
+        ...(opts.headers ?? {}),
+        ...ambientHandoffHeaders(),
+        ...this.authHeaders(token),
+      },
+      ...(opts.body === undefined ? {} : { body: opts.body }),
+      signal: daemonRequestSignal(opts.timeoutMs),
+    });
   }
 
   async observe(event: T0EventInput): Promise<{ event_id: string }> {
@@ -621,17 +647,13 @@ export class DaemonClient {
     reject_if_held?: boolean;
     timeout_ms?: number;
   }): Promise<unknown> {
-    const { baseUrl, token } = this.resolve();
     const { timeout_ms, ...requestBody } = input;
     const pollTimeoutMs = timeout_ms ?? 60_000;
-    const res = await fetch(`${baseUrl}/dispatch/land`, {
+    const res = await this.fetchDaemon("/dispatch/land", {
       method: "POST",
-      headers: {
-        ...this.authHeaders(token),
-        "content-type": "application/json",
-      },
+      headers: { "content-type": "application/json" },
       body: JSON.stringify(requestBody),
-      signal: daemonRequestSignal(pollTimeoutMs),
+      timeoutMs: pollTimeoutMs,
     });
     if (!res.ok && res.status !== 202) throw await daemonHttpError("/dispatch/land", res);
     if (res.status !== 202) {
@@ -642,15 +664,10 @@ export class DaemonClient {
     if (!taskId) {
       throw new Error("dispatch land accepted without task_id");
     }
-    return await this.pollDispatchLand(baseUrl, token, taskId, pollTimeoutMs);
+    return await this.pollDispatchLand(taskId, pollTimeoutMs);
   }
 
-  private async pollDispatchLand(
-    baseUrl: string,
-    token: string,
-    taskId: string,
-    timeoutMs: number,
-  ): Promise<unknown> {
+  private async pollDispatchLand(taskId: string, timeoutMs: number): Promise<unknown> {
     let pollIntervalMs = 200;
     const deadline = Date.now() + timeoutMs;
     do {
@@ -659,7 +676,7 @@ export class DaemonClient {
       // A poll started at the deadline gets a 2s floor; the loop exits after it,
       // so only that bounded in-flight request may overrun the caller's budget.
       const requestTimeoutMs = Math.max(2_000, deadline - Date.now());
-      const outcome = await this.pollDispatchLandOnce(baseUrl, token, taskId, requestTimeoutMs);
+      const outcome = await this.pollDispatchLandOnce(taskId, requestTimeoutMs);
       if (outcome === null) break;
       if (outcome.status === "done") return outcome.result;
       pollIntervalMs = Math.min(2_000, pollIntervalMs * 1.5);
@@ -672,18 +689,13 @@ export class DaemonClient {
   }
 
   private async pollDispatchLandOnce(
-    baseUrl: string,
-    token: string,
     taskId: string,
     timeoutMs: number,
   ): Promise<DispatchLandPollOutcome | null> {
     const path = `/dispatch/land/${encodeURIComponent(taskId)}`;
     let taskRes: Response;
     try {
-      taskRes = await fetch(`${baseUrl}${path}`, {
-        headers: this.authHeaders(token),
-        signal: daemonRequestSignal(timeoutMs),
-      });
+      taskRes = await this.fetchDaemon(path, { timeoutMs });
     } catch (error) {
       if (
         error instanceof Error &&
@@ -714,10 +726,8 @@ export class DaemonClient {
       "status" | "trustworthy" | "recommended_action" | "summary"
     >;
   }> {
-    const { baseUrl, token } = this.resolve();
-    const res = await fetch(`${baseUrl}/handoffs/${encodeURIComponent(handoff_id)}/status`, {
-      headers: this.authHeaders(token),
-      signal: daemonRequestSignal(opts.timeoutMs ?? DEFAULT_DAEMON_REQUEST_TIMEOUT_MS),
+    const res = await this.fetchDaemon(`/handoffs/${encodeURIComponent(handoff_id)}/status`, {
+      timeoutMs: opts.timeoutMs ?? DEFAULT_DAEMON_REQUEST_TIMEOUT_MS,
     });
     if (res.status === 404) {
       throw new Error(`handoff not found: ${handoff_id}`);
@@ -1154,16 +1164,14 @@ export class DaemonClient {
     lease_id: string;
     expires_at: number;
   } | null> {
-    const { baseUrl, token } = this.resolve();
-    const res = await fetch(`${baseUrl}/tasks/lease`, {
+    const res = await this.fetchDaemon("/tasks/lease", {
       method: "POST",
       headers: {
-        ...this.authHeaders(token),
         ...this.originHeader(opts.origin),
         "content-type": "application/json",
       },
       body: JSON.stringify(input),
-      signal: daemonRequestSignal(opts.timeoutMs ?? DEFAULT_DAEMON_REQUEST_TIMEOUT_MS),
+      timeoutMs: opts.timeoutMs ?? DEFAULT_DAEMON_REQUEST_TIMEOUT_MS,
     });
     if (res.status === 204) return null;
     if (!res.ok) throw await daemonHttpError("/tasks/lease", res);
@@ -1245,10 +1253,9 @@ export class DaemonClient {
     extraHeaders: Record<string, string> = {},
     opts: DaemonRequestOptions = {},
   ): Promise<T> {
-    const { baseUrl, token } = this.resolve();
-    const res = await fetch(`${baseUrl}${path}`, {
-      headers: { ...this.authHeaders(token), ...ambientHandoffHeaders(), ...extraHeaders },
-      signal: daemonRequestSignal(opts.timeoutMs),
+    const res = await this.fetchDaemon(path, {
+      headers: extraHeaders,
+      timeoutMs: opts.timeoutMs,
     });
     if (!res.ok) throw await daemonHttpError(path, res);
     return (await res.json()) as T;
@@ -1260,17 +1267,14 @@ export class DaemonClient {
     extraHeaders: Record<string, string> = {},
     opts: DaemonRequestOptions = {},
   ): Promise<T> {
-    const { baseUrl, token } = this.resolve();
-    const res = await fetch(`${baseUrl}${path}`, {
+    const res = await this.fetchDaemon(path, {
       method: "POST",
       headers: {
-        ...this.authHeaders(token),
-        ...ambientHandoffHeaders(),
         ...extraHeaders,
         "content-type": "application/json",
       },
       body: JSON.stringify(body),
-      signal: daemonRequestSignal(opts.timeoutMs),
+      timeoutMs: opts.timeoutMs,
     });
     if (!res.ok) throw await daemonHttpError(path, res);
     return (await res.json()) as T;
