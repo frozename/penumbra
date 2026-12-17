@@ -16,7 +16,6 @@ import {
   OrchestrateRequiresAllowAgents,
   ReviewParentInvalidState,
   type Services,
-  TaskDraftPromotedPayloadSchema,
   type TaskInclude,
   TaskKindSchema,
   TaskNotFound,
@@ -33,6 +32,8 @@ import type { GhTaskSyncService, GhTaskSyncSummary } from "../sweepers/gh-task-s
 
 import { getPrincipal } from "../auth.js";
 import { bodyJson, json } from "./_helpers.js";
+import { recordIsolationRequirement, taskFileRequirement } from "./isolation-requirement.js";
+import { emitTaskDraftPromotedEvent } from "./tasks-draft-promoted.js";
 const TaskIncludeSchema = z.enum(["lease", "events", "descendants"]);
 
 const ListTasksQuerySchema = z
@@ -175,6 +176,7 @@ function parseIncludeParam(url: URL): TaskInclude[] | Response {
 type TaskFileServices = Pick<
   Services,
   | "db"
+  | "dispatchEventLog"
   | "projectRegistry"
   | "taskDraftReader"
   | "t0Writer"
@@ -248,49 +250,6 @@ function processRefinerPromotionInput(
       eligibility: { ...(input.eligibility ?? {}), allow_agents: resolved.allowAgents },
     },
   };
-}
-
-function emitTaskDraftPromotedEvent(
-  draftId: string,
-  task_id: string,
-  input: FileTaskInput,
-  services: TaskFileServices,
-): void {
-  try {
-    const payload = TaskDraftPromotedPayloadSchema.parse({
-      draft_id: draftId,
-      task_ids: [task_id],
-    });
-    const now = services.clock().toISOString();
-    services.t0Writer.write({
-      event_id: services.uuid(),
-      ts: now,
-      ingest_ts: now,
-      source: "daemon",
-      source_detail: "task_file:refiner_promoted",
-      project_id: input.project_id ?? null,
-      user_id: services.machineId.get(),
-      machine_id: services.machineId.get(),
-      session_id: null,
-      event_type: "task_draft_promoted",
-      lane: "unknown",
-      provider: null,
-      model: null,
-      tokens_in: null,
-      tokens_out: null,
-      cost_usd: null,
-      latency_ms: null,
-      request_id: null,
-      payload_json: payload,
-      payload_summary: null,
-      origin: null,
-    });
-  } catch (err) {
-    services.log.warn(
-      { err: String(err), task_id, draft_id: draftId },
-      "task_file: failed to emit task_draft_promoted",
-    );
-  }
 }
 
 function handleGhCreate(
@@ -412,7 +371,21 @@ export async function tasksFileRoute(
 
   let task_id = "";
   try {
-    const result = writer.file(inputWithDefaults);
+    const result = writer.file(inputWithDefaults, {
+      // #713: record the ambient / source-draft requirement before the bus
+      // surfaces the filed task, so the orchestrate reactor never sees an
+      // unconstrained orchestrate task filed from inside a constrained one.
+      beforePublish: (filedTaskId): void => {
+        const requirement = taskFileRequirement(req, draftId, services);
+        if (requirement === null || requirement === "none") return;
+        recordIsolationRequirement(
+          services,
+          filedTaskId,
+          requirement,
+          services.clock().toISOString(),
+        );
+      },
+    });
     task_id = result.task_id;
   } catch (err) {
     return mapTaskError(err);

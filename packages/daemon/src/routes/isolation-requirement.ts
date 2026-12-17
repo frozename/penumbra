@@ -209,17 +209,38 @@ export function workerHeldRequirement(
   return held;
 }
 
-/** Raises a resolved requirement to what the calling worker already holds. */
-export function withWorkerInheritedRequirement(
-  requirement: IsolationRequirement | null,
+/**
+ * #713: the requirement a task-file filing must record on its own id: the
+ * starter's ambient requirement (declared handoff or worker-held) merged
+ * strongest-wins with the source draft's recorded requirement, so a
+ * refiner-promoted or unconstrained dispatch cannot file an unconstrained
+ * orchestrate task that escapes the dispatch it came from.
+ */
+export function taskFileRequirement(
   req: Request,
+  draftId: string | null,
   services: IsolationDb,
 ): IsolationRequirement | null {
-  const principal = getPrincipal(req);
-  if (principal?.kind !== "worker") return requirement;
-  return workerHeldRequirement(services, principal.worker_id) === "t1_required"
-    ? "t1_required"
-    : requirement;
+  const ambient = ambientStarterRequirement(req, services);
+  const draft = draftId === null ? null : isolationRequirementOf(services, draftId);
+  return strongestIsolationRequirement(ambient, draft);
+}
+
+/** Ambient can only raise a resolved requirement: t1_required never lowers. */
+export function raisedByAmbient(
+  requirement: IsolationRequirement | null,
+  ambient: IsolationRequirement | null,
+): IsolationRequirement | null {
+  return ambient === "t1_required" ? "t1_required" : requirement;
+}
+
+/** Strongest-wins merge of two resolved requirements: t1_required never lowers. */
+export function strongestIsolationRequirement(
+  a: IsolationRequirement | null,
+  b: IsolationRequirement | null,
+): IsolationRequirement | null {
+  if (a === "t1_required" || b === "t1_required") return "t1_required";
+  return a ?? b;
 }
 
 /**

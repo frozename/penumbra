@@ -40,13 +40,14 @@ import { admissionDrainGuardUnlessContinuation } from "./admission-drain.js";
 import { enforceRecursionDepthGuard, getNearestAgents } from "./chains.js";
 import { claimCancelRequestedResponse, completeCancelFallback } from "./handoffs-cancel.js";
 import {
+  ambientStarterRequirement,
   attachIsolationContext,
   attachIsolationContextToRow,
   type IsolationRequirementResolution,
   isolationStateOf,
+  raisedByAmbient,
   recordIsolationRequirement,
   resolveIsolationRequirementForServices,
-  withWorkerInheritedRequirement,
 } from "./isolation-requirement.js";
 import {
   resolveSingleRoute,
@@ -638,8 +639,11 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
 
   const gates = createGates(parsed.data, services);
   if (gates.response) return gates.response;
-  // #713: a worker may not open an unconstrained sibling of a dispatch it holds.
-  const requirement = withWorkerInheritedRequirement(gates.requirement, req, services);
+  // #713: consistent with /chains/start, the starter's ambient requirement
+  // raises the resolved requirement strongest-wins — a worker may not open an
+  // unconstrained sibling of a dispatch it holds, and neither may an MCP
+  // server running inside one via an undeclared header-less request.
+  const requirement = raisedByAmbient(gates.requirement, ambientStarterRequirement(req, services));
 
   const depthResponse = enforceRecursionDepthGuard(parsed.data, services);
   if (depthResponse) return depthResponse;

@@ -18,6 +18,7 @@ import { ZodError } from "zod";
 import { reconcileOrphanTickRows } from "../long-lived/tick-gate.js";
 import { json } from "./_helpers.js";
 import { SSE_HEADERS } from "./_sse.js";
+import { ambientStarterRequirement } from "./isolation-requirement.js";
 interface LongLivedAgentListRow {
   id: string;
   display_name: string;
@@ -98,6 +99,24 @@ function errorBody(
   details?: ErrorDetails,
 ): { error: { code: ErrorCode } & ErrorDetails } {
   return { error: { code, ...(details ?? {}) } };
+}
+
+/**
+ * #713: a tick's chain start runs on the long-lived reactor's queue, long
+ * after this request is gone, and scheduled ticks have no starter to inherit
+ * from at all — the ambient requirement cannot be threaded through. Fail
+ * closed at the request boundary instead: a caller inside a t1_required
+ * dispatch may not fire a tick that would spawn an unconstrained chain.
+ */
+function ambientIsolationTickRefusal(req: Request, services: Services): Response | null {
+  if (ambientStarterRequirement(req, services) !== "t1_required") return null;
+  return json(
+    errorBody("ambient_isolation_required", {
+      message:
+        "long-lived ticks cannot be triggered from inside a t1_required dispatch: the tick chain start would be unconstrained",
+    }),
+    409,
+  );
 }
 
 function classifyErrorStatus(code: string, fallback: number): number {
@@ -281,8 +300,10 @@ export function longLivedRetireRoute(_req: Request, id: string, services: Servic
   }
 }
 
-export function longLivedTickRoute(_req: Request, id: string, services: Services): Response {
+export function longLivedTickRoute(req: Request, id: string, services: Services): Response {
   try {
+    const refusal = ambientIsolationTickRefusal(req, services);
+    if (refusal) return refusal;
     const row = services.db
       .query<{ status: string }, [string]>("SELECT status FROM long_lived_agents WHERE id = ?")
       .get(id);
@@ -355,6 +376,10 @@ export async function longLivedApproveActionRoute(
   services: Services,
 ): Promise<Response> {
   try {
+    // Approving a pending action fires an injected-goal tick, so it carries
+    // the same unconstrained-chain risk as the tick and inject routes.
+    const refusal = ambientIsolationTickRefusal(req, services);
+    if (refusal) return refusal;
     const action = services.db
       .query<
         { agent_id: string },
@@ -429,6 +454,8 @@ export async function longLivedInjectGoalRoute(
   services: Services,
 ): Promise<Response> {
   try {
+    const refusal = ambientIsolationTickRefusal(req, services);
+    if (refusal) return refusal;
     const injectedGoalTick = services.longLivedReactor
       ? (services.longLivedReactor as { injectedGoalTick?: (agentId: string) => unknown })
           .injectedGoalTick
