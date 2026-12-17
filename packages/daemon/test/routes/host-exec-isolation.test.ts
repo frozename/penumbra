@@ -6,14 +6,14 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { worktreesExecRoute } from "@src/routes/fs.js";
+import { permissionsDecideRoute } from "@src/routes/permissions.js";
 import { createDaemonFetchHandler } from "@src/serve.js";
 import {
   type RunCommandInput,
   type RunCommandResult,
   ShellSessionPool,
 } from "@src/services/shell-session-pool.js";
-import { worktreesExecRoute } from "@src/routes/fs.js";
-import { permissionsDecideRoute } from "@src/routes/permissions.js";
 
 process.env["PENUMBRA_DAEMON_REQUIRE_EXPLICIT_PROJECT_ID"] = "";
 
@@ -270,7 +270,7 @@ describe("shell/run — #713 isolation enforcement", () => {
 });
 
 describe("worktrees exec — #713 isolation enforcement", () => {
-  function execRequest(command: string, headers: Record<string, string> = {}) {
+  function execRequest(command: string, headers: Record<string, string> = {}): Request {
     return new Request(`${BASE}/worktrees/h-free/exec`, {
       method: "POST",
       headers: { "content-type": "application/json", ...headers },

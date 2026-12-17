@@ -1259,11 +1259,8 @@ test("POST /chains/:handoff_id/messages refuses a t1 ambient injecting into an u
   );
 
   expect(res.status).toBe(409);
-  expect(await readJsonBody<ChainResponseBody>(res)).toEqual(
-    expect.objectContaining({
-      error: expect.objectContaining({ code: "isolation_required" }),
-    }),
-  );
+  const body = await readJsonBody<ChainResponseBody>(res);
+  expect(body.error?.code).toBe("isolation_required");
   expect(injected).toEqual([]);
 });
 

@@ -1,4 +1,11 @@
-import { buildServices, loadSqliteVec, migrate, type Services, TaskWriter } from "@penumbra/core";
+import {
+  type AgentDescriptor,
+  buildServices,
+  loadSqliteVec,
+  migrate,
+  type Services,
+  TaskWriter,
+} from "@penumbra/core";
 import { TestEmbedder } from "@penumbra/core/testing";
 import { buildRegistry } from "@penumbra/workflows";
 import { Database } from "bun:sqlite";
@@ -143,7 +150,7 @@ export const fn: WorkflowFn = async () => ({ outcome: 'success' });
   services.agentchatConfig = {
     agents: [{ name: "codex", roles: [], maestro_capable: true }],
   };
-  services.workflowRegistry = reg as unknown as Services["workflowRegistry"];
+  services.workflowRegistry = reg;
   services.workflowRuns = createWorkflowRunsRegistry({
     uuid: (): string => `wfrun-${String(++n)}`,
     clock: (): Date => new Date(START_MS),
@@ -153,7 +160,7 @@ export const fn: WorkflowFn = async () => ({ outcome: 'success' });
 
   const taskWriter = new TaskWriter(db, {
     now: (): number => START_MS,
-    resolveAgent: (name: string) =>
+    resolveAgent: (name: string): AgentDescriptor | undefined =>
       name === "codex" ? { name, maestro_capable: true, tags: [], tier: "standard" } : undefined,
   });
 
@@ -182,7 +189,9 @@ export const fn: WorkflowFn = async () => ({ outcome: 'success' });
       return new Response("not found", { status: 404 });
     },
   });
-  cleanups.push(() => server.stop(true));
+  cleanups.push((): void => {
+    void server.stop(true);
+  });
   writeFileSync(join(storageRoot, "port"), String(server.port));
   writeFileSync(join(storageRoot, "token"), "stub-token");
   cleanups.push(() => {
@@ -225,7 +234,7 @@ test("a workflow run under an ambient t1_required dispatch files a constrained t
   expect(capture.handoffHeader).toBe("h-ambient");
   expect(capture.body?.["isolation_requirement_raise"]).toBe("t1_required");
   expect(capture.taskId).not.toBeNull();
-  const taskId = capture.taskId as string;
+  const taskId = capture.taskId!;
   expect(isolationRequirementOf(services, taskId)).toBe("t1_required");
 });
 
@@ -286,7 +295,7 @@ test("an inline /workflows/trigger under a t1 ambient files a constrained task",
   await waitUntil(() => capture.taskId !== null);
   expect(capture.handoffHeader).toBe("h-ambient");
   expect(capture.body?.["isolation_requirement_raise"]).toBe("t1_required");
-  expect(isolationRequirementOf(services, capture.taskId as string)).toBe("t1_required");
+  expect(isolationRequirementOf(services, capture.taskId!)).toBe("t1_required");
 });
 
 test("a detached /workflows/trigger under a t1 ambient files a constrained task", async () => {
@@ -322,7 +331,7 @@ test("a detached /workflows/trigger under a t1 ambient files a constrained task"
   await waitUntil(() => capture.taskId !== null);
   expect(capture.handoffHeader).toBe("h-ambient");
   expect(capture.body?.["isolation_requirement_raise"]).toBe("t1_required");
-  expect(isolationRequirementOf(services, capture.taskId as string)).toBe("t1_required");
+  expect(isolationRequirementOf(services, capture.taskId!)).toBe("t1_required");
 });
 
 function latestDraftId(db: Database): string | null {
@@ -399,7 +408,7 @@ test("session-summarize stumble drafts inherit the trigger's t1 ambient", async 
 
   const draftId = latestDraftId(db);
   expect(draftId).not.toBeNull();
-  expect(isolationRequirementOf(services, `draft:${draftId as string}`)).toBe("t1_required");
+  expect(isolationRequirementOf(services, `draft:${draftId!}`)).toBe("t1_required");
 });
 
 test("session-summarize stumble drafts with no ambient carry no requirement", async () => {
@@ -410,7 +419,7 @@ test("session-summarize stumble drafts with no ambient carry no requirement", as
 
   const draftId = latestDraftId(db);
   expect(draftId).not.toBeNull();
-  expect(isolationRequirementOf(services, `draft:${draftId as string}`)).toBeNull();
+  expect(isolationRequirementOf(services, `draft:${draftId!}`)).toBeNull();
 });
 
 test("a workflow run with no ambient declaration files an unconstrained task", async () => {
@@ -429,6 +438,6 @@ test("a workflow run with no ambient declaration files an unconstrained task", a
   expect(capture.handoffHeader).toBeNull();
   expect("isolation_requirement_raise" in (capture.body ?? {})).toBe(false);
   expect(capture.taskId).not.toBeNull();
-  const taskId = capture.taskId as string;
+  const taskId = capture.taskId!;
   expect(isolationRequirementOf(services, taskId)).toBeNull();
 });
