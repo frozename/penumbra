@@ -1450,6 +1450,7 @@ export function applySchema(db: Database, opts: { embeddingDim?: number } = {}):
     db.run(SCHEMA_DDL_BLOCK_06);
     applyTasksProjectIdColumn(db);
     db.run(SCHEMA_DDL_BLOCK_07);
+    db.run(SCHEMA_DDL_BLOCK_08);
     db.run(`CREATE VIRTUAL TABLE IF NOT EXISTS t1_vec USING vec0(embedding FLOAT[${String(dim)}])`);
     db.run(`CREATE VIRTUAL TABLE IF NOT EXISTS t2_vec USING vec0(embedding FLOAT[${String(dim)}])`);
     applyHandoffsMigration(db);
@@ -1460,11 +1461,6 @@ export function applySchema(db: Database, opts: { embeddingDim?: number } = {}):
     applyOriginTaggingMigration(db);
     applyT1RollupsMigration(db);
     applyT2MemoriesMigration(db);
-    // The t2_fts rebuild must run only after applyT2MemoriesMigration: current
-    // SQLite versions fail the rebuild when a column of the FTS definition is
-    // missing from the external content table, and obs_type/concepts/file_paths
-    // are added by that migration, not by the t2_memories CREATE TABLE.
-    db.run(SCHEMA_DDL_BLOCK_08);
     db.run(SCHEMA_DDL_BLOCK_09);
     applyLongLivedMigration(db);
     db.run(SCHEMA_DDL_BLOCK_10);
