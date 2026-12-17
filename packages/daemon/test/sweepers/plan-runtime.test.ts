@@ -1094,7 +1094,10 @@ test("a throwing bindTaskToBoard still leaves the requirement recorded before pu
   const bus = new TaskEventBus();
   const taskWriter = new TaskWriter(db, {
     bus,
-    resolveAgent: (name: string) => ({ name, maestro_capable: true }),
+    resolveAgent: (name: string): { name: string; maestro_capable: boolean } => ({
+      name,
+      maestro_capable: true,
+    }),
   });
   plans.register({
     plan_id: "p-throw",
@@ -1104,7 +1107,7 @@ test("a throwing bindTaskToBoard still leaves the requirement recorded before pu
   });
 
   const recordedAtPublish = new Map<string, string | null>();
-  bus.subscribe((event) => {
+  bus.subscribe((event): boolean => {
     if (event.kind !== "filed") return false;
     recordedAtPublish.set(event.task_id, recorded.get(event.task_id) ?? null);
     return false;
