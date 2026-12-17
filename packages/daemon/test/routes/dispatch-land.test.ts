@@ -12,6 +12,7 @@ import {
   type Services,
 } from "@penumbra/core";
 import { TestEmbedder } from "@penumbra/core/testing";
+import { DaemonClient } from "@penumbra/mcp";
 import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
@@ -2299,6 +2300,59 @@ describe("dispatchLandRoute", () => {
     );
 
     expect(res.status).toBe(202);
+  });
+
+  // #713 r16: the r15 tests above hand-set the ambient header, so they never
+  // covered the request the MCP client actually sends. Drive the real MCP
+  // DaemonClient against the real route: with PENUMBRA_HANDOFF_ID naming a t1
+  // dispatch, dispatch_land must come back 409 and never reach git.
+  test("the real MCP DaemonClient inside a t1 dispatch is refused with 409", async () => {
+    const svc = services();
+    seedHandoff(svc, "h-t1-mcp", "c-t1-mcp");
+    recordT1Requirement(svc, "h-t1-mcp");
+
+    const gitCalls: string[][] = [];
+    const deps = landDeps({
+      runGit: (args: string[]) => {
+        gitCalls.push(args);
+        return { code: 0, stdout: "sha\n", stderr: "" };
+      },
+    });
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: (req: Request): Promise<Response> => {
+        setPrincipalForTest(req, { kind: "shared", via: "config" });
+        return dispatchLandRoute(req, svc, deps);
+      },
+    });
+    const previous = process.env["PENUMBRA_HANDOFF_ID"];
+    process.env["PENUMBRA_HANDOFF_ID"] = "h-t1-mcp";
+    try {
+      const client = new DaemonClient({
+        baseUrl: `http://127.0.0.1:${String(server.port)}`,
+        token: "fixture-token",
+      });
+      let caught: unknown = null;
+      try {
+        await client.dispatchLand({
+          handoff_id: "h-t1-mcp",
+          commit_message: "feat: land the constrained work",
+          force: true,
+          timeout_ms: 2_000,
+        });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as { status?: number }).status).toBe(409);
+      expect((caught as Error).message).toContain("isolation_required");
+      expect(gitCalls).toEqual([]);
+    } finally {
+      if (previous === undefined) delete process.env["PENUMBRA_HANDOFF_ID"];
+      else process.env["PENUMBRA_HANDOFF_ID"] = previous;
+      await server.stop(true);
+    }
   });
 
   test("returns 409 merge_conflict with conflicted files, resets squash state, and allows a second land", async () => {

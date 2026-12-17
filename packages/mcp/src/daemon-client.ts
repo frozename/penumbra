@@ -82,7 +82,7 @@ export interface DaemonRequestOptions {
 export interface DaemonFetchOptions extends DaemonRequestOptions {
   method?: string;
   headers?: Record<string, string>;
-  body?: BodyInit;
+  body?: string;
 }
 
 /**

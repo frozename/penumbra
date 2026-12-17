@@ -16,13 +16,14 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
-function mockFetch(
-  handler: (input: FetchInput, init?: FetchInit) => Promise<Response>,
-): void {
+function mockFetch(handler: (input: FetchInput, init?: FetchInit) => Promise<Response>): void {
   globalThis.fetch = asGlobalFetch(handler);
 }
 
-async function withAmbientHandoffEnv(value: string | undefined, run: () => Promise<void>): Promise<void> {
+async function withAmbientHandoffEnv(
+  value: string | undefined,
+  run: () => Promise<void>,
+): Promise<void> {
   const previous = process.env["PENUMBRA_HANDOFF_ID"];
   if (value === undefined) {
     delete process.env["PENUMBRA_HANDOFF_ID"];
@@ -175,4 +176,23 @@ test("the lane tools' daemon requests declare the ambient handoff", async () => 
     { method: "POST", path: "/lanes/close", ambient: "h-ambient-lane" },
     { method: "GET", path: "/lanes/recent", ambient: "h-ambient-lane" },
   ]);
+});
+
+// #713 r16: dispatch_land lost the ambient header because it built its own
+// fetch. Every daemon request must go through DaemonClient.fetchDaemon, so a
+// hand-written fetch anywhere in the MCP sources fails this test.
+test("no MCP source calls fetch directly outside DaemonClient.fetchDaemon", async () => {
+  const srcRoot = new URL("../src/", import.meta.url).pathname;
+  const offenders: string[] = [];
+  for await (const rel of new Bun.Glob("**/*.ts").scan({ cwd: srcRoot })) {
+    const text = await Bun.file(`${srcRoot}${rel}`).text();
+    const lines = text.split("\n");
+    for (const [index, line] of lines.entries()) {
+      if (!/(?:^|[^\w.])fetch\(/.test(line) && !line.includes("globalThis.fetch(")) continue;
+      const allowed =
+        rel === "daemon-client.ts" && line.includes("return await fetch(`${baseUrl}${path}`");
+      if (!allowed) offenders.push(`${rel}:${String(index + 1)}: ${line.trim()}`);
+    }
+  }
+  expect(offenders).toEqual([]);
 });
