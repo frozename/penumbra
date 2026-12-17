@@ -51,6 +51,8 @@ import { json } from "./_helpers.js";
 import { chainStartAdmissionDrainGuard } from "./admission-drain.js";
 import { availableBranchNameBestEffort } from "./chains-branch-precheck.js";
 import {
+  ambientStarterRequirement,
+  isolationRequirementOf,
   raiseChainStartRequirementForStarter,
   recordIsolationRequirement,
   resolveIsolationRequirementForServices,
@@ -2679,6 +2681,24 @@ export async function chainSendMessageRoute(
     return json(
       { error: { code: "gone", message: `handoff ${handoff_id} is no longer running` } },
       410,
+    );
+  }
+
+  // #713: a caller under a STRONGER ambient requirement than the target's
+  // recorded one may not inject a user turn — a constrained dispatch must not
+  // be able to steer an unconstrained chain it does not itself require isolation for.
+  const ambient = ambientStarterRequirement(req, services);
+  const target = isolationRequirementOf(services, handoff_id);
+  if (ambient === "t1_required" && target !== "t1_required") {
+    return json(
+      {
+        error: {
+          code: "isolation_required",
+          message:
+            "a t1_required dispatch may not inject messages into a chain that does not itself require isolation",
+        },
+      },
+      409,
     );
   }
 
