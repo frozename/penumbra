@@ -51,6 +51,8 @@ import {
   ambientStarterRequirement,
   DRAFT_REQUIREMENT_ID_PREFIX,
   recordIsolationRequirement,
+  sessionProvenanceRequirement,
+  strongestIsolationRequirement,
   withAmbientIsolationRequirement,
 } from "./isolation-requirement.js";
 import { lookupSessionStart } from "./sessions.js";
@@ -346,13 +348,18 @@ function buildEventReader(
   const db = (services as { db?: Services["db"] }).db;
   if (!db) return undefined;
   return (sessionId: string): T0EventRow[] => {
+    // #713 r15: the window bounds and orders by the server-assigned ingest_ts,
+    // never the caller-supplied ts. A planted event could otherwise hold its
+    // place in the window indefinitely (ts far in the future) or crowd the
+    // scan cap with events dated far in the past; ingest_ts is written by the
+    // daemon at normalize time and indexed.
     const rows = db
       .query(
         `SELECT source, event_type, payload_json
            FROM t0_events
-          WHERE session_id = ? AND ts >= ?
+          WHERE session_id = ? AND ingest_ts >= ?
             AND (source_detail IS NULL OR source_detail NOT LIKE 'workflow:%')
-          ORDER BY ts ASC, event_id ASC
+          ORDER BY ingest_ts ASC, event_id ASC
           LIMIT ?`,
       )
       .all(sessionId, timeCutoff, maxEvents + 1) as T0EventRow[];
@@ -415,7 +422,9 @@ export async function fileSessionSummarizeStumbles(opts: {
 }): Promise<void> {
   const extractor = opts.extractor ?? extractStumblesFromSession;
   const filer = opts.filer ?? fileTaskDraftObservation;
-  const now = Date.now();
+  // #713 r15: the window is anchored on the server clock, the same clock that
+  // stamps ingest_ts, so caller-supplied ts values never widen it.
+  const now = opts.services.clock().getTime();
   const timeCutoff = new Date(now - EVENT_TIME_WINDOW_MS_DEFAULT).toISOString();
   const maxEvents = MAX_EVENTS_SCANNED_DEFAULT;
 
@@ -454,6 +463,21 @@ export async function fileSessionSummarizeStumbles(opts: {
       filtered_by: ["source_allowlist", "type_allowlist", "time_window"],
     };
 
+    // #713 r15: the drafts' requirement keys off the content's provenance,
+    // merged strongest-wins with the trigger caller's ambient. Observations
+    // written under a t1 ambient record a session provenance stamp at the
+    // observations boundary, so a constrained caller planting text into this
+    // session escalates these drafts instead of the summary filing them
+    // unconstrained. The db guard mirrors buildEventReader: Services mocks
+    // in tests may carry no db handle.
+    const db = (opts.services as { db?: Services["db"] }).db;
+    const contentProvenance =
+      db === undefined ? null : sessionProvenanceRequirement(opts.services, opts.sessionId);
+    const ambientRequirement = strongestIsolationRequirement(
+      opts.ambientIsolationRequirement ?? null,
+      contentProvenance,
+    );
+
     for (const candidate of capped) {
       await fileOneStumbleDraft(
         filer,
@@ -462,7 +486,7 @@ export async function fileSessionSummarizeStumbles(opts: {
         opts.project,
         candidate,
         provenance,
-        opts.ambientIsolationRequirement,
+        ambientRequirement ?? undefined,
       );
     }
   } catch (err: unknown) {

@@ -16,6 +16,7 @@ import { json } from "./_helpers.js";
 import { chainStartInternal } from "./chains.js";
 import {
   ambientStarterRequirement,
+  recordIsolationRequirement,
   withAmbientIsolationRequirement,
 } from "./isolation-requirement.js";
 
@@ -316,24 +317,40 @@ export async function maestroSessionStartAdhocRoute(
     );
   }
 
-  const created = taskWriter.file({
-    prompt: parsed.data.message,
-    project_id: resolvedProject.project_id,
-    kind: "orchestrate",
-    eligibility: { allow_agents: [parsed.data.agent_id] },
-    bounds: {
-      wall_clock_ms: parsed.data.wall_clock_budget_ms,
-      cost_cents: parsed.data.cost_budget_cents,
-      max_sub_dispatches: parsed.data.sub_dispatch_budget,
-    },
-    created_by_kind: "human",
-    created_by_id: "maestro.session.start_adhoc",
-  });
-
   // #713: the adhoc session's chain is started on the caller's behalf, so it
   // inherits the caller's ambient isolation requirement (worker-held or the
   // dispatch its MCP declares), strongest-wins.
   const ambientRequirement = ambientStarterRequirement(req, services);
+
+  const created = taskWriter.file(
+    {
+      prompt: parsed.data.message,
+      project_id: resolvedProject.project_id,
+      kind: "orchestrate",
+      eligibility: { allow_agents: [parsed.data.agent_id] },
+      bounds: {
+        wall_clock_ms: parsed.data.wall_clock_budget_ms,
+        cost_cents: parsed.data.cost_budget_cents,
+        max_sub_dispatches: parsed.data.sub_dispatch_budget,
+      },
+      created_by_kind: "human",
+      created_by_id: "maestro.session.start_adhoc",
+    },
+    {
+      // #713 r15: the filed task must carry the ambient requirement too, not
+      // just the inline chain — a later dispatch of the same task (lease
+      // released, reactor backlog) would otherwise run unconstrained.
+      beforePublish: (filedTaskId): void => {
+        if (ambientRequirement === null || ambientRequirement === "none") return;
+        recordIsolationRequirement(
+          services,
+          filedTaskId,
+          ambientRequirement,
+          services.clock().toISOString(),
+        );
+      },
+    },
+  );
   const dispatched = await orchestrateOneTask(created.task_id, {
     db: services.db,
     sessions: maestroSessions,

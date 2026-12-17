@@ -32,7 +32,7 @@ function wireChainStartRuntime(services: Services): void {
   services.agentchatConfig = {
     agents: [
       {
-        name: "codex",
+        name: "fixture-agent",
         roles: [],
         adapter: "stdio-acp",
         enforces_permission_profiles: [],
@@ -266,7 +266,7 @@ test("GET /handoffs/events carries the isolation requirement on the row chain_st
 
   const start = await chainStartFromInput(
     {
-      initial_agent: "codex",
+      initial_agent: "fixture-agent",
       message: "run the heavy suite",
       use_worktree: false,
       task_type: "implement_substantial",

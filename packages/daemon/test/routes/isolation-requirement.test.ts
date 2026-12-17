@@ -13,7 +13,11 @@ import {
   handoffsListPendingRoute,
   handoffsStatusRoute,
 } from "@src/routes/handoffs.js";
-import { isolationRequirementOf, isolationStateOf } from "@src/routes/isolation-requirement.js";
+import {
+  isolationRequirementOf,
+  isolationStateOf,
+  WORKER_HELD_COOLDOWN_MS,
+} from "@src/routes/isolation-requirement.js";
 import { createDaemonFetchHandler, type DaemonServices } from "@src/serve.js";
 
 const SHARED_TOKEN = "shared-test-token";
@@ -46,7 +50,7 @@ function isolationStateOfHandoff(handoffId: string): string | null {
 
 function baseStart(extra: Record<string, unknown> = {}): Record<string, unknown> {
   return {
-    initial_agent: "codex",
+    initial_agent: "fixture-agent",
     message: "run the heavy suite",
     use_worktree: false,
     task_type: "implement_substantial",
@@ -65,7 +69,7 @@ function wireRuntimeStubs(s: Services): void {
   s.agentchatConfig = {
     agents: [
       {
-        name: "codex",
+        name: "fixture-agent",
         roles: [],
         adapter: "stdio-acp",
         enforces_permission_profiles: [],
@@ -211,8 +215,8 @@ describe("POST /handoffs isolation_requirement", () => {
   test("a child task copies the requirement when unset and persists it", async () => {
     const parent = await seedParent();
     const res = await createHandoff({
-      from: "codex",
-      to: "codex",
+      from: "fixture-agent",
+      to: "fixture-agent",
       message: "child hop",
       conversation_id: parent.conversationId,
       triggered_by_event_id: "e-child",
@@ -226,8 +230,8 @@ describe("POST /handoffs isolation_requirement", () => {
   test("agent output cannot lower the requirement on a child handoff", async () => {
     const parent = await seedParent();
     const res = await createHandoff({
-      from: "codex",
-      to: "codex",
+      from: "fixture-agent",
+      to: "fixture-agent",
       message: "child hop without isolation",
       conversation_id: parent.conversationId,
       triggered_by_event_id: "e-child",
@@ -254,8 +258,8 @@ describe("POST /handoffs isolation_requirement", () => {
         method: "POST",
         headers: { authorization: `Bearer ${worker_token}` },
         body: JSON.stringify({
-          from: "codex",
-          to: "codex",
+          from: "fixture-agent",
+          to: "fixture-agent",
           message: "child hop without isolation",
           conversation_id: parent.conversationId,
           triggered_by_event_id: "e-child",
@@ -305,8 +309,8 @@ describe("isolation fields on the worker dispatch surfaces", () => {
       new Request("http://x/handoffs", {
         method: "POST",
         body: JSON.stringify({
-          from: "codex",
-          to: "codex",
+          from: "fixture-agent",
+          to: "fixture-agent",
           message: "constrained hop",
           conversation_id: "c1",
           triggered_by_event_id: "e1",
@@ -589,6 +593,84 @@ describe("isolation_state recording from the dispatch event stream", () => {
     const body = (await res.json()) as { handoff_id: string };
     expect(isolationOf(body.handoff_id)).toBeNull();
   });
+
+  // #713 r15: completing, failing or expiring a t1 dispatch must not shed the
+  // requirement while the same worker credential lives on — the executed
+  // work's instructions are already in the tree, and the worker could open an
+  // unconstrained sibling chain carrying them. The hold decays after
+  // WORKER_HELD_COOLDOWN_MS.
+  async function startAsWorker(workerId: string): Promise<Response> {
+    const fetchHandler = createDaemonFetchHandler({ services, token: SHARED_TOKEN });
+    const { worker_token } = await registerWorkerForTest({
+      baseUrl: "http://x",
+      sharedBearer: SHARED_TOKEN,
+      worker_id: workerId,
+      fetcher: makeFetcher(fetchHandler),
+    });
+    return await fetchHandler(
+      new Request("http://x/chains/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${worker_token}` },
+        body: JSON.stringify(baseStart()),
+      }),
+    );
+  }
+
+  async function seedTerminalT1(
+    status: "completed" | "failed" | "expired",
+    workerId: string,
+    resolvedAt: string,
+  ): Promise<string> {
+    const held = await seedHandoff();
+    db.query(
+      "UPDATE handoffs SET status = ?, worker_id = ?, resolved_at = ? WHERE handoff_id = ?",
+    ).run(status, workerId, resolvedAt, held);
+    return held;
+  }
+
+  test("a worker that completed its t1 dispatch keeps the held requirement during cool-down", async () => {
+    await seedTerminalT1("completed", "w-completed", new Date().toISOString());
+
+    const res = await startAsWorker("w-completed");
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { handoff_id: string };
+    expect(isolationOf(body.handoff_id)).toBe("t1_required");
+  });
+
+  test("a worker that failed its t1 dispatch keeps the held requirement", async () => {
+    await seedTerminalT1("failed", "w-failed", new Date().toISOString());
+
+    const res = await startAsWorker("w-failed");
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { handoff_id: string };
+    expect(isolationOf(body.handoff_id)).toBe("t1_required");
+  });
+
+  test("the held requirement decays after the cool-down window", async () => {
+    await seedTerminalT1(
+      "completed",
+      "w-decayed",
+      new Date(Date.now() - WORKER_HELD_COOLDOWN_MS - 60 * 60 * 1000).toISOString(),
+    );
+
+    const res = await startAsWorker("w-decayed");
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { handoff_id: string };
+    expect(isolationOf(body.handoff_id)).toBeNull();
+  });
+
+  test("a terminal t1 dispatch held by another worker does not constrain this worker", async () => {
+    await seedTerminalT1("completed", "w-other", new Date().toISOString());
+
+    const res = await startAsWorker("w-mine");
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { handoff_id: string };
+    expect(isolationOf(body.handoff_id)).toBeNull();
+  });
 });
 
 describe("the isolation requirement cannot be lowered through dispatch events", () => {
@@ -683,8 +765,8 @@ describe("the isolation requirement cannot be lowered through dispatch events", 
         method: "POST",
         headers: { authorization: `Bearer ${worker_token}` },
         body: JSON.stringify({
-          from: "codex",
-          to: "codex",
+          from: "fixture-agent",
+          to: "fixture-agent",
           message: "child hop without isolation",
           conversation_id: services.handoffReader.get(handoffId)?.conversation_id ?? "",
           triggered_by_event_id: "e-child-lower",
@@ -838,8 +920,8 @@ describe("the ambient handoff header raises parentless POST /handoffs", () => {
       method: "POST",
       headers: { "content-type": "application/json", ...headers },
       body: JSON.stringify({
-        from: "codex",
-        to: "codex",
+        from: "fixture-agent",
+        to: "fixture-agent",
         message: "parentless hop",
         conversation_id: "c-parentless",
         triggered_by_event_id: `e-${Math.random().toString(36).slice(2)}`,

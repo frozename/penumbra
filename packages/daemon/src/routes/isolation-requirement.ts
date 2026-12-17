@@ -190,17 +190,37 @@ export function recordIsolationRequirement(
  * start would let a constrained dispatch's worker open an unconstrained sibling
  * chain. A worker instead inherits the strictest requirement among the handoffs
  * it currently holds.
+ *
+ * #713 r15: "holds" extends past the dispatched state. Completing, failing or
+ * expiring a t1 dispatch must not shed the requirement while the same worker
+ * credential lives on: the executed work's instructions are already in the
+ * tree, and the worker could immediately open an unconstrained sibling chain
+ * carrying them. The hold persists for WORKER_HELD_COOLDOWN_MS past the
+ * terminal timestamp, then decays. An unbounded taint would break the
+ * side-by-side pattern — one worker seat holding t1 and unconstrained
+ * dispatches at once (see hostExecutionIsolationRefusal) — and the worker
+ * credential has to be read off the host, which agentchat never hands to the
+ * agent. Orphan-exhausted rows clear worker_id by design
+ * (requeueOrphanedDispatch / failOrphanedDispatchExhausted): the system has
+ * already declared that worker gone and the restart flow re-issues the
+ * dispatches, so they drop out of the hold.
  */
+export const WORKER_HELD_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+
 export function workerHeldRequirement(
   services: IsolationDb,
   worker_id: string,
 ): IsolationRequirement | null {
+  const cooldownCutoff = new Date(Date.now() - WORKER_HELD_COOLDOWN_MS).toISOString();
   const rows = services.db
-    .query<
-      { handoff_id: string },
-      [string]
-    >(`SELECT handoff_id FROM handoffs WHERE worker_id = ? AND status = 'dispatched'`)
-    .all(worker_id);
+    .query<{ handoff_id: string }, [string, string]>(
+      `SELECT handoff_id FROM handoffs
+        WHERE worker_id = ?
+          AND (status = 'dispatched'
+            OR (status IN ('completed', 'failed', 'expired')
+              AND (resolved_at IS NULL OR resolved_at >= ?)))`,
+    )
+    .all(worker_id, cooldownCutoff);
   let held: IsolationRequirement | null = null;
   for (const row of rows) {
     const requirement = isolationRequirementOf(services, row.handoff_id);
@@ -218,6 +238,45 @@ export function workerHeldRequirement(
  * this key (see observations.ts).
  */
 export const DRAFT_REQUIREMENT_ID_PREFIX = "draft:";
+
+/**
+ * #713 r15: content provenance for observation sessions. Every t0 event
+ * written under a t1 ambient records against its session_id under the
+ * "session:" namespace, and the session-summarize filer merges the strongest
+ * recorded value onto the drafts it files. That keys a draft's requirement to
+ * where its content came from rather than to whoever triggered the summary: a
+ * constrained caller planting text into a session it does not own escalates
+ * that session's drafts to t1_required instead of letting them flow into an
+ * unconstrained orchestrate task.
+ *
+ * The complementary refuse-the-write fix direction is undeterminable at this
+ * boundary: the daemon has no session-to-owner registry, and normalize()
+ * rewrites user_id and machine_id to the local machine for every caller, so
+ * no stored signal distinguishes a caller's own session from someone else's.
+ * The provenance stamp is what makes the planted write harmless.
+ */
+export const SESSION_REQUIREMENT_ID_PREFIX = "session:";
+
+export function recordSessionContentProvenance(
+  services: Pick<Services, "dispatchEventLog">,
+  sessionId: string,
+  ts: string,
+): void {
+  recordIsolationRequirement(
+    services,
+    SESSION_REQUIREMENT_ID_PREFIX + sessionId,
+    "t1_required",
+    ts,
+  );
+}
+
+/** The provenance requirement recorded for a session, or null. */
+export function sessionProvenanceRequirement(
+  services: IsolationDb,
+  sessionId: string,
+): IsolationRequirement | null {
+  return isolationRequirementOf(services, SESSION_REQUIREMENT_ID_PREFIX + sessionId);
+}
 
 /**
  * #713 r12: the event kind(s) the dispatch retention worker must never prune
@@ -409,6 +468,31 @@ export function hostExecutionIsolationRefusal(
         code: "isolation_required",
         message:
           "this request would run on the daemon host, but the dispatch requires t1 isolation; a sandbox refusal must never fall back to host execution",
+      },
+    },
+    409,
+  );
+}
+
+/**
+ * #713 r15: dispatch_land is the MCP-reachable route by which a constrained
+ * dispatch gets its branch merged into the shared checkout, where every later
+ * unconstrained dispatch and local heavy command loads it — and force:true
+ * skips every verdict gate. Any land initiated by a caller that is itself
+ * under a t1 ambient is refused. Operators and the t0 maestro (no t1 ambient)
+ * still land t1 branches on the constrained work's behalf, which is how t1
+ * work is meant to reach main. The shared config token's ambient header is
+ * voluntary by design, so this gate closes the MCP-mediated route, not a raw
+ * token holder.
+ */
+export function dispatchLandIsolationRefusal(req: Request, services: IsolationDb): Response | null {
+  if (ambientStarterRequirement(req, services) !== "t1_required") return null;
+  return json(
+    {
+      error: {
+        code: "isolation_required",
+        message:
+          "dispatch_land is refused from a t1_required ambient: a constrained dispatch cannot merge its branch into the shared checkout; an operator must land it",
       },
     },
     409,

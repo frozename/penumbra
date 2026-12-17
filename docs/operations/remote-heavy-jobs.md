@@ -51,6 +51,44 @@ Set `shadow_snapshot_max_bytes` (default 536870912), `shadow_snapshot_max_files`
 
 Known limitations: one unrepresentable entry (a gitlink, special file, escaping symlink, or non-UTF-8 name) fails the entire comparison closed with a named reason, so repositories with submodules are not shadowed. `backend: shadow` remains the configuration value for this comparison mode; individual logs identify the primary and shadow legs.
 
+## Isolation requirements (t1)
+
+A dispatch can require that its heavy commands never run unconfined. The dispatcher sets `isolation_requirement: "t1_required"` on `chain_start` (MCP or daemon); the requirement rides on the handoff and the dispatch event stream, and every follow-on hop, child task, workflow, plan, long-lived tick and task draft started from inside that dispatch inherits it strongest-wins. Nothing downstream — hop bodies, agent output, or a worker-token principal — can lower it.
+
+When a handoff carries the requirement:
+
+- Heavy commands never run unconfined. A sandbox refusal, a DEFER, a did-not-run exit, a kill switch (`PENUMBRA_REMOTE_HEAVY=0`, `TESTHOST_DISABLE=1`, the disable file), `heavy_jobs.remote.enabled: false`, or unset `heavy_jobs.remote.terminals` all end as `sandbox.blocked` instead of falling back to the local runner. Only `not_heavy` commands stay local.
+- Only `backend: llamactl` leases satisfy the requirement; `testhost` and `shadow` block with `no_t1_backend`.
+- Build-class commands, including `tsc -b`, block with `no_build_class_offered` until the sandbox offers a build class.
+- Refusals carrying `retry_after` retry inside the attempt's wall-clock budget. When the budget runs out, the handoff reports `isolation_state: "blocked_isolation_timeout"`.
+- Host-spawning routes (`shell_run`, `fs_exec`, the host-exec handoff routes, and `dispatch_land`) refuse a t1 caller or a t1 target with 409 `isolation_required`. An operator or the t0 maestro — a caller with no t1 ambient — still lands t1 work on its behalf.
+
+### Seeing that enforcement happens
+
+Three dispatch-event kinds record it. Query one handoff's stream with `GET /dispatch/audit?handoff_id=<id>`, or read the `dispatch_events` table directly:
+
+- `dispatch.isolation_requirement` — the requirement recorded on a handoff, draft or session (`meta` carries `requirement`). These records are exempt from dispatch-events retention.
+- `sandbox.refused` — a sandbox refusal inside a t1 attempt, with the refusal reason and any `retry_after`.
+- `sandbox.blocked` — the command ended blocked without a local fallback, with the block reason (`no_t1_backend`, `no_build_class_offered`, kill switch, and so on).
+
+### Fleet-wide switch: `heavy_jobs.remote.on_refusal`
+
+- `local` (the default, and the value when unset): a refusal falls back to the local heavy path as today, unless the handoff itself carries the requirement.
+- `block`: a refusal never falls back to the host for any handoff. Handoffs without `t1_required` can still use a non-T1 remote backend.
+
+To roll back the fleet-wide switch, remove `on_refusal: block` and reload the daemon config. Requirements already recorded on in-flight handoffs keep applying to those handoffs.
+
+### Behaviour changes that apply to every caller
+
+Two hardening changes are not gated on the requirement:
+
+- Task draft ids are stored and looked up in canonical lowercase.
+- The stuck-refining sweeper and the session-summarize stumble window decide on the server-side ingest time (`t0_events.ingest_ts`) instead of the caller-supplied `ts`.
+
+### Rollback
+
+The feature is additive and off by default. With default config and no requirement set, heavy-command routing behaves exactly as before. To revert behaviour without reverting code, leave `isolation_requirement` unset and `on_refusal` at `local`. Reverting the feature's commits is safe: no schema migration was added, and the extra dispatch-event kinds left in storage are ignored by older daemons.
+
 ## Backgrounded commands
 
 `nohup` and background `&` heavy commands are never routed remotely. Without `setsid`, Penumbra keeps the local heavy gate held after the shell exits until the background process group is empty, bounded by the terminal timeout. A `setsid` heavy command is refused before spawning because it escapes process-group tracking and therefore the heavy-job gate.

@@ -2182,6 +2182,125 @@ describe("dispatchLandRoute", () => {
     expect(body.error.code).toBe("principal_forbidden");
   });
 
+  // #713 r15: dispatch_land is the MCP-reachable route by which a constrained
+  // dispatch merges its branch into the shared checkout, where every later
+  // unconstrained dispatch and local heavy command loads it. Any land from a
+  // t1 ambient is refused; operators and the t0 maestro still land t1 work.
+  function recordT1Requirement(svc: Services, handoffId: string): void {
+    svc.dispatchEventLog.record({
+      handoff_id: handoffId,
+      source: "daemon",
+      kind: "dispatch.isolation_requirement",
+      ts: "2026-05-08T00:00:00.000Z",
+      meta: { requirement: "t1_required" },
+    });
+  }
+
+  test("refuses a t1-ambient caller with 409 even under force", async () => {
+    const svc = services();
+    seedHandoff(svc, "h-t1-forced", "c-t1-forced");
+    recordT1Requirement(svc, "h-t1-forced");
+
+    let runGitCalled = false;
+    const res = await dispatchLandRoute(
+      landReq("http://x/dispatch/land", {
+        method: "POST",
+        headers: { "x-penumbra-handoff-id": "h-t1-forced" },
+        body: JSON.stringify({ handoff_id: "h-t1-forced", force: true }),
+      }),
+      svc,
+      landDeps({
+        runGit: () => {
+          runGitCalled = true;
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      }),
+    );
+
+    expect(res.status).toBe(409);
+    expect(runGitCalled).toBe(false);
+    const body = await readJsonAs<ErrorEnvelope>(res);
+    expect(body.error.code).toBe("isolation_required");
+  });
+
+  test("refuses a t1-ambient caller for a plain squash land", async () => {
+    const svc = services();
+    seedHandoff(svc, "h-t1-squash", "c-t1-squash");
+    recordT1Requirement(svc, "h-t1-squash");
+
+    const res = await dispatchLandRoute(
+      landReq("http://x/dispatch/land", {
+        method: "POST",
+        headers: { "x-penumbra-handoff-id": "h-t1-squash" },
+        body: JSON.stringify({ handoff_id: "h-t1-squash" }),
+      }),
+      svc,
+    );
+
+    expect(res.status).toBe(409);
+    const body = await readJsonAs<ErrorEnvelope>(res);
+    expect(body.error.code).toBe("isolation_required");
+  });
+
+  test("refuses a t1-ambient caller in gh mode", async () => {
+    const svc = services();
+    seedHandoff(svc, "h-t1-gh", "c-t1-gh");
+    recordT1Requirement(svc, "h-t1-gh");
+
+    const res = await dispatchLandRoute(
+      landReq("http://x/dispatch/land", {
+        method: "POST",
+        headers: { "x-penumbra-handoff-id": "h-t1-gh" },
+        body: JSON.stringify({ handoff_id: "h-t1-gh", mode: "gh" }),
+      }),
+      svc,
+    );
+
+    expect(res.status).toBe(409);
+    const body = await readJsonAs<ErrorEnvelope>(res);
+    expect(body.error.code).toBe("isolation_required");
+  });
+
+  test("still lands a t1-stamped handoff for an operator with no t1 ambient", async () => {
+    const svc = services();
+    seedHandoff(svc, "h-t1-operator", "c-t1-operator");
+    recordT1Requirement(svc, "h-t1-operator");
+    writeVerdictEvent(svc, {
+      eventId: "v-t1-operator",
+      ts: "2026-05-08T00:01:00.000Z",
+      handoffId: "h-t1-operator",
+      conversationId: "c-t1-operator",
+      typecheck: "pass",
+      tests: "pass",
+    });
+    stubTeardownWorktree(svc, () =>
+      Promise.resolve({ worktreeRemoved: true, branchDeleted: true }),
+    );
+
+    const res = await dispatchLandRoute(
+      landReq("http://x/dispatch/land", {
+        method: "POST",
+        body: JSON.stringify({
+          handoff_id: "h-t1-operator",
+          commit_message: "feat(core): land the constrained work",
+          mode: "ff",
+          delete_branch: true,
+        }),
+      }),
+      svc,
+      landDeps({
+        runGit: (args: string[]) => {
+          if (args[0] === "rev-parse") {
+            return { code: 0, stdout: "sha\n", stderr: "" };
+          }
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      }),
+    );
+
+    expect(res.status).toBe(202);
+  });
+
   test("returns 409 merge_conflict with conflicted files, resets squash state, and allows a second land", async () => {
     const svc = services();
     seedHandoff(svc, "h-4", "c-4");

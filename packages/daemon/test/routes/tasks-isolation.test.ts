@@ -40,7 +40,7 @@ beforeAll(() => {
 const START_MS = new Date("2026-11-17T12:00:00.000Z").getTime();
 
 const ORCHESTRATOR: AgentDescriptor = {
-  name: "codex",
+  name: "fixture-agent",
   maestro_capable: true,
   tags: ["typescript"],
   tier: "standard",
@@ -78,7 +78,7 @@ function setup(): Ctx {
     embedder: new TestEmbedder({ dim: 384 }),
     clock: (): Date => new Date(START_MS),
     uuid: (): string => `id-${String(++n)}`,
-    agentRegistry: ["codex"],
+    agentRegistry: ["fixture-agent"],
   });
   services.watchdog = {
     recordHeartbeat: (): void => undefined,
@@ -88,7 +88,7 @@ function setup(): Ctx {
     tick: (): Promise<void> => Promise.resolve(),
   };
   services.agentchatConfig = {
-    agents: [{ name: "codex", roles: [], maestro_capable: true }],
+    agents: [{ name: "fixture-agent", roles: [], maestro_capable: true }],
   };
   const bus = new TaskEventBus();
   const taskWriter = new TaskWriter(db, {
@@ -150,7 +150,7 @@ function fileTaskRequest(
 
 const ORCHESTRATE_BODY = {
   kind: "orchestrate",
-  eligibility: { allow_agents: ["codex"] },
+  eligibility: { allow_agents: ["fixture-agent"] },
 };
 
 test("POST /tasks records the ambient isolation requirement on the task id", async () => {
@@ -297,7 +297,7 @@ test("refiner auto-promotion inherits the source draft's recorded requirement", 
 
   const { req, file } = fileTaskRequest({
     origin: `draft:${DRAFT_ID}`,
-    eligibility: { allow_agents: ["codex"] },
+    eligibility: { allow_agents: ["fixture-agent"] },
   });
   const res = await file(ctx);
   expect(res.status).toBe(201);
@@ -331,7 +331,7 @@ test("a raise field cannot lower a worker-held requirement", async () => {
     project_id: "penumbra",
     conversation_id: "conv-held",
     from: "user",
-    to: "codex",
+    to: "fixture-agent",
     to_role: null,
     message: "held dispatch",
     triggered_by_event_id: "evt-held",
@@ -421,7 +421,7 @@ test("a task draft written under an ambient t1_required dispatch records the req
   const { req, file } = fileTaskRequest({
     origin: `draft:${DRAFT_ID}`,
     kind: "orchestrate",
-    eligibility: { allow_agents: ["codex"] },
+    eligibility: { allow_agents: ["fixture-agent"] },
   });
   const promoted = await file(ctx);
   expect(promoted.status).toBe(201);
@@ -439,7 +439,7 @@ test("a task draft written with no ambient header records no requirement", async
   const { req, file } = fileTaskRequest({
     origin: `draft:${DRAFT_ID}`,
     kind: "orchestrate",
-    eligibility: { allow_agents: ["codex"] },
+    eligibility: { allow_agents: ["fixture-agent"] },
   });
   const promoted = await file(ctx);
   expect(promoted.status).toBe(201);
@@ -465,7 +465,7 @@ test("an ambient header for a none handoff cannot lower a worker-held requiremen
     project_id: "penumbra",
     conversation_id: "conv-held",
     from: "user",
-    to: "codex",
+    to: "fixture-agent",
     to_role: null,
     message: "held dispatch",
     triggered_by_event_id: "evt-held",
@@ -682,7 +682,7 @@ test("an uppercase variant cannot re-post a pending draft or promote an attacker
   const { req, file } = fileTaskRequest({
     origin: `draft:${DRAFT_ID_LETTERS.toUpperCase()}`,
     prompt: "refined task idea",
-    eligibility: { allow_agents: ["codex"] },
+    eligibility: { allow_agents: ["fixture-agent"] },
   });
   const promoted = await file(ctx);
   expect(promoted.status).toBe(201);
@@ -828,7 +828,7 @@ test("retention past the window cannot un-stamp a t1 draft before a header-less 
   const { req, file } = fileTaskRequest({
     origin: `draft:${DRAFT_ID}`,
     kind: "orchestrate",
-    eligibility: { allow_agents: ["codex"] },
+    eligibility: { allow_agents: ["fixture-agent"] },
   });
   const promoted = await file(ctx);
   expect(promoted.status).toBe(201);
@@ -904,7 +904,7 @@ test("the refining-stuck re-pend after retention cannot file an unconstrained t1
   const { req, file } = fileTaskRequest({
     origin: `draft:${DRAFT_ID}`,
     kind: "orchestrate",
-    eligibility: { allow_agents: ["codex"] },
+    eligibility: { allow_agents: ["fixture-agent"] },
   });
   const promoted = await file(ctx);
   expect(promoted.status).toBe(201);
@@ -994,7 +994,7 @@ test("the forged-ts refining chain cannot un-stamp a t1 draft before the real wi
   const { req, file } = fileTaskRequest({
     origin: `draft:${DRAFT_ID}`,
     kind: "orchestrate",
-    eligibility: { allow_agents: ["codex"] },
+    eligibility: { allow_agents: ["fixture-agent"] },
   });
   const promoted = await file(ctx);
   expect(promoted.status).toBe(201);

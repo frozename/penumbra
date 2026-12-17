@@ -1,3 +1,5 @@
+import type { IsolationRequirement } from "@penumbra/api-contract";
+
 import {
   LONG_LIVED_TICK_STATUS_EVENT_TYPE,
   normalize,
@@ -18,6 +20,7 @@ import {
   DRAFT_REQUIREMENT_ID_PREFIX,
   isolationRequirementOf,
   recordIsolationRequirement,
+  recordSessionContentProvenance,
 } from "./isolation-requirement.js";
 export async function observationsRoute(req: Request, services: Services): Promise<Response> {
   const raw = await safeJson(req);
@@ -64,7 +67,10 @@ export async function observationsRoute(req: Request, services: Services): Promi
     redactor: services.redactor,
   };
   const event = normalize({ ...rewritten.data, ingest_ts: undefined }, ctx);
-  const draftHandling = taskDraftAmbientHandling(event, req, services);
+  // #713 r15: resolve the caller's ambient once per write — it drives both
+  // the task-draft stamping below and the session content provenance record.
+  const ambient = ambientStarterRequirement(req, services);
+  const draftHandling = taskDraftAmbientHandling(event, ambient, services);
   if (draftHandling.kind === "refuse") return draftHandling.response;
   try {
     const eventId = services.t0Writer.write(event);
@@ -76,6 +82,7 @@ export async function observationsRoute(req: Request, services: Services): Promi
         services.clock().toISOString(),
       );
     }
+    maybeRecordSessionProvenance(event, ambient, services);
     return json({ event_id: eventId });
   } catch (err) {
     if (isSqliteError(err)) {
@@ -101,6 +108,22 @@ export async function observationsRoute(req: Request, services: Services): Promi
       );
     }
     throw err;
+  }
+}
+
+// #713 r15: record content provenance for the session so the
+// session-summarize filer stamps drafts with where the content came from,
+// not with whoever triggered the summary. Session ownership is not
+// enforceable at this boundary (see SESSION_REQUIREMENT_ID_PREFIX), so
+// the record is what makes a planted write fail closed — it escalates the
+// victim session's drafts to t1_required instead of refusing the write.
+function maybeRecordSessionProvenance(
+  event: T0EventInput,
+  ambient: IsolationRequirement | null,
+  services: Services,
+): void {
+  if (ambient === "t1_required" && event.session_id) {
+    recordSessionContentProvenance(services, event.session_id, services.clock().toISOString());
   }
 }
 
@@ -134,13 +157,12 @@ type TaskDraftAmbientHandling =
 
 function taskDraftAmbientHandling(
   event: T0EventInput,
-  req: Request,
+  ambient: IsolationRequirement | null,
   services: Services,
 ): TaskDraftAmbientHandling {
   if (event.event_type !== "task_draft") return { kind: "no_stamp" };
   const payload = TaskDraftPayloadSchema.safeParse(event.payload_json);
   if (!payload.success) return { kind: "no_stamp" };
-  const ambient = ambientStarterRequirement(req, services);
   if (ambient !== "t1_required") return { kind: "no_stamp" };
   const draftId = payload.data.draft_id;
   if (services.taskDraftReader.getPromotionInfo(draftId).exists) {

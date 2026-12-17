@@ -18,6 +18,7 @@ import {
   landConcurrentPrsFinder,
   type LandConcurrentPrsWarning,
 } from "./dispatch-land-concurrent-prs.js";
+import { dispatchLandIsolationRefusal } from "./isolation-requirement.js";
 import { memoryVerifyAuthorizeRoute } from "./memory-verify.js";
 import {
   agenticSeatPredicate,
@@ -605,6 +606,11 @@ export async function dispatchLandRoute(
   if (!parsed.success) {
     return json({ error: { code: "invalid_params", issues: parsed.error.issues } }, 400);
   }
+
+  // #713 r15: a caller under a t1 ambient can never land, force or not — the
+  // merged branch would be loaded by every later unconstrained dispatch.
+  const isolationRefusal = dispatchLandIsolationRefusal(req, services);
+  if (isolationRefusal) return isolationRefusal;
 
   const { handoff_id, commit_message, mode, delete_branch, force, reject_if_held } = parsed.data;
   const now = deps?.now ?? services.clock;
