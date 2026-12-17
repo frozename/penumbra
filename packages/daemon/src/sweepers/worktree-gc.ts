@@ -139,6 +139,11 @@ function buildDefaultBranchLandedCheck(
         execFile(cmd, ["-C", mainRepoDir, ...args], {
           ...opts,
           encoding: opts?.encoding ?? "utf8",
+          // The probe subcommands (merge-base, diff A...B, merge-tree,
+          // rev-parse) run no hooks, but the runner binary arrives as a
+          // parameter: fence it so no future subcommand can reach an
+          // agent-authored hook or fsmonitor helper.
+          env: hooklessGitEnv(),
         }),
       mainRepoDir,
       branch,
