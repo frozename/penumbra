@@ -1075,3 +1075,64 @@ test("a plan with no ambient requirement fires unconstrained tasks", async () =>
   expect(recorded).toHaveLength(0);
   db.close();
 });
+
+// #713 r8: fireLeaf must record the task requirement in the filer's
+// beforePublish hook, not after file() returns. If bindTaskToBoard throws
+// (a concurrent cancel, SQLITE_BUSY), the already-published orchestrate task
+// must not fail open to an unconstrained dispatch.
+test("a throwing bindTaskToBoard still leaves the requirement recorded before publish", async () => {
+  const db = makeDb();
+  class ThrowingPlanWriter extends PlanWriter {
+    override bindTaskToBoard(plan_id: string, task_meta_id: string, task_id: string): void {
+      void plan_id;
+      void task_meta_id;
+      void task_id;
+      throw new Error("concurrent cancel");
+    }
+  }
+  const plans = new ThrowingPlanWriter(db);
+  const bus = new TaskEventBus();
+  const taskWriter = new TaskWriter(db, {
+    bus,
+    resolveAgent: (name: string) => ({ name, maestro_capable: true }),
+  });
+  plans.register({
+    plan_id: "p-throw",
+    file_path: makePlanFile("p-throw.md"),
+    home_project: "penumbra",
+    tasks: [{ task_meta_id: "1.1", project_id: "penumbra" }],
+  });
+
+  const recordedAtPublish = new Map<string, string | null>();
+  bus.subscribe((event) => {
+    if (event.kind !== "filed") return false;
+    recordedAtPublish.set(event.task_id, recorded.get(event.task_id) ?? null);
+    return false;
+  });
+  const recorded = new Map<string, string>();
+  const sweeper = createPlanRuntimeSweeper({
+    db,
+    plans,
+    taskWriter,
+    planParser: fakeParser({ plan_id: "p-throw", home_project: "penumbra" }, [
+      { ...baseTask, id: "1.1", depends_on: [] },
+    ]),
+    isolationRequirement: {
+      of: () => "t1_required",
+      record: (task_id, requirement) => {
+        recorded.set(task_id, requirement);
+      },
+    },
+  });
+
+  const r1 = await sweeper.tick();
+  expect(r1.fired).toEqual([]);
+  expect(recorded.size).toBe(1);
+  // The filed event was published even though the bind threw, and the
+  // requirement was already on the store when the bus surfaced it.
+  expect(recordedAtPublish.size).toBe(1);
+  const [filedTaskId, requirementAtEmit] = [...recordedAtPublish.entries()][0]!;
+  expect(requirementAtEmit).toBe("t1_required");
+  expect(recorded.get(filedTaskId)).toBe("t1_required");
+  db.close();
+});
