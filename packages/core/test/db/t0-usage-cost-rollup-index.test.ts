@@ -46,9 +46,9 @@ const COVERING_ROLLUP_SQL = `
       MAX(CASE WHEN lane = 'cloud' THEN cost_usd END) AS handoff_cost_usd_billed,
       MAX(CASE WHEN lane = 'cli-subscription' THEN cost_usd END) AS handoff_cost_usd_synth,
       MAX(${USED_EXPR}) AS handoff_tokens,
-      MAX(${INPUT_EXPR}) AS handoff_input_tokens,
-      MAX(${CACHE_READ_EXPR}) AS handoff_tokens_cache_read,
-      MAX(${CACHE_WRITE_EXPR}) AS handoff_tokens_cache_write
+      SUM(${INPUT_EXPR}) AS handoff_input_tokens,
+      SUM(${CACHE_READ_EXPR}) AS handoff_tokens_cache_read,
+      SUM(${CACHE_WRITE_EXPR}) AS handoff_tokens_cache_write
     FROM t0_events
     WHERE event_type = 'usage-update'
       AND ts >= ?
@@ -59,7 +59,9 @@ const COVERING_ROLLUP_SQL = `
       model
   `;
 
-// Pre-change query text, frozen as the result-equivalence oracle.
+// Unguarded query text, frozen as the result-equivalence oracle. Token counts
+// are per-call / per-window increments, so they are summed per handoff; `used`
+// and cost keep MAX.
 const ORACLE_SQL = `
     SELECT
       COALESCE(json_extract(payload_json, '$.handoff_id'), event_id) AS handoff_key,
@@ -69,9 +71,9 @@ const ORACLE_SQL = `
       MAX(CASE WHEN lane = 'cloud' THEN cost_usd END) AS handoff_cost_usd_billed,
       MAX(CASE WHEN lane = 'cli-subscription' THEN cost_usd END) AS handoff_cost_usd_synth,
       MAX(CAST(json_extract(payload_json, '$.used') AS INTEGER)) AS handoff_tokens,
-      MAX(COALESCE(CAST(json_extract(payload_json, '$.tokens_input') AS INTEGER), tokens_in, 0)) AS handoff_input_tokens,
-      MAX(COALESCE(CAST(json_extract(payload_json, '$.tokens_cache_read') AS INTEGER), 0)) AS handoff_tokens_cache_read,
-      MAX(COALESCE(CAST(json_extract(payload_json, '$.tokens_cache_write') AS INTEGER), 0)) AS handoff_tokens_cache_write
+      SUM(COALESCE(CAST(json_extract(payload_json, '$.tokens_input') AS INTEGER), tokens_in, 0)) AS handoff_input_tokens,
+      SUM(COALESCE(CAST(json_extract(payload_json, '$.tokens_cache_read') AS INTEGER), 0)) AS handoff_tokens_cache_read,
+      SUM(COALESCE(CAST(json_extract(payload_json, '$.tokens_cache_write') AS INTEGER), 0)) AS handoff_tokens_cache_write
     FROM t0_events
     WHERE event_type = 'usage-update'
       AND ts >= ?
@@ -302,6 +304,12 @@ test("recentCost totals over the rollup path match hand-computed expectations", 
   expect(out.total_tokens_used).toBe(150 + 50 + 10 + 5);
   expect(out.total_cost_usd_billed).toBeCloseTo(0.7 + 0.1 + 0.02, 10);
   expect(out.total_cost_usd_synth).toBeCloseTo(0.3, 10);
+  // Token counts are summed per handoff: (h1, anthropic/claude) e1 100 + e2
+  // tokens_in fallback 150; cache read 40 + 80.
+  // e8 (tokens_in 7) is its own handoff under the same model.
+  const claude = out.by_provider_model.find((r) => r.model === "claude");
+  expect(claude?.tokens_cache_read).toBe(40 + 80);
+  expect(claude?.cache_read_pct).toBeCloseTo(120 / (120 + 100 + 150 + 7), 10);
 });
 
 test("malformed payloads group under event_id instead of aborting the read", () => {

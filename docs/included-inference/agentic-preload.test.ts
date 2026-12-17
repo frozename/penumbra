@@ -16,6 +16,7 @@ const BASE = "http://127.0.0.1:7947/included/v1/";
 
 type Step =
   | { method: string; path: string; body?: Record<string, unknown>; sleep_ms?: number }
+  | { upstream_calls: true }
   | {
       parallel: { method: string; path: string; body?: Record<string, unknown> }[];
     };
@@ -152,6 +153,42 @@ describe("agentic preload", () => {
     for (const r of requests.slice(0, 25)) expect(r.status).toBe(200);
     expect(requests[25]?.error).toContain("post cap");
     expect(requests[25]?.error).toContain("25");
+  });
+
+  test("the 26th POST under the default cap never reaches the relay", () => {
+    const h = harness();
+    dirs.push(h.dir);
+    const steps: Step[] = [];
+    for (let i = 0; i < 26; i++) steps.push(post("messages", {}));
+    steps.push({ upstream_calls: true });
+    const result = h.run(h.root, steps);
+    expect(result.exitCode).toBe(0);
+    const requests = JSON.parse(result.stdout.toString()) as {
+      status?: number;
+      error?: string;
+      upstream_calls?: number;
+    }[];
+    expect(requests[25]?.error).toContain("post cap 25 reached");
+    // Refused before the upstream fetch: the relay saw exactly the 25 admitted calls.
+    expect(requests[26]?.upstream_calls).toBe(25);
+  });
+
+  test("an env override of the cap is honoured above and below the default", () => {
+    const h = harness();
+    dirs.push(h.dir);
+    const steps: Step[] = [];
+    for (let i = 0; i < 28; i++) steps.push(post("messages", {}));
+    steps.push({ upstream_calls: true });
+    const result = h.run(h.root, steps, { PENUMBRA_AGENTIC_POST_CAP: "27" });
+    expect(result.exitCode).toBe(0);
+    const requests = JSON.parse(result.stdout.toString()) as {
+      status?: number;
+      error?: string;
+      upstream_calls?: number;
+    }[];
+    for (const r of requests.slice(0, 27)) expect(r.status).toBe(200);
+    expect(requests[27]?.error).toContain("post cap 27 reached");
+    expect(requests[28]?.upstream_calls).toBe(27);
   });
 
   test("refuses concurrent POSTs so the loop stays strictly sequential", () => {

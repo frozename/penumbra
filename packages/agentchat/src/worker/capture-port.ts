@@ -45,6 +45,7 @@ interface RegularNotificationEvent {
   size?: number;
   cumulative_used?: number;
   tokens_input?: number;
+  tokens_output?: number;
   tokens_cache_read?: number;
   tokens_cache_write?: number;
   cost?: { amount: number; currency: string };
@@ -52,7 +53,7 @@ interface RegularNotificationEvent {
 
 type UsageTokenPayload = Pick<
   RegularNotificationEvent,
-  "tokens_cache_read" | "tokens_cache_write" | "tokens_input"
+  "tokens_cache_read" | "tokens_cache_write" | "tokens_input" | "tokens_output"
 >;
 
 export type NotificationEvent =
@@ -136,6 +137,7 @@ function assignFiniteUsageToken(
 function usageTokenPayload(ev: RegularNotificationEvent): UsageTokenPayload {
   const payload: UsageTokenPayload = {};
   assignFiniteUsageToken(payload, "tokens_input", ev.tokens_input);
+  assignFiniteUsageToken(payload, "tokens_output", ev.tokens_output);
   assignFiniteUsageToken(payload, "tokens_cache_read", ev.tokens_cache_read);
   assignFiniteUsageToken(payload, "tokens_cache_write", ev.tokens_cache_write);
   return payload;

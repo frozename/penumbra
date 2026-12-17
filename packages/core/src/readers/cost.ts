@@ -195,6 +195,17 @@ function emptyProviderAgg(provider: string | null): ProviderAgg {
 // index-covered — so handoff_key is wrapped in MAX(), which is the group's
 // constant key either way. The json_valid guards keep malformed payloads from
 // aborting the read (the index build uses the same guards).
+//
+// Aggregation follows what each usage-update field means. `used` is a context
+// occupancy snapshot on the ACP wire, and cost_usd keeps its existing MAX; both
+// are unchanged here. The token counts (tokens_input / the
+// tokens_in column, tokens_cache_read, tokens_cache_write) are increments:
+// per call on the ACP wire and the OpenAI-compatible adapter, per window
+// delta from the usage pollers. They are therefore SUMmed per handoff; MAX
+// kept only the largest call. Per-call tokens_output is read per handoff by
+// readHandoffTokenUsage (handoff-token-usage.ts): adding it here would need a
+// new column in this covering index, which an existing store only gets by
+// rebuilding the index.
 export const PER_HANDOFF_COST_ROLLUP_SQL = `
     SELECT
       MAX(CASE WHEN json_valid(payload_json) THEN COALESCE(json_extract(payload_json, '$.handoff_id'), event_id) ELSE event_id END) AS handoff_key,
@@ -204,9 +215,9 @@ export const PER_HANDOFF_COST_ROLLUP_SQL = `
       MAX(CASE WHEN lane = 'cloud' THEN cost_usd END) AS handoff_cost_usd_billed,
       MAX(CASE WHEN lane = 'cli-subscription' THEN cost_usd END) AS handoff_cost_usd_synth,
       MAX(CASE WHEN json_valid(payload_json) THEN CAST(json_extract(payload_json, '$.used') AS INTEGER) END) AS handoff_tokens,
-      MAX(CASE WHEN json_valid(payload_json) THEN COALESCE(CAST(json_extract(payload_json, '$.tokens_input') AS INTEGER), tokens_in, 0) ELSE COALESCE(tokens_in, 0) END) AS handoff_input_tokens,
-      MAX(CASE WHEN json_valid(payload_json) THEN COALESCE(CAST(json_extract(payload_json, '$.tokens_cache_read') AS INTEGER), 0) ELSE 0 END) AS handoff_tokens_cache_read,
-      MAX(CASE WHEN json_valid(payload_json) THEN COALESCE(CAST(json_extract(payload_json, '$.tokens_cache_write') AS INTEGER), 0) ELSE 0 END) AS handoff_tokens_cache_write
+      SUM(CASE WHEN json_valid(payload_json) THEN COALESCE(CAST(json_extract(payload_json, '$.tokens_input') AS INTEGER), tokens_in, 0) ELSE COALESCE(tokens_in, 0) END) AS handoff_input_tokens,
+      SUM(CASE WHEN json_valid(payload_json) THEN COALESCE(CAST(json_extract(payload_json, '$.tokens_cache_read') AS INTEGER), 0) ELSE 0 END) AS handoff_tokens_cache_read,
+      SUM(CASE WHEN json_valid(payload_json) THEN COALESCE(CAST(json_extract(payload_json, '$.tokens_cache_write') AS INTEGER), 0) ELSE 0 END) AS handoff_tokens_cache_write
     FROM t0_events
     WHERE event_type = 'usage-update'
       AND ts >= ?
@@ -257,18 +268,9 @@ function mergePerHandoffProvider(
       row.handoff_cost_usd_synth,
     );
     existing.handoff_tokens = maxNullable(existing.handoff_tokens, row.handoff_tokens);
-    existing.handoff_input_tokens = Math.max(
-      existing.handoff_input_tokens,
-      row.handoff_input_tokens ?? 0,
-    );
-    existing.handoff_tokens_cache_read = Math.max(
-      existing.handoff_tokens_cache_read,
-      row.handoff_tokens_cache_read ?? 0,
-    );
-    existing.handoff_tokens_cache_write = Math.max(
-      existing.handoff_tokens_cache_write,
-      row.handoff_tokens_cache_write ?? 0,
-    );
+    existing.handoff_input_tokens += row.handoff_input_tokens ?? 0;
+    existing.handoff_tokens_cache_read += row.handoff_tokens_cache_read ?? 0;
+    existing.handoff_tokens_cache_write += row.handoff_tokens_cache_write ?? 0;
   }
   return out;
 }

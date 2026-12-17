@@ -21,6 +21,7 @@ import {
 } from "@penumbra/core";
 
 import { listCappedGroups } from "../services/provider-concurrency.js";
+import { withCapacityGroupOccupancy } from "./capacity-group-occupancy.js";
 import { readFleetPolicySnapshot } from "./fleet-evidence-reader.js";
 
 /**
@@ -358,7 +359,7 @@ export function resolveSingleRoute(
 
   const mode = services.taskRouterConfig?.mode ?? "off";
   if (mode !== "off" && hints !== undefined) {
-    const decision = computeRouterDecision({
+    const rawDecision = computeRouterDecision({
       services,
       mode,
       role,
@@ -370,6 +371,8 @@ export function resolveSingleRoute(
       activeBiases,
       unhealthyAgents,
     });
+    const decision =
+      rawDecision === null ? null : withCapacityGroupOccupancy(services, rawDecision);
     if (decision) {
       if (hints.decisionSink) hints.decisionSink.decision = decision;
       if (mode === "auto") {

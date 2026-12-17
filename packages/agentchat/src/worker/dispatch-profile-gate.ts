@@ -1,3 +1,4 @@
+import { evaluateAgenticSettleRule } from "@penumbra/config";
 import {
   agentEnforcesPermissionProfile,
   type PermissionProfile,
@@ -87,6 +88,43 @@ export function assertDaemonRequiredReadPolicy(opts: {
   ) {
     throw new DaemonReadPolicyMismatchError(opts.agentName);
   }
+}
+
+export class AgenticSettleRuleError extends Error {
+  constructor(
+    readonly agentName: string,
+    detail: string,
+  ) {
+    super(`agentic_settle_rule: agent '${agentName}' cannot run: ${detail}`);
+    this.name = "AgenticSettleRuleError";
+  }
+}
+
+// Re-evaluates settle-before-kill at dispatch, before any spawn. The useful
+// part is the inherited-environment recheck: at config load the worker's own
+// environment is unknown, so a window it could supply is only checked here.
+// The branch for a seat whose read_policy comes only from the daemon is
+// defensive: assertDaemonRequiredReadPolicy runs first and already refuses a
+// local seat that does not declare the daemon's required read_policy.
+export function assertAgenticSettleRule(opts: {
+  seat: {
+    name: string;
+    read_policy?: "deny_sensitive";
+    max_wall_clock_ms?: number;
+    options?: Record<string, unknown>;
+  };
+  daemonRequiredReadPolicy: "deny_sensitive" | null | undefined;
+  inheritedEnv: Readonly<Record<string, string | undefined>>;
+}): void {
+  const { seat } = opts;
+  if (seat.read_policy !== "deny_sensitive" && opts.daemonRequiredReadPolicy !== "deny_sensitive") {
+    return;
+  }
+  const verdict = evaluateAgenticSettleRule(
+    { ...seat, read_policy: "deny_sensitive" },
+    opts.inheritedEnv,
+  );
+  if (!verdict.ok) throw new AgenticSettleRuleError(seat.name, verdict.message);
 }
 
 export class AgenticIsolationError extends Error {

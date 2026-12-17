@@ -30,7 +30,9 @@ const config: AgentChatConfig = {
     {
       name: "agentic-hop",
       adapter: "stdio-acp",
-      options: {},
+      // Satisfies the settle-before-kill rule runChatTurn re-checks at dispatch.
+      options: { binary: "/usr/bin/env", args: ["-i", "/bin/true"], requestTimeoutMs: 85_000 },
+      max_wall_clock_ms: 1_500_000,
       roles: [],
       read_policy: "deny_sensitive",
     },

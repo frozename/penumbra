@@ -61,7 +61,19 @@ function guardTripConfig(
         adapter: adapterKind,
         options: {},
         roles: [],
-        ...(readPolicy !== undefined ? { read_policy: readPolicy } : {}),
+        // A read_policy seat must satisfy the settle-before-kill rule, which
+        // runChatTurn re-checks at dispatch.
+        ...(readPolicy !== undefined
+          ? {
+              read_policy: readPolicy,
+              options: {
+                binary: "/usr/bin/env",
+                args: ["-i", "/bin/true"],
+                requestTimeoutMs: 85_000,
+              },
+              max_wall_clock_ms: 1_500_000,
+            }
+          : {}),
       },
     ],
     default_roles: {},

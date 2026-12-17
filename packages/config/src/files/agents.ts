@@ -3,6 +3,7 @@ import { z } from "zod";
 
 import { CANONICAL_PROVIDER_VALUE_RE } from "../provider-format.js";
 import { AgentPoolSchema } from "./agent-pool.js";
+import { refineAgenticSettleRule } from "./agentic-settle-rule.js";
 import { ShardPilotConfigSchema } from "./shard-pilot.js";
 
 const CANONICAL_PROVIDER_MESSAGE =
@@ -524,6 +525,7 @@ export const AgentConfigSchema = z
   .strict()
   .superRefine((data, ctx) => {
     refineAgentConfigAdapterOptions(data, ctx);
+    refineAgenticSettleRule(data, ctx);
     if (data.pricing_mode === "subscription" && !data.subscription_provider) {
       ctx.addIssue({
         code: "custom",

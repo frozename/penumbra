@@ -27,7 +27,13 @@ type AbortProbe = {
   };
 };
 
-const steps = JSON.parse(process.argv[2]) as Array<Call | { parallel: Call[] } | StreamProbe | AbortProbe>;
+// Snapshot of how many requests reached the fake relay so far, so a test can
+// prove a refused POST never left the process.
+type CountProbe = { upstream_calls: true };
+
+const steps = JSON.parse(process.argv[2]) as Array<
+  Call | { parallel: Call[] } | StreamProbe | AbortProbe | CountProbe
+>;
 
 // Test-only switch, independent of the preload's own flags: echo the nonce
 // header the preload sent so tests can observe its presence or absence.
@@ -97,7 +103,9 @@ async function one(call: Call): Promise<Record<string, unknown>> {
 }
 
 for (const step of steps) {
-  if ("parallel" in step) {
+  if ("upstream_calls" in step) {
+    requests.push({ upstream_calls: upstreamCalls });
+  } else if ("parallel" in step) {
     requests.push({ parallel: await Promise.all(step.parallel.map(one)) });
   } else if ("stream" in step) {
     const probe = step.stream;

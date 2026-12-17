@@ -686,6 +686,20 @@ export function createDispatchGuard(
     parent.addEventListener("abort", onParentAbort, { once: true });
   }
 
+  // Settle-before-kill rule (agentic read_policy seats): this wall-clock trip
+  // aborts the dispatch, which kills the agent child mid-call if one is in
+  // flight. The config schemas, and the dispatch-time recheck in
+  // assertAgenticSettleRule, refuse a read_policy seat unless
+  //   post window + requestTimeoutMs + 30 s < max_wall_clock_ms.
+  // That arithmetic is all that is guaranteed, and it rests on two
+  // assumptions: (1) the window and the wall clock start together, but the
+  // preload measures its window from module load, so spawn and boot time
+  // before then (up to the boot timeout) is taken out of the 30 s margin; and
+  // (2) requestTimeoutMs bounds a call, but it is a wire-inactivity watchdog,
+  // so a call that keeps streaming can outlive it and still be killed here.
+  // The rule makes a mid-call kill unlikely, not impossible. The adapter's
+  // cancel grace then holds the provider slot while the gateway finishes any
+  // abandoned upstream call.
   const wallClockMs = bounds.max_wall_clock_ms;
   const wallClockTimer =
     wallClockMs === undefined

@@ -10,6 +10,7 @@ import {
   HeavyJobsConfigSchema,
   NoProgressLoopConfigSchema,
   refineAgentConfigAdapterOptions,
+  refineAgenticSettleRule,
   ToolFailureLoopConfigSchema,
 } from "@penumbra/config";
 import { z } from "zod";
@@ -220,6 +221,7 @@ export const AgentConfigSchema = z
   })
   .superRefine((data, ctx) => {
     refineAgentConfigAdapterOptions(data, ctx);
+    refineAgenticSettleRule(data, ctx);
     if (data.pricing_mode === "subscription" && !data.subscription_provider) {
       ctx.addIssue({
         code: "custom",

@@ -18,6 +18,7 @@ import {
   type DispatchGuardError,
 } from "../worker/dispatch-guard.js";
 import {
+  assertAgenticSettleRule,
   assertAgenticTrustPosture,
   assertDaemonRequiredReadPolicy,
   assertSeatReadPolicySupported,
@@ -455,6 +456,11 @@ export async function runChatTurn(input: ChatTurnInput): Promise<ChatTurnResult>
     agentName: cfg.name,
     seatReadPolicy: cfg.read_policy,
     daemonRequiredReadPolicy: input.daemon_required_read_policy ?? null,
+  });
+  assertAgenticSettleRule({
+    seat: cfg,
+    daemonRequiredReadPolicy: input.daemon_required_read_policy ?? null,
+    inheritedEnv: process.env,
   });
 
   const promptText = input.prompt ?? input.userMessage;
