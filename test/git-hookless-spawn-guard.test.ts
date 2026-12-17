@@ -190,7 +190,11 @@ function calleeFamilyName(
     if (!SPAWN_FAMILY_PATTERN.test(name)) {
       return null;
     }
-    if (name === "exec" && !ts.isThis(expr.expression) && !ts.isSuperKeyword(expr.expression)) {
+    if (
+      name === "exec" &&
+      expr.expression.kind !== ts.SyntaxKind.ThisKeyword &&
+      expr.expression.kind !== ts.SyntaxKind.SuperKeyword
+    ) {
       return null;
     }
     return name;
@@ -217,7 +221,11 @@ function collectVariableBindings(sf: ts.SourceFile): VariableBinding[] {
 function collectFunctionDeclarations(sf: ts.SourceFile): Map<string, ts.FunctionDeclaration> {
   const functions = new Map<string, ts.FunctionDeclaration>();
   const visit = (node: ts.Node): void => {
-    if (ts.isFunctionDeclaration(node) && node.name !== null && !functions.has(node.name.text)) {
+    if (
+      ts.isFunctionDeclaration(node) &&
+      node.name !== undefined &&
+      !functions.has(node.name.text)
+    ) {
       functions.set(node.name.text, node);
     }
     ts.forEachChild(node, visit);
@@ -411,13 +419,13 @@ interface FenceScan {
 
 // The two shared fence helpers, however referenced: a direct identifier, an
 // import rename, or an object member (utils.hooklessGitEnv).
-function isHelperReference(expr: ts.Expression, scan: FenceScan): boolean {
-  if (ts.isIdentifier(expr)) {
-    const name = scan.importAliases.get(expr.text) ?? expr.text;
+function isHelperReference(node: ts.Node, scan: FenceScan): boolean {
+  if (ts.isIdentifier(node)) {
+    const name = scan.importAliases.get(node.text) ?? node.text;
     return name === HOOKLESS_ENV_HELPER || name === HOOKLESS_ARGV_HELPER;
   }
-  if (ts.isPropertyAccessExpression(expr)) {
-    return expr.name.text === HOOKLESS_ENV_HELPER || expr.name.text === HOOKLESS_ARGV_HELPER;
+  if (ts.isPropertyAccessExpression(node)) {
+    return node.name.text === HOOKLESS_ENV_HELPER || node.name.text === HOOKLESS_ARGV_HELPER;
   }
   return false;
 }
@@ -628,7 +636,7 @@ function enclosingSymbol(node: ts.Node, sf: ts.SourceFile): string {
   let fallback: string | null = null;
   let current: ts.Node | undefined = node;
   while (current !== undefined && current !== sf) {
-    if (ts.isFunctionDeclaration(current) && current.name !== null) {
+    if (ts.isFunctionDeclaration(current) && current.name !== undefined) {
       return current.name.text;
     }
     if (
