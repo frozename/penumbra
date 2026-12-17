@@ -59,8 +59,9 @@ export function commands(cwd: string, bin?: string): Run {
     // the only hookful exemption in this file — every non-push command is gh
     // plumbing or git plumbing that runs no hook — and delivery-correction-
     // github.ts's push rides this same factory and the same exemption. It is
-    // the only entry in the host-git guard allowlist
-    // (test/git-hookless-spawn-guard.test.ts).
+    // the only hookful entry in the host-git guard allowlist
+    // (test/git-hookless-spawn-guard.test.ts), whose other entries are
+    // generic runners, capsule probes, or deliberately observable reads.
     return pushing
       ? withHookPath(bin ?? home + "/.bun/bin", execute)
       : execute("/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
