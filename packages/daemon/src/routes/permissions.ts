@@ -45,8 +45,7 @@ function selfPermissionDecisionRefusal(
   const row = services.permissionReader.get(permission_id);
   if (row === null) return null;
   const ambientId = ambientHandoffIdFromRequest(req);
-  const rowHandoffRequirement =
-    row.parent_handoff_id === null ? null : isolationRequirementOf(services, row.parent_handoff_id);
+  const rowHandoffRequirement = isolationRequirementOf(services, row.parent_handoff_id);
   if (rowHandoffRequirement === "t1_required") {
     return json(
       {

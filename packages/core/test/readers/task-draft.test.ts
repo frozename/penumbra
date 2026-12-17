@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { migrate } from "@src/db/migrations.js";
 import { loadSqliteVec } from "@src/db/sqlite-vec.js";
 import { TaskDraftReader } from "@src/readers/task-draft.js";
+import { canonicalizeTaskDraftId } from "@src/schemas/task-draft.js";
 
 try {
   if (process.platform === "darwin") {
@@ -886,6 +887,20 @@ describe("TaskDraftReader.listStuckRefining", () => {
     });
     expect(out.map((r) => r.event_id)).toEqual([]);
   });
+});
+
+// #713 r12: the observations boundary canonicalizes parent_draft_id with the
+// same shared helper as draft_id, so a stored payload never carries a
+// mixed-case parent reference. The boundary's canonicalization is a
+// draft_id-only edit in one function — this test fails when it drops the
+// parent half, independently of the daemon observations tests.
+test("the shared canonical id helper lowercases a parent draft id", () => {
+  const upperParent = "CCCCCCCC-2222-4222-8222-222222222222";
+  expect(canonicalizeTaskDraftId(upperParent)).toBe(upperParent.toLowerCase());
+  const mixedOrigin = "DDDDdddd-3333-4333-8333-333333333333";
+  expect(canonicalizeTaskDraftId(`draft:${mixedOrigin}`)).toBe(
+    `draft:${mixedOrigin.toLowerCase()}`,
+  );
 });
 
 describe("TaskDraftReader.listPendingEscalations", () => {

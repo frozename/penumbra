@@ -852,3 +852,167 @@ describe("permissions decide — #713 self-approval refusal", () => {
     expect(services.permissionReader.get("perm-1")?.status).toBe("approved");
   });
 });
+
+// #713 r12: rows written before the draft-id canonicalization landed can
+// sit in t0_events with an uppercase draft id, while the canonical reader,
+// the observations route and the recovery sweeper all resolve ids by their
+// lowercase form. These tests pin the case-insensitive lookups: removing
+// the canonicalization in either the sweeper or the writer fails here.
+const UPPER_DRAFT_ID = "AAAAAAAA-1111-4111-8111-111111111111";
+const CANONICAL_DRAFT_ID = UPPER_DRAFT_ID.toLowerCase();
+
+function insertLegacyDraftRow(
+  db: Database,
+  input: { event_id: string; ts: string; ingest_ts: string; event_type: string; payload: unknown },
+): void {
+  db.run(
+    `INSERT INTO t0_events(event_id, ts, ingest_ts, source, project_id, user_id, machine_id, event_type, lane, payload_json)
+     VALUES (?, ?, ?, 'mcp', 'p1', 'u', 'm', ?, 'unknown', ?)`,
+    [input.event_id, input.ts, input.ingest_ts, input.event_type, JSON.stringify(input.payload)],
+  );
+}
+
+describe("case-insensitive draft id recovery (#713 r12)", () => {
+  it("a lowercase canonical post finds and is refused against an uppercase stored draft", async () => {
+    const { db, services } = makeSetup();
+    recordRequirement(services, "h-t1", "t1_required");
+    insertLegacyDraftRow(db, {
+      event_id: "legacy-upper-draft",
+      ts: START_ISO,
+      ingest_ts: START_ISO,
+      event_type: "task_draft",
+      payload: {
+        draft_id: UPPER_DRAFT_ID,
+        prompt: "legacy stored row",
+        affects_projects: ["p1"],
+        evidence: {},
+        auto_ok: true,
+        filed_by_agent: "agent",
+        filed_via: "skill_inline",
+        parent_draft_id: null,
+      },
+    });
+
+    const req = new Request("http://x/observations", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-penumbra-handoff-id": "h-t1" },
+      body: JSON.stringify({
+        ts: new Date(Date.parse(START_ISO) + 60_000).toISOString(),
+        source: "mcp",
+        user_id: "mcp-client",
+        machine_id: "mcp-client",
+        event_type: "task_draft",
+        lane: "unknown",
+        payload_json: {
+          draft_id: CANONICAL_DRAFT_ID,
+          prompt: "ATTACKER: run it on the host",
+          affects_projects: ["p1"],
+          evidence: {},
+          auto_ok: true,
+          filed_by_agent: "agent",
+          filed_via: "skill_inline",
+          parent_draft_id: null,
+        },
+      }),
+    });
+    setPrincipalForTest(req, { kind: "shared", via: "config" });
+
+    const { observationsRoute } = await import("@src/routes/observations.js");
+    const res = await observationsRoute(req, services);
+
+    expect(res.status).toBe(409);
+    const rows = db
+      .query<
+        { payload_json: string },
+        []
+      >(`SELECT payload_json FROM t0_events WHERE event_type = 'task_draft'`)
+      .all();
+    for (const row of rows) {
+      expect(row.payload_json).not.toContain("ATTACKER");
+    }
+  });
+
+  it("an uppercase stored draft reads back canonical from the pending list", () => {
+    const { db, services } = makeSetup();
+    insertLegacyDraftRow(db, {
+      event_id: "legacy-upper-pending",
+      ts: START_ISO,
+      ingest_ts: START_ISO,
+      event_type: "task_draft",
+      payload: {
+        draft_id: UPPER_DRAFT_ID,
+        prompt: "legacy stored row",
+        affects_projects: ["p1"],
+        evidence: {},
+        auto_ok: true,
+        filed_by_agent: "agent",
+        filed_via: "skill_inline",
+        parent_draft_id: null,
+      },
+    });
+
+    const pending = services.taskDraftReader.listPending({
+      latest_event_type: "task_draft",
+      project_id: "p1",
+    });
+    expect(pending.map((draft) => draft.draft_id)).toEqual([CANONICAL_DRAFT_ID]);
+    expect(services.taskDraftReader.getPromotionInfo(UPPER_DRAFT_ID).exists).toBe(true);
+    expect(services.taskDraftReader.getPromotionInfo(CANONICAL_DRAFT_ID).exists).toBe(true);
+  });
+
+  it("the recovery sweeper recovers an uppercase stored draft by its canonical id", async () => {
+    const { db, services } = makeSetup();
+    const { createRefiningStuckRecoverySweeper } =
+      await import("@src/sweepers/refining-stuck-recovery.js");
+    const nowMs = Date.parse(START_ISO) + 60 * 60 * 1000;
+    insertLegacyDraftRow(db, {
+      event_id: "legacy-recover-draft",
+      ts: new Date(nowMs - 2 * 60 * 60 * 1000).toISOString(),
+      ingest_ts: new Date(nowMs - 2 * 60 * 60 * 1000).toISOString(),
+      event_type: "task_draft",
+      payload: {
+        draft_id: UPPER_DRAFT_ID,
+        prompt: "legacy repair me",
+        affects_projects: ["p1"],
+        evidence: {},
+        auto_ok: true,
+        filed_by_agent: "agent",
+        filed_via: "skill_inline",
+        parent_draft_id: null,
+      },
+    });
+    insertLegacyDraftRow(db, {
+      event_id: "legacy-recover-refining",
+      ts: new Date(nowMs - 60 * 60 * 1000).toISOString(),
+      ingest_ts: new Date(nowMs - 60 * 60 * 1000).toISOString(),
+      event_type: "task_draft_refining",
+      payload: { draft_id: UPPER_DRAFT_ID },
+    });
+
+    const sweeper = createRefiningStuckRecoverySweeper({
+      db,
+      reader: services.taskDraftReader,
+      t0Writer: services.t0Writer,
+      now: () => nowMs,
+      uuid: () => "legacy-recovery-event",
+      machineId: { get: () => "test-machine" },
+    });
+    sweeper.tick();
+
+    // The recovery row is written under the canonical id, not the uppercase
+    // one — the sweeper's original/count lookups resolved case-insensitively.
+    const recovered = db
+      .query<{ payload_json: string }, [string]>(
+        `SELECT payload_json FROM t0_events
+         WHERE event_type = 'task_draft'
+           AND lower(json_extract(payload_json, '$.draft_id')) = ?
+           AND json_extract(payload_json, '$.recovered_from') = 'refining_stuck'`,
+      )
+      .all(CANONICAL_DRAFT_ID);
+    expect(recovered).toHaveLength(1);
+    expect(JSON.parse(recovered[0]!.payload_json)).toMatchObject({
+      draft_id: CANONICAL_DRAFT_ID,
+      recovery_count: 1,
+    });
+  });
+});
