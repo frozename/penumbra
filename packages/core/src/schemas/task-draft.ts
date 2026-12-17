@@ -2,6 +2,16 @@ import { z } from "zod";
 
 import { TASK_DRAFT_LIFECYCLE_EVENT_TYPES, TaskDraftLifecycleEventType } from "./event.js";
 
+/**
+ * #713 r11: draft ids are UUIDs, and z.uuid() accepts uppercase while the
+ * t0 draft lookups compare json_extract(...) case-sensitively. Every reader
+ * and writer canonicalizes through this one helper so an uppercase variant
+ * of the same id can never open a parallel draft identity.
+ */
+export function canonicalizeTaskDraftId(draftId: string): string {
+  return draftId.toLowerCase();
+}
+
 export const TaskDraftEvidenceSchema = z
   .object({
     conv_ids: z.array(z.string()).optional(),

@@ -588,6 +588,91 @@ describe("TaskDraftReader.getPromotionInfo", () => {
   });
 });
 
+// #713 r11: a legacy row may carry an uppercase draft id. Readers compare
+// lower() on both sides and normalise the surfaced id, so one draft can never
+// have two identities differing only in case.
+describe("TaskDraftReader canonical draft ids", () => {
+  let db: Database;
+  let reader: TaskDraftReader;
+
+  beforeEach(() => {
+    db = freshDb();
+    reader = new TaskDraftReader({ db });
+  });
+
+  test("a legacy uppercase draft row is found by its canonical id and read back lowercase", () => {
+    const canonical = "abcdef12-3456-4abc-8def-0123456789ab";
+    insertDraft(db, {
+      event_id: "e1",
+      ts: "2026-05-16T00:00:00.000Z",
+      ingest_ts: "2026-05-16T00:00:01.000Z",
+      project_id: "p1",
+      event_type: "task_draft",
+      draft_id: canonical.toUpperCase(),
+      payload: {
+        draft_id: canonical.toUpperCase(),
+        prompt: "legacy uppercase draft",
+        affects_projects: ["a"],
+        evidence: {},
+        auto_ok: true,
+        filed_by_agent: "task-refiner-primary",
+        filed_via: "skill_inline",
+        parent_draft_id: null,
+      },
+    });
+
+    expect(reader.getPromotionInfo(canonical).exists).toBe(true);
+    expect(reader.getPromotionInfo(canonical.toUpperCase()).exists).toBe(true);
+    const pending = reader.listPending({ latest_event_type: "task_draft", project_id: "p1" });
+    expect(pending.map((row) => row.draft_id)).toEqual([canonical]);
+  });
+
+  test("uppercase and lowercase variants of one id rank as the same draft", () => {
+    const canonical = "abcdef12-3456-4abc-8def-0123456789ab";
+    insertDraft(db, {
+      event_id: "e1",
+      ts: "2026-05-16T00:00:00.000Z",
+      ingest_ts: "2026-05-16T00:00:01.000Z",
+      project_id: "p1",
+      event_type: "task_draft",
+      draft_id: canonical,
+      payload: {
+        draft_id: canonical,
+        prompt: "original",
+        affects_projects: ["a"],
+        evidence: {},
+        auto_ok: true,
+        filed_by_agent: "task-refiner-primary",
+        filed_via: "skill_inline",
+        parent_draft_id: null,
+      },
+    });
+    insertDraft(db, {
+      event_id: "e2",
+      ts: "2026-05-16T00:01:00.000Z",
+      ingest_ts: "2026-05-16T00:01:01.000Z",
+      project_id: "p1",
+      event_type: "task_draft",
+      draft_id: canonical.toUpperCase(),
+      payload: {
+        draft_id: canonical.toUpperCase(),
+        prompt: "uppercase variant",
+        affects_projects: ["a"],
+        evidence: {},
+        auto_ok: false,
+        filed_by_agent: "some-worker",
+        filed_via: "skill_inline",
+        parent_draft_id: null,
+      },
+    });
+
+    const pending = reader.listPending({ latest_event_type: "task_draft", project_id: "p1" });
+    expect(pending).toHaveLength(1);
+    expect(pending[0]?.event_id).toBe("e2");
+    expect(pending[0]?.draft_id).toBe(canonical);
+  });
+});
+
 describe("TaskDraftReader.listStuckRefining", () => {
   let db: Database;
   let reader: TaskDraftReader;

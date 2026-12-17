@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 
 import {
+  canonicalizeTaskDraftId,
   type TaskDraftEscalationPayload,
   TaskDraftEscalationPayloadSchema,
   type TaskDraftPayload,
@@ -71,13 +72,15 @@ export function getTaskDraftPromotionInfo(
       },
       [string, string]
     >(
+      // #713 r11: legacy rows may carry an uppercase draft id, so compare
+      // lower() on both sides against the canonical form.
       `WITH earliest AS (
          SELECT
            1 AS has_draft,
            json_extract(payload_json, '$.auto_ok') AS auto_ok,
            json_extract(payload_json, '$.filed_by_agent') AS filed_by_agent
          FROM t0_events
-         WHERE json_extract(payload_json, '$.draft_id') = ?
+         WHERE lower(json_extract(payload_json, '$.draft_id')) = ?
            AND event_type = 'task_draft'
          ORDER BY ts ASC, ingest_ts ASC, event_id ASC
          LIMIT 1
@@ -85,7 +88,7 @@ export function getTaskDraftPromotionInfo(
        promoted AS (
          SELECT 1 AS already_promoted
          FROM t0_events
-         WHERE json_extract(payload_json, '$.draft_id') = ?
+         WHERE lower(json_extract(payload_json, '$.draft_id')) = ?
            AND event_type = 'task_draft_promoted'
          LIMIT 1
        )
@@ -95,7 +98,7 @@ export function getTaskDraftPromotionInfo(
          (SELECT filed_by_agent FROM earliest) AS filed_by_agent,
          COALESCE((SELECT already_promoted FROM promoted), 0) AS already_promoted`,
     )
-    .get(draftId, draftId);
+    .get(canonicalizeTaskDraftId(draftId), canonicalizeTaskDraftId(draftId));
 
   return {
     exists: row?.has_draft === 1,
@@ -226,9 +229,9 @@ export class TaskDraftReader {
     const sql = `WITH ranked AS (
         SELECT
           event_id, ts, ingest_ts, project_id, event_type, payload_json,
-          json_extract(payload_json, '$.draft_id') AS draft_id,
+          lower(json_extract(payload_json, '$.draft_id')) AS draft_id,
           ROW_NUMBER() OVER (
-            PARTITION BY json_extract(payload_json, '$.draft_id')
+            PARTITION BY lower(json_extract(payload_json, '$.draft_id'))
             ORDER BY ingest_ts DESC, ts DESC, event_id DESC
           ) AS rn
         FROM t0_events
@@ -263,9 +266,9 @@ export class TaskDraftReader {
     const sql = `WITH ranked AS (
         SELECT
           event_id, ts, ingest_ts, project_id, event_type, payload_json,
-          json_extract(payload_json, '$.draft_id') AS draft_id,
+          lower(json_extract(payload_json, '$.draft_id')) AS draft_id,
           ROW_NUMBER() OVER (
-            PARTITION BY json_extract(payload_json, '$.draft_id')
+            PARTITION BY lower(json_extract(payload_json, '$.draft_id'))
             ORDER BY ingest_ts DESC, ts DESC, event_id DESC
           ) AS rn
         FROM t0_events
@@ -324,9 +327,9 @@ export class TaskDraftReader {
     const sql = `WITH ranked AS (
         SELECT
           event_id, ts, ingest_ts, project_id, event_type, payload_json,
-          json_extract(payload_json, '$.draft_id') AS draft_id,
+          lower(json_extract(payload_json, '$.draft_id')) AS draft_id,
           ROW_NUMBER() OVER (
-            PARTITION BY json_extract(payload_json, '$.draft_id')
+            PARTITION BY lower(json_extract(payload_json, '$.draft_id'))
             ORDER BY ingest_ts DESC, ts DESC, event_id DESC
           ) AS rn
         FROM t0_events
@@ -338,9 +341,9 @@ export class TaskDraftReader {
       originals AS (
         SELECT
           event_id, ts, project_id, payload_json,
-          json_extract(payload_json, '$.draft_id') AS draft_id,
+          lower(json_extract(payload_json, '$.draft_id')) AS draft_id,
           ROW_NUMBER() OVER (
-            PARTITION BY json_extract(payload_json, '$.draft_id'), project_id
+            PARTITION BY lower(json_extract(payload_json, '$.draft_id')), project_id
             ORDER BY ts ASC, ingest_ts ASC, event_id ASC
           ) AS rn
         FROM t0_events
@@ -399,7 +402,7 @@ function mapPendingTaskDraft(
     event_id: row.event_id,
     ts: row.ts,
     project_id: row.project_id,
-    draft_id: payload.draft_id,
+    draft_id: canonicalizeTaskDraftId(payload.draft_id),
     prompt: payload.prompt,
     affects_projects: payload.affects_projects,
     evidence: payload.evidence,
