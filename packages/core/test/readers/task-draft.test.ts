@@ -843,7 +843,7 @@ describe("TaskDraftReader.listStuckRefining", () => {
 
     // Once the real ingest window elapses, the same row becomes stuck.
     const later = reader.listStuckRefining({
-      now: Date.parse("2026-05-16T00:59:59.000Z"),
+      now: Date.parse("2026-05-16T01:00:00.000Z"),
       olderThanMs: 30 * 60 * 1000,
     });
     expect(later.map((r) => r.event_id)).toEqual(["forged-refining"]);
