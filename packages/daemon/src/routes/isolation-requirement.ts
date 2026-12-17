@@ -91,6 +91,8 @@ function* handoffIdChunks(handoff_ids: readonly string[]): Generator<readonly st
 /** The read surface the requirement lookups need: the event-stream database. */
 export type IsolationDb = Pick<Services, "db">;
 
+export type IsolationLineageDb = Pick<Services, "db" | "handoffReader">;
+
 /**
  * Every event of `kind` per handoff, parsed and ordered newest-first — one
  * batched query per chunk of handoff ids, because the list and SSE surfaces
@@ -272,6 +274,53 @@ export function ambientHandoffIdFromRequest(req: Request): string | undefined {
 }
 
 /**
+ * #713 r10: true when `handoff_id` is a dispatch the worker principal
+ * currently holds. Used by the self-approval guard so a worker's other
+ * held dispatches count as its own lineage.
+ */
+export function workerHoldsHandoff(
+  services: IsolationDb,
+  worker_id: string,
+  handoff_id: string,
+): boolean {
+  const row = services.db
+    .query<
+      { one: number },
+      [string, string]
+    >(`SELECT 1 AS one FROM handoffs WHERE worker_id = ? AND handoff_id = ? AND status = 'dispatched'`)
+    .get(worker_id, handoff_id);
+  return row !== null;
+}
+
+/** True when `id` appears anywhere in the parent_handoff_id chain of `start`. */
+function isAncestorHandoff(services: IsolationLineageDb, id: string, start: string): boolean {
+  const seen = new Set<string>();
+  let cursor: string | null = start;
+  while (cursor !== null && !seen.has(cursor)) {
+    if (cursor === id) return true;
+    seen.add(cursor);
+    cursor = services.handoffReader.get(cursor)?.parent_handoff_id ?? null;
+  }
+  return false;
+}
+
+/**
+ * #713 r10: two handoff ids share a lineage when one is the other's ancestor
+ * (or both are the same). chain_start gives each child a fresh conversation,
+ * so a conversation-only self-approval check misses parent/child handoffs;
+ * this walks the parent_handoff_id chain in both directions.
+ */
+export function handoffsShareLineage(
+  services: IsolationLineageDb,
+  a: string,
+  b: string | null,
+): boolean {
+  if (b === null) return false;
+  if (a === b) return true;
+  return isAncestorHandoff(services, a, b) || isAncestorHandoff(services, b, a);
+}
+
+/**
  * #713: the strongest isolation requirement the starter itself is under:
  * what a worker principal already holds, merged strongest-wins with what the
  * caller's declared ambient handoff records. Every daemon path that starts a
@@ -301,6 +350,16 @@ export function ambientStarterRequirement(
  * when isolation is required. Callers must invoke this BEFORE any
  * permission prompt or spawn so an auto-approving agent cannot wave the
  * refusal through.
+ *
+ * Known trade-off (#713 r10 review, documented, not fixed): the ambient
+ * side of this check folds in workerHeldRequirement, so a remote worker
+ * principal that holds ANY t1_required dispatch loses shell_run/fs_exec
+ * for its other, unconstrained dispatches too — those calls return 409.
+ * This fails closed and matches the strongest-wins rule used at
+ * chain-start; local fleet MCP traffic is unaffected because it uses the
+ * shared config token plus a per-dispatch non-t1 header. Narrowing to the
+ * target handoff plus the declared header would only be safe if t1 and
+ * unconstrained dispatches never run side by side under one worker.
  */
 export function hostExecutionIsolationRefusal(
   req: Request,

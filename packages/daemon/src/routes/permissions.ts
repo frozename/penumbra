@@ -6,38 +6,54 @@ import {
   PermissionStatusSchema,
 } from "@penumbra/core";
 
+import { getPrincipal } from "../auth.js";
 import { json } from "./_helpers.js";
-import { ambientHandoffIdFromRequest, isolationRequirementOf } from "./isolation-requirement.js";
+import {
+  ambientHandoffIdFromRequest,
+  ambientStarterRequirement,
+  handoffsShareLineage,
+  workerHoldsHandoff,
+} from "./isolation-requirement.js";
 
 const DEFAULT_TTL_SECONDS = 300;
 
 /**
- * #713: a caller under a t1_required ambient handoff must not decide a
- * permission request belonging to that same handoff or conversation —
- * self-approval would wave through the very commands isolation enforcement
- * exists to block. Operators (no ambient declaration) still decide freely.
+ * #713: a caller under a t1_required ambient must not decide a permission
+ * request belonging to its own dispatch family — self-approval would wave
+ * through the very commands isolation enforcement exists to block. The
+ * family covers the same handoff, the same conversation, the parent
+ * handoff_id lineage in either direction (chain_start children get a fresh
+ * conversation, so the conversation check alone misses them), and any
+ * handoff the worker principal holds. The constraint also counts a
+ * worker-held requirement, not just the declared ambient handoff's.
+ * Operators (no ambient declaration, no held dispatch) still decide freely.
  */
 function selfPermissionDecisionRefusal(
   req: Request,
   permission_id: string,
   services: Services,
 ): Response | null {
-  const ambientId = ambientHandoffIdFromRequest(req);
-  if (ambientId === undefined) return null;
-  if (isolationRequirementOf(services, ambientId) !== "t1_required") return null;
+  if (ambientStarterRequirement(req, services) !== "t1_required") return null;
   const row = services.permissionReader.get(permission_id);
   if (row === null) return null;
-  const ambientHandoff = services.handoffReader.get(ambientId);
-  const sameHandoff = row.parent_handoff_id === ambientId;
+  const ambientId = ambientHandoffIdFromRequest(req);
+  const ambientHandoff = ambientId === undefined ? null : services.handoffReader.get(ambientId);
+  const principal = getPrincipal(req);
+  const workerId = principal?.kind === "worker" ? principal.worker_id : null;
+  const sameHandoff = ambientId !== undefined && row.parent_handoff_id === ambientId;
   const sameConversation =
     ambientHandoff !== null && row.conversation_id === ambientHandoff.conversation_id;
-  if (!sameHandoff && !sameConversation) return null;
+  const sameLineage =
+    ambientId !== undefined && handoffsShareLineage(services, ambientId, row.parent_handoff_id);
+  const workerHoldsRow =
+    workerId !== null && workerHoldsHandoff(services, workerId, row.parent_handoff_id);
+  if (!sameHandoff && !sameConversation && !sameLineage && !workerHoldsRow) return null;
   return json(
     {
       error: {
         code: "isolation_required",
         message:
-          "a t1_required ambient caller cannot approve permissions for its own handoff or conversation",
+          "a t1_required ambient caller cannot approve permissions for its own handoff, conversation or handoff lineage",
       },
     },
     409,

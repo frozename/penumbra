@@ -6,6 +6,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { setPrincipalForTest } from "@src/auth.js";
 import { worktreesExecRoute } from "@src/routes/fs.js";
 import { permissionsDecideRoute } from "@src/routes/permissions.js";
 import { createDaemonFetchHandler } from "@src/serve.js";
@@ -54,12 +55,28 @@ const START_ISO = "2026-05-20T00:00:00Z";
 
 function insertHandoff(
   db: Database,
-  opts: { handoff_id: string; to_agent: string; status: string; conversation_id: string },
+  opts: {
+    handoff_id: string;
+    to_agent: string;
+    status: string;
+    conversation_id: string;
+    parent_handoff_id?: string | null;
+    worker_id?: string | null;
+  },
 ): void {
   db.prepare(
-    `INSERT INTO handoffs (handoff_id, ts, conversation_id, from_agent, to_agent, message, status)
-     VALUES (?, ?, ?, 'maestro', ?, 'task', ?)`,
-  ).run(opts.handoff_id, START_ISO, opts.conversation_id, opts.to_agent, opts.status);
+    `INSERT INTO handoffs (handoff_id, ts, conversation_id, from_agent, to_agent, message, status,
+                           parent_handoff_id, worker_id)
+     VALUES (?, ?, ?, 'maestro', ?, 'task', ?, ?, ?)`,
+  ).run(
+    opts.handoff_id,
+    START_ISO,
+    opts.conversation_id,
+    opts.to_agent,
+    opts.status,
+    opts.parent_handoff_id ?? null,
+    opts.worker_id ?? null,
+  );
 }
 
 function recordRequirement(
@@ -133,7 +150,7 @@ function makeSetup(): Setup {
   testServices.shellSessionPool = pool;
   testServices.shellConfig = makeShellConfig();
   testServices.agentchatConfig = {
-    agents: [{ name: "claude-acp-sonnet", auto_approve_to: ["shell_run"] }],
+    agents: [{ name: "test-acp-agent", auto_approve_to: ["shell_run"] }],
   };
   testServices.worktreeManager = {
     getWorktree: (): { path: string } | null => ({ path: worktreeDir }),
@@ -161,7 +178,7 @@ describe("shell/run — #713 isolation enforcement", () => {
     const { db, services, fetch, commandsRun } = makeSetup();
     insertHandoff(db, {
       handoff_id: "h-t1",
-      to_agent: "claude-acp-sonnet",
+      to_agent: "test-acp-agent",
       status: "dispatched",
       conversation_id: "conv-t1",
     });
@@ -172,7 +189,7 @@ describe("shell/run — #713 isolation enforcement", () => {
       headers: AUTH,
       body: JSON.stringify({
         handoff_id: "h-t1",
-        agent_name: "claude-acp-sonnet",
+        agent_name: "test-acp-agent",
         command: "echo HOSTEXEC",
       }),
     });
@@ -187,13 +204,13 @@ describe("shell/run — #713 isolation enforcement", () => {
     const { db, services, fetch, commandsRun } = makeSetup();
     insertHandoff(db, {
       handoff_id: "h-t1",
-      to_agent: "claude-acp-sonnet",
+      to_agent: "test-acp-agent",
       status: "dispatched",
       conversation_id: "conv-t1",
     });
     insertHandoff(db, {
       handoff_id: "h-free",
-      to_agent: "claude-acp-sonnet",
+      to_agent: "test-acp-agent",
       status: "dispatched",
       conversation_id: "conv-free",
     });
@@ -204,7 +221,7 @@ describe("shell/run — #713 isolation enforcement", () => {
       headers: ambient({ "x-penumbra-handoff-id": "h-t1" }),
       body: JSON.stringify({
         handoff_id: "h-free",
-        agent_name: "claude-acp-sonnet",
+        agent_name: "test-acp-agent",
         command: "echo HOSTEXEC",
       }),
     });
@@ -219,7 +236,7 @@ describe("shell/run — #713 isolation enforcement", () => {
     const { db, fetch, commandsRun } = makeSetup();
     insertHandoff(db, {
       handoff_id: "h-free",
-      to_agent: "claude-acp-sonnet",
+      to_agent: "test-acp-agent",
       status: "dispatched",
       conversation_id: "conv-free",
     });
@@ -229,7 +246,7 @@ describe("shell/run — #713 isolation enforcement", () => {
       headers: AUTH,
       body: JSON.stringify({
         handoff_id: "h-free",
-        agent_name: "claude-acp-sonnet",
+        agent_name: "test-acp-agent",
         command: "echo ok",
       }),
     });
@@ -242,13 +259,13 @@ describe("shell/run — #713 isolation enforcement", () => {
     const { db, services, fetch, commandsRun } = makeSetup();
     insertHandoff(db, {
       handoff_id: "h-none",
-      to_agent: "claude-acp-sonnet",
+      to_agent: "test-acp-agent",
       status: "dispatched",
       conversation_id: "conv-none",
     });
     insertHandoff(db, {
       handoff_id: "h-free",
-      to_agent: "claude-acp-sonnet",
+      to_agent: "test-acp-agent",
       status: "dispatched",
       conversation_id: "conv-free",
     });
@@ -259,7 +276,7 @@ describe("shell/run — #713 isolation enforcement", () => {
       headers: ambient({ "x-penumbra-handoff-id": "h-none" }),
       body: JSON.stringify({
         handoff_id: "h-free",
-        agent_name: "claude-acp-sonnet",
+        agent_name: "test-acp-agent",
         command: "echo ok",
       }),
     });
@@ -282,7 +299,7 @@ describe("worktrees exec — #713 isolation enforcement", () => {
     const { db, services, worktreeDir } = makeSetup();
     insertHandoff(db, {
       handoff_id: "h-free",
-      to_agent: "claude-acp-sonnet",
+      to_agent: "test-acp-agent",
       status: "dispatched",
       conversation_id: "conv-free",
     });
@@ -301,13 +318,13 @@ describe("worktrees exec — #713 isolation enforcement", () => {
     const { db, services, worktreeDir } = makeSetup();
     insertHandoff(db, {
       handoff_id: "h-t1",
-      to_agent: "claude-acp-sonnet",
+      to_agent: "test-acp-agent",
       status: "dispatched",
       conversation_id: "conv-t1",
     });
     insertHandoff(db, {
       handoff_id: "h-free",
-      to_agent: "claude-acp-sonnet",
+      to_agent: "test-acp-agent",
       status: "dispatched",
       conversation_id: "conv-free",
     });
@@ -330,7 +347,7 @@ describe("worktrees exec — #713 isolation enforcement", () => {
     const { db, services, worktreeDir } = makeSetup();
     insertHandoff(db, {
       handoff_id: "h-free",
-      to_agent: "claude-acp-sonnet",
+      to_agent: "test-acp-agent",
       status: "dispatched",
       conversation_id: "conv-free",
     });
@@ -346,13 +363,13 @@ describe("worktrees exec — #713 isolation enforcement", () => {
     const { db, services, worktreeDir } = makeSetup();
     insertHandoff(db, {
       handoff_id: "h-none",
-      to_agent: "claude-acp-sonnet",
+      to_agent: "test-acp-agent",
       status: "dispatched",
       conversation_id: "conv-none",
     });
     insertHandoff(db, {
       handoff_id: "h-free",
-      to_agent: "claude-acp-sonnet",
+      to_agent: "test-acp-agent",
       status: "dispatched",
       conversation_id: "conv-free",
     });
@@ -379,7 +396,7 @@ describe("permissions decide — #713 self-approval refusal", () => {
       permission_id: opts.permission_id,
       parent_handoff_id: opts.parent_handoff_id,
       conversation_id: opts.conversation_id,
-      agent_name: "claude-acp-sonnet",
+      agent_name: "test-acp-agent",
       tool_name: "shell_run",
       raw_input: { command: "echo hi" },
       ttl_seconds: 300,
@@ -399,7 +416,7 @@ describe("permissions decide — #713 self-approval refusal", () => {
     const { db, services } = makeSetup();
     insertHandoff(db, {
       handoff_id: "h-t1",
-      to_agent: "claude-acp-sonnet",
+      to_agent: "test-acp-agent",
       status: "dispatched",
       conversation_id: "conv-t1",
     });
@@ -426,7 +443,7 @@ describe("permissions decide — #713 self-approval refusal", () => {
     const { db, services } = makeSetup();
     insertHandoff(db, {
       handoff_id: "h-t1",
-      to_agent: "claude-acp-sonnet",
+      to_agent: "test-acp-agent",
       status: "dispatched",
       conversation_id: "conv-t1",
     });
@@ -447,11 +464,188 @@ describe("permissions decide — #713 self-approval refusal", () => {
     expect(services.permissionReader.get("perm-1")?.status).toBe("pending");
   });
 
+  // #713 r10: chain_start gives a child handoff a fresh conversation, so the
+  // conversation check alone misses parent/child self-approval. The guard now
+  // walks the parent_handoff_id chain in both directions.
+  it("refuses a t1 ambient deciding a permission for its parent's child in another conversation", async () => {
+    const { db, services } = makeSetup();
+    insertHandoff(db, {
+      handoff_id: "h-parent",
+      to_agent: "test-acp-agent",
+      status: "dispatched",
+      conversation_id: "conv-parent",
+    });
+    insertHandoff(db, {
+      handoff_id: "h-child",
+      to_agent: "test-acp-agent",
+      status: "dispatched",
+      conversation_id: "conv-child",
+      parent_handoff_id: "h-parent",
+    });
+    recordRequirement(services, "h-parent", "t1_required");
+    // chain_start inherits the parent's requirement onto the child, so the
+    // child ambient is t1 too.
+    recordRequirement(services, "h-child", "t1_required");
+    seedPermission(services, {
+      permission_id: "perm-1",
+      parent_handoff_id: "h-parent",
+      conversation_id: "conv-child",
+    });
+
+    const res = await permissionsDecideRoute(
+      decideRequest({ "x-penumbra-handoff-id": "h-child" }),
+      "perm-1",
+      services,
+    );
+
+    expect(res.status).toBe(409);
+    const body = await readError<ShellErrorBody>(res);
+    expect(body.error.code).toBe("isolation_required");
+    expect(services.permissionReader.get("perm-1")?.status).toBe("pending");
+  });
+
+  it("refuses a t1 ambient deciding a permission several generations down its chain", async () => {
+    const { db, services } = makeSetup();
+    insertHandoff(db, {
+      handoff_id: "h-root",
+      to_agent: "test-acp-agent",
+      status: "dispatched",
+      conversation_id: "conv-root",
+    });
+    insertHandoff(db, {
+      handoff_id: "h-child",
+      to_agent: "test-acp-agent",
+      status: "dispatched",
+      conversation_id: "conv-child",
+      parent_handoff_id: "h-root",
+    });
+    insertHandoff(db, {
+      handoff_id: "h-grandchild",
+      to_agent: "test-acp-agent",
+      status: "dispatched",
+      conversation_id: "conv-grandchild",
+      parent_handoff_id: "h-child",
+    });
+    recordRequirement(services, "h-root", "t1_required");
+    seedPermission(services, {
+      permission_id: "perm-1",
+      parent_handoff_id: "h-grandchild",
+      conversation_id: "conv-grandchild",
+    });
+
+    const res = await permissionsDecideRoute(
+      decideRequest({ "x-penumbra-handoff-id": "h-root" }),
+      "perm-1",
+      services,
+    );
+
+    expect(res.status).toBe(409);
+    expect(services.permissionReader.get("perm-1")?.status).toBe("pending");
+  });
+
+  it("control: a t1 ambient still decides an unrelated handoff's permission", async () => {
+    const { db, services } = makeSetup();
+    insertHandoff(db, {
+      handoff_id: "h-t1",
+      to_agent: "test-acp-agent",
+      status: "dispatched",
+      conversation_id: "conv-t1",
+    });
+    insertHandoff(db, {
+      handoff_id: "h-other",
+      to_agent: "test-acp-agent",
+      status: "dispatched",
+      conversation_id: "conv-other",
+    });
+    recordRequirement(services, "h-t1", "t1_required");
+    seedPermission(services, {
+      permission_id: "perm-1",
+      parent_handoff_id: "h-other",
+      conversation_id: "conv-other",
+    });
+
+    const res = await permissionsDecideRoute(
+      decideRequest({ "x-penumbra-handoff-id": "h-t1" }),
+      "perm-1",
+      services,
+    );
+
+    expect(res.status).toBe(200);
+    expect(services.permissionReader.get("perm-1")?.status).toBe("approved");
+  });
+
+  // #713 r10: the worker-held requirement counts too — a worker principal
+  // that holds one t1 dispatch is constrained even when the request declares
+  // a different, unconstrained ambient handoff.
+  it("refuses a worker holding a t1 dispatch deciding a permission for its other held handoff", async () => {
+    const { db, services } = makeSetup();
+    insertHandoff(db, {
+      handoff_id: "h-held-t1",
+      to_agent: "test-acp-agent",
+      status: "dispatched",
+      conversation_id: "conv-held-t1",
+      worker_id: "w-holder",
+    });
+    insertHandoff(db, {
+      handoff_id: "h-held-free",
+      to_agent: "test-acp-agent",
+      status: "dispatched",
+      conversation_id: "conv-held-free",
+      worker_id: "w-holder",
+    });
+    recordRequirement(services, "h-held-t1", "t1_required");
+    seedPermission(services, {
+      permission_id: "perm-1",
+      parent_handoff_id: "h-held-t1",
+      conversation_id: "conv-held-t1",
+    });
+
+    const req = decideRequest({ "x-penumbra-handoff-id": "h-held-free" });
+    setPrincipalForTest(req, { kind: "worker", worker_id: "w-holder", token_hash: "h" });
+    const res = await permissionsDecideRoute(req, "perm-1", services);
+
+    expect(res.status).toBe(409);
+    const body = await readError<ShellErrorBody>(res);
+    expect(body.error.code).toBe("isolation_required");
+    expect(services.permissionReader.get("perm-1")?.status).toBe("pending");
+  });
+
+  it("control: a worker holding a t1 dispatch still decides an unrelated permission", async () => {
+    const { db, services } = makeSetup();
+    insertHandoff(db, {
+      handoff_id: "h-held-t1",
+      to_agent: "test-acp-agent",
+      status: "dispatched",
+      conversation_id: "conv-held-t1",
+      worker_id: "w-holder",
+    });
+    insertHandoff(db, {
+      handoff_id: "h-held-free",
+      to_agent: "test-acp-agent",
+      status: "dispatched",
+      conversation_id: "conv-held-free",
+      worker_id: "w-holder",
+    });
+    recordRequirement(services, "h-held-t1", "t1_required");
+    seedPermission(services, {
+      permission_id: "perm-1",
+      parent_handoff_id: "h-unrelated",
+      conversation_id: "conv-unrelated",
+    });
+
+    const req = decideRequest({ "x-penumbra-handoff-id": "h-held-free" });
+    setPrincipalForTest(req, { kind: "worker", worker_id: "w-holder", token_hash: "h" });
+    const res = await permissionsDecideRoute(req, "perm-1", services);
+
+    expect(res.status).toBe(200);
+    expect(services.permissionReader.get("perm-1")?.status).toBe("approved");
+  });
+
   it("control: a caller with no ambient header still decides", async () => {
     const { db, services } = makeSetup();
     insertHandoff(db, {
       handoff_id: "h-t1",
-      to_agent: "claude-acp-sonnet",
+      to_agent: "test-acp-agent",
       status: "dispatched",
       conversation_id: "conv-t1",
     });
@@ -472,13 +666,13 @@ describe("permissions decide — #713 self-approval refusal", () => {
     const { db, services } = makeSetup();
     insertHandoff(db, {
       handoff_id: "h-t1",
-      to_agent: "claude-acp-sonnet",
+      to_agent: "test-acp-agent",
       status: "dispatched",
       conversation_id: "conv-t1",
     });
     insertHandoff(db, {
       handoff_id: "h-free",
-      to_agent: "claude-acp-sonnet",
+      to_agent: "test-acp-agent",
       status: "dispatched",
       conversation_id: "conv-free",
     });
