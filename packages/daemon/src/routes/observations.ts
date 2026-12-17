@@ -7,10 +7,12 @@ import {
   T0EventInputSchema,
   TASK_DRAFT_LIFECYCLE_EVENT_TYPES,
   type TaskDraftLifecycleEventType,
+  TaskDraftPayloadSchema,
 } from "@penumbra/core";
 import { ZodError } from "zod";
 
 import { json } from "./_helpers.js";
+import { ambientStarterRequirement, recordIsolationRequirement } from "./isolation-requirement.js";
 export async function observationsRoute(req: Request, services: Services): Promise<Response> {
   const raw = await safeJson(req);
   if (raw === null) {
@@ -56,6 +58,7 @@ export async function observationsRoute(req: Request, services: Services): Promi
     redactor: services.redactor,
   };
   const event = normalize({ ...rewritten.data, ingest_ts: undefined }, ctx);
+  recordDraftIsolationRequirement(event, req, services);
   try {
     const eventId = services.t0Writer.write(event);
     return json({ event_id: eventId });
@@ -84,6 +87,31 @@ export async function observationsRoute(req: Request, services: Services): Promi
     }
     throw err;
   }
+}
+
+/**
+ * #713 r8: the draft-side requirement inheritance was dead in production —
+ * nothing recorded a requirement on a draft id, so a task_draft born inside a
+ * t1_required dispatch promoted by a header-less caller became an
+ * unconstrained task. Record the ambient requirement on the draft id at the
+ * draft-write boundary; the merge is raise-only, so it never lowers.
+ */
+function recordDraftIsolationRequirement(
+  event: T0EventInput,
+  req: Request,
+  services: Services,
+): void {
+  if (event.event_type !== "task_draft") return;
+  const payload = TaskDraftPayloadSchema.safeParse(event.payload_json);
+  if (!payload.success) return;
+  const ambient = ambientStarterRequirement(req, services);
+  if (ambient !== "t1_required") return;
+  recordIsolationRequirement(
+    services,
+    payload.data.draft_id,
+    "t1_required",
+    services.clock().toISOString(),
+  );
 }
 
 function isTaskDraftLifecycleEventType(
