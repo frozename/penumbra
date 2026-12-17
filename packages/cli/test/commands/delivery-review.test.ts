@@ -67,7 +67,7 @@ function review(
         expect(pin).toBe(agent);
         link?.("handoff");
         const path = join(dir, marker.slice("PENUMBRA_WORK_".length));
-        tick?.("dispatched");
+        tick?.("dispatched", "handoff");
         for (const [index, answer] of answers.entries()) {
           const permit = JSON.parse(
             readFileSync(join(path, "permit-" + String(index)), "utf8"),
@@ -78,7 +78,7 @@ function review(
           if (index === 3) expect(permit.prompt).toContain("final context");
           writeFileSync(join(path, "claim-" + String(index)), "");
           writeFileSync(join(path, "answer-" + String(index)), answer);
-          tick?.(index === answers.length - 1 ? "completed" : "running");
+          tick?.(index === answers.length - 1 ? "completed" : "running", "handoff");
         }
         expect(linked).toEqual(["handoff"]);
         return Promise.resolve({
@@ -113,7 +113,7 @@ test("unread context, wrong handoff, executor responses and untrusted summary fi
   const answers = [...reads, finish(approved)];
   await rejects(review([reads[0]!, finish(approved)]), /Incomplete review/);
   await rejects(review(answers, input, "included-openai-executor-acp"), /Unverified session/);
-  await rejects(review(answers, input, agent, "other"), /review identity/);
+  await rejects(review(answers, input, agent, "other"), /Unverified session/);
   for (const answer of [
     finish(approved.replace(digest, "c".repeat(64))),
     finish("approve"),

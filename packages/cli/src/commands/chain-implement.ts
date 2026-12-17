@@ -37,13 +37,111 @@ interface Receipt extends Pick<Job, "project_id" | "base" | "agent" | "target"> 
   sha256: string;
   status: "ready_for_review";
 }
+const text = (v: unknown, max: number): v is string =>
+  typeof v === "string" && v.trim().length > 0 && Buffer.byteLength(v) <= max && !v.includes("\0");
+
+// Submission and polling of one scoped handoff. A chain start is never replayed:
+// every failure, including a gateway admission refusal, ends the attempt.
+
+/** How long the CLI follows one handoff before reporting an unknown outcome. */
+export const HANDOFF_HORIZON_MS = 600000;
+
 interface Answer {
   text: string;
   agent: string;
   handoff_id: string;
 }
-const text = (v: unknown, max: number): v is string =>
-  typeof v === "string" && v.trim().length > 0 && Buffer.byteLength(v) <= max && !v.includes("\0");
+export type DaemonCall = (path: string, body?: object) => Promise<Record<string, unknown>>;
+export interface Clock {
+  now: () => number;
+  sleep: (ms: number) => Promise<void>;
+}
+const realClock: Clock = {
+  now: () => Date.now(),
+  sleep: async (ms) => {
+    await Bun.sleep(ms);
+  },
+};
+
+export function daemonCaller(baseUrl: string, token: string): DaemonCall {
+  return async (path, body) => {
+    const r = await fetch(baseUrl + path, {
+      method: body ? "POST" : "GET",
+      redirect: "error",
+      headers: { "content-type": "application/json", authorization: "Bearer " + token },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!r.ok)
+      throw new Error(
+        "Chain operation failed HTTP " + String(r.status) + ". Inspect handoffs before retrying.",
+      );
+    return (await r.json()) as Record<string, unknown>;
+  };
+}
+
+function finalAnswer(responses: unknown, id: string, agent: string): Answer {
+  const answer = (responses as unknown[] | null)?.[0] as Record<string, unknown> | undefined;
+  if (
+    !Array.isArray(responses) ||
+    responses.length !== 1 ||
+    answer?.["handoff_id"] !== id ||
+    answer["agent"] !== agent ||
+    answer["error"]
+  )
+    throw new Error("Invalid chain response");
+  return { handoff_id: id, agent, text: answer["text"] as string };
+}
+
+// The gateway refuses a request body it has already admitted with HTTP 409
+// admission_refused. The work loop surfaces it and never resends.
+function refusal(h: Record<string, unknown>, id: string): Error | undefined {
+  const detail = h["error_message"];
+  if (typeof detail !== "string" || !/\badmission_refused\b/.test(detail)) return undefined;
+  return new Error(
+    "Gateway refused admission (409 admission_refused) for handoff " +
+      id +
+      ". Not retried. Check the gateway for a hold on this handoff before submitting new work.",
+  );
+}
+
+export interface Submission {
+  call: DaemonCall;
+  start: object;
+  recipient: (h: Record<string, unknown>, id: string, conv: string) => string;
+  tick?: (status: string, handoff: string) => void;
+  linked?: (handoff: string) => void;
+  clock?: Clock;
+}
+export async function submitHandoff(s: Submission): Promise<Answer> {
+  const clock = s.clock ?? realClock;
+  const start = await s.call("/chains/start", s.start);
+  const { handoff_id: id, conversation_id: conv } = start;
+  if (!text(id, 100) || !text(conv, 100)) throw new Error("Missing dispatch identity");
+  s.linked?.(id);
+  process.stderr.write("Handoff " + id + "\n");
+  const until = clock.now() + HANDOFF_HORIZON_MS;
+  while (clock.now() < until) {
+    const { handoff } = await s.call("/handoffs/" + encodeURIComponent(id));
+    const h = handoff as Record<string, unknown>;
+    const agent = s.recipient(h, id, conv);
+    const status = String(h["status"]);
+    if (s.tick && ["dispatched", "running", "completed"].includes(status)) s.tick(status, id);
+    if (status === "completed") {
+      const { responses } = await s.call(
+        "/chains/responses?which=final&conversation_id=" +
+          encodeURIComponent(conv) +
+          "&handoff_id=" +
+          encodeURIComponent(id),
+      );
+      return finalAnswer(responses, id, agent);
+    }
+    if (!["pending", "approved", "claimed", "dispatched", "running"].includes(status))
+      throw refusal(h, id) ?? new Error("Unsuccessful handoff " + id);
+    await clock.sleep(s.tick ? 300 : 1000);
+  }
+  throw new Error("Outcome unknown for " + id + ". No retry issued.");
+}
 
 export function parseImplementation(value: unknown): Job {
   const j = value as Omit<Job, "revisions" | "checks"> & {
@@ -387,23 +485,11 @@ export async function runChainImplementation(
   );
 }
 
-function finalAnswer(responses: unknown, id: string, agent: string): Answer {
-  const answer = (responses as unknown[] | null)?.[0] as Record<string, unknown> | undefined;
-  if (
-    !Array.isArray(responses) ||
-    responses.length !== 1 ||
-    answer?.["handoff_id"] !== id ||
-    answer["agent"] !== agent ||
-    answer["error"]
-  )
-    throw new Error("Invalid chain response");
-  return { handoff_id: id, agent, text: answer["text"] as string };
-}
 export async function createScopedDispatcher(
   storageRoot: string,
   job: Pick<Job, "agent" | "project_id">,
   role: "planner" | "executor" | "reviewer",
-  tick?: (status: string) => void,
+  tick?: (status: string, handoff: string) => void,
   linked?: (handoff: string) => void,
 ): Promise<Propose> {
   const seats = loadAgentChatConfig().agents.filter((a) =>
@@ -426,20 +512,7 @@ export async function createScopedDispatcher(
   )
     throw new Error("Acceptance sandbox unavailable");
   const { baseUrl, token } = resolveDaemon(storageRoot);
-  async function call(path: string, body?: object): Promise<Record<string, unknown>> {
-    const r = await fetch(baseUrl + path, {
-      method: body ? "POST" : "GET",
-      redirect: "error",
-      headers: { "content-type": "application/json", authorization: "Bearer " + token },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!r.ok)
-      throw new Error(
-        "Chain operation failed HTTP " + String(r.status) + ". Inspect handoffs before retrying.",
-      );
-    return (await r.json()) as Record<string, unknown>;
-  }
+  const call = daemonCaller(baseUrl, token);
   const expected = getScopedWorkEnv().expected;
   if (expected !== undefined) {
     const archive = readFileSync(join(import.meta.dir, "../../../../BUILD_COMMIT"), "utf8");
@@ -468,44 +541,21 @@ export async function createScopedDispatcher(
   }
   const propose = async (message: string, pin?: string): Promise<Answer> => {
     if (tick) await waitForSeat(job.agent, call);
-    const start = await call("/chains/start", {
-      initial_agent: initialAgent(pin),
-      project_id: job.project_id,
-      task_class: "STANDARD",
-      max_hops: 1,
-      trust_mode: "config",
-      use_worktree: false,
-      message,
+    return await submitHandoff({
+      call,
+      start: {
+        initial_agent: initialAgent(pin),
+        project_id: job.project_id,
+        task_class: "STANDARD",
+        max_hops: 1,
+        trust_mode: "config",
+        use_worktree: false,
+        message,
+      },
+      recipient: (h, id, conv) => recipient(h, id, conv, pin),
+      ...(tick ? { tick } : {}),
+      ...(linked ? { linked } : {}),
     });
-    const { handoff_id: id, conversation_id: conv } = start;
-    if (!text(id, 100) || !text(conv, 100)) throw new Error("Missing dispatch identity");
-    linked?.(id);
-    process.stderr.write("Handoff " + id + "\n");
-    const until = Date.now() + 180000;
-    while (Date.now() < until) {
-      const { handoff } = await call("/handoffs/" + encodeURIComponent(id));
-      const h = handoff as Record<string, unknown>;
-
-      const agent = recipient(h, id, conv, pin);
-      if (tick && ["dispatched", "running", "completed"].includes(String(h["status"])))
-        tick(String(h["status"]));
-      if (h["status"] === "completed") {
-        const { responses } = await call(
-          "/chains/responses?which=final&conversation_id=" +
-            encodeURIComponent(conv) +
-            "&handoff_id=" +
-            encodeURIComponent(id),
-        );
-
-        return finalAnswer(responses, id, agent);
-      }
-      if (
-        !["pending", "approved", "claimed", "dispatched", "running"].includes(String(h["status"]))
-      )
-        throw new Error("Unsuccessful handoff " + id);
-      await Bun.sleep(tick ? 300 : 1000);
-    }
-    throw new Error("Outcome unknown for " + id + ". No retry issued.");
   };
   return propose;
 }
