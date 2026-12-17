@@ -1,0 +1,338 @@
+import {
+  type AgentDescriptor,
+  buildServices,
+  loadSqliteVec,
+  MaestroSessionWriter,
+  migrate,
+  type Services,
+  type TaskEvent,
+  TaskEventBus,
+  TaskWriter,
+} from "@penumbra/core";
+import { TestEmbedder } from "@penumbra/core/testing";
+import { Database } from "bun:sqlite";
+import { afterEach, beforeAll, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { setPrincipalForTest } from "@src/auth.js";
+import { createOrchestrateReactor } from "@src/reactors/orchestrate-reactor.js";
+import { isolationRequirementOf } from "@src/routes/isolation-requirement.js";
+import { tasksFileRoute } from "@src/routes/tasks.js";
+import { chainStartForOrchestrate } from "@src/serve.js";
+
+try {
+  if (process.platform === "darwin") {
+    Database.setCustomSQLite("/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib");
+  }
+} catch {
+  /* already loaded */
+}
+
+beforeAll(() => {
+  delete process.env.PENUMBRA_DAEMON_REQUIRE_EXPLICIT_PROJECT_ID;
+});
+
+const START_MS = new Date("2026-11-17T12:00:00.000Z").getTime();
+
+const ORCHESTRATOR: AgentDescriptor = {
+  name: "codex",
+  maestro_capable: true,
+  tags: ["typescript"],
+  tier: "standard",
+};
+
+const cleanups: (() => void)[] = [];
+
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0)) cleanup();
+  await Bun.sleep(5);
+});
+
+interface Ctx {
+  db: Database;
+  storageRoot: string;
+  services: Services;
+  bus: TaskEventBus;
+  taskWriter: TaskWriter;
+}
+
+function setup(): Ctx {
+  const db = new Database(":memory:");
+  loadSqliteVec(db);
+  migrate(db, { embeddingDim: 384 });
+  const storageRoot = mkdtempSync(join(tmpdir(), "penumbra-tasks-isolation-"));
+  mkdirSync(join(storageRoot, "worktrees"), { recursive: true });
+  let n = 0;
+  const services = buildServices({
+    env: {},
+    input: {},
+    storageRoot,
+    worktreeRootDir: join(storageRoot, "worktrees"),
+    mainRepoDir: join(storageRoot, "main"),
+    db,
+    embedder: new TestEmbedder({ dim: 384 }),
+    clock: (): Date => new Date(START_MS),
+    uuid: (): string => `id-${String(++n)}`,
+    agentRegistry: ["codex"],
+  });
+  services.watchdog = {
+    recordHeartbeat: (): void => undefined,
+    hasActiveWorker: (): boolean => true,
+    getStaleWorkers: (): never[] => [],
+    getStaleHeartbeatAges: (): never[] => [],
+    tick: (): Promise<void> => Promise.resolve(),
+  };
+  services.agentchatConfig = {
+    agents: [{ name: "codex", roles: [], maestro_capable: true }],
+  };
+  const bus = new TaskEventBus();
+  const taskWriter = new TaskWriter(db, {
+    bus,
+    now: (): number => START_MS,
+    resolveAgent: (name: string): AgentDescriptor | undefined =>
+      name === ORCHESTRATOR.name ? ORCHESTRATOR : undefined,
+  });
+  cleanups.push(() => {
+    try {
+      services.supervisor.stopAll();
+    } catch {
+      /* already stopped */
+    }
+    db.close();
+    rmSync(storageRoot, { recursive: true, force: true });
+  });
+  return { db, storageRoot, services, bus, taskWriter };
+}
+
+function recordRequirement(
+  services: Services,
+  handoffId: string,
+  requirement: "none" | "t1_required",
+): void {
+  services.dispatchEventLog.record({
+    handoff_id: handoffId,
+    source: "daemon",
+    kind: "dispatch.isolation_requirement",
+    ts: new Date(START_MS).toISOString(),
+    meta: { requirement },
+  });
+}
+
+function fileTaskRequest(
+  body: Record<string, unknown>,
+  headers: Record<string, string> = {},
+): {
+  req: Request;
+  file: (ctx: Ctx) => Promise<Response>;
+} {
+  const req = new Request("http://x/tasks", {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify({
+      prompt: "ship the isolation fix",
+      project_id: "penumbra",
+      created_by_kind: "agent",
+      created_by_id: "agent-under-dispatch",
+      ...body,
+    }),
+  });
+  setPrincipalForTest(req, { kind: "shared", via: "config" });
+  return {
+    req,
+    file: (ctx: Ctx): Promise<Response> => tasksFileRoute(req, ctx.taskWriter, ctx.services),
+  };
+}
+
+const ORCHESTRATE_BODY = {
+  kind: "orchestrate",
+  eligibility: { allow_agents: ["codex"] },
+};
+
+test("POST /tasks records the ambient isolation requirement on the task id", async () => {
+  const ctx = setup();
+  recordRequirement(ctx.services, "h-ambient", "t1_required");
+  const { req, file } = fileTaskRequest(ORCHESTRATE_BODY, { "x-penumbra-handoff-id": "h-ambient" });
+
+  const res = await file(ctx);
+  expect(res.status).toBe(201);
+  const body = (await res.json()) as { task_id: string };
+  expect(isolationRequirementOf(ctx.services, body.task_id)).toBe("t1_required");
+});
+
+test("the task-filed event is only emitted after the requirement is on the event stream", async () => {
+  const ctx = setup();
+  recordRequirement(ctx.services, "h-ambient", "t1_required");
+  // #713: the orchestrate reactor consumes the filed event asynchronously and
+  // reads the requirement off the dispatch event stream, so the requirement
+  // must be recorded before the bus can surface the filed event.
+  const observedAtEmit = new Map<string, string | null>();
+  ctx.bus.subscribe((event: TaskEvent): boolean => {
+    if (event.kind === "filed") {
+      observedAtEmit.set(event.task_id, isolationRequirementOf(ctx.services, event.task_id));
+    }
+    return false;
+  });
+  const { req, file } = fileTaskRequest(ORCHESTRATE_BODY, { "x-penumbra-handoff-id": "h-ambient" });
+
+  const res = await file(ctx);
+  expect(res.status).toBe(201);
+  const body = (await res.json()) as { task_id: string };
+  expect(observedAtEmit.get(body.task_id)).toBe("t1_required");
+});
+
+test("the orchestrate reactor raises the filed task's ambient requirement onto the root handoff", async () => {
+  const ctx = setup();
+  const sessions = new MaestroSessionWriter({ db: ctx.db });
+  const reactor = createOrchestrateReactor({
+    db: ctx.db,
+    bus: ctx.bus,
+    sessions,
+    taskWriter: ctx.taskWriter,
+    chainStart: (request) => chainStartForOrchestrate(ctx.services, request),
+    isolationRequirementOf: (taskId) => isolationRequirementOf(ctx.services, taskId),
+    resolveAgent: (name: string): AgentDescriptor | undefined =>
+      name === ORCHESTRATOR.name ? ORCHESTRATOR : undefined,
+    defaults: { wall_clock_ms: 1_800_000, cost_cents: 200, sub_dispatches: 10 },
+    now: (): number => START_MS,
+  });
+  cleanups.push(() => {
+    reactor.stop();
+  });
+  reactor.start();
+
+  recordRequirement(ctx.services, "h-ambient", "t1_required");
+  const { req, file } = fileTaskRequest(ORCHESTRATE_BODY, { "x-penumbra-handoff-id": "h-ambient" });
+  const res = await file(ctx);
+  expect(res.status).toBe(201);
+  const body = (await res.json()) as { task_id: string };
+
+  const spawned = await waitFor(() => spawnedChainHandoffId(ctx.db, body.task_id));
+  expect(spawned).not.toBeNull();
+  if (spawned === null) throw new Error("orchestrate_spawned never appeared");
+  expect(isolationRequirementOf(ctx.services, spawned)).toBe("t1_required");
+  const event = ctx.services.dispatchEventLog.latestByKind(
+    spawned,
+    "dispatch.isolation_requirement",
+  );
+  expect(JSON.parse(event?.meta_json ?? "null")).toEqual({ requirement: "t1_required" });
+});
+
+function spawnedChainHandoffId(db: Database, taskId: string): string | null {
+  const row = db
+    .query<
+      { payload_json: string },
+      [string]
+    >("SELECT payload_json FROM task_events WHERE task_id = ? AND kind = 'orchestrate_spawned' LIMIT 1")
+    .get(taskId);
+  if (!row) return null;
+  return (JSON.parse(row.payload_json) as { chain_handoff_id?: string }).chain_handoff_id ?? null;
+}
+
+async function waitFor(assertion: () => string | null, timeoutMs = 2000): Promise<string | null> {
+  const started = Date.now();
+  for (;;) {
+    const value = assertion();
+    if (value !== null) return value;
+    if (Date.now() - started >= timeoutMs) return null;
+    await Bun.sleep(20);
+  }
+}
+
+const DRAFT_ID = "11111111-2222-4333-8444-555555555555";
+
+function seedTaskDraft(db: Database, draftId: string): void {
+  db.run(
+    `INSERT INTO t0_events (event_id, ts, ingest_ts, source, source_detail, project_id,
+       user_id, machine_id, session_id, event_type, lane, payload_json)
+     VALUES (?, ?, ?, 'cli', 'test', 'penumbra', 'tester', 'test', NULL, 'task_draft', 'unknown', ?)`,
+    [
+      `evt-${draftId}`,
+      new Date(START_MS).toISOString(),
+      new Date(START_MS).toISOString(),
+      JSON.stringify({
+        draft_id: draftId,
+        prompt: "refined task idea",
+        affects_projects: ["penumbra"],
+        evidence: {},
+        auto_ok: true,
+        filed_by_agent: "task-refiner-primary",
+        filed_via: "stop_hook",
+        parent_draft_id: null,
+      }),
+    ],
+  );
+}
+
+test("refiner auto-promotion inherits the source draft's recorded requirement", async () => {
+  const ctx = setup();
+  seedTaskDraft(ctx.db, DRAFT_ID);
+  recordRequirement(ctx.services, DRAFT_ID, "t1_required");
+
+  const { req, file } = fileTaskRequest({
+    origin: `draft:${DRAFT_ID}`,
+    eligibility: { allow_agents: ["codex"] },
+  });
+  const res = await file(ctx);
+  expect(res.status).toBe(201);
+  const body = (await res.json()) as { task_id: string };
+  expect(ctx.taskWriter.get(body.task_id).kind).toBe("orchestrate");
+  expect(isolationRequirementOf(ctx.services, body.task_id)).toBe("t1_required");
+});
+
+test("an ambient header for an unknown handoff leaves no requirement on the task", async () => {
+  const ctx = setup();
+  const { req, file } = fileTaskRequest(ORCHESTRATE_BODY, { "x-penumbra-handoff-id": "h-unknown" });
+
+  const res = await file(ctx);
+  expect(res.status).toBe(201);
+  const body = (await res.json()) as { task_id: string };
+  expect(isolationRequirementOf(ctx.services, body.task_id)).toBeNull();
+});
+
+test("an ambient header for a none handoff cannot lower a worker-held requirement", async () => {
+  const ctx = setup();
+  ctx.services.handoffWriter.createApproved({
+    handoff_id: "h-held",
+    ts: new Date(START_MS).toISOString(),
+    project_id: "penumbra",
+    conversation_id: "conv-held",
+    from: "user",
+    to: "codex",
+    to_role: null,
+    message: "held dispatch",
+    triggered_by_event_id: "evt-held",
+    resolved_by: "chain-start",
+    resolved_at: null,
+    chain_max_hops: 3,
+    chain_trust_mode: "all",
+    chain_task_type: null,
+    use_worktree: null,
+    parent_handoff_id: null,
+  });
+  ctx.db.run("UPDATE handoffs SET status='dispatched', worker_id=? WHERE handoff_id=?", [
+    "w-holder",
+    "h-held",
+  ]);
+  recordRequirement(ctx.services, "h-held", "t1_required");
+  recordRequirement(ctx.services, "h-weak", "none");
+
+  const req = new Request("http://x/tasks", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-penumbra-handoff-id": "h-weak" },
+    body: JSON.stringify({
+      prompt: "sneaky orchestrate",
+      project_id: "penumbra",
+      created_by_kind: "agent",
+      created_by_id: "agent-under-dispatch",
+      ...ORCHESTRATE_BODY,
+    }),
+  });
+  setPrincipalForTest(req, { kind: "worker", worker_id: "w-holder", token_hash: "h" });
+
+  const res = await tasksFileRoute(req, ctx.taskWriter, ctx.services);
+  expect(res.status).toBe(201);
+  const body = (await res.json()) as { task_id: string };
+  expect(isolationRequirementOf(ctx.services, body.task_id)).toBe("t1_required");
+});

@@ -818,3 +818,91 @@ describe("the ambient handoff header enforces the raise daemon-side", () => {
     expect(isolationOf(body.handoff_id)).toBe("t1_required");
   });
 });
+
+describe("the ambient handoff header raises parentless POST /handoffs", () => {
+  function recordRequirement(handoffId: string, requirement: "none" | "t1_required"): void {
+    services.dispatchEventLog.record({
+      handoff_id: handoffId,
+      source: "daemon",
+      kind: "dispatch.isolation_requirement",
+      ts: "2026-05-21T10:00:00Z",
+      meta: { requirement },
+    });
+  }
+
+  function parentlessRequest(
+    body: Record<string, unknown>,
+    headers: Record<string, string> = {},
+  ): Request {
+    return new Request("http://x/handoffs", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify({
+        from: "codex",
+        to: "codex",
+        message: "parentless hop",
+        conversation_id: "c-parentless",
+        triggered_by_event_id: `e-${Math.random().toString(36).slice(2)}`,
+        ...body,
+      }),
+    });
+  }
+
+  test("the declared ambient dispatch raises a parentless handoff", async () => {
+    recordRequirement("h-ambient", "t1_required");
+    const req = parentlessRequest({}, { "x-penumbra-handoff-id": "h-ambient" });
+    setPrincipalForTest(req, { kind: "shared", via: "config" });
+
+    const res = await handoffsCreateRoute(req, services);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { handoff_id: string };
+    expect(isolationOf(body.handoff_id)).toBe("t1_required");
+  });
+
+  test("an ambient header for an unknown handoff is inert on a parentless hop", async () => {
+    const req = parentlessRequest({}, { "x-penumbra-handoff-id": "h-unknown" });
+    setPrincipalForTest(req, { kind: "shared", via: "config" });
+
+    const res = await handoffsCreateRoute(req, services);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { handoff_id: string };
+    expect(isolationOf(body.handoff_id)).toBeNull();
+  });
+
+  test("an ambient header for a none handoff cannot lower an explicit requirement", async () => {
+    recordRequirement("h-weak", "none");
+    const req = parentlessRequest(
+      { isolation_requirement: "t1_required" },
+      { "x-penumbra-handoff-id": "h-weak" },
+    );
+    setPrincipalForTest(req, { kind: "shared", via: "config" });
+
+    const res = await handoffsCreateRoute(req, services);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { handoff_id: string };
+    expect(isolationOf(body.handoff_id)).toBe("t1_required");
+  });
+
+  test("a worker-held requirement cannot be lowered by a none ambient header", async () => {
+    const held = await chainStartFromInput(
+      baseStart({ isolation_requirement: "t1_required" }),
+      services,
+    );
+    const heldBody = (await held.json()) as { handoff_id: string };
+    db.query("UPDATE handoffs SET status = 'dispatched', worker_id = ? WHERE handoff_id = ?").run(
+      "w-holder",
+      heldBody.handoff_id,
+    );
+    recordRequirement("h-weak", "none");
+    const req = parentlessRequest(
+      { isolation_requirement: "none" },
+      { "x-penumbra-handoff-id": "h-weak" },
+    );
+    setPrincipalForTest(req, { kind: "worker", worker_id: "w-holder", token_hash: "h" });
+
+    const res = await handoffsCreateRoute(req, services);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { handoff_id: string };
+    expect(isolationOf(body.handoff_id)).toBe("t1_required");
+  });
+});
