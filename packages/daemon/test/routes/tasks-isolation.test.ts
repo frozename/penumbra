@@ -962,24 +962,22 @@ test("the forged-ts refining chain cannot un-stamp a t1 draft before the real wi
     .get(DRAFT_ID);
   expect(recovered?.n).toBe(0);
 
-  // The opposite forgery: a ts from 1970 must not pull the row into the
-  // stuck window early. The stuck decision runs on the server-side ingest
-  // time, so this row is still fresh and no recovery write happens — under
-  // a ts-based cutoff this very tick would recover it.
-  const ancientRefine = await observationsRoute(
-    taskDraftRefiningRequest(DRAFT_ID, "1970-01-01T00:00:00.000Z"),
-    ctx.services,
-  );
-  expect(ancientRefine.status).toBe(200);
+  // The real pin on the ingest-time decision: once the row's genuine ingest
+  // age passes the stuck window — while the forged ts still lies 14 days in
+  // the future — the sweeper must recover it. A ts-based cutoff would keep
+  // the draft hidden behind its forged future ts here, and this count would
+  // stay 0. (The opposite forgery, a far-past ts pulling a fresh row in
+  // early, is pinned in the reader suite.)
+  advancingClock(ctx, 60 * 60 * 1000);
   sweeper.tick();
-  const recoveredAfterAncient = ctx.db
+  const recoveredAfterWindow = ctx.db
     .query<{ n: number }, [string]>(
       `SELECT COUNT(*) AS n FROM t0_events
         WHERE json_extract(payload_json, '$.draft_id') = ?
           AND json_extract(payload_json, '$.recovered_from') = 'refining_stuck'`,
     )
     .get(DRAFT_ID);
-  expect(recoveredAfterAncient?.n).toBe(0);
+  expect(recoveredAfterWindow?.n).toBe(1);
 
   // Even with retention past the window and a genuine 15-day-old ingest,
   // the re-pended draft keeps its stamp and the header-less promotion
