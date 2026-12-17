@@ -51,11 +51,19 @@ function writeRecoveryDraft(
   recoveryCount: number,
 ): void {
   const originalPayload = JSON.parse(original.payload_json) as Record<string, unknown>;
-  const payload = TaskDraftPayloadSchema.parse({
+  const parsed = TaskDraftPayloadSchema.parse({
     ...originalPayload,
     recovery_count: recoveryCount + 1,
     recovered_from: "refining_stuck",
   });
+  // Writes are canonical as of #713 r11: a pre-r11 row may carry an
+  // uppercase draft id, and the recovered row must not perpetuate it.
+  const payload = {
+    ...parsed,
+    draft_id: canonicalizeTaskDraftId(parsed.draft_id),
+    parent_draft_id:
+      parsed.parent_draft_id === null ? null : canonicalizeTaskDraftId(parsed.parent_draft_id),
+  };
   const at = new Date(ctx.nowMs).toISOString();
   ctx.t0Writer.write({
     event_id: ctx.uuid(),
