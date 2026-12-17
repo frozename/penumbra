@@ -183,6 +183,28 @@ test("the task-filed event is only emitted after the requirement is on the event
   expect(observedAtEmit.get(body.task_id)).toBe("t1_required");
 });
 
+// #713 r8 nit: the publish-ordering pin above uses a synchronous bus
+// subscriber; this is the reactor-shaped consumer (an async iterator awaited
+// across frames) asserting the same invariant.
+test("a reactor-style async iterator consumer sees the requirement with the filed event", async () => {
+  const ctx = setup();
+  recordRequirement(ctx.services, "h-ambient", "t1_required");
+  const observed = new Map<string, string | null>();
+  const consumer = (async (): Promise<void> => {
+    for await (const event of ctx.bus.subscribe((e): boolean => e.kind === "filed")) {
+      observed.set(event.task_id, isolationRequirementOf(ctx.services, event.task_id));
+      break;
+    }
+  })();
+  const { req, file } = fileTaskRequest(ORCHESTRATE_BODY, { "x-penumbra-handoff-id": "h-ambient" });
+
+  const res = await file(ctx);
+  expect(res.status).toBe(201);
+  const body = (await res.json()) as { task_id: string };
+  await consumer;
+  expect(observed.get(body.task_id)).toBe("t1_required");
+});
+
 test("the orchestrate reactor raises the filed task's ambient requirement onto the root handoff", async () => {
   const ctx = setup();
   const sessions = new MaestroSessionWriter({ db: ctx.db });
