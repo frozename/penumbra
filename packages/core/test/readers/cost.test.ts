@@ -610,11 +610,16 @@ describe("recentCost.by_provider_model", () => {
       cost_usd_billed: 4.0,
       cost_usd_synth: 5.0,
       tokens_used: 1800,
-      tokens_cache_read: 250 + 300,
-      tokens_cache_write: 40 + 50,
+      // Token counts are per-call increments, summed per handoff (ha1: a1 + a2);
+      // `used` and cost keep MAX per handoff.
+      tokens_cache_read: 200 + 250 + 300,
+      tokens_cache_write: 30 + 40 + 50,
       handoff_count: 2,
     });
-    expect(anth.cache_read_pct).toBeCloseTo((250 + 300) / (250 + 300 + 500 + 700), 12);
+    expect(anth.cache_read_pct).toBeCloseTo(
+      (200 + 250 + 300) / (200 + 250 + 300 + 400 + 500 + 700),
+      12,
+    );
     const google = out.by_provider.find((r) => r.provider === "google")!;
     expect(google).toMatchObject({
       cost_usd: 1.2,
@@ -642,8 +647,8 @@ describe("recentCost.by_provider_model", () => {
       cost_usd_billed: 4.0,
       cost_usd_synth: null,
       tokens_used: 800,
-      tokens_cache_read: 250,
-      tokens_cache_write: 40,
+      tokens_cache_read: 200 + 250,
+      tokens_cache_write: 30 + 40,
       handoff_count: 1,
     });
     const opus = out.by_provider_model.find(

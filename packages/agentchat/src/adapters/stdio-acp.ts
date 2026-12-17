@@ -1565,7 +1565,10 @@ function handleUsageUpdate(ctx: DispatchTurnContext, update: AcpSessionUpdate): 
     size,
     cost: narrowUsageCost(update.cost),
     ...(cumulativeUsed === undefined ? {} : { cumulative_used: cumulativeUsed }),
-    ...usageTokenCounts(update),
+    // Per-call counts are summed per handoff by the readers; only agentic
+    // dispatches forward them, so a seat whose CLI a usage poller also reads
+    // cannot have the same calls counted twice.
+    ...(ctx.input.deny_sensitive_reads === true ? usageTokenCounts(update) : {}),
   });
 }
 

@@ -5,8 +5,15 @@
  * (#711): the bridge reports occupancy as `used`/`size`, and may carry the
  * per-call input and output token counts either directly on the update or
  * under `_meta` (bare, or nested in a `penumbra`, `piAcp` or `pi_acp`
- * container). The stdio-acp adapter forwards whatever it finds to the
- * CapturePort, which records it on the t0 `usage-update` row.
+ * container). On agentic (deny_sensitive_reads) dispatches the stdio-acp
+ * adapter forwards whatever it finds to the CapturePort, which records it on
+ * the t0 `usage-update` row.
+ *
+ * Semantics: `used` is a context-occupancy snapshot, but these token counts
+ * are per call (one usage_update per model call), so a handoff's total is the
+ * SUM over its rows (readHandoffTokenUsage, and the cost rollup for input and
+ * cache tokens). Other seats do not forward them: their CLI may also be read
+ * by a usage poller, and summing both would count the same calls twice.
  */
 
 type UpdateRecord = Record<string, unknown>;

@@ -27,6 +27,7 @@
     "./long-lived/thread-notes-trim": "./src/long-lived/thread-notes-trim.ts",
     "./testing": "./src/testing/index.ts",
     "./writers/t2-settle": "./src/writers/t2-settle.ts",
+    "./readers/handoff-token-usage": "./src/readers/handoff-token-usage.ts",
     "./normalize/shadow-check-output": "./src/normalize/shadow-check-output.ts",
     "./evals/*": "./src/evals/*.ts"
   },

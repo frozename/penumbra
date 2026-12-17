@@ -201,6 +201,38 @@ describe("usage source", () => {
     expect(last["tokens_input"]).toBe(122);
     expect(last["tokens_output"]).toBe(32);
   }, 30_000);
+
+  test("a non-agentic dispatch keeps occupancy rows but does not forward per-call token counts", async () => {
+    // Readers SUM per-call counts per handoff; a non-agentic seat's CLI may
+    // also be read by a usage poller, so forwarding them could double count.
+    const target = relay("answer");
+    const observed: Record<string, unknown>[] = [];
+    const capturePort = new CapturePort({
+      observe: (event): Promise<{ event_id: string }> => {
+        observed.push(event);
+        return Promise.resolve({ event_id: `e-${String(observed.length)}` });
+      },
+      chainId: null,
+      handoffId: "h-plain-usage",
+      projectId: "demo",
+      agentName: "included-fixture-agent-acp",
+      provider: "fixture",
+      model: "fixture",
+      lane: "cli-subscription",
+    });
+    const input = agenticInput("h-plain-usage", AbortSignal.timeout(20_000));
+    delete input.deny_sensitive_reads;
+    await adapterFor(target, 2, 0, capturePort).dispatch(input);
+    await capturePort.flush();
+    const rows = observed.filter((event) => event["event_type"] === "usage-update");
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      const payload = row["payload_json"] as Record<string, unknown>;
+      expect(payload["used"]).toBeGreaterThan(0);
+      expect(payload["tokens_input"]).toBeUndefined();
+      expect(payload["tokens_output"]).toBeUndefined();
+    }
+  }, 30_000);
 });
 
 describe("cancellation and wall-clock kill", () => {
