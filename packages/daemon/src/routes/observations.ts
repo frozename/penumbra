@@ -12,7 +12,11 @@ import {
 import { ZodError } from "zod";
 
 import { json } from "./_helpers.js";
-import { ambientStarterRequirement, recordIsolationRequirement } from "./isolation-requirement.js";
+import {
+  ambientStarterRequirement,
+  DRAFT_REQUIREMENT_ID_PREFIX,
+  recordIsolationRequirement,
+} from "./isolation-requirement.js";
 export async function observationsRoute(req: Request, services: Services): Promise<Response> {
   const raw = await safeJson(req);
   if (raw === null) {
@@ -58,9 +62,17 @@ export async function observationsRoute(req: Request, services: Services): Promi
     redactor: services.redactor,
   };
   const event = normalize({ ...rewritten.data, ingest_ts: undefined }, ctx);
-  recordDraftIsolationRequirement(event, req, services);
+  const draftStampId = pendingDraftIsolationStamp(event, req, services);
   try {
     const eventId = services.t0Writer.write(event);
+    if (draftStampId !== null) {
+      recordIsolationRequirement(
+        services,
+        DRAFT_REQUIREMENT_ID_PREFIX + draftStampId,
+        "t1_required",
+        services.clock().toISOString(),
+      );
+    }
     return json({ event_id: eventId });
   } catch (err) {
     if (isSqliteError(err)) {
@@ -93,25 +105,28 @@ export async function observationsRoute(req: Request, services: Services): Promi
  * #713 r8: the draft-side requirement inheritance was dead in production —
  * nothing recorded a requirement on a draft id, so a task_draft born inside a
  * t1_required dispatch promoted by a header-less caller became an
- * unconstrained task. Record the ambient requirement on the draft id at the
- * draft-write boundary; the merge is raise-only, so it never lowers.
+ * unconstrained task. Record the ambient requirement at the draft-write
+ * boundary; the merge is raise-only, so it never lowers.
+ *
+ * #713 r9: the stamp goes under the "draft:" namespace and only the write
+ * that CREATES the draft may carry it — a caller re-posting an existing
+ * draft id, or choosing a draft id that collides with a victim handoff, must
+ * not be able to mint or raise requirements. The stamp itself is recorded
+ * only after the t0 write succeeds.
  */
-function recordDraftIsolationRequirement(
+function pendingDraftIsolationStamp(
   event: T0EventInput,
   req: Request,
   services: Services,
-): void {
-  if (event.event_type !== "task_draft") return;
+): string | null {
+  if (event.event_type !== "task_draft") return null;
   const payload = TaskDraftPayloadSchema.safeParse(event.payload_json);
-  if (!payload.success) return;
+  if (!payload.success) return null;
   const ambient = ambientStarterRequirement(req, services);
-  if (ambient !== "t1_required") return;
-  recordIsolationRequirement(
-    services,
-    payload.data.draft_id,
-    "t1_required",
-    services.clock().toISOString(),
-  );
+  if (ambient !== "t1_required") return null;
+  const draftId = payload.data.draft_id;
+  if (services.taskDraftReader.getPromotionInfo(draftId).exists) return null;
+  return draftId;
 }
 
 function isTaskDraftLifecycleEventType(

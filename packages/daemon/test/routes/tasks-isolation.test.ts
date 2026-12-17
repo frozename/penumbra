@@ -291,7 +291,7 @@ function seedTaskDraft(db: Database, draftId: string): void {
 test("refiner auto-promotion inherits the source draft's recorded requirement", async () => {
   const ctx = setup();
   seedTaskDraft(ctx.db, DRAFT_ID);
-  recordRequirement(ctx.services, DRAFT_ID, "t1_required");
+  recordRequirement(ctx.services, `draft:${DRAFT_ID}`, "t1_required");
 
   const { req, file } = fileTaskRequest({
     origin: `draft:${DRAFT_ID}`,
@@ -407,7 +407,7 @@ test("a task draft written under an ambient t1_required dispatch records the req
     ctx.services,
   );
   expect(res.status).toBe(200);
-  expect(isolationRequirementOf(ctx.services, DRAFT_ID)).toBe("t1_required");
+  expect(isolationRequirementOf(ctx.services, `draft:${DRAFT_ID}`)).toBe("t1_required");
 
   // A promotion by a caller with no ambient header inherits the draft's
   // recorded requirement.

@@ -210,6 +210,14 @@ export function workerHeldRequirement(
 }
 
 /**
+ * #713 r9: draft requirements live under their own namespace so a caller
+ * cannot pick a draft id that collides with a handoff or task id and stamp a
+ * requirement onto it. Only the write that creates the draft records under
+ * this key (see observations.ts).
+ */
+export const DRAFT_REQUIREMENT_ID_PREFIX = "draft:";
+
+/**
  * #713: the requirement a task-file filing must record on its own id: the
  * starter's ambient requirement (declared handoff or worker-held) merged
  * strongest-wins with the source draft's recorded requirement, so a
@@ -222,7 +230,10 @@ export function taskFileRequirement(
   services: IsolationDb,
 ): IsolationRequirement | null {
   const ambient = ambientStarterRequirement(req, services);
-  const draft = draftId === null ? null : isolationRequirementOf(services, draftId);
+  const draft =
+    draftId === null
+      ? null
+      : isolationRequirementOf(services, DRAFT_REQUIREMENT_ID_PREFIX + draftId);
   return strongestIsolationRequirement(ambient, draft);
 }
 
