@@ -105,7 +105,7 @@ const ALLOWLIST: Record<string, { reason: string }> = {
   },
   "packages/cli/src/commands/delivery-github.ts#commands": {
     reason:
-      "the only hookful command in this file is git push, and the file's runner is the single spawn boundary for every CLI command; the fence belongs to the caller-supplied options, which pass hooklessGitEnv() for the push",
+      "git push is the only hook-bearing command this factory emits and it is the intentional exemption: the pre-push gate IS the delivery check, so withHookPath deliberately runs the repository's own hooks; every other command is gh or git plumbing (rev-list, remote get-url, config --get-regexp, ls-remote) that has no hook execution point",
   },
   "packages/cli/src/commands/delivery-policy.ts#runGit": {
     reason:
@@ -1123,7 +1123,11 @@ describe("scanned trees", () => {
     }
   });
 
-  test("allowlist entries name real scanned files, symbols and reasons", () => {
+  // A spawn-family call inside the allowlisted symbol's own body: spawn(,
+  // spawnSync(, exec(, execFile(, deps.exec(, Bun.spawnSync( and friends.
+  const ALLOWLIST_SPAWN_CALL_PATTERN = /\b(?:spawn|exec)(?:File)?(?:Sync|Async)?\s*\(/;
+
+  test("every allowlist entry is live: the symbol exists and still contains a spawn", () => {
     for (const [key, entry] of Object.entries(ALLOWLIST)) {
       expect(entry.reason.length).toBeGreaterThan(0);
       const separator = key.indexOf("#");
@@ -1132,14 +1136,30 @@ describe("scanned trees", () => {
       expect(SCANNED_TREES.some((tree) => file.startsWith(`${tree}/`))).toBe(true);
       const source = readFileSync(join(REPO_ROOT, file), "utf8");
       if (/^L\d+$/.test(symbol)) {
-        const line = Number(symbol.slice(1));
-        expect(source.split("\n")[line - 1] ?? "").toMatch(/spawn|exec/i);
-      } else {
-        const declaration = new RegExp(
-          `(?:function\\s+${symbol}\\b|(?:const|let|var)\\s+${symbol}\\b)`,
-        );
-        expect(declaration.test(source)).toBe(true);
+        const line = source.split("\n")[Number(symbol.slice(1)) - 1] ?? "";
+        expect(line).toMatch(/spawn|exec/i);
+        continue;
       }
+      const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
+      const declarations: ts.Node[] = [];
+      const visit = (node: ts.Node): void => {
+        if (ts.isFunctionDeclaration(node) && node.name?.text === symbol) {
+          declarations.push(node);
+        }
+        if (
+          ts.isVariableDeclaration(node) &&
+          ts.isIdentifier(node.name) &&
+          node.name.text === symbol &&
+          node.initializer !== undefined
+        ) {
+          declarations.push(node);
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sf);
+      expect(declarations.length).toBeGreaterThan(0);
+      const body = declarations.map((decl) => decl.getText(sf)).join("\n");
+      expect(ALLOWLIST_SPAWN_CALL_PATTERN.test(body)).toBe(true);
     }
   });
 
