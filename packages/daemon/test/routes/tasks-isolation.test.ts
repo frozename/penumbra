@@ -377,6 +377,7 @@ function taskDraftObserveRequest(
   draftId: string,
   headers: Record<string, string> = {},
   prompt = "stumbled into during a constrained dispatch",
+  parentDraftId: string | null = null,
 ): Request {
   const req = new Request("http://x/observations", {
     method: "POST",
@@ -396,7 +397,7 @@ function taskDraftObserveRequest(
         auto_ok: false,
         filed_by_agent: "agent-under-dispatch",
         filed_via: "stop_hook",
-        parent_draft_id: null,
+        parent_draft_id: parentDraftId,
       },
     }),
   });
@@ -713,6 +714,35 @@ test("a t0 caller posting an uppercase draft id stores it in canonical form", as
   );
 });
 
+// #713 r12: the observations boundary canonicalizes parent_draft_id with the
+// same shared helper as draft_id, so a stored payload never carries a
+// mixed-case parent reference. The helper-only core test does not exercise
+// the boundary; this route-level pin fails when the parent half of
+// canonicalizeTaskDraftIdPayload is dropped.
+test("an uppercase parent_draft_id is stored in canonical form at the observations boundary", async () => {
+  const ctx = setup();
+  const parentId = "eeeeeeee-1111-4222-8333-444444444444";
+
+  const res = await observationsRoute(
+    taskDraftObserveRequest(
+      DRAFT_ID_LETTERS,
+      {},
+      "child of an uppercase parent",
+      parentId.toUpperCase(),
+    ),
+    ctx.services,
+  );
+  expect(res.status).toBe(200);
+
+  const rows = ctx.db
+    .query<{ parent_draft_id: string }, []>(
+      `SELECT json_extract(payload_json, '$.parent_draft_id') AS parent_draft_id
+       FROM t0_events WHERE event_type = 'task_draft'`,
+    )
+    .all();
+  expect(rows.map((row) => row.parent_draft_id)).toEqual([parentId]);
+});
+
 // #713 r11 nit: a draft whose <draft:> stamp is already t1_required cannot
 // escape t1 through a promotion whatever prompt it carries, so a t1 ambient
 // may overwrite it; every other existing draft stays refused.
@@ -931,6 +961,25 @@ test("the forged-ts refining chain cannot un-stamp a t1 draft before the real wi
     )
     .get(DRAFT_ID);
   expect(recovered?.n).toBe(0);
+
+  // The opposite forgery: a ts from 1970 must not pull the row into the
+  // stuck window early. The stuck decision runs on the server-side ingest
+  // time, so this row is still fresh and no recovery write happens — under
+  // a ts-based cutoff this very tick would recover it.
+  const ancientRefine = await observationsRoute(
+    taskDraftRefiningRequest(DRAFT_ID, "1970-01-01T00:00:00.000Z"),
+    ctx.services,
+  );
+  expect(ancientRefine.status).toBe(200);
+  sweeper.tick();
+  const recoveredAfterAncient = ctx.db
+    .query<{ n: number }, [string]>(
+      `SELECT COUNT(*) AS n FROM t0_events
+        WHERE json_extract(payload_json, '$.draft_id') = ?
+          AND json_extract(payload_json, '$.recovered_from') = 'refining_stuck'`,
+    )
+    .get(DRAFT_ID);
+  expect(recoveredAfterAncient?.n).toBe(0);
 
   // Even with retention past the window and a genuine 15-day-old ingest,
   // the re-pended draft keeps its stamp and the header-less promotion
