@@ -97,8 +97,11 @@ function writeStaleDraft(
   details: string,
   summary: string,
 ): void {
+  // #713 r15 nit: mirror writeRecoveryDraft — a stored draft id may carry
+  // the uppercase form z.uuid() accepts, and the stale event must not
+  // perpetuate a second spelling of the same draft.
   const payload = TaskDraftStalePayloadSchema.parse({
-    draft_id: draftId,
+    draft_id: canonicalizeTaskDraftId(draftId),
     stale_reason: reason,
     details,
   });

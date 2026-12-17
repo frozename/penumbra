@@ -106,10 +106,6 @@ export const DispatchEventKindSchema = z.enum([
 ]);
 export type DispatchEventKind = z.infer<typeof DispatchEventKindSchema>;
 
-// Read contract for stored rows. "workflow" marks rows a workflow writes
-// directly (the wait-timeout cancel marker) and "sweeper" marks stale-handoff
-// sweeper ends; the worker POST route keeps its own ["worker", "daemon"] enum,
-// so neither source can be posted by a worker.
 export const SandboxRefusedEventMetaSchema = z.object({
   reason: z.string().min(1),
   retry_after_ms: z.number().int().nonnegative().optional(),
@@ -128,6 +124,10 @@ export const IsolationRequirementEventMetaSchema = z.object({
 });
 export type IsolationRequirementEventMeta = z.infer<typeof IsolationRequirementEventMetaSchema>;
 
+// Read contract for stored rows. "workflow" marks rows a workflow writes
+// directly (the wait-timeout cancel marker) and "sweeper" marks stale-handoff
+// sweeper ends; the worker POST route keeps its own ["worker", "daemon"] enum,
+// so neither source can be posted by a worker.
 export const DispatchEventSourceSchema = z.enum(["worker", "daemon", "workflow", "sweeper"]);
 export type DispatchEventSource = z.infer<typeof DispatchEventSourceSchema>;
 

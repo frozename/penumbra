@@ -352,7 +352,8 @@ test("taskOutput forwards the resolved requirement as a raise-only body field", 
     );
 
     expect(result.warnings).toEqual([]);
-    expect(capturedHeaders?.["x-penumbra-handoff-id"]).toBe("h-weak");
+    const headers = capturedHeaders as Record<string, string> | null;
+    expect(headers?.["x-penumbra-handoff-id"]).toBe("h-weak");
     expect((capturedBody as TaskBody | null)?.isolation_requirement_raise).toBe("t1_required");
   } finally {
     globalThis.fetch = realFetch;
