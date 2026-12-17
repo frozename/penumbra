@@ -31,7 +31,7 @@ const SCANNED_TREES = [
 // re-justified on review, never inherited.
 const ALLOWLIST: Record<string, string> = {
   "packages/cli/src/commands/delivery-github.ts":
-    "the delivery lane deliberately runs the repository's own hooks: git push executes with hooks enabled because the pre-push gate IS the delivery check, and push is the only hookful command in this file; every other command is gh plumbing or git plumbing on the hookless PATH",
+    "the delivery lane deliberately runs the repository's own hooks: git push executes with hooks enabled because the pre-push gate IS the delivery check, and push is the only hookful command in this file (delivery-correction-github.ts pushes through the same commands() factory and shares this exemption); every non-push git command here is rev-list, remote get-url, config --get-regexp or ls-remote, none of which runs a hook",
   "packages/daemon/src/dispatch/capsule-probe.ts":
     "capsule sandbox probe restricted to read-only subcommands (rev-parse/cat-file/ls-files); the capsule contract forbids -c options and the capsule manages the child env",
   "packages/daemon/src/dispatch/capsule-shadow.ts":
