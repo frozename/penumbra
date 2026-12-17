@@ -108,7 +108,7 @@ function errorBody(
  * closed at the request boundary instead: a caller inside a t1_required
  * dispatch may not fire a tick that would spawn an unconstrained chain.
  */
-function ambientIsolationTickRefusal(req: Request, services: Services): Response | null {
+export function ambientIsolationTickRefusal(req: Request, services: Services): Response | null {
   if (ambientStarterRequirement(req, services) !== "t1_required") return null;
   return json(
     errorBody("ambient_isolation_required", {

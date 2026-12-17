@@ -1111,7 +1111,9 @@ const ROUTES: Route[] = [
   regexRoute("GET", /^\/tasks\/([^/]+)$/, (req, ctx, id) => tasksGetRoute(req, id, ctx.taskWriter)),
   // permissions + mcp-events
   staticRoute("POST", "/permissions", (req, ctx) => permissionsCreateRoute(req, ctx.services)),
-  staticRoute("POST", "/mcp-events/publish", (req) => mcpEventsPublishRoute(req)),
+  staticRoute("POST", "/mcp-events/publish", (req, ctx) =>
+    mcpEventsPublishRoute(req, ctx.services),
+  ),
   staticRoute("GET", "/permissions", (req, ctx) => permissionsListRoute(req, ctx.services)),
   staticRoute("GET", "/permissions/events", (req, ctx) =>
     permissionsEventsRoute(req, ctx.services),
