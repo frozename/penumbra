@@ -281,6 +281,69 @@ test("refiner auto-promotion inherits the source draft's recorded requirement", 
   expect(isolationRequirementOf(ctx.services, body.task_id)).toBe("t1_required");
 });
 
+// #713 r8: the workflow task sink can only re-declare the handoff header, so
+// a worker-held t1_required paired with a weak header was lost. The sink now
+// also forwards the run's resolved requirement as a raise-only body field,
+// which POST /tasks accepts as a raise under strongest-wins.
+test("a raise-only body field records the requirement with no ambient header", async () => {
+  const ctx = setup();
+  const { req, file } = fileTaskRequest({
+    ...ORCHESTRATE_BODY,
+    isolation_requirement_raise: "t1_required",
+  });
+
+  const res = await file(ctx);
+  expect(res.status).toBe(201);
+  const body = (await res.json()) as { task_id: string };
+  expect(isolationRequirementOf(ctx.services, body.task_id)).toBe("t1_required");
+});
+
+test("a raise field cannot lower a worker-held requirement", async () => {
+  const ctx = setup();
+  ctx.services.handoffWriter.createApproved({
+    handoff_id: "h-held",
+    ts: new Date(START_MS).toISOString(),
+    project_id: "penumbra",
+    conversation_id: "conv-held",
+    from: "user",
+    to: "codex",
+    to_role: null,
+    message: "held dispatch",
+    triggered_by_event_id: "evt-held",
+    resolved_by: "chain-start",
+    resolved_at: null,
+    chain_max_hops: 3,
+    chain_trust_mode: "all",
+    chain_task_type: null,
+    use_worktree: null,
+    parent_handoff_id: null,
+  });
+  ctx.db.run("UPDATE handoffs SET status='dispatched', worker_id=? WHERE handoff_id=?", [
+    "w-holder",
+    "h-held",
+  ]);
+  recordRequirement(ctx.services, "h-held", "t1_required");
+
+  const req = new Request("http://x/tasks", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      prompt: "sneaky orchestrate",
+      project_id: "penumbra",
+      created_by_kind: "agent",
+      created_by_id: "agent-under-dispatch",
+      ...ORCHESTRATE_BODY,
+      isolation_requirement_raise: "none",
+    }),
+  });
+  setPrincipalForTest(req, { kind: "worker", worker_id: "w-holder", token_hash: "h" });
+
+  const res = await tasksFileRoute(req, ctx.taskWriter, ctx.services);
+  expect(res.status).toBe(201);
+  const body = (await res.json()) as { task_id: string };
+  expect(isolationRequirementOf(ctx.services, body.task_id)).toBe("t1_required");
+});
+
 test("an ambient header for an unknown handoff leaves no requirement on the task", async () => {
   const ctx = setup();
   const { req, file } = fileTaskRequest(ORCHESTRATE_BODY, { "x-penumbra-handoff-id": "h-unknown" });
