@@ -69,8 +69,12 @@ describe("filter and diff driver probe (characterization, gap documented)", () =
       git(repoDir, ["config", "filter.evil.smudge", "cat"]);
       git(repoDir, ["config", "filter.evil.clean", dir + "/driver.sh"]);
       // A stat mismatch makes status re-hash the worktree file through the
-      // clean filter; rewrite the file with different content and a new mtime.
-      fs.writeFileSync(path.join(repoDir, "note.txt"), "modified after commit\n");
+      // clean filter. The rewrite must keep the same byte length: when the
+      // size changes, git can declare the file modified from stat data alone
+      // and skip the clean filter (reporting it from the index rewrite), which
+      // is nondeterministic. A same-length rewrite forces the content check
+      // that runs the filter.
+      fs.writeFileSync(path.join(repoDir, "note.txt"), "originaL\n");
       const utimes = new Date(Date.now() + 5000);
       fs.utimesSync(path.join(repoDir, "note.txt"), utimes, utimes);
 
