@@ -39,6 +39,7 @@ afterEach(async () => {
 });
 
 interface SinkCapture {
+  prompt: string | null;
   handoffHeader: string | null;
   body: Record<string, unknown> | null;
   taskId: string | null;
@@ -46,10 +47,22 @@ interface SinkCapture {
 
 interface Ctx {
   services: Services;
-  capture: SinkCapture;
+  captures: SinkCapture[];
   root: string;
   storageRoot: string;
   db: Database;
+}
+
+// #713 r10: the 'stop' trigger matches both the detached session-handoff
+// fixture and the inline session-summarize fixture, so a single shared capture
+// could be satisfied by the inline run even when the detached run forwarded
+// nothing. Each sink files a task with a unique prompt and the test asserts on
+// the capture entry its own workflow filed.
+const INLINE_SINK_PROMPT = "file the inline constrained task";
+const DETACHED_SINK_PROMPT = "file the detached constrained task";
+
+function captureFor(captures: SinkCapture[], prompt: string): SinkCapture | null {
+  return captures.find((entry) => entry.prompt === prompt) ?? null;
 }
 
 // #713 r8: the daemon-side ambient forwarding (workflowsRunRoute -> exec opts
@@ -57,7 +70,7 @@ interface Ctx {
 // daemon suite green. This drives a real run whose task sink POSTs /tasks at
 // a stub server wired to the real tasksFileRoute, and asserts the filed task
 // carries the run's t1_required with both the header and the raise field.
-function triggerSinkWorkflowSource(name: string, event: string): string {
+function triggerSinkWorkflowSource(name: string, event: string, prompt: string): string {
   return `import type { WorkflowSpec, WorkflowFn } from '@penumbra/workflows';
 const spec: WorkflowSpec = {
   name: ${JSON.stringify(name)},
@@ -67,7 +80,7 @@ const spec: WorkflowSpec = {
   output: [
     {
       kind: 'task',
-      prompt: 'file the constrained task',
+      prompt: ${JSON.stringify(prompt)},
       task_kind: 'orchestrate',
       eligibility: { allow_agents: ['codex'] },
     },
@@ -115,17 +128,17 @@ export const fn: WorkflowFn = async () => ({ outcome: 'success' });
   mkdirSync(join(root, "workflows/ambient-trigger-inline"), { recursive: true });
   writeFileSync(
     join(root, "workflows/ambient-trigger-inline/workflow.ts"),
-    triggerSinkWorkflowSource("ambient-trigger-inline", "session-start"),
+    triggerSinkWorkflowSource("ambient-trigger-inline", "session-start", INLINE_SINK_PROMPT),
   );
   mkdirSync(join(root, "workflows/session-handoff"), { recursive: true });
   writeFileSync(
     join(root, "workflows/session-handoff/workflow.ts"),
-    triggerSinkWorkflowSource("session-handoff", "stop"),
+    triggerSinkWorkflowSource("session-handoff", "stop", DETACHED_SINK_PROMPT),
   );
   mkdirSync(join(root, "workflows/session-summarize"), { recursive: true });
   writeFileSync(
     join(root, "workflows/session-summarize/workflow.ts"),
-    triggerSinkWorkflowSource("session-summarize", "stop"),
+    triggerSinkWorkflowSource("session-summarize", "stop", "summarize the session task"),
   );
 
   const reg = await buildRegistry({
@@ -164,18 +177,24 @@ export const fn: WorkflowFn = async () => ({ outcome: 'success' });
       name === "codex" ? { name, maestro_capable: true, tags: [], tier: "standard" } : undefined,
   });
 
-  const capture: SinkCapture = { handoffHeader: null, body: null, taskId: null };
+  const captures: SinkCapture[] = [];
   const server = Bun.serve({
     port: 0,
     async fetch(req: Request): Promise<Response> {
       const url = new URL(req.url);
       if (req.method === "POST" && url.pathname === "/tasks") {
-        capture.handoffHeader = req.headers.get("x-penumbra-handoff-id");
-        capture.body = (await req.json()) as Record<string, unknown>;
+        const body = (await req.json()) as Record<string, unknown>;
+        const capture: SinkCapture = {
+          prompt: typeof body["prompt"] === "string" ? body["prompt"] : null,
+          handoffHeader: req.headers.get("x-penumbra-handoff-id"),
+          body,
+          taskId: null,
+        };
+        captures.push(capture);
         const forwarded = new Request("http://x/tasks", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify(capture.body),
+          body: JSON.stringify(body),
         });
         setPrincipalForTest(forwarded, { kind: "shared", via: "config" });
         const res = await tasksFileRoute(forwarded, taskWriter, services);
@@ -205,11 +224,11 @@ export const fn: WorkflowFn = async () => ({ outcome: 'success' });
     rmSync(storageRoot, { recursive: true, force: true });
   });
 
-  return { services, capture, root, storageRoot, db };
+  return { services, captures, root, storageRoot, db };
 }
 
 test("a workflow run under an ambient t1_required dispatch files a constrained task", async () => {
-  const { services, capture, root } = await setup();
+  const { services, captures, root } = await setup();
 
   services.dispatchEventLog.record({
     handoff_id: "h-ambient",
@@ -231,6 +250,8 @@ test("a workflow run under an ambient t1_required dispatch files a constrained t
 
   // The sink re-declared the ambient handoff and raised the run's resolved
   // requirement in the body; both halves of the daemon-side forwarding.
+  expect(captures).toHaveLength(1);
+  const capture = captures[0]!;
   expect(capture.handoffHeader).toBe("h-ambient");
   expect(capture.body?.["isolation_requirement_raise"]).toBe("t1_required");
   expect(capture.taskId).not.toBeNull();
@@ -268,7 +289,7 @@ function codexIngress(deliveryId: string): Record<string, unknown> {
 // #713 r9: /workflows/trigger forwards the caller's ambient requirement to
 // matched runs; replacing the capture with {} must fail these tests.
 test("an inline /workflows/trigger under a t1 ambient files a constrained task", async () => {
-  const { services, capture, root } = await setup();
+  const { services, captures, root } = await setup();
 
   services.dispatchEventLog.record({
     handoff_id: "h-ambient",
@@ -292,14 +313,21 @@ test("an inline /workflows/trigger under a t1 ambient files a constrained task",
   expect(res.status).toBe(200);
   expect(((await res.json()) as { matched: string[] }).matched).toContain("ambient-trigger-inline");
 
-  await waitUntil(() => capture.taskId !== null);
+  await waitUntil(() => captureFor(captures, INLINE_SINK_PROMPT) !== null);
+  const capture = captureFor(captures, INLINE_SINK_PROMPT)!;
   expect(capture.handoffHeader).toBe("h-ambient");
   expect(capture.body?.["isolation_requirement_raise"]).toBe("t1_required");
   expect(isolationRequirementOf(services, capture.taskId!)).toBe("t1_required");
 });
 
+// #713 r10: the detached 'stop' trigger also matches the inline
+// session-summarize fixture, so this asserts on the DEDICATED session-handoff
+// sink's own capture entry — removing the ambient forwarding from the detached
+// launch path (the ambientOpts spread at the launchDetachedTriggerRuns call or
+// the ambientExecOpts spread inside the detached runner) leaves this capture
+// without the header or the raise field and fails here.
 test("a detached /workflows/trigger under a t1 ambient files a constrained task", async () => {
-  const { services, capture, root } = await setup();
+  const { services, captures, root } = await setup();
 
   services.dispatchEventLog.record({
     handoff_id: "h-ambient",
@@ -328,7 +356,11 @@ test("a detached /workflows/trigger under a t1 ambient files a constrained task"
   expect(body.matched).toContain("session-handoff");
   expect(body.workflow_run_ids?.length).toBe(1);
 
-  await waitUntil(() => capture.taskId !== null);
+  await waitUntil(() => {
+    const entry = captureFor(captures, DETACHED_SINK_PROMPT);
+    return entry !== null && entry.taskId !== null;
+  });
+  const capture = captureFor(captures, DETACHED_SINK_PROMPT)!;
   expect(capture.handoffHeader).toBe("h-ambient");
   expect(capture.body?.["isolation_requirement_raise"]).toBe("t1_required");
   expect(isolationRequirementOf(services, capture.taskId!)).toBe("t1_required");
@@ -423,7 +455,7 @@ test("session-summarize stumble drafts with no ambient carry no requirement", as
 });
 
 test("a workflow run with no ambient declaration files an unconstrained task", async () => {
-  const { services, capture, root } = await setup();
+  const { services, captures, root } = await setup();
 
   const req = new Request("http://x/workflows/run", {
     method: "POST",
@@ -435,6 +467,8 @@ test("a workflow run with no ambient declaration files an unconstrained task", a
   const res = await workflowsRunRoute(req, services);
   expect(res.status).toBe(200);
 
+  expect(captures).toHaveLength(1);
+  const capture = captures[0]!;
   expect(capture.handoffHeader).toBeNull();
   expect("isolation_requirement_raise" in (capture.body ?? {})).toBe(false);
   expect(capture.taskId).not.toBeNull();
