@@ -64,6 +64,10 @@ export interface SpawnSandboxedOpts {
    * sandbox-exec is unavailable; an unsandboxed profile spawn is never run.
    */
   sandboxProfile?: string;
+  /** Parameter values referenced by `(param "NAME")` in sandboxProfile; passed as sandbox-exec -D pairs. */
+  sandboxProfileParams?: Record<string, string>;
+  /** Keep the command on the local sandboxed path instead of remote heavy execution. */
+  forceLocalReason?: string;
   /**
    * When the command classifies as heavy (see classifyHeavyCommand), the spawn
    * first waits on the host-wide heavy-job lock and the memory floor, so
@@ -131,9 +135,13 @@ export function wrapSandboxExecArgv(
   argv: string[],
   profile: string,
   deps?: { platform?: NodeJS.Platform; exists?: (path: string) => boolean },
+  params?: Record<string, string>,
 ): string[] {
   assertSandboxExecAvailable(deps);
-  return [SANDBOX_EXEC_PATH, "-p", profile, ...argv];
+  const paramArgv = Object.entries(params ?? {})
+    .sort(([left], [right]) => left.localeCompare(right))
+    .flatMap(([key, value]) => ["-D", `${key}=${value}`]);
+  return [SANDBOX_EXEC_PATH, "-p", profile, ...paramArgv, ...argv];
 }
 
 /**
@@ -282,7 +290,7 @@ function prepareSandboxSpawn(opts: SpawnSandboxedOpts): SandboxSpawnContext {
   // coexist on one host today, but the order keeps the cap outermost.
   const argv = wrapResourceScopeArgv(
     opts.sandboxProfile !== undefined
-      ? wrapSandboxExecArgv(innerArgv, opts.sandboxProfile)
+      ? wrapSandboxExecArgv(innerArgv, opts.sandboxProfile, undefined, opts.sandboxProfileParams)
       : innerArgv,
     { label: "terminal", childEnv: env },
   );
@@ -551,7 +559,10 @@ export async function spawnSandboxed(opts: SpawnSandboxedOpts): Promise<SpawnSan
       envKeys: context.envKeys,
       emit: opts.isolationEvents,
     });
-  const routing = await routeRemoteHeavy(opts, context.analysis, cfg);
+  const routing =
+    opts.forceLocalReason === undefined
+      ? await routeRemoteHeavy(opts, context.analysis, cfg)
+      : { kind: "local" as const, reason: opts.forceLocalReason };
   const gateBlock = isolationGateBlock({
     ...gateInput,
     ...(routing.kind === "remote"

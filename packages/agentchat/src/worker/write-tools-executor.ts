@@ -1,12 +1,7 @@
 import type { IsolationRequirement } from "@penumbra/api-contract";
 import type { HeavyJobGate, Logger, PermissionProfile } from "@penumbra/core";
 
-import {
-  FsPathError,
-  renderSandboxExecProfile,
-  resolveInsideWorktree,
-  resolveSandboxDenyRoots,
-} from "@penumbra/core";
+import { FsPathError, resolveInsideWorktree, resolveSandboxDenyRoots } from "@penumbra/core";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import path, { dirname, isAbsolute, relative, resolve } from "node:path";
@@ -25,6 +20,10 @@ import {
   spawnSandboxed,
   type SpawnSandboxedResult,
 } from "./sandbox-spawn.js";
+import {
+  createTerminalSandboxProfile,
+  type TerminalSandboxProfileSpec,
+} from "./terminal-sandbox.js";
 import {
   EditAmbiguousError,
   EditMissError,
@@ -121,6 +120,15 @@ interface TerminalHandle {
   startedAt: number;
 }
 
+interface TerminalSpawnRequest {
+  argv: string[];
+  cwd: string;
+  outputMaxBytes: number;
+  controller: AbortController;
+  terminalSandbox?: TerminalSandboxProfileSpec;
+  remotePreparation?: ShadowPreparation;
+}
+
 function extractText(value: unknown): string | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   if (!("text" in value)) return undefined;
@@ -166,7 +174,6 @@ export class WriteToolsExecutor {
   private pendingReservations = 0;
   private readonly pathLocks = new Map<string, Promise<void>>();
   private disposed = false;
-  private terminalSandboxProfile: Promise<string | undefined> | undefined;
 
   constructor(private readonly opts: WriteToolsExecutorOpts) {}
 
@@ -175,23 +182,25 @@ export class WriteToolsExecutor {
     return this.opts.worktreeRoot;
   }
 
-  private renderTerminalSandboxProfile(): Promise<string | undefined> {
-    if (this.opts.permissionProfile === undefined || this.opts.permissionProfile === null) {
-      return Promise.resolve(undefined);
+  private async terminalSandboxSpec(): Promise<TerminalSandboxProfileSpec | undefined> {
+    const permissionProfileActive =
+      this.opts.permissionProfile !== undefined && this.opts.permissionProfile !== null;
+    const mode = this.opts.sandboxConfig.terminalSandbox;
+    if (!permissionProfileActive && mode === "write_confined" && process.platform !== "darwin") {
+      return undefined;
     }
     // Assert here (not inside spawnSandboxed) so sandbox-exec unavailability
     // rejects terminal/create itself instead of surfacing as a deferred
     // terminal failure on the first wait/output read.
     assertSandboxExecAvailable();
-    // SBPL subpath rules match resolved paths; every root (worktreeRoot under
-    // /var or any symlinked parent, plus caller/project extra roots) must be
-    // realpath'd or the deny rules silently miss.
-    this.terminalSandboxProfile ??= Promise.resolve(
-      renderSandboxExecProfile(
-        resolveSandboxDenyRoots(this.opts.worktreeRoot, this.opts.sandboxDenyRoots),
-      ),
-    );
-    return this.terminalSandboxProfile;
+    return await createTerminalSandboxProfile({
+      mode,
+      worktreeRoot: this.opts.worktreeRoot,
+      terminalPath: this.opts.sandboxConfig.path,
+      permissionDenyRoots: permissionProfileActive
+        ? resolveSandboxDenyRoots(this.opts.worktreeRoot, this.opts.sandboxDenyRoots)
+        : [],
+    });
   }
 
   async writeTextFile(
@@ -395,10 +404,46 @@ export class WriteToolsExecutor {
     });
   }
 
-  async terminalCreate(
-    args: { argv: string[]; cwd?: string; output_byte_limit?: number },
-    ctx: ToolCallContext,
-  ): Promise<{ terminal_id: string }> {
+  private spawnTerminalProcess(request: TerminalSpawnRequest): Promise<SpawnSandboxedResult> {
+    const terminalSandbox = request.terminalSandbox;
+    const rawDone = spawnSandboxed({
+      argv: request.argv,
+      cwd: request.cwd,
+      timeoutMs: this.opts.sandboxConfig.timeoutMs,
+      outputMaxBytes: request.outputMaxBytes,
+      signal: request.controller.signal,
+      path: this.opts.sandboxConfig.path,
+      ...(terminalSandbox === undefined
+        ? {}
+        : {
+            sandboxProfile: terminalSandbox.profile,
+            sandboxProfileParams: terminalSandbox.params,
+            envOverride: terminalSandbox.envOverride,
+            ...(terminalSandbox.localOnly
+              ? { forceLocalReason: "terminal_sandbox_read_confined" }
+              : {}),
+          }),
+      heavyJobGate: this.opts.heavyJobGate,
+      worktreeRoot: this.opts.worktreeRoot,
+      remoteHeavy: this.opts.remoteHeavy,
+      remoteShadow: this.opts.remoteShadow,
+      remotePreparation: request.remotePreparation,
+      remoteLog: this.opts.remoteLog,
+      remoteRepo: this.opts.remoteRepo,
+      remoteTag: `penumbra:terminal:${this.opts.handoffId}`,
+      isolationRequirement: this.opts.isolationRequirement,
+      isolationEvents: this.opts.isolationEvents,
+    });
+    return rawDone.finally(async () => {
+      try {
+        await terminalSandbox?.cleanup();
+      } catch (err) {
+        this.opts.logger.warn(`terminal sandbox cleanup failed: ${errorMessage(err)}`);
+      }
+    });
+  }
+
+  private reserveTerminalSlot(): void {
     if (this.oneShots.size + this.pendingReservations >= this.opts.sandboxConfig.maxConcurrent) {
       this.reapExitedTerminals();
     }
@@ -406,40 +451,37 @@ export class WriteToolsExecutor {
       throw new TerminalCapExceededError(this.opts.sandboxConfig.maxConcurrent);
     }
     this.pendingReservations++;
+  }
+
+  async terminalCreate(
+    args: { argv: string[]; cwd?: string; output_byte_limit?: number },
+    ctx: ToolCallContext,
+  ): Promise<{ terminal_id: string }> {
+    this.reserveTerminalSlot();
     let registeredId: string | undefined;
     let remotePreparation: ShadowPreparation | undefined;
     try {
       await this.gate(ctx);
-      const config = this.opts.remoteHeavy?.();
+      const cwd = await this.resolveTerminalCwd(args.cwd);
+      const terminalSandbox = await this.terminalSandboxSpec();
+      const config = terminalSandbox?.localOnly === true ? null : this.opts.remoteHeavy?.();
       const analysis =
         config?.backend === "shadow" && config.terminals ? analyzeHeavyCommand(args.argv) : null;
       if (config && analysis !== null && analysis.jobClass !== "build" && !analysis.background) {
         remotePreparation = this.opts.remoteShadow?.prepare(config, this.opts.worktreeRoot);
       }
-      const cwd = await this.resolveTerminalCwd(args.cwd);
       const terminal_id = randomUUID();
       const controller = new AbortController();
       const outputMaxBytes = args.output_byte_limit ?? this.opts.sandboxConfig.outputMaxBytes;
       const argv = args.argv;
 
-      const done = spawnSandboxed({
+      const done = this.spawnTerminalProcess({
         argv,
         cwd,
-        timeoutMs: this.opts.sandboxConfig.timeoutMs,
         outputMaxBytes,
-        signal: controller.signal,
-        path: this.opts.sandboxConfig.path,
-        sandboxProfile: await this.renderTerminalSandboxProfile(),
-        heavyJobGate: this.opts.heavyJobGate,
-        worktreeRoot: this.opts.worktreeRoot,
-        remoteHeavy: this.opts.remoteHeavy,
-        remoteShadow: this.opts.remoteShadow,
+        controller,
+        terminalSandbox,
         remotePreparation,
-        remoteLog: this.opts.remoteLog,
-        remoteRepo: this.opts.remoteRepo,
-        remoteTag: `penumbra:terminal:${this.opts.handoffId}`,
-        isolationRequirement: this.opts.isolationRequirement,
-        isolationEvents: this.opts.isolationEvents,
       });
 
       const handle: TerminalHandle = {
@@ -496,7 +538,7 @@ export class WriteToolsExecutor {
           terminal_id,
           argv,
           cwd: cwd === this.opts.worktreeRoot ? "/" : path.relative(this.opts.worktreeRoot, cwd),
-          env_keys: computeSandboxEnvKeys(),
+          env_keys: computeSandboxEnvKeys(terminalSandbox?.envOverride),
           handoff_id: this.opts.handoffId,
         });
       } catch (err) {

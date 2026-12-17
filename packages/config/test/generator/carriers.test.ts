@@ -101,7 +101,7 @@ describe("applyBindingCarriers", () => {
     });
   });
 
-  test("threads the seven terminal/fs tool options as literal option values in fixed managed-field order", () => {
+  test("threads the eight terminal/fs tool options as literal option values in fixed managed-field order", () => {
     expect(
       applyBindingCarriers(
         {},
@@ -113,6 +113,7 @@ describe("applyBindingCarriers", () => {
           terminal_max_concurrent: 3,
           terminal_output_max_bytes: 65536,
           terminal_path: "/usr/bin:/bin",
+          terminal_sandbox: "read_confined",
           terminal_timeout_s: 120,
         },
         "stdio-acp",
@@ -127,6 +128,7 @@ describe("applyBindingCarriers", () => {
         terminal_max_concurrent: 3,
         terminal_output_max_bytes: 65536,
         terminal_path: "/usr/bin:/bin",
+        terminal_sandbox: "read_confined",
         terminal_timeout_s: 120,
       },
       topLevel: {},
@@ -138,6 +140,7 @@ describe("applyBindingCarriers", () => {
         "options.terminal_max_concurrent",
         "options.terminal_output_max_bytes",
         "options.terminal_path",
+        "options.terminal_sandbox",
         "options.terminal_timeout_s",
       ],
     });
@@ -164,6 +167,7 @@ describe("applyBindingCarriers", () => {
       "terminal_max_concurrent",
       "terminal_output_max_bytes",
       "terminal_path",
+      "terminal_sandbox",
       "terminal_timeout_s",
     ]) {
       expect(result.options).not.toHaveProperty(key);

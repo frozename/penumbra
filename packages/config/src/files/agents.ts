@@ -150,6 +150,7 @@ export const AgentOptionsSchema = z.strictObject({
   strip_patterns: z.array(z.string().min(1).max(512)).min(1).optional(),
   systemPrompt: z.string().optional(),
   terminal_path: z.string().optional(),
+  terminal_sandbox: z.enum(["write_confined", "read_confined"]).optional(),
   terminal_timeout_s: z.number().int().min(1).max(300).optional(),
   terminal_output_max_bytes: z.number().int().min(1024).max(8_388_608).optional(),
   terminal_max_concurrent: z.number().int().min(1).max(8).optional(),
@@ -187,6 +188,7 @@ export const UNIVERSAL_OPTION_KEYS = [
   "terminal_max_concurrent",
   "terminal_output_max_bytes",
   "terminal_path",
+  "terminal_sandbox",
   "terminal_timeout_s",
   "unsetEnv",
   "unset_env",
@@ -202,6 +204,7 @@ export const CARRIER_TOOL_OPTION_KEYS = [
   "terminal_max_concurrent",
   "terminal_output_max_bytes",
   "terminal_path",
+  "terminal_sandbox",
   "terminal_timeout_s",
 ] as const satisfies readonly (typeof UNIVERSAL_OPTION_KEYS)[number][];
 const _carrierKeysExistInSchema: readonly (keyof typeof AgentOptionsSchema.shape)[] =

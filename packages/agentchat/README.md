@@ -120,6 +120,40 @@ A trip aborts the dispatch with `no_progress_loop`. That error is structural and
 non-retryable, so the worker marks the handoff failed instead of re-prompting the
 same loop.
 
+## ACP terminal sandboxing
+
+ACP seats with `options.terminal: true` execute `terminal/create` commands through
+the worker's terminal sandbox. `options.terminal_sandbox` selects the macOS
+Seatbelt profile:
+
+```yaml
+- name: local-acp
+  adapter: stdio-acp
+  options:
+    binary: acp-agent
+    terminal: true
+    terminal_path: /opt/toolchain/bin:/usr/bin:/bin
+    terminal_sandbox: read_confined
+```
+
+- `write_confined` is the default: reads and network access keep their historical
+  behavior, while file writes are confined to the dispatch worktree and terminal
+  device output.
+- `read_confined` is opt-in: network access is denied, file contents are readable
+  only inside the worktree, the per-command temporary directory, system runtime
+  paths, and toolchain roots derived from non-system `terminal_path` entries.
+  Each command receives that temporary directory as `TMPDIR`, and the worker
+  removes it when the command exits. The spawn environment remains minimal and
+  does not pass provider or model credentials.
+
+A `bin` or `sbin` entry in `terminal_path` grants its toolchain prefix (for
+example `/opt/toolchain` for `/opt/toolchain/bin`), never the whole home
+directory. Profile paths are canonicalized and passed to `sandbox-exec` as `-D`
+parameters rather than interpolated into the SBPL profile. Seatbelt is
+macOS-specific: `read_confined` fails closed where `sandbox-exec` is unavailable;
+the default profile is a no-op outside macOS unless a permission profile already
+requires the sandbox.
+
 ## Mention semantics
 
 - `@<role>` (e.g. `@executor`) → resolves via `default_roles`

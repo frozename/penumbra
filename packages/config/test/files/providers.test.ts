@@ -81,7 +81,7 @@ anthropic:
     });
   });
 
-  test("a stdio-acp binding round-trips the seven terminal/fs tool-option carriers", () => {
+  test("a stdio-acp binding round-trips the eight terminal/fs tool-option carriers", () => {
     const dir = makeTempDir();
     writeUtf8(
       join(dir, "providers.yaml"),
@@ -146,6 +146,7 @@ anthropic:
         terminal_max_concurrent: 3
         terminal_output_max_bytes: 65536
         terminal_path: "/usr/bin:/bin"
+        terminal_sandbox: read_confined
         terminal_timeout_s: 120
 `;
 
@@ -171,6 +172,10 @@ anthropic:
       /terminal_max_concurrent/,
     );
     reject(fixture.replace("terminal: true", 'terminal: "yes"'), /terminal/);
+    reject(
+      fixture.replace("terminal_sandbox: read_confined", "terminal_sandbox: off"),
+      /terminal_sandbox/,
+    );
 
     const accept = (mutated: string, carriers: ProviderBinding["carriers"]): void => {
       writeUtf8(join(dir, "providers.yaml"), mutated);
@@ -186,6 +191,7 @@ anthropic:
       terminal_max_concurrent: 3,
       terminal_output_max_bytes: 65536,
       terminal_path: "/usr/bin:/bin",
+      terminal_sandbox: "read_confined",
       terminal_timeout_s: 120,
     };
     accept(fixture.replace("terminal_timeout_s: 120", "terminal_timeout_s: 1"), {
