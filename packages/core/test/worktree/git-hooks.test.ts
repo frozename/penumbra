@@ -4,7 +4,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { classifyGitHooks, hooklessGitEnv, resolveGitHooksDir } from "@src/worktree/git-hooks.js";
+import {
+  classifyGitHooks,
+  hooklessGitArgv,
+  hooklessGitEnv,
+  resolveGitHooksDir,
+} from "@src/worktree/git-hooks.js";
 
 describe("worktree git hooks classification", () => {
   let dir: string;
@@ -138,6 +143,59 @@ describe("worktree git hooks classification", () => {
       status: "installed",
       configured: ".husky/_",
     });
+  });
+});
+
+describe("hooklessGitArgv fence", () => {
+  it("prepends the hooksPath and fsmonitor entries and keeps the caller's argv", (): void => {
+    expect(hooklessGitArgv(["status", "--porcelain"])).toEqual([
+      "-c",
+      "core.hooksPath=/dev/null",
+      "-c",
+      "core.fsmonitor=false",
+      "status",
+      "--porcelain",
+    ]);
+    expect(hooklessGitArgv([])).toEqual([
+      "-c",
+      "core.hooksPath=/dev/null",
+      "-c",
+      "core.fsmonitor=false",
+    ]);
+  });
+
+  it("the argv fence stops a repository-configured fsmonitor helper in real git", (): void => {
+    const dir = fs.mkdtempSync(
+      path.join(fs.realpathSync.native(os.tmpdir()), "penumbra-git-hooks-argv-fsmon-"),
+    );
+    try {
+      const repoDir = path.join(dir, "repo");
+      fs.mkdirSync(repoDir);
+      execFileSync("git", ["init", "-q", repoDir], { encoding: "utf8" });
+      const marker = path.join(dir, "fsmon-ran");
+      const helperDir = path.join(repoDir, "tools");
+      fs.mkdirSync(helperDir);
+      const helper = path.join(helperDir, "fsmon");
+      fs.writeFileSync(helper, `#!/bin/sh\nprintf 'x\\n' >> "${marker}"\n`);
+      fs.chmodSync(helper, 0o755);
+      execFileSync("git", ["-C", repoDir, "config", "core.fsmonitor", "tools/fsmon"], {
+        encoding: "utf8",
+      });
+
+      // Control: an unfenced git status executes the agent-authored helper.
+      execFileSync("git", ["-C", repoDir, "status", "--short"], { encoding: "utf8" });
+      expect(fs.existsSync(marker)).toBe(true);
+
+      // Fenced through the argv form: the same status must not run it, even
+      // with the plain process env (no GIT_CONFIG_* injection involved).
+      fs.rmSync(marker, { force: true });
+      execFileSync("git", hooklessGitArgv(["-C", repoDir, "status", "--short"]), {
+        encoding: "utf8",
+      });
+      expect(fs.existsSync(marker)).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

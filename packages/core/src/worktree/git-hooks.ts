@@ -136,12 +136,15 @@ export function hooklessGitEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.Pro
 }
 
 /**
- * argv form of the same hook fence: prepend `-c core.hooksPath=/dev/null`
- * for call sites that build a minimal env of their own (where the GIT_CONFIG_*
- * keys would have to be added by hand) or that match the argv shape directly.
- * Penumbra's own host-side git never runs repository hooks; this is the one
- * place the fence is defined for both forms.
+ * argv form of the same fence: prepend `-c core.hooksPath=/dev/null` AND
+ * `-c core.fsmonitor=false` for call sites that build a minimal env of their
+ * own (where the GIT_CONFIG_* keys would have to be added by hand) or that
+ * match the argv shape directly. git executes a configured fsmonitor command
+ * (agent-writable and possibly relative to the worktree) on every
+ * status/diff, so the argv fence must neutralize it exactly like the env
+ * fence does; the two forms may not drift apart. Penumbra's own host-side
+ * git never runs repository hooks or fsmonitor helpers.
  */
 export function hooklessGitArgv(args: readonly string[]): string[] {
-  return ["-c", "core.hooksPath=/dev/null", ...args];
+  return ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args];
 }
