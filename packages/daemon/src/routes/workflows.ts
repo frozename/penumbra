@@ -49,6 +49,8 @@ import { conversationsCancelRoute } from "./conversations.js";
 import {
   ambientHandoffIdFromRequest,
   ambientStarterRequirement,
+  DRAFT_REQUIREMENT_ID_PREFIX,
+  recordIsolationRequirement,
   withAmbientIsolationRequirement,
 } from "./isolation-requirement.js";
 import { lookupSessionStart } from "./sessions.js";
@@ -260,11 +262,13 @@ function fileTaskDraftObservation(
       extractor_version: string;
       filtered_by: string[];
     };
+    ambientIsolationRequirement?: IsolationRequirement;
   },
 ): Promise<void> {
   const machineId = services.machineId.get();
+  const draftId = services.uuid();
   const maybePayload: Record<string, unknown> = {
-    draft_id: services.uuid(),
+    draft_id: draftId,
     prompt: input.prompt,
     affects_projects: input.affects_projects,
     evidence: input.evidence,
@@ -312,6 +316,16 @@ function fileTaskDraftObservation(
     origin: "unknown" as const,
   };
   services.t0Writer.write(event);
+  // #713 r9: the trigger caller's ambient requirement rides onto the fresh
+  // draft under the namespaced draft key, matching the observations route.
+  if (input.ambientIsolationRequirement === "t1_required") {
+    recordIsolationRequirement(
+      services,
+      DRAFT_REQUIREMENT_ID_PREFIX + draftId,
+      "t1_required",
+      services.clock().toISOString(),
+    );
+  }
   return Promise.resolve();
 }
 
@@ -369,6 +383,7 @@ async function fileOneStumbleDraft(
     extractor_version: string;
     filtered_by: string[];
   },
+  ambientIsolationRequirement?: IsolationRequirement,
 ): Promise<void> {
   try {
     await filer(services, {
@@ -378,6 +393,7 @@ async function fileOneStumbleDraft(
       affects_projects: candidate.affects_projects,
       evidence: candidate.evidence,
       provenance,
+      ...(ambientIsolationRequirement !== undefined ? { ambientIsolationRequirement } : {}),
     });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -395,6 +411,7 @@ export async function fileSessionSummarizeStumbles(opts: {
   extractor?: typeof extractStumblesFromSession;
   filer?: typeof fileTaskDraftObservation;
   eventReader?: ExtractStumblesInput["dispatch_events_query"];
+  ambientIsolationRequirement?: IsolationRequirement;
 }): Promise<void> {
   const extractor = opts.extractor ?? extractStumblesFromSession;
   const filer = opts.filer ?? fileTaskDraftObservation;
@@ -445,6 +462,7 @@ export async function fileSessionSummarizeStumbles(opts: {
         opts.project,
         candidate,
         provenance,
+        opts.ambientIsolationRequirement,
       );
     }
   } catch (err: unknown) {
@@ -2015,6 +2033,9 @@ export async function workflowsTriggerRoute(req: Request, services: Services): P
       services,
       sessionId: sessionIdFromBody,
       project,
+      ...(ambientOpts.ambientIsolationRequirement !== undefined
+        ? { ambientIsolationRequirement: ambientOpts.ambientIsolationRequirement }
+        : {}),
     });
   }
 
