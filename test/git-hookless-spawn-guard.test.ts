@@ -460,6 +460,81 @@ describe("git spawn form detection", () => {
     });
   }
 
+  // Forms the base regex guard caught and an earlier AST rewrite dropped:
+  // renamed imports, namespace/receiver calls, promisified receivers, Bun
+  // spawns with a variable binary, and simple-git's non-static import forms.
+  const restoredForms: Array<[string, string]> = [
+    [
+      "renamed execFile import",
+      `import { execFile as execFileCb } from "node:child_process";
+execFileCb("git", ["status"]);`,
+    ],
+    [
+      "short renamed execFile import",
+      `import { execFile as ef } from "node:child_process";
+ef("git", ["status"]);`,
+    ],
+    [
+      "namespace receiver call",
+      `import * as cp from "node:child_process";
+cp.execFile("git", ["status"]);`,
+    ],
+    [
+      "module-identifier receiver call",
+      `import * as child_process from "node:child_process";
+child_process.spawnSync("git", ["status"]);`,
+    ],
+    [
+      "deps object receiver call",
+      `declare const deps: { execFile: (cmd: string, args: string[]) => void };
+deps.execFile("git", ["status"]);`,
+    ],
+    [
+      "this receiver exec",
+      `class Runner {
+  exec(cmd: string, args: string[]): void {
+    void cmd;
+    void args;
+  }
+  run(): void {
+    this.exec("git", ["status"]);
+  }
+}`,
+    ],
+    [
+      "promisified receiver call",
+      `import * as cp from "node:child_process";
+import { promisify } from "node:util";
+const runGit = promisify(cp.execFile);
+runGit("git", ["status"]);`,
+    ],
+    [
+      "require child_process receiver",
+      `const cp = require("node:child_process");
+cp.execFileSync("git", ["status"]);`,
+    ],
+    [
+      "Bun.spawnSync with a variable binary",
+      `const runDelivery = (bin: string): void => {
+  Bun.spawnSync([bin, "push"], { cwd: "." });
+};
+runDelivery("git");`,
+    ],
+    [
+      "execSync shell string",
+      `import { execSync } from "node:child_process";
+execSync("git rev-parse HEAD");`,
+    ],
+    ["simple-git side-effect import", `import "simple-git";`],
+    ["simple-git dynamic import", `const mod = await import("simple-git");`],
+    ["simple-git require", `const mod = require("simple-git");`],
+  ];
+  for (const [label, source] of restoredForms) {
+    test(`${label} is detected`, () => {
+      expect(scanSource(SYNTHETIC_FILE, source).length).toBe(1);
+    });
+  }
+
   test("execFile through a cmd parameter is detected when the file mentions a git binary", () => {
     const source = `import { execFile } from "node:child_process";
 const runTool = (cmd: string, args: string[]): void => {
@@ -512,6 +587,16 @@ const run = promisify(execFile);
 await run("rg", []);
 `,
     ],
+    [
+      "RegExp exec is not a runner",
+      `import { execFile } from "node:child_process";
+const re = /git status/;
+function probe(cmd: string): void {
+  re.exec(cmd);
+}
+`,
+    ],
+    ["interpolation, not a shell tag", "const msg = `cost: ${String(1)}`;"],
   ];
   for (const [label, source] of ignoredForms) {
     test(`${label} is not a violation`, () => {
@@ -533,6 +618,25 @@ await run("rg", []);
     const bareSpread = `const child = spawn("rg", ["pattern"], { env: { ...process.env } });`;
     expect(scanSource(SYNTHETIC_FILE, fencedOnly).length).toBe(0);
     expect(scanSource(SYNTHETIC_FILE, bareSpread).length).toBe(0);
+  });
+
+  test("a process.env spread hidden behind an alias beside hooklessGitEnv is flagged", () => {
+    const source = `const base = process.env;
+const child = spawn("git", ["status"], { env: { ...base, ...hooklessGitEnv() } });`;
+    expect(scanSource(SYNTHETIC_FILE, source).length).toBe(1);
+  });
+
+  test("Object.assign reconstitution of process.env beside hooklessGitEnv is flagged", () => {
+    const source = `const child = spawn("git", ["status"], { env: Object.assign({}, process.env, hooklessGitEnv()) });`;
+    expect(scanSource(SYNTHETIC_FILE, source).length).toBe(1);
+  });
+
+  test("an alias spread or Object.assign without hooklessGitEnv is not flagged", () => {
+    const aliasSpread = `const base = process.env;
+const child = spawn("rg", ["pattern"], { env: { ...base } });`;
+    const assignAlone = `const child = spawn("rg", ["pattern"], { env: Object.assign({}, process.env) });`;
+    expect(scanSource(SYNTHETIC_FILE, aliasSpread).length).toBe(0);
+    expect(scanSource(SYNTHETIC_FILE, assignAlone).length).toBe(0);
   });
 });
 
@@ -621,6 +725,96 @@ execFile("git", ["status"]);
 import { spawn } from "node:child_process";
 const git = simpleGit();
 const child = spawn("git", ["status"], { env: hooklessGitEnv() });
+`;
+    expect(scanSource(SYNTHETIC_FILE, source).length).toBe(1);
+  });
+
+  test("probe A: a fenced const env in one function does not fence another function", () => {
+    const source = `import { execFile } from "node:child_process";
+function fenced(): void {
+  const env = hooklessGitEnv();
+  execFile("git", ["status"], { env });
+}
+function raw(): void {
+  execFile("git", ["status"], { env: process.env });
+}
+`;
+    const violations = scanSource(SYNTHETIC_FILE, source);
+    expect(violations).toHaveLength(1);
+    expect(violations[0]?.snippet).toContain("process.env");
+  });
+
+  test("probe B: a parameter named env shadows an outer fenced const", () => {
+    const source = `import { execFile } from "node:child_process";
+const env = hooklessGitEnv();
+function raw(env: string): void {
+  execFile("git", ["status"], { env });
+}
+`;
+    expect(scanSource(SYNTHETIC_FILE, source).length).toBe(1);
+  });
+
+  test("probe C: an args parameter shadows a module-level fenced args", () => {
+    const source = `import { execFile } from "node:child_process";
+const args = hooklessGitArgv(["status"]);
+function raw(args: string[]): void {
+  execFile("git", args);
+}
+`;
+    expect(scanSource(SYNTHETIC_FILE, source).length).toBe(1);
+  });
+
+  test("probe D: a runner parameter shadows a fenced opts declared before it", () => {
+    const source = `import { execFile } from "node:child_process";
+const opts = { env: hooklessGitEnv() };
+const runner = (cmd: string, args: string[], opts: Record<string, unknown>): void => {
+  execFile(cmd, args, opts);
+};
+runner("git", ["status"], {});
+`;
+    expect(scanSource(SYNTHETIC_FILE, source).length).toBe(1);
+  });
+
+  test("probe E: a string literal naming hooklessGitEnv is not a fence", () => {
+    const source = `import { execFile } from "node:child_process";
+execFile("git", ["status"], { env: process.env, note: "hooklessGitEnv" });
+`;
+    expect(scanSource(SYNTHETIC_FILE, source).length).toBe(1);
+  });
+
+  test("probe F: a dead hooklessGitEnv call in a helper is not a fence for its return value", () => {
+    const source = `import { execFile } from "node:child_process";
+function mkOpts(): Record<string, unknown> {
+  hooklessGitEnv();
+  return { env: process.env };
+}
+execFile("git", ["status"], mkOpts());
+`;
+    expect(scanSource(SYNTHETIC_FILE, source).length).toBe(1);
+  });
+
+  test("a helper whose return value carries the fence does fence the call", () => {
+    const source = `import { execFile } from "node:child_process";
+function mkFencedOpts(): Record<string, unknown> {
+  return { env: hooklessGitEnv() };
+}
+execFile("git", ["status"], mkFencedOpts());
+`;
+    expect(scanSource(SYNTHETIC_FILE, source).length).toBe(0);
+  });
+
+  test("a fenced variable-indirection runner is not a violation", () => {
+    const source = `import { execFile } from "node:child_process";
+const env = hooklessGitEnv();
+const runTool = (cmd: string, args: string[]): void => execFile(cmd, args, { env });
+runTool("git", ["status"]);
+`;
+    expect(scanSource(SYNTHETIC_FILE, source).length).toBe(0);
+  });
+
+  test("a comment inside the call arguments does not fence the call", () => {
+    const source = `import { execFile } from "node:child_process";
+execFile("git", ["status"], { /* hooklessGitEnv() applied by the caller */ });
 `;
     expect(scanSource(SYNTHETIC_FILE, source).length).toBe(1);
   });
