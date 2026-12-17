@@ -55,6 +55,7 @@ import { runWorkerBoot } from "../src/worker-boot.js";
 import { resolveWorkerId } from "../src/worker-id.js";
 import {
   autocommitOnChainEnd,
+  autocommitRequiresAgentic,
   type AutocommitResult,
 } from "../src/worker/autocommit-on-chain-end.js";
 import {
@@ -78,7 +79,13 @@ import {
 import { postToDiscord } from "../src/worker/discord-notifier.js";
 import { createDiscordRateLimiter } from "../src/worker/discord-rate-limit.js";
 import { buildDispatchHandoffInput } from "../src/worker/dispatch-handoff-input.js";
-import { assertProfileDispatchSeat } from "../src/worker/dispatch-profile-gate.js";
+import {
+  assertAgenticDispatchIsolation,
+  assertAgenticTrustPosture,
+  assertDaemonRequiredReadPolicy,
+  assertProfileDispatchSeat,
+  assertSeatReadPolicySupported,
+} from "../src/worker/dispatch-profile-gate.js";
 import { createWorkerDispatcher } from "../src/worker/dispatcher.js";
 import { DispatchEventQueue } from "../src/worker/event-queue.js";
 import { startEventSource } from "../src/worker/event-source.js";
@@ -253,6 +260,11 @@ const workerMetadata = {
   // Scratch-worktree dispatches (P6 review lane): the claim gate refuses
   // cwd_override rows to workers that never declared this.
   supports_scratch_worktrees: true,
+  // This build implements the delegated sensitive-read gate (read_policy
+  // seats): worktree isolation, git-metadata write fence, and the calibrated
+  // content scanner. The daemon claim gate keeps read_policy seats away from
+  // workers that never declared it.
+  agentic_enforcement: true,
 };
 const workerBoot = await runWorkerBoot({
   client,
@@ -1405,6 +1417,17 @@ async function setUpDispatchWorktree(
       : {}),
   };
   const dispatchRoot = result.handle?.path ?? dispatchCwd;
+  const seat = scopedConfig.agents.find((a) => a.name === handoff.to_agent);
+  if (seat?.read_policy === "deny_sensitive") {
+    assertAgenticDispatchIsolation({
+      agentName: seat.name,
+      read_policy: seat.read_policy,
+      useWorktree: handoff.use_worktree,
+      hasWorktreeHandle: result.handle !== null,
+      dispatchRoot,
+      projectRoot: worktreeManager.projectRootFor(handoff.project_id ?? undefined),
+    });
+  }
   // Layer B deny set for profiled dispatches: the effective dispatch root
   // (worktree or project root), the caller's original cwd, the project root,
   // the fleet worktree base (sibling dispatches' worktrees), and the worker's
@@ -1432,8 +1455,20 @@ async function setUpDispatchWorktree(
   return { overrideConfig, dispatchedHandoff, executor, sandboxDenyRoots };
 }
 
+function assertClaimReadPolicy(
+  agentName: string,
+  seatReadPolicy: string | undefined,
+  daemonRequiredReadPolicy: "deny_sensitive" | null | undefined,
+): void {
+  assertDaemonRequiredReadPolicy({
+    agentName,
+    seatReadPolicy: seatReadPolicy === "deny_sensitive" ? "deny_sensitive" : undefined,
+    daemonRequiredReadPolicy: daemonRequiredReadPolicy ?? null,
+  });
+}
+
 async function runDispatch(
-  handoff: HandoffRow & { hop_idx?: number },
+  handoff: HandoffRow & { hop_idx?: number; seat_read_policy?: "deny_sensitive" | null },
   onChunk: (delta: string) => void,
   signal: AbortSignal,
 ): Promise<import("../src/cli/dispatch-handoff.js").DispatchHandoffResult> {
@@ -1453,6 +1488,12 @@ async function runDispatch(
     permissionProfile,
     seat: agentCfg,
   });
+  if (agentCfg !== undefined) {
+    assertSeatReadPolicySupported(agentCfg);
+    assertAgenticTrustPosture(agentCfg, handoff.chain_trust_mode ?? defaultTrust);
+  }
+  // The claim-required read policy fails closed before any worktree setup or prompt.
+  assertClaimReadPolicy(handoff.to_agent, agentCfg?.read_policy, handoff.seat_read_policy);
   const dispatchCwd = await resolveDispatchCwdWithReload({
     project_id: handoff.project_id ?? undefined,
     defaultCwd: process.cwd(),
@@ -1542,6 +1583,7 @@ async function runDispatch(
       projectContext,
       executor: setup.executor,
       sandboxDenyRoots: setup.sandboxDenyRoots,
+      daemonRequiredReadPolicy: handoff.seat_read_policy ?? null,
       observe: (e: Record<string, unknown>) => client.observe(e),
       createHandoff: (body: Parameters<typeof client.createHandoff>[0]) =>
         client.createHandoff(body),
@@ -1614,12 +1656,16 @@ const dispatcher = createWorkerDispatcher({
     await client.markFailed(id, reason, workerId);
   },
   autocommitOnChainEnd: async (rawHandoff): Promise<AutocommitResult | undefined> => {
-    const handoff = rawHandoff as HandoffRow;
+    const handoff = rawHandoff as HandoffRow & { seat_read_policy?: "deny_sensitive" | null };
     const wt = worktreeManager.getWorktree(handoff.handoff_id);
     if (!wt) {
       return;
     }
-    return await autocommitOnChainEnd(handoff, wt, { log });
+    const seat = config.agents.find((agent) => agent.name === handoff.to_agent);
+    return await autocommitOnChainEnd(handoff, wt, {
+      log,
+      agentic: autocommitRequiresAgentic(seat?.read_policy, handoff.seat_read_policy),
+    });
   },
   onChainEnd: (
     handoff,
@@ -1659,7 +1705,10 @@ const dispatcher = createWorkerDispatcher({
   onClaimRetryable: (id) => eventSourceRef?.forget(id),
   reportTerminal: (report) => terminalOutbox.reportTerminal(report),
   dispatch: async (rawHandoff, onChunk, signal) => {
-    const handoff = rawHandoff as HandoffRow & { hop_idx?: number };
+    const handoff = rawHandoff as HandoffRow & {
+      hop_idx?: number;
+      seat_read_policy?: "deny_sensitive" | null;
+    };
     return await runDispatch(handoff, onChunk, signal);
   },
 });

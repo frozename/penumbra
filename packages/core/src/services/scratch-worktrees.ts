@@ -11,6 +11,7 @@ import type { ProjectRegistry } from "../projects/registry.js";
 import type { WorktreeManager } from "../worktree/manager.js";
 import type { DispatchEventLog } from "./dispatch-event-log.js";
 
+import { hooklessGitEnv } from "../worktree/git-hooks.js";
 import {
   DEFAULT_SCRATCH_FOREIGN_GRACE_MS,
   DEFAULT_SCRATCH_KEEP_TTL_MS,
@@ -95,6 +96,7 @@ export interface ScratchWorktreesOpts {
 async function gitRevParse(cwd: string, args: string[]): Promise<string> {
   const { stdout } = await execFile("git", ["-C", cwd, "rev-parse", ...args], {
     encoding: "utf8",
+    env: hooklessGitEnv(),
   });
   return stdout.trim();
 }

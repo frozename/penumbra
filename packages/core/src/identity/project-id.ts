@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 
+import { hooklessGitEnv } from "../worktree/git-hooks.js";
+
 export type ProjectResolution =
   | {
       kind: "git";
@@ -137,12 +139,14 @@ function tryRealpath(path: string): string | null {
 function tryGit(cwd: string): { remote: string; root: string } | null {
   const topLevel = spawnSync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], {
     encoding: "utf8",
+    env: hooklessGitEnv(),
   });
   if (topLevel.status !== 0) return null;
   const root = topLevel.stdout.trim();
   if (!root) return null;
   const remote = spawnSync("git", ["-C", root, "remote", "get-url", "origin"], {
     encoding: "utf8",
+    env: hooklessGitEnv(),
   });
   if (remote.status !== 0) return null;
   const url = remote.stdout.trim();

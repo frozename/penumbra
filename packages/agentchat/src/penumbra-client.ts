@@ -361,7 +361,13 @@ export class PenumbraClient {
   async claimHandoff(
     id: string,
     worker_id: string,
-  ): Promise<{ handoff_id: string; status: string; prior_attempt_dead?: boolean }> {
+  ): Promise<{
+    handoff_id: string;
+    status: string;
+    prior_attempt_dead?: boolean;
+    /** The seat's required read policy, when the claimed seat declares one. */
+    seat_read_policy?: "deny_sensitive";
+  }> {
     return await this.postWorker(`/handoffs/${id}/claim`, { worker_id });
   }
   async fleetRequestReceipt(

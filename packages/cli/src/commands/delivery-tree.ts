@@ -1,3 +1,4 @@
+import { hooklessGitArgv } from "@penumbra/core/worktree/git-hooks";
 import { loadAgentChatConfig } from "@penumbra/daemon/agentchat-config";
 import {
   existsSync,
@@ -41,11 +42,21 @@ export function git(cwd: string, ...args: string[]): string {
 }
 
 export function commitWithHooks(cwd: string, bin: string, title: string): void {
-  withHookPath(bin, (path) => runGit(cwd, path, ["commit", "-m", title]));
+  // The delivery lane deliberately runs the repository's own hooks as a
+  // verification gate; the `git push` in delivery-github.ts commands() is the
+  // other explicit exemption (its pre-push gate is the delivery check), and
+  // every other delivery Git call goes through the fence.
+  withHookPath(bin, (path) => runGit(cwd, path, ["commit", "-m", title], { hooks: true }));
 }
 
-function runGit(cwd: string, path: string | undefined, args: string[]): string {
-  const r = Bun.spawnSync(["git", ...args], {
+function runGit(
+  cwd: string,
+  path: string | undefined,
+  args: string[],
+  opts: { hooks?: boolean } = {},
+): string {
+  const argv = opts.hooks === true ? args : hooklessGitArgv(args);
+  const r = Bun.spawnSync(["git", ...argv], {
     cwd,
     env: { HOME: homedir(), PATH: path, GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" },
     stdin: "ignore",

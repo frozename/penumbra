@@ -7,7 +7,12 @@ import { createLogger, type Logger } from "../logger.js";
 import { isResourceKill, wrapResourceScopeArgv } from "../process/resource-scope.js";
 import { classifyBranchLandStatus } from "./branch-land-probe.js";
 import { resolveHandoffBranchName } from "./branch-name.js";
-import { classifyGitHooks, detectHookInstallerArgv, type WorktreeGitHooks } from "./git-hooks.js";
+import {
+  classifyGitHooks,
+  detectHookInstallerArgv,
+  hooklessGitEnv,
+  type WorktreeGitHooks,
+} from "./git-hooks.js";
 import {
   assertInstallBinariesOnPath,
   type PackageManager,
@@ -404,16 +409,29 @@ export class WorktreeManager {
     return this.#mainRepoDir;
   }
 
+  // Penumbra's own host-side git never runs repository hooks: the refs this
+  // plumbing materialises are agent-owned and may carry package.json-embedded
+  // hook configs the path fence cannot see (post-checkout on add/checkout,
+  // reference-transaction on branch -f). The fence rides in the environment so
+  // the argv shape callers and fixtures match stays unchanged.
   private git(
     args: string[],
     opts?: { cwd?: string; timeout?: number },
   ): Promise<{ stdout: string; stderr: string }> {
-    return this.runner("git", args, { ...opts, encoding: "utf8" });
+    return this.runner("git", args, { ...opts, encoding: "utf8", env: hooklessGitEnv() });
   }
 
   private async readHooksPath(wtPath: string): Promise<string | null> {
     try {
-      const { stdout } = await this.git(["-C", wtPath, "config", "--get", "core.hooksPath"]);
+      // Must observe the repository's real core.hooksPath: the hookless fence
+      // would mask the configured value with /dev/null.
+      const { stdout } = await this.runner("git", [
+        "-C",
+        wtPath,
+        "config",
+        "--get",
+        "core.hooksPath",
+      ]);
       return stdout.replace(/\r?\n$/, "");
     } catch {
       return null; // git exits 1 when core.hooksPath is unset
@@ -1052,7 +1070,11 @@ export class WorktreeManager {
         // Ask Git to apply the same name normalization it uses for a commit.
         const author = await this.runner("git", ["-C", wtPath, "var", "GIT_AUTHOR_IDENT"], {
           encoding: "utf8",
-          env: { ...process.env, GIT_AUTHOR_NAME: identity.name, GIT_AUTHOR_EMAIL: identity.email },
+          env: {
+            ...hooklessGitEnv(),
+            GIT_AUTHOR_NAME: identity.name,
+            GIT_AUTHOR_EMAIL: identity.email,
+          },
         });
         return {
           baseSha: sha,
@@ -1123,7 +1145,7 @@ export class WorktreeManager {
   async stageMergedBase(
     handoffId: string,
     ancestorRefs: string[],
-    opts?: { project_id?: string },
+    opts?: { project_id?: string; agentic?: boolean },
   ): Promise<string> {
     const firstRef = ancestorRefs[0];
     if (firstRef === undefined) {
@@ -1143,8 +1165,16 @@ export class WorktreeManager {
     // once every handoff whose branch_base points at the ref is terminal
     // + past grace.
     await this.git(["-C", repoRoot, "branch", "-f", stageBranch, firstRef]);
-    await this.git(["-C", repoRoot, "worktree", "add", "--detach", scratchPath, stageBranch]);
+    await this.git(["worktree", "add", "--detach", scratchPath, stageBranch], {
+      cwd: repoRoot,
+    });
 
+    // Penumbra's own host-side git never runs repository hooks: this.git()
+    // always fences core.hooksPath=/dev/null via the env, and package.json-
+    // embedded hook configs are invisible to the path fence anyway. Agentic
+    // branches (deny_sensitive seats) additionally pass the argv prefix and
+    // --no-verify as defense in depth for the merge commit.
+    const agentic = opts?.agentic === true;
     try {
       for (const ref of ancestorRefs.slice(1)) {
         await this.git([
@@ -1154,9 +1184,11 @@ export class WorktreeManager {
           "user.email=plan-runtime@penumbra.local",
           "-c",
           "user.name=Plan Runtime",
+          ...(agentic ? ["-c", "core.hooksPath=/dev/null"] : []),
           "merge",
           "--no-ff",
           "--no-edit",
+          ...(agentic ? ["--no-verify"] : []),
           "-m",
           `stage: merge ${ref}`,
           ref,

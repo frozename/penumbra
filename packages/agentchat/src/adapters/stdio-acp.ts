@@ -1,3 +1,4 @@
+import { getAgenticCancelGraceMs } from "@penumbra/config";
 import {
   type DispatchEventInput,
   evaluateProfileToolCall,
@@ -22,7 +23,7 @@ import {
   TerminalCapExceededError,
   TerminalNotFoundError,
 } from "../worker/write-tools-errors.js";
-import { executeReadTextFile, ReadTextFileError } from "./acp-fs.js";
+import { assertAgentWritePathAllowed, executeReadTextFile, ReadTextFileError } from "./acp-fs.js";
 import { resolveWarmPrewarmCap, totalAcpWarmPoolEntryCount } from "./acp-warm-pool-registry.js";
 import {
   acpSpecHash,
@@ -87,6 +88,7 @@ const ERROR_CODE_MAP: Record<string, number> = {
   edit_miss: -32010,
   edit_ambiguous: -32011,
   sandbox_unavailable: -32012,
+  git_metadata_denied: -32013,
 };
 
 interface ErrorWithCode extends Error {
@@ -101,6 +103,17 @@ class InternalTerminalHandlerError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "InternalTerminalHandlerError";
+  }
+}
+
+// Trust posture for sensitive-read seats: trust_mode=all skips the permission
+// round-trip the delegated read/write gates depend on, so a sensitive seat
+// must never run under it.
+function assertSensitiveSeatTrustPosture(input: DispatchInput): void {
+  if (input.deny_sensitive_reads === true && input.trust_mode === "all") {
+    throw new OperationRejectedError(
+      "deny_sensitive_reads seat cannot dispatch under trust_mode=all",
+    );
   }
 }
 
@@ -1055,6 +1068,7 @@ function registerFsHandlers(ctx: DispatchTurnContext, opts: StdioAcpOptions): vo
           const result = await executeReadTextFile(
             { path: params.path, line: params.line, limit: params.limit },
             ctx.cwd,
+            { denySensitiveReads: ctx.input.deny_sensitive_reads === true },
           );
           succeeded = true;
           return result;
@@ -1089,6 +1103,15 @@ function registerFsHandlers(ctx: DispatchTurnContext, opts: StdioAcpOptions): vo
           if (!ctx.input.executor)
             throw new Error("fs/write_text_file: no executor in dispatch input");
           if (typeof params.path !== "string") throw new Error("fs/write_text_file: missing path");
+          // Agentic seats fence git metadata / hook automation away from agent
+          // writes: edits there change what trusted automation does with the
+          // agent's other edits. Fenced on the resolved path, so a symlinked
+          // write into .git is caught too.
+          if (ctx.input.deny_sensitive_reads === true)
+            await assertAgentWritePathAllowed({
+              path: params.path,
+              worktreeRoot: ctx.input.executor.worktreeRoot,
+            });
           assertProfileAllowsWriteTool(ctx.input, "fs.write_text_file", {
             path: params.path,
             content_bytes:
@@ -2145,6 +2168,49 @@ export class StdioAcpAdapter implements Adapter {
     }
   }
 
+  // A cancelled or wire-stall-timed-out agentic dispatch can leave the gateway
+  // still finishing the abandoned upstream call (relay cutoff ~100 s). Await
+  // the child's real exit, then hold the stream open for the cancel grace so
+  // the worker posts dispatch.end — and frees the provider slot — only after
+  // the cutoff. Normal completions and non-agentic seats are never delayed.
+  private async holdAgenticCancelGrace(state: DispatchState, input: DispatchInput): Promise<void> {
+    if (input.deny_sensitive_reads !== true) return;
+    if (!state.errorThrown || state.server === null) return;
+    let reason: "aborted" | "prompt_timeout" | null = null;
+    if (input.signal.aborted) {
+      reason = "aborted";
+    } else if (state.promptTimedOut) {
+      reason = "prompt_timeout";
+    }
+    if (reason === null) return;
+    let graceMs: number;
+    try {
+      graceMs = getAgenticCancelGraceMs();
+    } catch (err) {
+      // A malformed grace must not mask the dispatch's own error; release the
+      // slot without the hold and surface the misconfiguration in the log.
+      console.error(
+        `stdio-acp: invalid PENUMBRA_AGENTIC_CANCEL_GRACE_MS, releasing the slot without the cancel grace: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return;
+    }
+    emitLifecycle(input, "acp.cancel_grace_held", {
+      adapter: this.kind,
+      handoff_id: input.handoff_id ?? null,
+      grace_ms: graceMs,
+      reason,
+    });
+    // cleanupConnection already killed the child (or it was torn down); the
+    // exit await is bounded by the server's SIGTERM/SIGKILL backstop.
+    await state.server.exited;
+    await new Promise<void>((resolve) => {
+      // Unref'd: a worker shutdown must not wait the grace out — the sweeper
+      // recovers the slot via heartbeat staleness if the process exits first.
+      const timer = setTimeout(resolve, graceMs);
+      timer.unref();
+    });
+  }
+
   private prepareColdRetry(
     err: unknown,
     state: DispatchState,
@@ -2281,6 +2347,7 @@ export class StdioAcpAdapter implements Adapter {
     let detachAbort: (() => void) | undefined;
     try {
       input.signal.throwIfAborted();
+      assertSensitiveSeatTrustPosture(input);
       const mergedEnv = this.buildMergedEnv(input.conversation.project_id);
       const bootDeadline = this.createBootDeadline();
 
@@ -2397,6 +2464,7 @@ export class StdioAcpAdapter implements Adapter {
         holderId,
         warmPoolEnabled,
       });
+      await this.holdAgenticCancelGrace(state, input);
     }
   }
 }
@@ -2416,6 +2484,7 @@ interface DispatchState {
   frameworkOverheadMs: number | undefined;
   errorThrown: boolean;
   warmupTimedOut: boolean;
+  promptTimedOut: boolean;
   promptTimer: ReturnType<typeof setTimeout> | null;
   promptTimeoutRejector: ((err: Error) => void) | null;
   permissionContext: StdioAcpPermissionContext | null;
@@ -2579,6 +2648,7 @@ function armPromptTimeoutImpl(
   clearPromptTimer(state);
   const remainingMs = Math.max(0, requestTimeoutMs - (Date.now() - activityAt));
   state.promptTimer = setTimeout(() => {
+    state.promptTimedOut = true;
     const tail = server.getStderrTail();
     const tailHint = tail.length > 0 ? `\n[child stderr tail]\n${tail}` : "";
     state.promptTimeoutRejector?.(
@@ -2725,6 +2795,7 @@ function createDispatchState(): DispatchState {
     frameworkOverheadMs: undefined,
     errorThrown: false,
     warmupTimedOut: false,
+    promptTimedOut: false,
     promptTimer: null,
     promptTimeoutRejector: null,
     permissionContext: null,

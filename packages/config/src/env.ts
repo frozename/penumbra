@@ -86,6 +86,9 @@ const ReqStr = z.string().min(1);
 const OptNonNegInt = NonNegInt.optional();
 const OptNonNegNum = NonNegNum.optional();
 const OptPosInt = PosInt.optional();
+const AgenticCancelGrace = z.object({
+  PENUMBRA_AGENTIC_CANCEL_GRACE_MS: OptPosInt,
+});
 const DEFAULT_SAKANA_SYNTH_MAX_PLAUSIBLE_PCT = 300;
 export const DEFAULT_ALIBABA_SYNTH_MAX_PLAUSIBLE_PCT = 300;
 const SakanaSynthMaxPlausiblePct = z.preprocess((v: unknown): unknown => {
@@ -445,6 +448,11 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
   PENUMBRA_CANCEL_GRACE_S: {
     schema: OptNonNegInt,
     description: "Grace period in seconds before cancelling a handoff.",
+  },
+  PENUMBRA_AGENTIC_CANCEL_GRACE_MS: {
+    schema: OptPosInt,
+    description:
+      "Milliseconds an agentic (deny_sensitive_reads) dispatch holds its provider slot after a cancel or wire-stall timeout, while the gateway finishes the abandoned upstream call. Read via getAgenticCancelGraceMs.",
   },
 
   // ── dreaming ────────────────────────────────────────────────────────
@@ -1814,6 +1822,23 @@ export function getDispatchCapsuleMode(env: NodeJS.ProcessEnv = process.env): Di
     >,
   ).parse(subset);
   return parsed.PENUMBRA_DISPATCH_CAPSULE_MODE as DispatchCapsuleMode;
+}
+
+export const DEFAULT_AGENTIC_CANCEL_GRACE_MS = 110_000;
+
+/**
+ * Worker-side grace for agentic (deny_sensitive_reads) dispatches: after a
+ * cancelled or wire-stall-timed-out dispatch the worker awaits the child's
+ * real exit, then holds `dispatch.end` this long, so the provider slot stays
+ * occupied while the gateway finishes the abandoned upstream call (the relay
+ * cutoff is ~100 s). Unset yields the default; a malformed value throws
+ * fail-closed, matching the seat-side agentic preload's env contract.
+ */
+export function getAgenticCancelGraceMs(env: NodeJS.ProcessEnv = process.env): number {
+  const parsed = AgenticCancelGrace.parse({
+    PENUMBRA_AGENTIC_CANCEL_GRACE_MS: env["PENUMBRA_AGENTIC_CANCEL_GRACE_MS"],
+  });
+  return parsed.PENUMBRA_AGENTIC_CANCEL_GRACE_MS ?? DEFAULT_AGENTIC_CANCEL_GRACE_MS;
 }
 
 export function getScopedWorkEnv(env: NodeJS.ProcessEnv = process.env): {

@@ -1,3 +1,4 @@
+import { hooklessGitArgv } from "@penumbra/core/worktree/git-hooks";
 import { gcWorktreeRemovalBlocker } from "@penumbra/core/worktree/teardown-safety";
 import { execFile } from "node:child_process";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
@@ -77,7 +78,7 @@ export async function defaultWorktreeRemovabilityProbe(
   try {
     ({ stdout: commonDirRaw } = await execFileAsync(
       "git",
-      ["-C", worktreePath, "rev-parse", "--git-common-dir"],
+      hooklessGitArgv(["-C", worktreePath, "rev-parse", "--git-common-dir"]),
       { maxBuffer: 1024 * 1024, timeout: timeoutMs },
     ));
   } catch (err) {
@@ -99,7 +100,7 @@ export async function defaultWorktreeRemovabilityProbe(
   try {
     ({ stdout: porcelain } = await execFileAsync(
       "git",
-      ["--no-optional-locks", "-C", repoRoot, "worktree", "list", "--porcelain"],
+      hooklessGitArgv(["--no-optional-locks", "-C", repoRoot, "worktree", "list", "--porcelain"]),
       { maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs },
     ));
   } catch (err) {

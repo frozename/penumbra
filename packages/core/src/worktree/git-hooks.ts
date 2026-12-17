@@ -104,3 +104,47 @@ export function classifyGitHooks(wtPath: string, configured: string | null): Wor
   );
   return { status: installed ? "installed" : "empty", configured };
 }
+
+/**
+ * Environment that disables every git hook AND any fsmonitor helper for the
+ * child process through the GIT_CONFIG_* config-injection mechanism (git >=
+ * 2.31). Worktree plumbing that materialises agent-owned refs uses it instead
+ * of an argv `-c` prefix: the hook fence must not change the argv shape
+ * callers and fixtures match. core.fsmonitor is fenced with the hooksPath
+ * entry because git executes a configured fsmonitor command (agent-writable
+ * and possibly relative to the worktree) on every status/diff.
+ */
+export function hooklessGitEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  // An inherited GIT_CONFIG_COUNT (operator credential or safe.directory
+  // injection) must survive: the fence appends its entries after the
+  // inherited ones instead of resetting the count and dropping them.
+  // GIT_CONFIG_PARAMETERS is the exception: git applies it AFTER the
+  // GIT_CONFIG_* entries, so an inherited value could re-point core.hooksPath
+  // or core.fsmonitor and defeat the fence; it is dropped instead.
+  const inherited = Number(env.GIT_CONFIG_COUNT ?? "");
+  const startIndex = Number.isInteger(inherited) && inherited >= 0 ? inherited : 0;
+  const inheritedEnv: NodeJS.ProcessEnv = { ...env };
+  delete inheritedEnv.GIT_CONFIG_PARAMETERS;
+  return {
+    ...inheritedEnv,
+    GIT_CONFIG_COUNT: String(startIndex + 2),
+    [`GIT_CONFIG_KEY_${String(startIndex)}`]: "core.hooksPath",
+    [`GIT_CONFIG_VALUE_${String(startIndex)}`]: "/dev/null",
+    [`GIT_CONFIG_KEY_${String(startIndex + 1)}`]: "core.fsmonitor",
+    [`GIT_CONFIG_VALUE_${String(startIndex + 1)}`]: "false",
+  };
+}
+
+/**
+ * argv form of the same fence: prepend `-c core.hooksPath=/dev/null` AND
+ * `-c core.fsmonitor=false` for call sites that build a minimal env of their
+ * own (where the GIT_CONFIG_* keys would have to be added by hand) or that
+ * match the argv shape directly. git executes a configured fsmonitor command
+ * (agent-writable and possibly relative to the worktree) on every
+ * status/diff, so the argv fence must neutralize it exactly like the env
+ * fence does; the two forms may not drift apart. Penumbra's own host-side
+ * git never runs repository hooks or fsmonitor helpers.
+ */
+export function hooklessGitArgv(args: readonly string[]): string[] {
+  return ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args];
+}

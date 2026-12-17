@@ -18,6 +18,11 @@ import {
   type DispatchGuardError,
 } from "../worker/dispatch-guard.js";
 import {
+  assertAgenticTrustPosture,
+  assertDaemonRequiredReadPolicy,
+  assertSeatReadPolicySupported,
+} from "../worker/dispatch-profile-gate.js";
+import {
   buildMaestroRedactorFromEnv,
   type MaestroOutputRedactor,
 } from "../worker/maestro-output-redactor.js";
@@ -59,6 +64,11 @@ export interface ChatTurnInput {
   permission_profile?: DispatchInput["permission_profile"];
   /** Worker-computed Layer B deny roots accompanying permission_profile. */
   sandbox_deny_roots?: DispatchInput["sandbox_deny_roots"];
+  /** The read policy the daemon's claim response requires for this seat.
+   *  Enforcement is daemon-driven: a seat that does not declare it is
+   *  refused before any prompt, and the required fence is forced onto the
+   *  dispatch input rather than read solely from local config. */
+  daemon_required_read_policy?: "deny_sensitive" | null;
   eventContext?: DispatchInput["eventContext"];
   onEvent?: DispatchInput["onEvent"];
   signal?: AbortSignal;
@@ -150,6 +160,10 @@ function buildDispatchInput(
     trust_mode: input.trust_mode,
     permission_profile: input.permission_profile,
     sandbox_deny_roots: input.sandbox_deny_roots,
+    deny_sensitive_reads:
+      cfg.read_policy === "deny_sensitive" || input.daemon_required_read_policy === "deny_sensitive"
+        ? true
+        : undefined,
     handoff_id: input.handoff_id,
     executor: input.executor,
     eventContext: input.eventContext,
@@ -203,6 +217,22 @@ function applyDispatchStreamEvent(
   accumulation.outMeta = ev.result.meta;
 }
 
+// On a guard trip the stream is torn down before the guard error is thrown.
+// An agentic dispatch's adapter finally holds the cancel grace, so its
+// teardown must be awaited: dispatch.end and the provider-slot release may
+// only land after the hold finished. Non-agentic teardown stays fire-and-
+// forget so a non-agentic seat is never delayed.
+async function tearDownGuardedStream(
+  iterator: AsyncIterator<DispatchEvent>,
+  agentic: boolean,
+): Promise<void> {
+  if (agentic) {
+    await iterator.return?.().catch(() => undefined);
+    return;
+  }
+  void iterator.return?.().catch(() => undefined);
+}
+
 async function consumeGuardedDispatchStream(
   adapter: Adapter,
   dispatchInput: DispatchInput,
@@ -242,7 +272,7 @@ async function consumeGuardedDispatchStream(
       }
       if (step.kind === "guard") {
         void nextPromise.catch(() => undefined);
-        void iterator.return?.().catch(() => undefined);
+        await tearDownGuardedStream(iterator, dispatchInput.deny_sensitive_reads === true);
         throw step.error;
       }
       if (step.kind === "released") throw new Error("guard race released before stream completion");
@@ -415,6 +445,17 @@ function resolveNextMention(
 export async function runChatTurn(input: ChatTurnInput): Promise<ChatTurnResult> {
   const cfg = input.config.agents.find((a) => a.name === input.initialAgent);
   if (!cfg) throw new Error(`agent not found in config: ${input.initialAgent}`);
+  // Fail closed before any spawn: a seat declaring read_policy must run on an
+  // adapter that implements it, and never under trust_mode=all. A daemon-
+  // required read policy the local config does not declare fails the dispatch
+  // before the prompt is observed.
+  assertSeatReadPolicySupported(cfg);
+  assertAgenticTrustPosture(cfg, input.trust_mode);
+  assertDaemonRequiredReadPolicy({
+    agentName: cfg.name,
+    seatReadPolicy: cfg.read_policy,
+    daemonRequiredReadPolicy: input.daemon_required_read_policy ?? null,
+  });
 
   const promptText = input.prompt ?? input.userMessage;
   const promptEvent = await observePrompt(input, promptText);

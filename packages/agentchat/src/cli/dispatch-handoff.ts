@@ -87,6 +87,10 @@ export interface DispatchHandoffOpts {
    * DispatchInput so every spawn surface shares one deny set.
    */
   sandboxDenyRoots?: readonly string[];
+  /** The read policy the daemon's claim response required for the dispatched
+   *  seat (seat_read_policy). Forwarded to every turn so the fence is
+   *  daemon-driven; a seat that does not declare it fails the dispatch. */
+  daemonRequiredReadPolicy?: "deny_sensitive" | null;
   requestPermission?: ChatTurnInput["requestPermission"];
   eventContext?: ChatTurnInput["eventContext"];
   onEvent?: ChatTurnInput["onEvent"];
@@ -220,6 +224,7 @@ async function runTurnOnce(
       trust_mode: opts.trustMode,
       permission_profile: opts.handoff.permission_profile,
       sandbox_deny_roots: opts.sandboxDenyRoots,
+      daemon_required_read_policy: opts.daemonRequiredReadPolicy ?? null,
       executor: opts.executor,
       eventContext: opts.eventContext,
       onEvent: opts.onEvent,

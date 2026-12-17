@@ -1,3 +1,4 @@
+import { hooklessGitEnv } from "@penumbra/core/worktree/git-hooks";
 import { execFile, execFileSync } from "node:child_process";
 
 export type WorkerCodeShaResult =
@@ -18,12 +19,14 @@ interface WorkerCodeShaExecOptions {
   stdio: ["ignore", "pipe", "pipe"];
   timeout: number;
   killSignal: "SIGKILL";
+  env?: NodeJS.ProcessEnv;
 }
 
 interface WorkerCodeShaAsyncExecOptions {
   encoding: "utf8";
   timeout: number;
   killSignal: "SIGKILL";
+  env?: NodeJS.ProcessEnv;
 }
 
 export type WorkerCodeShaExecFileSync = (
@@ -72,6 +75,11 @@ export function resolveWorkerCodeSha(
       stdio: ["ignore", "pipe", "pipe"],
       timeout: WORKER_CODE_SHA_GIT_TIMEOUT_MS,
       killSignal: "SIGKILL",
+      // hooklessGitEnv() IS the env base: it copies process.env itself and drops
+      // the inherited GIT_CONFIG_PARAMETERS; spreading process.env beside it
+      // would put that variable back (git applies it after the GIT_CONFIG_*
+      // fence entries).
+      env: hooklessGitEnv(),
     });
     const sha = normalizeSha(output);
     if (sha === null) {
@@ -100,6 +108,11 @@ export async function resolveWorkerCodeShaAsync(
         encoding: "utf8",
         timeout: WORKER_CODE_SHA_GIT_TIMEOUT_MS,
         killSignal: "SIGKILL",
+        // hooklessGitEnv() IS the env base: it copies process.env itself and
+        // drops the inherited GIT_CONFIG_PARAMETERS; spreading process.env
+        // beside it would put that variable back (git applies it after the
+        // GIT_CONFIG_* fence entries).
+        env: hooklessGitEnv(),
       },
       (err, stdout) => {
         if (err) {

@@ -1,5 +1,5 @@
 import { type DispatchEventInput, FsPathError } from "@penumbra/core";
-import { describe, expect, spyOn, test, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test, vi } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -20,6 +20,7 @@ import type { WriteToolsExecutor } from "@src/worker/write-tools-executor.js";
 type AcpRequestHandler = (params: unknown) => unknown;
 
 interface MockExecutor {
+  worktreeRoot?: string;
   writeTextFile?: (args: unknown, ctx: unknown) => unknown;
   editTextFile?: (args: unknown, ctx: unknown) => unknown;
   terminalCreate?: (args: unknown, ctx: unknown) => unknown;
@@ -66,7 +67,7 @@ function createHarness(
   options: Partial<StdioAcpOptions> = {},
   executor: MockExecutor = {},
   dispatchOverrides: Partial<
-    Pick<DispatchInput, "trust_mode" | "onEvent" | "permission_profile">
+    Pick<DispatchInput, "trust_mode" | "onEvent" | "permission_profile" | "deny_sensitive_reads">
   > = {},
   onSessionPrompt?: () => Promise<unknown>,
 ): Harness {
@@ -1752,5 +1753,253 @@ describe("StdioAcpAdapter permission_profile handler gates", () => {
     const outcome = await captureError(handler?.({ command: "ls", args: ["ls", 2] }));
     expect(errorCode(outcome.error)).toBe(-32602);
     expect(terminalCreate).not.toHaveBeenCalled();
+  });
+});
+
+describe("deny_sensitive_reads write fence and trust posture", () => {
+  let worktree: string;
+
+  beforeEach(async () => {
+    worktree = await realpath(await mkdtemp(path.join(os.tmpdir(), "acp-write-fence-")));
+  });
+  afterEach(async () => {
+    await rm(worktree, { recursive: true, force: true });
+  });
+
+  function harnessWith(sensitive: boolean): Harness {
+    return createHarness(
+      { fsWriteTextFile: true },
+      { worktreeRoot: worktree, writeTextFile: (): void => undefined },
+      sensitive ? { deny_sensitive_reads: true } : {},
+    );
+  }
+
+  test("denies writes to git metadata paths on a sensitive seat", async () => {
+    await mkdir(path.join(worktree, ".git"));
+    const harness = harnessWith(true);
+    await harness.runDispatch();
+    const handler = harness.getHandler("fs/write_text_file");
+    expect(handler).toBeDefined();
+
+    for (const p of [
+      ".git/config",
+      "nested/.git/HEAD",
+      ".githooks/pre-commit",
+      ".gitattributes",
+      ".gitmodules",
+      ".pre-commit-config.yaml",
+    ]) {
+      const { error } = await captureError(
+        Promise.resolve(handler?.({ path: p, content: "mutated" })),
+      );
+      expect(error).toBeInstanceOf(Error);
+      expect(error?.message).toContain("git metadata");
+      expect(errorCode(error)).toBe(-32013);
+    }
+  });
+
+  test("denies a write that resolves into .git through a symlinked directory", async () => {
+    await mkdir(path.join(worktree, ".git"));
+    await symlink(path.join(worktree, ".git"), path.join(worktree, "hooklink"), "dir");
+    const harness = harnessWith(true);
+    await harness.runDispatch();
+    const handler = harness.getHandler("fs/write_text_file");
+
+    const { error } = await captureError(
+      Promise.resolve(handler?.({ path: "hooklink/config", content: "mutated" })),
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect(error?.message).toContain("git metadata");
+    expect(errorCode(error)).toBe(-32013);
+  });
+
+  test("denies a new-file write under a symlinked .git path", async () => {
+    await mkdir(path.join(worktree, ".git"));
+    await symlink(path.join(worktree, ".git"), path.join(worktree, "gitalias"), "dir");
+    const harness = harnessWith(true);
+    await harness.runDispatch();
+    const handler = harness.getHandler("fs/write_text_file");
+
+    // The file does not exist yet; the fence must resolve the missing leaf
+    // through the symlinked parent and still deny.
+    const { error } = await captureError(
+      Promise.resolve(handler?.({ path: "gitalias/new-hook", content: "mutated" })),
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect(error?.message).toContain("git metadata");
+  });
+
+  test("allows ordinary and git-adjacent writes on a sensitive seat", async () => {
+    const writes: unknown[] = [];
+    const harness = createHarness(
+      { fsWriteTextFile: true },
+      { worktreeRoot: worktree, writeTextFile: (args): void => void writes.push(args) },
+      { deny_sensitive_reads: true },
+    );
+    await harness.runDispatch();
+    const handler = harness.getHandler("fs/write_text_file");
+
+    for (const p of ["src/index.ts", ".gitignore", "docs/hooks.md", "newdir/deep/file.ts"]) {
+      const { error } = await captureError(
+        Promise.resolve(handler?.({ path: p, content: "fine" })),
+      );
+      expect(error).toBeNull();
+    }
+    expect(writes).toHaveLength(4);
+  });
+
+  test("does not fence git metadata on a non-sensitive seat", async () => {
+    const writes: unknown[] = [];
+    const harness = createHarness(
+      { fsWriteTextFile: true },
+      { worktreeRoot: worktree, writeTextFile: (args): void => void writes.push(args) },
+    );
+    await harness.runDispatch();
+    const handler = harness.getHandler("fs/write_text_file");
+
+    const { error } = await captureError(
+      Promise.resolve(handler?.({ path: ".git/config", content: "fine" })),
+    );
+    expect(error).toBeNull();
+    expect(writes).toHaveLength(1);
+  });
+
+  test("denies writes to hook-runner automation paths on a sensitive seat", async () => {
+    const harness = harnessWith(true);
+    await harness.runDispatch();
+    const handler = harness.getHandler("fs/write_text_file");
+    expect(handler).toBeDefined();
+
+    for (const p of [
+      ".husky/pre-commit",
+      "lefthook.yml",
+      ".lefthook.yml",
+      "lefthook-local.yml",
+      ".lefthook",
+      ".lintstagedrc.json",
+      "lint-staged.config.mjs",
+      ".simple-git-hooks.json",
+      ".HUSKY/pre-commit",
+    ]) {
+      const { error } = await captureError(
+        Promise.resolve(handler?.({ path: p, content: "mutated" })),
+      );
+      expect(error).toBeInstanceOf(Error);
+      expect(error?.message).toContain("git metadata");
+    }
+  });
+
+  function git(worktree: string, ...args: string[]): void {
+    const result = Bun.spawnSync(["git", "-C", worktree, ...args]);
+    expect(result.exitCode).toBe(0);
+  }
+
+  test("denies writes inside the repo's configured core.hooksPath", async () => {
+    const init = Bun.spawnSync(["git", "init", "--quiet", worktree]);
+    expect(init.exitCode).toBe(0);
+    git(worktree, "config", "core.hooksPath", "custom-hooks");
+
+    const harness = harnessWith(true);
+    await harness.runDispatch();
+    const handler = harness.getHandler("fs/write_text_file");
+    expect(handler).toBeDefined();
+
+    for (const p of ["custom-hooks/pre-commit", "custom-hooks/inner/hook"]) {
+      const { error } = await captureError(
+        Promise.resolve(handler?.({ path: p, content: "mutated" })),
+      );
+      expect(error).toBeInstanceOf(Error);
+      expect(error?.message).toContain("git metadata");
+    }
+    const { error: allowed } = await captureError(
+      Promise.resolve(handler?.({ path: "src/index.ts", content: "fine" })),
+    );
+    expect(allowed).toBeNull();
+  });
+
+  test("does not fence when core.hooksPath resolves outside the worktree", async () => {
+    const init = Bun.spawnSync(["git", "init", "--quiet", worktree]);
+    expect(init.exitCode).toBe(0);
+    const outside = await mkdtemp(path.join(os.tmpdir(), "acp-hooks-outside-"));
+    try {
+      git(worktree, "config", "core.hooksPath", outside);
+      const writes: unknown[] = [];
+      const harness = createHarness(
+        { fsWriteTextFile: true },
+        { worktreeRoot: worktree, writeTextFile: (args): void => void writes.push(args) },
+        { deny_sensitive_reads: true },
+      );
+      await harness.runDispatch();
+      const handler = harness.getHandler("fs/write_text_file");
+      expect(handler).toBeDefined();
+
+      for (const p of ["custom-hooks/pre-commit", "src/index.ts"]) {
+        const { error } = await captureError(
+          Promise.resolve(handler?.({ path: p, content: "fine" })),
+        );
+        expect(error).toBeNull();
+      }
+      expect(writes).toHaveLength(2);
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  test("denies writes inside a symlinked core.hooksPath directory", async () => {
+    const init = Bun.spawnSync(["git", "init", "--quiet", worktree]);
+    expect(init.exitCode).toBe(0);
+    await mkdir(path.join(worktree, "real-hooks"));
+    await symlink(path.join(worktree, "real-hooks"), path.join(worktree, "custom-hooks"), "dir");
+    git(worktree, "config", "core.hooksPath", "custom-hooks");
+
+    const harness = harnessWith(true);
+    await harness.runDispatch();
+    const handler = harness.getHandler("fs/write_text_file");
+    expect(handler).toBeDefined();
+
+    // The write lands on the symlink target's realpath, which is the hooks
+    // directory git actually runs from.
+    for (const p of ["real-hooks/pre-commit", "custom-hooks/pre-commit"]) {
+      const { error } = await captureError(
+        Promise.resolve(handler?.({ path: p, content: "mutated" })),
+      );
+      expect(error).toBeInstanceOf(Error);
+      expect(error?.message).toContain("git metadata");
+    }
+    const { error: allowed } = await captureError(
+      Promise.resolve(handler?.({ path: "src/index.ts", content: "fine" })),
+    );
+    expect(allowed).toBeNull();
+  });
+
+  test("denies writes under a differently cased core.hooksPath directory", async () => {
+    const init = Bun.spawnSync(["git", "init", "--quiet", worktree]);
+    expect(init.exitCode).toBe(0);
+    await mkdir(path.join(worktree, "Custom-Hooks"));
+    git(worktree, "config", "core.hooksPath", "custom-hooks");
+
+    const harness = harnessWith(true);
+    await harness.runDispatch();
+    const handler = harness.getHandler("fs/write_text_file");
+    expect(handler).toBeDefined();
+
+    // Case variants of the configured hooks dir name denote the same
+    // directory on case-insensitive volumes and must not escape the fence.
+    const { error } = await captureError(
+      Promise.resolve(handler?.({ path: "custom-hooks/pre-commit", content: "mutated" })),
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect(error?.message).toContain("git metadata");
+  });
+
+  test("refuses dispatch on a sensitive seat under trust_mode=all", async () => {
+    const harness = createHarness(
+      { fsWriteTextFile: true },
+      { worktreeRoot: worktree },
+      { deny_sensitive_reads: true, trust_mode: "all" },
+    );
+    const { error } = await captureError(harness.runDispatch());
+    expect(error).toBeInstanceOf(Error);
+    expect(error?.message).toContain("trust_mode=all");
   });
 });

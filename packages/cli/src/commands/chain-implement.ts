@@ -1,5 +1,6 @@
 import { getScopedWorkEnv } from "@penumbra/config";
 import { loadProjectRegistry } from "@penumbra/core";
+import { hooklessGitArgv } from "@penumbra/core/worktree/git-hooks";
 import { loadAgentChatConfig } from "@penumbra/daemon/agentchat-config";
 import {
   lstatSync,
@@ -86,7 +87,7 @@ export function parseImplementation(value: unknown): Job {
   return j as Job;
 }
 function git(root: string, args: string[]): string {
-  const result = Bun.spawnSync(["/usr/bin/git", "-C", root, ...args], {
+  const result = Bun.spawnSync(["/usr/bin/git", "-C", root, ...hooklessGitArgv(args)], {
     env: { PATH: "/usr/bin:/bin", GIT_TERMINAL_PROMPT: "0" },
     timeout: 60000,
     maxBuffer: 1024 * 1024,
@@ -115,7 +116,7 @@ export function checkPinnedBase(root: string, base: string, pin: ImplementationP
 
 // Large checkouts must not starve permit polling for a concurrent session.
 async function changeWorktree(root: string, args: string[]): Promise<void> {
-  const child = Bun.spawn(["/usr/bin/git", "-C", root, "worktree", ...args], {
+  const child = Bun.spawn(["/usr/bin/git", "-C", root, ...hooklessGitArgv(["worktree", ...args])], {
     env: { PATH: "/usr/bin:/bin", GIT_TERMINAL_PROMPT: "0" },
     stdin: "ignore",
     stdout: "ignore",

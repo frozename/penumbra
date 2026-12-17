@@ -58,6 +58,7 @@ import {
   RoutingBiasExhaustedError,
 } from "./role-routing.js";
 import {
+  agenticSeatLiveWorkerGateResponse,
   profiledLiveWorkerGateResponse,
   scopedSeatGate,
   scratchLiveWorkerGateResponse,
@@ -1932,6 +1933,16 @@ function chainSeatGate(
     );
     if (profileWorkerResponse) return profileWorkerResponse;
   }
+
+  // read_policy seats need the same live-enforcement evidence: the seat health
+  // probe only proves model discovery, so without it a read_policy handoff
+  // could be admitted with no worker able to claim it.
+  const agenticWorkerResponse = agenticSeatLiveWorkerGateResponse(
+    services,
+    routedAgent,
+    input.project_id ?? null,
+  );
+  if (agenticWorkerResponse) return agenticWorkerResponse;
 
   return null;
 }

@@ -108,6 +108,10 @@ export interface AgentRoutingConfig {
     // Read by agentEnforcesPermissionProfile for profile-constrained routing.
     allowed_project_ids?: readonly string[];
     enforces_permission_profiles?: readonly string[];
+    // Explicit sensitive-read enforcement declaration for external-provider
+    // seats; decoupled from project scoping. Claim gate requires the worker
+    // build to declare agentic enforcement for such seats.
+    read_policy?: "deny_sensitive";
   }[];
   default_roles: Record<string, string>;
   role_exploration_policy?: "unsampled-first" | "ranked-first";
@@ -308,6 +312,7 @@ export interface Services {
       auto_approve_to?: string[];
       allowed_project_ids?: readonly string[];
       enforces_permission_profiles?: readonly string[];
+      read_policy?: "deny_sensitive";
     }[];
   };
   providerQuotas: ProviderQuota[];

@@ -1,3 +1,5 @@
+import { isShipExcludedContent, isShipExcludedPath } from "@penumbra/core/redaction/secret-shapes";
+import { hooklessGitArgv } from "@penumbra/core/worktree/git-hooks";
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 
@@ -89,7 +91,7 @@ export function observe(
 } {
   if (!registered || realpathSync(registered) !== r.root) throw new Error("Changed registration");
   const git = (...args: string[]): string => {
-    const p = Bun.spawnSync(["/usr/bin/git", "-C", r.root, ...args], {
+    const p = Bun.spawnSync(["/usr/bin/git", "-C", r.root, ...hooklessGitArgv(args)], {
       env: { PATH: "/usr/bin:/bin", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
       timeout: 5000,
       maxBuffer: 4096,
@@ -126,14 +128,7 @@ export function observe(
 
 export function checkSources(files: [string, string][]): void {
   for (const [name, source] of files) {
-    if (
-      /(?:^|[/_.-])(?:creds?|keys?|tokens?|secrets?|credentials?|fixtures?|dumps?|logs?|env|vendor|generated|profiles?|node_modules)(?:[/_.-]|$)/i.test(
-        name,
-      ) ||
-      /-----BEGIN [^\n]*PRIVATE KEY|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]{12,}|\b(?:authorization|bearer|password|api[_-]?key|access[_-]?token|client[_-]?secret)\b|[\w.+-]+@[\w.-]+\.[a-z]{2,}/i.test(
-        source,
-      )
-    )
+    if (isShipExcludedPath(name) || isShipExcludedContent(source))
       throw new Error("Source excluded");
   }
 }

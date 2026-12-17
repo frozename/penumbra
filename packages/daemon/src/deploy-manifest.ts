@@ -1,4 +1,5 @@
 import { SCHEMA_VERSION } from "@penumbra/core/db/schema";
+import { hooklessGitEnv } from "@penumbra/core/worktree/git-hooks";
 import { execFile as execFileCb } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
@@ -40,7 +41,7 @@ export function writeDeployManifest(cwd: string, manifest: DeployManifest): void
 
 async function resolveCommitForSourceTree(source: string): Promise<string> {
   const gitEnv = {
-    ...process.env,
+    ...hooklessGitEnv(),
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_CONFIG_NOSYSTEM: "1",
   };

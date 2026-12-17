@@ -46,6 +46,13 @@ export interface DispatchInput {
    * cwd when rendering the SBPL profile. Absent on synthetic callers.
    */
   sandbox_deny_roots?: readonly string[];
+  /**
+   * Set by the worker for scoped seats (`allowed_project_ids`): delegated
+   * fs/read_text_file calls must also refuse credential-shaped paths and
+   * contents per the sensitive-file rules, so an external-provider seat
+   * cannot read secrets out of the dispatch worktree.
+   */
+  deny_sensitive_reads?: boolean;
   handoff_id?: string;
   executor?: WriteToolsExecutor;
   eventContext?: { handoffId: string; workerId?: string };

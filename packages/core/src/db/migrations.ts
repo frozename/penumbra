@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { hooklessGitEnv } from "../worktree/git-hooks.js";
 import { DbMeta } from "./meta.js";
 import { applySchema, SCHEMA_VERSION } from "./schema.js";
 import { ensureShadowPairsTable } from "./shadow-pairs.js";
@@ -47,6 +48,7 @@ export function resolveBuildCommit(sourceRoot: string = DEFAULT_SOURCE_ROOT): st
         encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"],
         timeout: 5000,
+        env: hooklessGitEnv(),
       }),
     );
     if (COMMIT_PATTERN.test(head)) return head;

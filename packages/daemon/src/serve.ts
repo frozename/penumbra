@@ -276,6 +276,7 @@ import {
 import { workerControlRoute } from "./routes/worker-control.js";
 import { workerHeartbeatRoute } from "./routes/worker-heartbeat.js";
 import { workerProbeAckRoute } from "./routes/worker-probe-ack.js";
+import { seatDeclaresReadPolicy, seatKnownInConfig } from "./routes/worker-profile-gate.js";
 import { workerReconcileOrphansRoute } from "./routes/worker-reconcile-orphans.js";
 import { workerRegisterRoute } from "./routes/worker-register.js";
 import {
@@ -1494,6 +1495,8 @@ function buildReactorStack(deps: ReactorStackDeps): ReactorStack {
     worktreeManager: deps.services.worktreeManager,
     log: deps.services.log,
     now: (): number => deps.services.clock().getTime(),
+    isAgenticSeat: (seat: string): boolean => seatDeclaresReadPolicy(deps.services, seat),
+    isKnownSeat: (seat: string): boolean => seatKnownInConfig(deps.services, seat),
   });
   planRuntimeSweeper.start();
   const planRuntimeUnsub = planRuntimeSweeper.subscribe(deps.taskEvents);

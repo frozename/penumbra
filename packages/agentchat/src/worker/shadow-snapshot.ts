@@ -127,10 +127,15 @@ async function gitInventory(
     {
       cwd,
       // Explicit allowlist. In particular, nothing can redirect this Git call to another index.
+      // Penumbra's own host-side git never runs repository hooks: the fence is
+      // part of the same hardened env.
       env: {
         PATH: "/usr/bin:/bin",
         GIT_CONFIG_NOSYSTEM: "1",
         GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "core.hooksPath",
+        GIT_CONFIG_VALUE_0: "/dev/null",
         GIT_OPTIONAL_LOCKS: "0",
       },
       detached: true,

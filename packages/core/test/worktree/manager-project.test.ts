@@ -525,4 +525,56 @@ describe("WorktreeManager.stageMergedBase", () => {
     await expectRejectsWith(manager.stageMergedBase("h1", [left, right]));
     expect(fs.existsSync(path.join(worktreeRoot, ".stage-h1"))).toBe(false);
   });
+
+  // Two divergent commits on separate files, so the stage merge creates a
+  // merge commit (the point where git runs pre-merge-commit).
+  async function divergentRefs(): Promise<[string, string]> {
+    const base = (await exec(`git rev-parse HEAD`, { cwd: repoDir })).stdout.trim();
+    fs.writeFileSync(path.join(repoDir, "left.txt"), "left\n");
+    await exec(`git add left.txt && git commit -m "left"`, { cwd: repoDir });
+    const left = (await exec(`git rev-parse HEAD`, { cwd: repoDir })).stdout.trim();
+    await exec(`git checkout ${base}`, { cwd: repoDir });
+    fs.writeFileSync(path.join(repoDir, "right.txt"), "right\n");
+    await exec(`git add right.txt && git commit -m "right"`, { cwd: repoDir });
+    const right = (await exec(`git rev-parse HEAD`, { cwd: repoDir })).stdout.trim();
+    return [left, right];
+  }
+
+  // Absolute core.hooksPath so the scratch worktree (which does not check
+  // out untracked files) still resolves the recording hook.
+  async function installRecordingPreMergeCommitHook(): Promise<string> {
+    const markerDir = fs.mkdtempSync(path.join(os.tmpdir(), "penumbra-stage-hooks-"));
+    const marker = path.join(markerDir, "hook-ran");
+    const hookDir = path.join(repoDir, ".githooks");
+    fs.mkdirSync(hookDir);
+    fs.writeFileSync(
+      path.join(hookDir, "pre-merge-commit"),
+      `#!/bin/sh\necho ran >> "${marker}"\n`,
+    );
+    fs.chmodSync(path.join(hookDir, "pre-merge-commit"), 0o755);
+    await exec(`git config core.hooksPath "${hookDir}"`, { cwd: repoDir });
+    return marker;
+  }
+
+  it("runs the stage merge with hooks disabled when agentic", async () => {
+    const [left, right] = await divergentRefs();
+    const marker = await installRecordingPreMergeCommitHook();
+
+    const manager = new WorktreeManager({ rootDir: worktreeRoot, mainRepoDir: repoDir });
+    await manager.stageMergedBase("h1", [left, right], { agentic: true });
+
+    expect(fs.existsSync(marker)).toBe(false);
+    fs.rmSync(path.dirname(marker), { recursive: true, force: true });
+  });
+
+  it("runs the stage merge hook-less even when not agentic", async () => {
+    const [left, right] = await divergentRefs();
+    const marker = await installRecordingPreMergeCommitHook();
+
+    const manager = new WorktreeManager({ rootDir: worktreeRoot, mainRepoDir: repoDir });
+    await manager.stageMergedBase("h1", [left, right]);
+
+    expect(fs.existsSync(marker)).toBe(false);
+    fs.rmSync(path.dirname(marker), { recursive: true, force: true });
+  });
 });

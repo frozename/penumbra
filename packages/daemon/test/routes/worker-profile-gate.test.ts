@@ -4,12 +4,16 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 
 import {
+  agenticSeatLiveWorkerGateResponse,
+  countFreshAgenticEnforcingWorkers,
   countFreshProfileEnforcingWorkers,
   countFreshScratchCapableWorkers,
   profiledLiveWorkerGateResponse,
   scratchLiveWorkerGateResponse,
+  seatDeclaresReadPolicy,
   workerCanClaimProject,
   type WorkerGateServices,
+  workerTokenMetadataDeclaresAgentic,
   workerTokenMetadataDeclaresProfile,
   workerTokenMetadataDeclaresScratch,
 } from "@src/routes/worker-profile-gate.js";
@@ -22,6 +26,7 @@ const STALE_ENV = "PENUMBRA_WORKER_HEARTBEAT_STALE_MS";
 const PROFILE = "review_readonly";
 const PROFILE_META = { enforces_permission_profiles: [PROFILE] };
 const SCRATCH_META = { supports_scratch_worktrees: true };
+const AGENTIC_META = { agentic_enforcement: true };
 const HARD_A: AuthzEntry = { project_id: "proj-a", isolation: "hard" };
 
 function tempServices(): WorkerGateServices {
@@ -124,6 +129,25 @@ describe("workerTokenMetadataDeclaresScratch", () => {
   for (const [name, metadataJson, expected] of rows) {
     test(name, () => {
       expect(workerTokenMetadataDeclaresScratch(metadataJson)).toBe(expected);
+    });
+  }
+});
+
+describe("workerTokenMetadataDeclaresAgentic", () => {
+  const rows: (readonly [string, string | null, boolean])[] = [
+    ["null metadata", null, false],
+    ["empty string", "", false],
+    ["malformed JSON", "{not json", false],
+    ["JSON null", "null", false],
+    ["empty object", "{}", false],
+    ["the string 'true'", '{"agentic_enforcement":"true"}', false],
+    ["the number 1", '{"agentic_enforcement":1}', false],
+    ["false", '{"agentic_enforcement":false}', false],
+    ["true", '{"agentic_enforcement":true}', true],
+  ];
+  for (const [name, metadataJson, expected] of rows) {
+    test(name, () => {
+      expect(workerTokenMetadataDeclaresAgentic(metadataJson)).toBe(expected);
     });
   }
 });
@@ -305,5 +329,74 @@ describe("fresh worker counts and live-worker gates", () => {
   test("scratch gate returns null with one eligible worker", () => {
     seed(services, { row: "ok", worker: "w-ok", lastSeenAt: NOW, metadata: SCRATCH_META });
     expect(scratchLiveWorkerGateResponse(services, null)).toBeNull();
+  });
+
+  test("agentic count excludes revoked, stale and non-declaring rows", () => {
+    seed(services, { row: "ok", worker: "w-ok", lastSeenAt: NOW, metadata: AGENTIC_META });
+    seed(services, {
+      row: "revoked",
+      worker: "w-revoked",
+      lastSeenAt: NOW,
+      metadata: AGENTIC_META,
+      revokedAt: NOW,
+    });
+    seed(services, {
+      row: "stale",
+      worker: "w-stale",
+      lastSeenAt: NOW - 600_000,
+      metadata: AGENTIC_META,
+    });
+    seed(services, {
+      row: "string",
+      worker: "w-string",
+      lastSeenAt: NOW,
+      metadata: { agentic_enforcement: "true" },
+    });
+    expect(countFreshAgenticEnforcingWorkers(services, null)).toBe(1);
+  });
+
+  test("seatDeclaresReadPolicy only matches an explicit deny_sensitive seat", () => {
+    services.agentchatConfig = {
+      agents: [
+        { name: "sensitive-seat", roles: [], read_policy: "deny_sensitive" },
+        { name: "plain-seat", roles: [] },
+      ],
+    };
+    expect(seatDeclaresReadPolicy(services, "sensitive-seat")).toBe(true);
+    expect(seatDeclaresReadPolicy(services, "plain-seat")).toBe(false);
+    expect(seatDeclaresReadPolicy(services, "unknown-seat")).toBe(false);
+  });
+
+  test("agentic seat gate is a no-op for seats without a read_policy", () => {
+    services.agentchatConfig = { agents: [{ name: "plain-seat", roles: [] }] };
+    expect(agenticSeatLiveWorkerGateResponse(services, "plain-seat", null)).toBeNull();
+    // No agents config at all is likewise unscoped.
+    services.agentchatConfig = undefined;
+    expect(agenticSeatLiveWorkerGateResponse(services, "plain-seat", null)).toBeNull();
+  });
+
+  test("agentic seat gate returns 503 read_policy_unenforceable with no enforcing worker", async () => {
+    services.agentchatConfig = {
+      agents: [{ name: "sensitive-seat", roles: [], read_policy: "deny_sensitive" }],
+    };
+    seed(services, {
+      row: "scratch",
+      worker: "w-scratch",
+      lastSeenAt: NOW,
+      metadata: SCRATCH_META,
+    });
+    const res = agenticSeatLiveWorkerGateResponse(services, "sensitive-seat", null);
+    expect(res?.status).toBe(503);
+    const body = (await res?.json()) as { error: { code: string; message: string } };
+    expect(body.error.code).toBe("read_policy_unenforceable");
+    expect(body.error.message).toContain("agentic enforcement");
+  });
+
+  test("agentic seat gate returns null with one fresh enforcing worker", () => {
+    services.agentchatConfig = {
+      agents: [{ name: "sensitive-seat", roles: [], read_policy: "deny_sensitive" }],
+    };
+    seed(services, { row: "ok", worker: "w-ok", lastSeenAt: NOW, metadata: AGENTIC_META });
+    expect(agenticSeatLiveWorkerGateResponse(services, "sensitive-seat", null)).toBeNull();
   });
 });

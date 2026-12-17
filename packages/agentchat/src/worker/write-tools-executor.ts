@@ -164,6 +164,11 @@ export class WriteToolsExecutor {
 
   constructor(private readonly opts: WriteToolsExecutorOpts) {}
 
+  /** The dispatch worktree root, for boundary gates that fence on resolved paths. */
+  get worktreeRoot(): string {
+    return this.opts.worktreeRoot;
+  }
+
   private renderTerminalSandboxProfile(): Promise<string | undefined> {
     if (this.opts.permissionProfile === undefined || this.opts.permissionProfile === null) {
       return Promise.resolve(undefined);
