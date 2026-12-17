@@ -7,7 +7,42 @@ import {
 } from "@penumbra/core";
 
 import { json } from "./_helpers.js";
+import { ambientHandoffIdFromRequest, isolationRequirementOf } from "./isolation-requirement.js";
+
 const DEFAULT_TTL_SECONDS = 300;
+
+/**
+ * #713: a caller under a t1_required ambient handoff must not decide a
+ * permission request belonging to that same handoff or conversation —
+ * self-approval would wave through the very commands isolation enforcement
+ * exists to block. Operators (no ambient declaration) still decide freely.
+ */
+function selfPermissionDecisionRefusal(
+  req: Request,
+  permission_id: string,
+  services: Services,
+): Response | null {
+  const ambientId = ambientHandoffIdFromRequest(req);
+  if (ambientId === undefined) return null;
+  if (isolationRequirementOf(services, ambientId) !== "t1_required") return null;
+  const row = services.permissionReader.get(permission_id);
+  if (row === null) return null;
+  const ambientHandoff = services.handoffReader.get(ambientId);
+  const sameHandoff = row.parent_handoff_id === ambientId;
+  const sameConversation =
+    ambientHandoff !== null && row.conversation_id === ambientHandoff.conversation_id;
+  if (!sameHandoff && !sameConversation) return null;
+  return json(
+    {
+      error: {
+        code: "isolation_required",
+        message:
+          "a t1_required ambient caller cannot approve permissions for its own handoff or conversation",
+      },
+    },
+    409,
+  );
+}
 
 interface PermissionAbortRegistry {
   isPermissionAborted(permissionId: string): boolean;
@@ -200,6 +235,9 @@ export async function permissionsDecideRoute(
       400,
     );
   }
+
+  const selfApprovalRefusal = selfPermissionDecisionRefusal(req, permission_id, services);
+  if (selfApprovalRefusal !== null) return selfApprovalRefusal;
 
   const decided_at = services.clock().toISOString();
   const decided_by = parsed.data.resolved_by ?? services.machineId.get();

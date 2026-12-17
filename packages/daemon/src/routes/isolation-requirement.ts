@@ -283,6 +283,35 @@ export function ambientStarterRequirement(
 }
 
 /**
+ * #713 must-block enforcement: a host process spawned on behalf of a
+ * handoff (the shell session pool, `/bin/sh -c`) must never run when the
+ * target handoff itself or the caller's ambient context records
+ * t1_required — a sandbox refusal must never fall back to host execution
+ * when isolation is required. Callers must invoke this BEFORE any
+ * permission prompt or spawn so an auto-approving agent cannot wave the
+ * refusal through.
+ */
+export function hostExecutionIsolationRefusal(
+  req: Request,
+  targetHandoffId: string,
+  services: IsolationDb,
+): Response | null {
+  const target = isolationRequirementOf(services, targetHandoffId);
+  const ambient = ambientStarterRequirement(req, services);
+  if (target !== "t1_required" && ambient !== "t1_required") return null;
+  return json(
+    {
+      error: {
+        code: "isolation_required",
+        message:
+          "this request would run on the daemon host, but the dispatch requires t1 isolation; a sandbox refusal must never fall back to host execution",
+      },
+    },
+    409,
+  );
+}
+
+/**
  * The raw chain-start body form of the ambient raise, strongest-wins: an
  * ambient requirement is never weakened by an absent or weaker explicit field.
  * This subsumes the old root-only worker raise and covers parented starts too,

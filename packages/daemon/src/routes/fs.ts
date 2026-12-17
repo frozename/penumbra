@@ -16,7 +16,12 @@ import { getPrincipal } from "../auth.js";
 import { executeGlob, executeGrep, GrepError, type GrepOutputMode } from "../fs-search.js";
 import { buildScrubbedChildEnv, redactCredentials } from "../services/shell-session-pool.js";
 import { bodyJson, json } from "./_helpers.js";
-import { matchedDangerousPatterns, requestCommandPermission } from "./command-policy.js";
+import {
+  matchedDangerousPatterns,
+  requestCommandPermission,
+  type ShellConfig,
+} from "./command-policy.js";
+import { hostExecutionIsolationRefusal } from "./isolation-requirement.js";
 import { resolveWorktreeForHandoff } from "./worktree-resolve.js";
 
 const FS_READ_MAX_BYTES = 1024 * 1024; // 1 MiB
@@ -495,6 +500,67 @@ function execTimedOutResponse(stdout = "", stderr = "", truncated = false): Resp
   });
 }
 
+// Validate every field the route reads (dangerousCommandsForAgent AND the two
+// fields the env-scrub/redaction path added) so a partial config fails closed
+// with 503 rather than throwing a 500 (mirrors the 0b2a466e guard intent).
+function hasCompleteShellConfig(shellConfig: ShellConfig | undefined): shellConfig is ShellConfig {
+  return (
+    shellConfig !== undefined &&
+    typeof shellConfig.dangerousCommandsForAgent === "function" &&
+    typeof shellConfig.redactOutputForAgent === "function"
+  );
+}
+
+// Unify with shell_run: fs_exec must pass the same permission/trust gate the
+// shell_run route enforces before spawning, not just the dangerous-command
+// regex. Unattended dispatches whose agent auto-approves shell_run skip the
+// prompt exactly as shell_run does; everyone else raises a permission request
+// via the in-process permission service (fail-closed when none is wired).
+async function execPermissionRefusal(
+  services: DaemonServices,
+  shellConfig: ShellConfig,
+  opts: { handoff_id: string; agentName: string; command: string; deadline: number },
+): Promise<Response | null> {
+  const generalDecision = await waitWithinExecDeadline(
+    (signal) =>
+      requestCommandPermission(services, {
+        handoffId: opts.handoff_id,
+        agentName: opts.agentName,
+        toolName: "shell_run",
+        context: { command: opts.command.slice(0, 200) },
+        signal,
+      }),
+    opts.deadline,
+  );
+  if (generalDecision === EXEC_TIMED_OUT) return execTimedOutResponse();
+  if (generalDecision === "reject") {
+    return json(
+      { error: { code: "permission_denied", message: "permission denied: shell_run" } },
+      403,
+    );
+  }
+
+  const matched = matchedDangerousPatterns(shellConfig, opts.agentName, opts.command);
+  if (matched.length > 0) {
+    const dangerousDecision = await waitWithinExecDeadline(
+      (signal) =>
+        requestCommandPermission(services, {
+          handoffId: opts.handoff_id,
+          agentName: opts.agentName,
+          toolName: "shell_run.dangerous",
+          context: { command: opts.command.slice(0, 1024), matched_patterns: matched },
+          signal,
+        }),
+      opts.deadline,
+    );
+    if (dangerousDecision === EXEC_TIMED_OUT) return execTimedOutResponse();
+    if (dangerousDecision === "reject") {
+      return json({ error: { code: "dangerous_command", matched } }, 403);
+    }
+  }
+  return null;
+}
+
 async function waitWithinExecDeadline<T>(
   operation: (signal: AbortSignal) => Promise<T>,
   deadline: number,
@@ -547,14 +613,7 @@ export async function worktreesExecRoute(
   }
 
   const shellConfig = context.services.shellConfig;
-  // Validate every field the route reads (dangerousCommandsForAgent AND the two
-  // fields the env-scrub/redaction path added) so a partial config fails closed
-  // with 503 rather than throwing a 500 (mirrors the 0b2a466e guard intent).
-  if (
-    !shellConfig ||
-    typeof shellConfig.dangerousCommandsForAgent !== "function" ||
-    typeof shellConfig.redactOutputForAgent !== "function"
-  ) {
+  if (!hasCompleteShellConfig(shellConfig)) {
     return json(
       {
         error: {
@@ -565,50 +624,20 @@ export async function worktreesExecRoute(
       503,
     );
   }
+  // #713: refuse BEFORE the permission gate or spawn — a t1_required target
+  // handoff or ambient caller must never land a host exec here.
+  const isolationRefusal = hostExecutionIsolationRefusal(req, handoff_id, context.services);
+  if (isolationRefusal !== null) return isolationRefusal;
+
   const agentName = context.handoff?.to_agent ?? "";
 
-  // Unify with shell_run: fs_exec must pass the same permission/trust gate the
-  // shell_run route enforces before spawning, not just the dangerous-command
-  // regex. Unattended dispatches whose agent auto-approves shell_run skip the
-  // prompt exactly as shell_run does; everyone else raises a permission request
-  // via the in-process permission service (fail-closed when none is wired).
-  const generalDecision = await waitWithinExecDeadline(
-    (signal) =>
-      requestCommandPermission(context.services, {
-        handoffId: handoff_id,
-        agentName,
-        toolName: "shell_run",
-        context: { command: command.slice(0, 200) },
-        signal,
-      }),
+  const permissionRefusal = await execPermissionRefusal(context.services, shellConfig, {
+    handoff_id,
+    agentName,
+    command,
     deadline,
-  );
-  if (generalDecision === EXEC_TIMED_OUT) return execTimedOutResponse();
-  if (generalDecision === "reject") {
-    return json(
-      { error: { code: "permission_denied", message: "permission denied: shell_run" } },
-      403,
-    );
-  }
-
-  const matched = matchedDangerousPatterns(shellConfig, agentName, command);
-  if (matched.length > 0) {
-    const dangerousDecision = await waitWithinExecDeadline(
-      (signal) =>
-        requestCommandPermission(context.services, {
-          handoffId: handoff_id,
-          agentName,
-          toolName: "shell_run.dangerous",
-          context: { command: command.slice(0, 1024), matched_patterns: matched },
-          signal,
-        }),
-      deadline,
-    );
-    if (dangerousDecision === EXEC_TIMED_OUT) return execTimedOutResponse();
-    if (dangerousDecision === "reject") {
-      return json({ error: { code: "dangerous_command", matched } }, 403);
-    }
-  }
+  });
+  if (permissionRefusal !== null) return permissionRefusal;
 
   const cwd = ((): string => {
     try {
