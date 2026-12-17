@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { setPrincipalForTest } from "@src/auth.js";
 import { isolationRequirementOf } from "@src/routes/isolation-requirement.js";
 import { tasksFileRoute } from "@src/routes/tasks.js";
-import { workflowsRunRoute } from "@src/routes/workflows.js";
+import { workflowsRunRoute, workflowsTriggerRoute } from "@src/routes/workflows.js";
 import { createWorkflowRunsRegistry } from "@src/services/workflow-runs-registry.js";
 
 try {
@@ -48,6 +48,28 @@ interface Ctx {
 // daemon suite green. This drives a real run whose task sink POSTs /tasks at
 // a stub server wired to the real tasksFileRoute, and asserts the filed task
 // carries the run's t1_required with both the header and the raise field.
+function triggerSinkWorkflowSource(name: string, event: string): string {
+  return `import type { WorkflowSpec, WorkflowFn } from '@penumbra/workflows';
+const spec: WorkflowSpec = {
+  name: ${JSON.stringify(name)},
+  description: 'files an orchestrate task through the trigger run',
+  triggers: [{ kind: 'lifecycle', event: ${JSON.stringify(event)} }],
+  recall: [],
+  output: [
+    {
+      kind: 'task',
+      prompt: 'file the constrained task',
+      task_kind: 'orchestrate',
+      eligibility: { allow_agents: ['codex'] },
+    },
+  ],
+  run: { kind: 'ts-function' },
+};
+export default spec;
+export const fn: WorkflowFn = async () => ({ outcome: 'success' });
+`;
+}
+
 async function setup(): Promise<Ctx> {
   const db = new Database(":memory:");
   loadSqliteVec(db);
@@ -79,6 +101,19 @@ export default spec;
 export const fn: WorkflowFn = async () => ({ outcome: 'success' });
 `,
   );
+  // #713 r9: the trigger path forwards the caller's ambient to inline and
+  // detached runs; each shape gets its own task-sink workflow.
+  mkdirSync(join(root, "workflows/ambient-trigger-inline"), { recursive: true });
+  writeFileSync(
+    join(root, "workflows/ambient-trigger-inline/workflow.ts"),
+    triggerSinkWorkflowSource("ambient-trigger-inline", "session-start"),
+  );
+  mkdirSync(join(root, "workflows/session-handoff"), { recursive: true });
+  writeFileSync(
+    join(root, "workflows/session-handoff/workflow.ts"),
+    triggerSinkWorkflowSource("session-handoff", "stop"),
+  );
+
   const reg = await buildRegistry({
     playbooksDir: join(root, "playbooks"),
     workflowsDir: join(root, "workflows"),
@@ -184,6 +219,102 @@ test("a workflow run under an ambient t1_required dispatch files a constrained t
   expect(capture.taskId).not.toBeNull();
   const taskId = capture.taskId as string;
   expect(isolationRequirementOf(services, taskId)).toBe("t1_required");
+});
+
+async function waitUntil(predicate: () => boolean): Promise<void> {
+  const deadline = Date.now() + 3_000;
+  do {
+    if (predicate()) return;
+    await Bun.sleep(10);
+  } while (Date.now() < deadline);
+  throw new Error("condition not reached before timeout");
+}
+
+function codexIngress(deliveryId: string): Record<string, unknown> {
+  return {
+    harness: "codex",
+    role: "maestro",
+    lineage: "root",
+    provenance: "verified-session-correlation",
+    is_child: false,
+    parent_session_id: null,
+    agent_id: null,
+    agent_type: null,
+    source: "startup",
+    turn_id: null,
+    tool_use_id: null,
+    delivery_id: deliveryId,
+    transcript_format: null,
+  };
+}
+
+// #713 r9: /workflows/trigger forwards the caller's ambient requirement to
+// matched runs; replacing the capture with {} must fail these tests.
+test("an inline /workflows/trigger under a t1 ambient files a constrained task", async () => {
+  const { services, capture, root } = await setup();
+
+  services.dispatchEventLog.record({
+    handoff_id: "h-ambient",
+    source: "daemon",
+    kind: "dispatch.isolation_requirement",
+    ts: new Date(START_MS).toISOString(),
+    meta: { requirement: "t1_required" },
+  });
+
+  const req = new Request("http://x/workflows/trigger", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-penumbra-handoff-id": "h-ambient" },
+    body: JSON.stringify({
+      event: { kind: "lifecycle", event: "session-start" },
+      cwd: root,
+    }),
+  });
+  setPrincipalForTest(req, { kind: "shared", via: "config" });
+
+  const res = await workflowsTriggerRoute(req, services);
+  expect(res.status).toBe(200);
+  expect(((await res.json()) as { matched: string[] }).matched).toContain("ambient-trigger-inline");
+
+  await waitUntil(() => capture.taskId !== null);
+  expect(capture.handoffHeader).toBe("h-ambient");
+  expect(capture.body?.["isolation_requirement_raise"]).toBe("t1_required");
+  expect(isolationRequirementOf(services, capture.taskId as string)).toBe("t1_required");
+});
+
+test("a detached /workflows/trigger under a t1 ambient files a constrained task", async () => {
+  const { services, capture, root } = await setup();
+
+  services.dispatchEventLog.record({
+    handoff_id: "h-ambient",
+    source: "daemon",
+    kind: "dispatch.isolation_requirement",
+    ts: new Date(START_MS).toISOString(),
+    meta: { requirement: "t1_required" },
+  });
+
+  const req = new Request("http://x/workflows/trigger", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-penumbra-handoff-id": "h-ambient" },
+    body: JSON.stringify({
+      event: { kind: "lifecycle", event: "stop" },
+      cwd: root,
+      session_id: "sess-detached-ambient",
+      transcript_path: "/tmp/codex-transcript.jsonl",
+      ingress: codexIngress("delivery-detached-ambient"),
+    }),
+  });
+  setPrincipalForTest(req, { kind: "shared", via: "config" });
+
+  const res = await workflowsTriggerRoute(req, services);
+  expect(res.status).toBe(200);
+  const body = (await res.json()) as { matched: string[]; workflow_run_ids?: string[] };
+  expect(body.matched).toContain("session-handoff");
+  expect(body.workflow_run_ids?.length).toBe(1);
+
+  await waitUntil(() => capture.taskId !== null);
+  expect(capture.handoffHeader).toBe("h-ambient");
+  expect(capture.body?.["isolation_requirement_raise"]).toBe("t1_required");
+  expect(isolationRequirementOf(services, capture.taskId as string)).toBe("t1_required");
 });
 
 test("a workflow run with no ambient declaration files an unconstrained task", async () => {
