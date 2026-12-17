@@ -118,10 +118,15 @@ export function hooklessGitEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.Pro
   // An inherited GIT_CONFIG_COUNT (operator credential or safe.directory
   // injection) must survive: the fence appends its entries after the
   // inherited ones instead of resetting the count and dropping them.
+  // GIT_CONFIG_PARAMETERS is the exception: git applies it AFTER the
+  // GIT_CONFIG_* entries, so an inherited value could re-point core.hooksPath
+  // or core.fsmonitor and defeat the fence; it is dropped instead.
   const inherited = Number(env.GIT_CONFIG_COUNT ?? "");
   const startIndex = Number.isInteger(inherited) && inherited >= 0 ? inherited : 0;
+  const inheritedEnv: NodeJS.ProcessEnv = { ...env };
+  delete inheritedEnv.GIT_CONFIG_PARAMETERS;
   return {
-    ...env,
+    ...inheritedEnv,
     GIT_CONFIG_COUNT: String(startIndex + 2),
     [`GIT_CONFIG_KEY_${String(startIndex)}`]: "core.hooksPath",
     [`GIT_CONFIG_VALUE_${String(startIndex)}`]: "/dev/null",

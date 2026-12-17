@@ -182,6 +182,44 @@ describe("hooklessGitEnv config injection", () => {
     expect(hooklessGitEnv({ GIT_CONFIG_COUNT: "1.5" }).GIT_CONFIG_COUNT).toBe("2");
   });
 
+  it("drops an inherited GIT_CONFIG_PARAMETERS instead of letting it override the fence", (): void => {
+    // git applies GIT_CONFIG_PARAMETERS after the GIT_CONFIG_* entries, so a
+    // hostile inherited value would re-point the fence keys it carries.
+    const env = hooklessGitEnv({
+      PATH: "/usr/bin:/bin",
+      GIT_CONFIG_PARAMETERS: "'core.hooksPath'='/tmp/evil' 'core.fsmonitor'='tools/fsmon'",
+    });
+    expect(env.GIT_CONFIG_PARAMETERS).toBeUndefined();
+    expect(env.PATH).toBe("/usr/bin:/bin");
+  });
+
+  it("the fence survives a hostile GIT_CONFIG_PARAMETERS in real git", (): void => {
+    const dir = fs.mkdtempSync(
+      path.join(fs.realpathSync.native(os.tmpdir()), "penumbra-git-hooks-params-"),
+    );
+    try {
+      const repoDir = path.join(dir, "repo");
+      fs.mkdirSync(repoDir);
+      execFileSync("git", ["init", "-q", repoDir], { encoding: "utf8" });
+      const env = hooklessGitEnv({
+        ...process.env,
+        GIT_CONFIG_PARAMETERS: "'core.hooksPath'='/tmp/evil' 'core.fsmonitor'='tools/fsmon'",
+      });
+      const hooksPath = execFileSync("git", ["-C", repoDir, "config", "--get", "core.hooksPath"], {
+        encoding: "utf8",
+        env,
+      });
+      expect(hooksPath.trim()).toBe("/dev/null");
+      const fsmonitor = execFileSync("git", ["-C", repoDir, "config", "--get", "core.fsmonitor"], {
+        encoding: "utf8",
+        env,
+      });
+      expect(fsmonitor.trim()).toBe("false");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("fences a repository-configured core.fsmonitor command", (): void => {
     const dir = fs.mkdtempSync(
       path.join(fs.realpathSync.native(os.tmpdir()), "penumbra-git-hooks-fsmon-"),
