@@ -4,7 +4,11 @@ import { resolve } from "node:path";
 
 import { applySchema } from "@src/db/schema.js";
 import { loadSqliteVec } from "@src/db/sqlite-vec.js";
-import { recentCost } from "@src/readers/cost.js";
+import {
+  EVENT_OUTPUT_TOKENS_SQL,
+  HANDOFF_OUTPUT_TOKENS_SQL,
+  recentCost,
+} from "@src/readers/cost.js";
 
 if (process.platform === "darwin") {
   try {
@@ -137,14 +141,15 @@ function insertT0(
     provider?: string | null;
     model?: string | null;
     tokens_in?: number | null;
+    tokens_out?: number | null;
     cost_usd?: number | null;
     project_id?: string | null;
     payload_json: string;
   },
 ): void {
   db.prepare(
-    `INSERT INTO t0_events (event_id, ts, ingest_ts, source, user_id, machine_id, event_type, lane, provider, model, tokens_in, cost_usd, project_id, payload_json)
-     VALUES (?, ?, ?, 'agentchat', 'u', 'm', ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO t0_events (event_id, ts, ingest_ts, source, user_id, machine_id, event_type, lane, provider, model, tokens_in, tokens_out, cost_usd, project_id, payload_json)
+     VALUES (?, ?, ?, 'agentchat', 'u', 'm', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     row.event_id,
     row.ts,
@@ -154,6 +159,7 @@ function insertT0(
     row.provider ?? null,
     row.model ?? null,
     row.tokens_in ?? null,
+    row.tokens_out ?? null,
     row.cost_usd ?? null,
     row.project_id ?? null,
     row.payload_json,
@@ -376,5 +382,200 @@ test("every guarded expression in the shipped query appears verbatim in the inde
   const { PER_HANDOFF_COST_ROLLUP_SQL } = await import("@src/readers/cost.js");
   expect(PER_HANDOFF_COST_ROLLUP_SQL.replaceAll(/\s+/g, " ")).toBe(
     COVERING_ROLLUP_SQL.replaceAll(/\s+/g, " "),
+  );
+});
+
+// tokens_output is not a column of the covering rollup index (adding one would
+// rebuild the index over the whole table at boot). recentCost reads it after
+// the rollup, one bounded lookup per returned handoff key.
+function seedOutputMatrix(db: Database): void {
+  seedRollupMatrix(db);
+  // h1 anthropic/claude: per-call output 30 + 70.
+  insertT0(db, {
+    event_id: "o1",
+    ts: "2026-10-05T08:00:00Z",
+    provider: "anthropic",
+    model: "claude",
+    project_id: "pa",
+    payload_json: JSON.stringify({ handoff_id: "h1", used: 120, tokens_output: 30 }),
+  });
+  insertT0(db, {
+    event_id: "o2",
+    ts: "2026-10-05T08:30:00Z",
+    provider: "anthropic",
+    model: "claude",
+    project_id: "pa",
+    // No payload tokens_output: falls back to the tokens_out column.
+    tokens_out: 70,
+    payload_json: JSON.stringify({ handoff_id: "h1", used: 130 }),
+  });
+  // h2 openai/gpt: 11 output tokens.
+  insertT0(db, {
+    event_id: "o3",
+    ts: "2026-10-05T08:40:00Z",
+    lane: "cli-subscription",
+    provider: "openai",
+    model: "gpt",
+    project_id: "pa",
+    payload_json: JSON.stringify({ handoff_id: "h2", used: 40, tokens_output: 11 }),
+  });
+  // A poller-style row with no handoff_id: keyed by its event_id.
+  insertT0(db, {
+    event_id: "o4",
+    ts: "2026-10-05T08:50:00Z",
+    provider: "anthropic",
+    model: "haiku",
+    project_id: "pb",
+    tokens_out: 5,
+    payload_json: JSON.stringify({ used: 9, tokens_output: 5 }),
+  });
+  // Malformed payload: keyed by event_id, output from the tokens_out column.
+  insertT0(db, {
+    event_id: "o5",
+    ts: "2026-10-05T08:55:00Z",
+    provider: "anthropic",
+    model: "haiku",
+    project_id: "pb",
+    tokens_out: 2,
+    payload_json: "{",
+  });
+  // A row is counted under one key only. This row's event_id ("h2") is also a
+  // handoff key and its handoff_id ("o4") is another row's event_id key; it
+  // belongs to key "o4" (handoff_id wins), never also to key "h2".
+  insertT0(db, {
+    event_id: "h2",
+    ts: "2026-10-05T09:00:00Z",
+    lane: "cli-subscription",
+    provider: "openai",
+    model: "gpt",
+    project_id: "pb",
+    payload_json: JSON.stringify({ handoff_id: "o4", used: 1, tokens_output: 100 }),
+  });
+  // Out of window on an in-window handoff: excluded like the rollup excludes it.
+  insertT0(db, {
+    event_id: "o7",
+    ts: "2025-01-01T00:00:00Z",
+    provider: "anthropic",
+    model: "claude",
+    project_id: "pa",
+    payload_json: JSON.stringify({ handoff_id: "h1", used: 1, tokens_output: 1000 }),
+  });
+  // Another project on an in-window handoff: excluded by a project filter.
+  insertT0(db, {
+    event_id: "o8",
+    ts: "2026-10-05T09:10:00Z",
+    provider: "anthropic",
+    model: "claude",
+    project_id: "pb",
+    payload_json: JSON.stringify({ handoff_id: "h1", used: 1, tokens_output: 4000 }),
+  });
+  // Not a usage-update: never counted.
+  insertT0(db, {
+    event_id: "o9",
+    ts: "2026-10-05T09:20:00Z",
+    event_type: "request",
+    provider: "anthropic",
+    model: "claude",
+    project_id: "pa",
+    payload_json: JSON.stringify({ handoff_id: "h1", tokens_output: 50000 }),
+  });
+}
+
+test("recentCost reports tokens_output per provider, model and in total", () => {
+  const db = freshDb();
+  seedOutputMatrix(db);
+  const now = (): Date => new Date("2026-10-06T00:00:00Z");
+
+  const all = recentCost(db, { since: SINCE }, now);
+  // claude: h1 30 + 70 + 4000 (o8, project pb, unfiltered); gpt: o3 11 +
+  // the row keyed "o4" 100; haiku: o4 5 + o5 2.
+  const byModel = new Map(all.by_provider_model.map((r) => [r.model, r.tokens_output]));
+  expect(byModel.get("claude")).toBe(30 + 70 + 4000);
+  expect(byModel.get("gpt")).toBe(11 + 100);
+  expect(byModel.get("haiku")).toBe(5 + 2);
+  expect(byModel.get(null)).toBe(0);
+  const byProvider = new Map(all.by_provider.map((r) => [r.provider, r.tokens_output]));
+  expect(byProvider.get("anthropic")).toBe(30 + 70 + 4000 + 5 + 2);
+  expect(byProvider.get("openai")).toBe(11 + 100);
+  expect(all.total_tokens_output).toBe(30 + 70 + 4000 + 11 + 5 + 2 + 100);
+
+  const pa = recentCost(db, { since: SINCE, projectId: "pa" }, now);
+  expect(pa.total_tokens_output).toBe(30 + 70 + 11);
+  expect(pa.by_provider_model.find((r) => r.model === "claude")?.tokens_output).toBe(100);
+
+  const pb = recentCost(db, { since: SINCE, projectId: "pb" }, now);
+  expect(pb.total_tokens_output).toBe(4000 + 5 + 2 + 100);
+
+  const late = recentCost(db, { since: "2026-10-05T08:45:00Z" }, now);
+  // Only o4, o5, the row keyed "o4" and o8 remain in the window.
+  expect(late.total_tokens_output).toBe(5 + 2 + 100 + 4000);
+});
+
+test("tokens_output equals the full-scan oracle", () => {
+  const db = freshDb();
+  seedOutputMatrix(db);
+  const now = (): Date => new Date("2026-10-06T00:00:00Z");
+  for (const projectId of [null, "pa", "pb", "absent"]) {
+    const oracle = db
+      .query<{ total: number | null }, [string, string | null, string | null]>(
+        `SELECT SUM(CASE WHEN json_valid(payload_json) THEN COALESCE(CAST(json_extract(payload_json, '$.tokens_output') AS INTEGER), tokens_out, 0) ELSE COALESCE(tokens_out, 0) END) AS total
+         FROM t0_events
+         WHERE event_type = 'usage-update' AND ts >= ? AND (? IS NULL OR project_id = ?)`,
+      )
+      .get(SINCE, projectId, projectId)?.total;
+    const out = recentCost(db, { since: SINCE, projectId }, now);
+    expect(out.total_tokens_output, `projectId=${String(projectId)}`).toBe(oracle ?? 0);
+  }
+});
+
+function expectNoT0Scan(details: string[]): void {
+  for (const detail of details) {
+    expect(detail.startsWith("SCAN"), detail).toBe(false);
+  }
+}
+
+test("the tokens_output lookups seek an index and never scan t0_events", () => {
+  for (const populated of [false, true]) {
+    const db = freshDb();
+    if (populated) {
+      seedOutputMatrix(db);
+      const insert = db.prepare(
+        `INSERT INTO t0_events (event_id, ts, ingest_ts, source, user_id, machine_id, event_type, lane, provider, model, payload_json)
+         VALUES (?, ?, ?, 'agentchat', 'u', 'm', 'usage-update', 'cloud', 'anthropic', 'claude', ?)`,
+      );
+      for (let i = 0; i < 200; i++) {
+        insert.run(
+          `bulk-${String(i)}`,
+          `2026-10-05T10:${String(i % 60).padStart(2, "0")}:00Z`,
+          "2026-10-05T10:00:00Z",
+          `{"handoff_id":"h-bulk-${String(i % 7)}","used":${String(i)},"tokens_output":1}`,
+        );
+      }
+      db.run("ANALYZE");
+    }
+    for (const projectId of [null, "pa"]) {
+      const handoff = planDetails(db, HANDOFF_OUTPUT_TOKENS_SQL, [
+        "h1",
+        SINCE,
+        projectId,
+        projectId,
+      ]);
+      expectNoT0Scan(handoff);
+      expect(handoff.join(" ")).toContain("USING INDEX t0_events_usage_update_handoff");
+
+      const byEvent = planDetails(db, EVENT_OUTPUT_TOKENS_SQL, ["e4", SINCE, projectId, projectId]);
+      expectNoT0Scan(byEvent);
+      expect(byEvent.join(" ")).toContain("USING INDEX sqlite_autoindex_t0_events_1");
+    }
+  }
+});
+
+test("the shipped reader prepares the planned tokens_output statements", async () => {
+  const costSource = await Bun.file(resolve(import.meta.dir, "../../src/readers/cost.ts")).text();
+  expect(costSource).toMatch(/\(\s*HANDOFF_OUTPUT_TOKENS_SQL,?\s*\)/);
+  expect(costSource).toMatch(/\(\s*EVENT_OUTPUT_TOKENS_SQL,?\s*\)/);
+  // The handoff predicate must match the expression index verbatim.
+  expect(HANDOFF_OUTPUT_TOKENS_SQL).toContain(
+    "CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.handoff_id') END = ?",
   );
 });

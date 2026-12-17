@@ -867,7 +867,7 @@ const RAW_TOOL_REGISTRY: Record<string, ToolDef> = {
   cost_recent: {
     descriptor: {
       description:
-        "Returns the recent cost ledger summary (totals + by_provider) over a 24h-default window.",
+        "Returns the recent cost ledger summary (totals + by_provider, including tokens_output) over a 24h-default window.",
       inputSchema: CostRecentInputShape,
     },
     makeHandler: costRecentHandler,
