@@ -47,6 +47,7 @@ import { admissionDrainGuard } from "./admission-drain.js";
 import { chainStartFromInput } from "./chains.js";
 import { conversationsCancelRoute } from "./conversations.js";
 import {
+  ambientHandoffIdFromRequest,
   ambientStarterRequirement,
   withAmbientIsolationRequirement,
 } from "./isolation-requirement.js";
@@ -641,17 +642,34 @@ function attachRunPersistHandlers(
     });
 }
 
+interface AmbientExecOpts {
+  ambientIsolationRequirement?: IsolationRequirement;
+  ambientHandoffId?: string;
+}
+
 /**
  * #713: the ambient isolation raise for a run/trigger started on a caller's
  * behalf, as the exec-opts spread fragment. "none" is not worth carrying: it
- * constrains nothing.
+ * constrains nothing. The declared ambient handoff id rides along so the
+ * run's task sinks can re-declare it toward the daemon task-file route.
  */
-function ambientRequirementExecOpts(
-  req: Request,
-  services: Services,
-): { ambientIsolationRequirement?: IsolationRequirement } {
+function ambientRequirementExecOpts(req: Request, services: Services): AmbientExecOpts {
   const ambient = ambientStarterRequirement(req, services);
-  return ambient === null || ambient === "none" ? {} : { ambientIsolationRequirement: ambient };
+  const handoffId = ambientHandoffIdFromRequest(req);
+  return {
+    ...(ambient === null || ambient === "none" ? {} : { ambientIsolationRequirement: ambient }),
+    ...(handoffId === undefined ? {} : { ambientHandoffId: handoffId }),
+  };
+}
+
+/** The conditional-spread fragment that carries the ambient opts downward. */
+function ambientExecOpts(opts: AmbientExecOpts): AmbientExecOpts {
+  return {
+    ...(opts.ambientIsolationRequirement === undefined
+      ? {}
+      : { ambientIsolationRequirement: opts.ambientIsolationRequirement }),
+    ...(opts.ambientHandoffId === undefined ? {} : { ambientHandoffId: opts.ambientHandoffId }),
+  };
 }
 
 type WorkflowExecOpts = {
@@ -680,6 +698,8 @@ type WorkflowExecOpts = {
    * dispatch cannot spawn an unconstrained child through a workflow.
    */
   ambientIsolationRequirement?: IsolationRequirement;
+  /** #713: the run starter's declared ambient handoff, carried onto task sinks. */
+  ambientHandoffId?: string;
 };
 
 type WorkflowExecutionResult = Awaited<ReturnType<typeof executeWorkflow>>;
@@ -757,6 +777,7 @@ function buildWorkflowRunExecOpts(opts: {
   agentRegistry: { listAgents: () => { name: string }[] } | undefined;
   workflowRunId: string | null;
   ambientIsolationRequirement?: IsolationRequirement;
+  ambientHandoffId?: string;
 }): WorkflowExecOpts {
   return {
     entry: opts.prepared.entry,
@@ -769,9 +790,7 @@ function buildWorkflowRunExecOpts(opts: {
     templateCtx: opts.templateCtx,
     agentRegistry: opts.agentRegistry,
     workflowRunId: opts.workflowRunId,
-    ...(opts.ambientIsolationRequirement === undefined
-      ? {}
-      : { ambientIsolationRequirement: opts.ambientIsolationRequirement }),
+    ...ambientExecOpts(opts),
     sessionId: "daemon-direct",
     progressIdentity: {
       project: opts.project,
@@ -966,6 +985,7 @@ function startWorkflowExecution(
     repoRoot,
     observationCtx,
     templateCtx,
+    ...ambientExecOpts(opts),
   });
 }
 
@@ -1594,6 +1614,7 @@ async function executeMatchedTriggerSpec(opts: {
   workflowRunId?: string | null;
   retainRun?: boolean;
   ambientIsolationRequirement?: IsolationRequirement;
+  ambientHandoffId?: string;
 }): Promise<Response | undefined> {
   const {
     spec,
@@ -1672,9 +1693,7 @@ async function executeMatchedTriggerSpec(opts: {
       templateCtx,
       agentRegistry,
       workflowRunId,
-      ...(opts.ambientIsolationRequirement === undefined
-        ? {}
-        : { ambientIsolationRequirement: opts.ambientIsolationRequirement }),
+      ...ambientExecOpts(opts),
       sessionId: "hook-trigger",
       progressIdentity: {
         project,
@@ -1766,6 +1785,7 @@ async function runAllMatchedTriggerSpecs(opts: {
   additionalContextParts: string[];
   bootPickupRecorded: { value: boolean };
   ambientIsolationRequirement?: IsolationRequirement;
+  ambientHandoffId?: string;
 }): Promise<Response | undefined> {
   // session-handoff must publish the skeleton before session-handoff-draft reads it.
   for (const spec of [...opts.matched].sort((a, b) => a.name.localeCompare(b.name))) {
@@ -1783,9 +1803,7 @@ async function runAllMatchedTriggerSpecs(opts: {
       services: opts.services,
       additionalContextParts: opts.additionalContextParts,
       bootPickupRecorded: opts.bootPickupRecorded,
-      ...(opts.ambientIsolationRequirement === undefined
-        ? {}
-        : { ambientIsolationRequirement: opts.ambientIsolationRequirement }),
+      ...ambientExecOpts(opts),
     });
     if (earlyResponse) return earlyResponse;
   }
@@ -1875,6 +1893,7 @@ function launchDetachedTriggerRuns(opts: {
   services: Services;
   continuityKey: string | null;
   ambientIsolationRequirement?: IsolationRequirement;
+  ambientHandoffId?: string;
 }): void {
   const task = async (): Promise<void> => {
     const bootPickupRecorded = { value: false };
@@ -1896,9 +1915,7 @@ function launchDetachedTriggerRuns(opts: {
           bootPickupRecorded,
           workflowRunId: run.workflowRunId,
           retainRun: true,
-          ...(opts.ambientIsolationRequirement === undefined
-            ? {}
-            : { ambientIsolationRequirement: opts.ambientIsolationRequirement }),
+          ...ambientExecOpts(opts),
         });
       }
     } finally {

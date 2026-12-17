@@ -22,9 +22,23 @@ export type TaskOutputConfig = {
   requires_review?: boolean;
 };
 
+// Structural copy of the api-contract IsolationRequirement: the workflows
+// package does not depend on @penumbra/api-contract, and the sink only needs
+// to recognize the strongest value.
+export type AmbientIsolationRequirement = "none" | "t1_required";
+
 export type TaskOutputCtx = TemplateVarContext & {
   workflow: { name: string; origin?: string | null };
   storageRoot: string;
+  /**
+   * #713: the run's ambient isolation context. The daemon's task-file route
+   * resolves the requirement from the declared ambient handoff header, so an
+   * orchestrate task filed from a constrained run must carry the run's
+   * declaration; a run under t1_required with no declaration to carry fails
+   * closed rather than filing an unconstrained orchestrate task.
+   */
+  ambientHandoffId?: string;
+  ambientIsolationRequirement?: AmbientIsolationRequirement;
 };
 
 export type TaskOutputResult = { warnings: string[]; taskId?: string };
@@ -86,13 +100,27 @@ export async function taskOutput(
     origin: ctx.workflow.origin ?? undefined,
   };
 
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${daemon.token}`,
+    "content-type": "application/json",
+  };
+  if (ctx.ambientHandoffId !== undefined) {
+    headers["x-penumbra-handoff-id"] = ctx.ambientHandoffId;
+  } else if (
+    ctx.ambientIsolationRequirement === "t1_required" &&
+    config.task_kind === "orchestrate"
+  ) {
+    return {
+      warnings: [
+        "output task: run requires t1_required isolation but carries no ambient handoff declaration to raise the filed task",
+      ],
+    };
+  }
+
   try {
     const res = await fetch(`${daemon.baseUrl}/tasks`, {
       method: "POST",
-      headers: {
-        authorization: `Bearer ${daemon.token}`,
-        "content-type": "application/json",
-      },
+      headers,
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
