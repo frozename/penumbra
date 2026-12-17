@@ -6,6 +6,7 @@ import {
   resolveAgenticPostWindow,
 } from "@src/files/agentic-settle-rule.js";
 import { AgentConfigSchema } from "@src/files/agents.js";
+import { mergeSpawnEnvLayers, stdioAcpUnsetEnv } from "@src/files/spawn-env.js";
 
 // The documented included-agentic seat shape (agentic-seats.yaml): 20 min
 // post window, 85 s wire watchdog, 25 min wall clock.
@@ -151,6 +152,95 @@ describe("agentic settle-before-kill rule", () => {
       expect(issues(nonEnv).join("\n")).toContain(
         "only applied when the seat launches through env",
       );
+    });
+
+    describe("the unset list is read exactly as the stdio-acp adapter reads it", () => {
+      // The round-2 reproduction: a non-env(1) launch, a 1450000 window in
+      // options.env and the window key in an unset list.
+      function unsetSeat(unset: Record<string, unknown>): Record<string, unknown> {
+        return {
+          read_policy: "deny_sensitive",
+          max_wall_clock_ms: 1_500_000,
+          options: {
+            binary: "bun",
+            args: ["x", "launch"],
+            requestTimeoutMs: 85_000,
+            env: { [KEY]: "1450000" },
+            ...unset,
+          },
+        };
+      }
+
+      test("unset_env is ignored by the adapter, so the options.env window still applies", () => {
+        const verdict = evaluateAgenticSettleRule(unsetSeat({ unset_env: [KEY] }), {});
+        expect(verdict).toMatchObject({ ok: false });
+        expect(verdict.ok ? "" : verdict.message).toContain("1450000");
+      });
+
+      test("unsetEnv strips the window from every layer, as the adapter merge does", () => {
+        expect(evaluateAgenticSettleRule(unsetSeat({ unsetEnv: [KEY] }), {})).toEqual({
+          ok: true,
+          applies: true,
+          windowMs: 1_200_000,
+          requestTimeoutMs: 85_000,
+          wallClockMs: 1_500_000,
+        });
+        // Overlays and the inherited environment are stripped as well.
+        const seat = unsetSeat({
+          unsetEnv: [KEY],
+          env_by_project: { p: { [KEY]: "1450000" } },
+        });
+        expect(evaluateAgenticSettleRule(seat, { [KEY]: "1450000" })).toMatchObject({
+          ok: true,
+          windowMs: 1_200_000,
+        });
+        // At config load, unsetEnv also settles what the inherited env could supply.
+        const { env: _env, ...noEnv } = unsetSeat({ unsetEnv: [KEY] })["options"] as Record<
+          string,
+          unknown
+        >;
+        expect(resolveAgenticPostWindow(noEnv)).toEqual({ ok: true, windowMs: 1_200_000 });
+      });
+
+      test("unset_env does not stop an inherited or overlay window either", () => {
+        const options = (unsetSeat({ unset_env: [KEY] })["options"] ?? {}) as Record<
+          string,
+          unknown
+        >;
+        const { env: _env, ...noEnv } = options;
+        expect(resolveAgenticPostWindow(noEnv)).toMatchObject({ ok: false });
+        expect(resolveAgenticPostWindow(noEnv, { [KEY]: "1450000" })).toEqual({
+          ok: true,
+          windowMs: 1_450_000,
+        });
+        expect(
+          resolveAgenticPostWindow({ ...noEnv, env_by_project: { p: { [KEY]: "1450000" } } }, {}),
+        ).toEqual({ ok: true, windowMs: 1_450_000 });
+      });
+
+      test("the adapter and the rule share one merge helper", () => {
+        const seatOptions: Record<string, unknown> = { unsetEnv: [KEY, 7], unset_env: ["OTHER"] };
+        const unset = stdioAcpUnsetEnv(seatOptions);
+        expect([...unset]).toEqual([KEY]);
+        expect(
+          mergeSpawnEnvLayers(
+            [{ [KEY]: "1", A: "inherited" }, { [KEY]: "2", A: "env" }, { A: "overlay" }],
+            unset,
+          ),
+        ).toEqual({ A: "overlay" });
+      });
+    });
+
+    test("a non-env launch refuses the window key anywhere in an argument", () => {
+      const wrapped = {
+        binary: "/bin/sh",
+        args: ["-c", `exec env ${KEY}=1000000 bun x launch`],
+        env: { [KEY]: "1000000" },
+      };
+      expect(resolveAgenticPostWindow(wrapped, {})).toMatchObject({
+        ok: false,
+        path: ["options", "args"],
+      });
     });
 
     test("an assignment env(1) never applies, or unparseable env options, are refused", () => {

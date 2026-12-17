@@ -1,5 +1,7 @@
 import type { z } from "zod";
 
+import { mergeSpawnEnvLayers, stdioAcpUnsetEnv } from "./spawn-env.js";
+
 /**
  * Settle-before-kill rule for agentic (`read_policy: deny_sensitive`) seats.
  *
@@ -142,17 +144,10 @@ function basename(binary: unknown): string {
   return parts[parts.length - 1] ?? "";
 }
 
-function unsetList(options: Record<string, unknown>): string[] {
-  const out: string[] = [];
-  for (const key of ["unsetEnv", "unset_env"]) {
-    const value = options[key];
-    if (Array.isArray(value)) out.push(...value.filter((v): v is string => typeof v === "string"));
-  }
-  return out;
-}
-
-function hasWindowKey(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && POST_WINDOW_KEY in value;
+function envRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
 }
 
 const DEFAULT_WINDOW: WindowResolution = { ok: true, windowMs: AGENTIC_DEFAULT_POST_WINDOW_MS };
@@ -162,7 +157,9 @@ const DEFAULT_WINDOW: WindowResolution = { ok: true, windowMs: AGENTIC_DEFAULT_P
 function windowFromLaunch(options: Record<string, unknown>): WindowResolution | undefined {
   const args = Array.isArray(options["args"]) ? (options["args"] as unknown[]) : [];
   if (basename(options["binary"]) !== "env") {
-    const inArgs = args.some((arg) => typeof arg === "string" && arg.startsWith(POST_WINDOW_ARG));
+    // Anywhere in an argument, not just at its start: `sh -c 'exec env
+    // KEY=... bun x'` applies a window this parser cannot see.
+    const inArgs = args.some((arg) => typeof arg === "string" && arg.includes(POST_WINDOW_KEY));
     return inArgs
       ? windowRefusal(
           ["options", "args"],
@@ -181,14 +178,31 @@ function windowFromLaunch(options: Record<string, unknown>): WindowResolution | 
   return launch.ignoreEnvironment || launch.unsetsWindow ? DEFAULT_WINDOW : undefined;
 }
 
-// The base layer of the spawn environment: options.env when it pins the
-// window, else the inherited worker environment (known only at dispatch).
-function baseSpawnWindow(
+interface ProjectOverlay {
+  path: string[];
+  layer: Record<string, unknown>;
+}
+
+// The window one spawn environment gives the child, merged exactly as the
+// stdio-acp adapter merges it (spawn-env.ts): inherited, then options.env,
+// then the project overlay, with the adapter's unset list skipped in every
+// layer. The inherited layer is known only at dispatch.
+function spawnWindow(
   options: Record<string, unknown>,
+  unset: ReadonlySet<string>,
   inheritedEnv: Readonly<Record<string, string | undefined>> | undefined,
+  overlay: ProjectOverlay | undefined,
 ): WindowResolution {
-  const env = options["env"];
-  if (hasWindowKey(env)) return parseWindow(env[POST_WINDOW_KEY], ["options", "env"]);
+  const configured = mergeSpawnEnvLayers([envRecord(options["env"]), overlay?.layer], unset);
+  if (Object.hasOwn(configured, POST_WINDOW_KEY)) {
+    const fromOverlay = overlay !== undefined && Object.hasOwn(overlay.layer, POST_WINDOW_KEY);
+    return parseWindow(
+      configured[POST_WINDOW_KEY],
+      fromOverlay ? overlay.path : ["options", "env"],
+    );
+  }
+  // The adapter strips an unset key from the inherited layer too.
+  if (unset.has(POST_WINDOW_KEY)) return DEFAULT_WINDOW;
   if (inheritedEnv === undefined) {
     return windowRefusal(
       ["options", "args"],
@@ -199,14 +213,14 @@ function baseSpawnWindow(
   return inherited === undefined ? DEFAULT_WINDOW : parseWindow(inherited, ["options", "env"]);
 }
 
-function overlayWindows(options: Record<string, unknown>): WindowResolution[] {
-  const out: WindowResolution[] = [];
+function projectOverlays(options: Record<string, unknown>): ProjectOverlay[] {
+  const out: ProjectOverlay[] = [];
   for (const key of ["env_by_project", "envByProject"]) {
-    const overlays = options[key];
-    if (overlays === null || typeof overlays !== "object") continue;
-    for (const [project, overlay] of Object.entries(overlays as Record<string, unknown>)) {
-      if (!hasWindowKey(overlay)) continue;
-      out.push(parseWindow(overlay[POST_WINDOW_KEY], ["options", key, project]));
+    const overlays = envRecord(options[key]);
+    if (overlays === undefined) continue;
+    for (const [project, value] of Object.entries(overlays)) {
+      const layer = envRecord(value);
+      if (layer !== undefined) out.push({ path: ["options", key, project], layer });
     }
   }
   return out;
@@ -219,7 +233,10 @@ function overlayWindows(options: Record<string, unknown>): WindowResolution[] {
  * wins), and the inherited worker environment. The inherited environment is
  * only known at dispatch time (`inheritedEnv`); at config load a seat whose
  * window could come from it, because it neither launches through `env -i` nor
- * pins the window in an assignment or options.env, is refused.
+ * pins the window in an assignment or options.env, is refused. The spawn
+ * layers are merged with the adapter's own helper: only `unsetEnv` removes the
+ * window (from every layer); `unset_env` is ignored by stdio-acp and so has
+ * no effect here.
  */
 export function resolveAgenticPostWindow(
   options: Record<string, unknown>,
@@ -227,10 +244,12 @@ export function resolveAgenticPostWindow(
 ): WindowResolution {
   const fromLaunch = windowFromLaunch(options);
   if (fromLaunch !== undefined) return fromLaunch;
-  if (unsetList(options).includes(POST_WINDOW_KEY)) return DEFAULT_WINDOW;
-  // The spawn environment reaches the child: inherited, then options.env,
-  // then the per-project overlay.
-  const candidates = [baseSpawnWindow(options, inheritedEnv), ...overlayWindows(options)];
+  // The spawn environment reaches the child. The project is unknown at load,
+  // so every possible spawn (no overlay, or each overlay) is a candidate.
+  const unset = stdioAcpUnsetEnv(options);
+  const candidates = [undefined, ...projectOverlays(options)].map((overlay) =>
+    spawnWindow(options, unset, inheritedEnv, overlay),
+  );
   let windowMs = 0;
   for (const candidate of candidates) {
     if (!candidate.ok) return candidate;

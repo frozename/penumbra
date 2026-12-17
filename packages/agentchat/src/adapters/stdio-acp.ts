@@ -1,4 +1,4 @@
-import { getAgenticCancelGraceMs } from "@penumbra/config";
+import { getAgenticCancelGraceMs, mergeSpawnEnvLayers, stdioAcpUnsetEnv } from "@penumbra/config";
 import {
   type DispatchEventInput,
   evaluateProfileToolCall,
@@ -1040,18 +1040,6 @@ export function resolveProjectEnvOverlay(
   return entry as Record<string, string>;
 }
 
-function mergeEnvLayer(
-  mergedEnv: Record<string, string>,
-  layer: Record<string, string> | undefined,
-  unsetEnv: ReadonlySet<string>,
-): void {
-  if (layer === undefined) return;
-  for (const [key, value] of Object.entries(layer)) {
-    if (unsetEnv.has(key)) continue;
-    mergedEnv[key] = value;
-  }
-}
-
 function resolveDispatchSandboxProfile(input: DispatchInput, cwd: string): string | undefined {
   const profile = input.permission_profile;
   if (profile === undefined || profile === null) return undefined;
@@ -1665,12 +1653,12 @@ export class StdioAcpAdapter implements Adapter {
       if (hasScrubPolicy && shouldScrubHostEnvKey(key, hostEnvPolicy)) continue;
       inheritedEnv[key] = value;
     }
-    const unsetEnv = new Set(this.opts.unsetEnv ?? []);
-    const mergedEnv: Record<string, string> = {};
-    mergeEnvLayer(mergedEnv, inheritedEnv, unsetEnv);
-    mergeEnvLayer(mergedEnv, this.opts.env, unsetEnv);
-    mergeEnvLayer(mergedEnv, resolveProjectEnvOverlay(this.opts.envByProject, projectId), unsetEnv);
-    return mergedEnv;
+    // Shared with the agentic settle-before-kill rule (@penumbra/config
+    // spawn-env.ts) so the rule models exactly this merge.
+    return mergeSpawnEnvLayers(
+      [inheritedEnv, this.opts.env, resolveProjectEnvOverlay(this.opts.envByProject, projectId)],
+      stdioAcpUnsetEnv(this.opts),
+    );
   }
 
   private async spawnAcpServer(

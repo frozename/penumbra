@@ -100,12 +100,12 @@ export class AgenticSettleRuleError extends Error {
   }
 }
 
-// The config schemas check settle-before-kill only for seats whose LOCAL
-// config declares read_policy. A dispatch runs with deny_sensitive_reads when
-// either the local seat or the daemon's claim response requires it, and its
-// wall clock comes from the local seat, so the rule is re-evaluated here for
-// every such dispatch, against the environment the seat will inherit. Fails
-// closed before any spawn.
+// Re-evaluates settle-before-kill at dispatch, before any spawn. The useful
+// part is the inherited-environment recheck: at config load the worker's own
+// environment is unknown, so a window it could supply is only checked here.
+// The branch for a seat whose read_policy comes only from the daemon is
+// defensive: assertDaemonRequiredReadPolicy runs first and already refuses a
+// local seat that does not declare the daemon's required read_policy.
 export function assertAgenticSettleRule(opts: {
   seat: {
     name: string;

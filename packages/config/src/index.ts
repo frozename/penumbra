@@ -110,6 +110,7 @@ export {
   type ShardPilotConfig,
   ShardPilotConfigSchema,
 } from "./files/shard-pilot.js";
+export { mergeSpawnEnvLayers, stdioAcpUnsetEnv } from "./files/spawn-env.js";
 export {
   CodingSeatTaskTypeSchema,
   loadTaskRouterConfigFromDir,
