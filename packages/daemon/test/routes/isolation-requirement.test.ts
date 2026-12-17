@@ -16,7 +16,7 @@ import {
 import {
   isolationRequirementOf,
   isolationStateOf,
-  WORKER_HELD_COOLDOWN_MS,
+  workerHeldCooldownMs,
 } from "@src/routes/isolation-requirement.js";
 import { createDaemonFetchHandler, type DaemonServices } from "@src/serve.js";
 
@@ -597,8 +597,8 @@ describe("isolation_state recording from the dispatch event stream", () => {
   // #713 r15: completing, failing or expiring a t1 dispatch must not shed the
   // requirement while the same worker credential lives on — the executed
   // work's instructions are already in the tree, and the worker could open an
-  // unconstrained sibling chain carrying them. The hold decays after
-  // WORKER_HELD_COOLDOWN_MS.
+  // unconstrained sibling chain carrying them. #713 r16: the hold decays after
+  // the workerHeldCooldownMinutes setting (default 15), on services.clock().
   async function startAsWorker(workerId: string): Promise<Response> {
     const fetchHandler = createDaemonFetchHandler({ services, token: SHARED_TOKEN });
     const { worker_token } = await registerWorkerForTest({
@@ -629,7 +629,7 @@ describe("isolation_state recording from the dispatch event stream", () => {
   }
 
   test("a worker that completed its t1 dispatch keeps the held requirement during cool-down", async () => {
-    await seedTerminalT1("completed", "w-completed", new Date().toISOString());
+    await seedTerminalT1("completed", "w-completed", services.clock().toISOString());
 
     const res = await startAsWorker("w-completed");
 
@@ -639,7 +639,7 @@ describe("isolation_state recording from the dispatch event stream", () => {
   });
 
   test("a worker that failed its t1 dispatch keeps the held requirement", async () => {
-    await seedTerminalT1("failed", "w-failed", new Date().toISOString());
+    await seedTerminalT1("failed", "w-failed", services.clock().toISOString());
 
     const res = await startAsWorker("w-failed");
 
@@ -652,7 +652,7 @@ describe("isolation_state recording from the dispatch event stream", () => {
     await seedTerminalT1(
       "completed",
       "w-decayed",
-      new Date(Date.now() - WORKER_HELD_COOLDOWN_MS - 60 * 60 * 1000).toISOString(),
+      new Date(services.clock().getTime() - workerHeldCooldownMs(services) - 60_000).toISOString(),
     );
 
     const res = await startAsWorker("w-decayed");
@@ -662,8 +662,66 @@ describe("isolation_state recording from the dispatch event stream", () => {
     expect(isolationOf(body.handoff_id)).toBeNull();
   });
 
+  test("the cool-down defaults to 15 minutes", () => {
+    expect(services.settings.workerHeldCooldownMinutes).toBe(15);
+    expect(workerHeldCooldownMs(services)).toBe(15 * 60 * 1000);
+  });
+
+  test("a resolution 30 minutes ago has decayed under the default window", async () => {
+    await seedTerminalT1(
+      "completed",
+      "w-half-hour",
+      new Date(services.clock().getTime() - 30 * 60 * 1000).toISOString(),
+    );
+
+    const res = await startAsWorker("w-half-hour");
+
+    const body = (await res.json()) as { handoff_id: string };
+    expect(isolationOf(body.handoff_id)).toBeNull();
+  });
+
+  test("the cool-down window follows the daemon setting", async () => {
+    services.settings = { ...services.settings, workerHeldCooldownMinutes: 60 };
+    await seedTerminalT1(
+      "completed",
+      "w-configured",
+      new Date(services.clock().getTime() - 30 * 60 * 1000).toISOString(),
+    );
+
+    const res = await startAsWorker("w-configured");
+
+    const body = (await res.json()) as { handoff_id: string };
+    expect(isolationOf(body.handoff_id)).toBe("t1_required");
+  });
+
+  test("a dispatched t1 row holds even with a zero cool-down", async () => {
+    services.settings = { ...services.settings, workerHeldCooldownMinutes: 0 };
+    const held = await seedHandoff();
+    db.query("UPDATE handoffs SET status = 'dispatched', worker_id = ? WHERE handoff_id = ?").run(
+      "w-dispatched",
+      held,
+    );
+
+    const res = await startAsWorker("w-dispatched");
+
+    const body = (await res.json()) as { handoff_id: string };
+    expect(isolationOf(body.handoff_id)).toBe("t1_required");
+  });
+
+  test("the window is measured on the services clock, not the wall clock", async () => {
+    // Resolved at the services clock: inside the window on that clock, though
+    // months before the wall clock.
+    services.clock = (): Date => new Date("2020-01-01T00:10:00Z");
+    await seedTerminalT1("completed", "w-clock", "2020-01-01T00:00:00.000Z");
+
+    const res = await startAsWorker("w-clock");
+
+    const body = (await res.json()) as { handoff_id: string };
+    expect(isolationOf(body.handoff_id)).toBe("t1_required");
+  });
+
   test("a terminal t1 dispatch held by another worker does not constrain this worker", async () => {
-    await seedTerminalT1("completed", "w-other", new Date().toISOString());
+    await seedTerminalT1("completed", "w-other", services.clock().toISOString());
 
     const res = await startAsWorker("w-mine");
 

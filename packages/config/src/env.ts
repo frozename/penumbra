@@ -1013,6 +1013,11 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
     schema: OptNonNegInt,
     description: "Timeout for reconcile tests in seconds.",
   },
+  PENUMBRA_WORKER_HELD_COOLDOWN_MINUTES: {
+    schema: OptNonNegInt,
+    description:
+      "Minutes a worker credential keeps a resolved t1 handoff's isolation requirement (default 15).",
+  },
   PENUMBRA_RECONCILE_TYPECHECK_TIMEOUT_S: {
     schema: OptNonNegInt,
     description: "Timeout for typecheck in reconcile.",

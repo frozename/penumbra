@@ -28,6 +28,10 @@ export const SettingsSchema = z.object({
   dreamModeStrategy: z.enum(["embersynth", "local", "skip"]).default("local"),
   reconcileTypecheckTimeoutSec: z.number().positive().default(120),
   reconcileTestTimeoutSec: z.number().positive().default(300),
+  // #713: how long a worker credential keeps raising its own chain starts and
+  // hops to a t1 handoff's requirement after that handoff resolves. Dispatched
+  // rows always hold; this only bounds the post-resolution window.
+  workerHeldCooldownMinutes: z.number().int().nonnegative().default(15),
 });
 
 export type Settings = z.infer<typeof SettingsSchema>;
@@ -50,6 +54,7 @@ const envKeyFor: Record<keyof Settings, string> = {
   dreamModeStrategy: "PENUMBRA_DREAM_MODE_STRATEGY",
   reconcileTypecheckTimeoutSec: "PENUMBRA_RECONCILE_TYPECHECK_TIMEOUT_S",
   reconcileTestTimeoutSec: "PENUMBRA_RECONCILE_TEST_TIMEOUT_S",
+  workerHeldCooldownMinutes: "PENUMBRA_WORKER_HELD_COOLDOWN_MINUTES",
 };
 
 const parsers: Record<keyof Settings, (raw: string) => unknown> = {
@@ -69,6 +74,7 @@ const parsers: Record<keyof Settings, (raw: string) => unknown> = {
   dreamModeStrategy: (s) => s,
   reconcileTypecheckTimeoutSec: Number,
   reconcileTestTimeoutSec: Number,
+  workerHeldCooldownMinutes: Number,
 };
 
 export const SettingsDefaults = {

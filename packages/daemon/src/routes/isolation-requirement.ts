@@ -195,23 +195,38 @@ export function recordIsolationRequirement(
  * expiring a t1 dispatch must not shed the requirement while the same worker
  * credential lives on: the executed work's instructions are already in the
  * tree, and the worker could immediately open an unconstrained sibling chain
- * carrying them. The hold persists for WORKER_HELD_COOLDOWN_MS past the
- * terminal timestamp, then decays. An unbounded taint would break the
- * side-by-side pattern — one worker seat holding t1 and unconstrained
- * dispatches at once (see hostExecutionIsolationRefusal) — and the worker
- * credential has to be read off the host, which agentchat never hands to the
- * agent. Orphan-exhausted rows clear worker_id by design
+ * carrying them. Orphan-exhausted rows clear worker_id by design
  * (requeueOrphanedDispatch / failOrphanedDispatchExhausted): the system has
  * already declared that worker gone and the restart flow re-issues the
  * dispatches, so they drop out of the hold.
+ *
+ * #713 r16: the post-resolution hold is a trade-off. While it lasts, every
+ * other dispatch the same worker credential serves is treated as t1 too
+ * (host-exec routes return 409, chains and hops it starts are raised), which
+ * breaks the side-by-side pattern for a worker in steady use. A 24h window
+ * did that for a whole day, so the window is now the daemon setting
+ * workerHeldCooldownMinutes (PENUMBRA_WORKER_HELD_COOLDOWN_MINUTES, default
+ * 15) measured on services.clock(). Fail-closed parts are unchanged:
+ * dispatched rows always hold, whatever the window, and a terminal row with
+ * no resolved_at holds indefinitely.
  */
-export const WORKER_HELD_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_WORKER_HELD_COOLDOWN_MINUTES = 15;
+
+/** The read surface workerHeldRequirement needs: db, plus the clock and settings when present. */
+export type WorkerHoldDb = IsolationDb & Partial<Pick<Services, "clock" | "settings">>;
+
+export function workerHeldCooldownMs(services: WorkerHoldDb): number {
+  const minutes =
+    services.settings?.workerHeldCooldownMinutes ?? DEFAULT_WORKER_HELD_COOLDOWN_MINUTES;
+  return minutes * 60 * 1000;
+}
 
 export function workerHeldRequirement(
-  services: IsolationDb,
+  services: WorkerHoldDb,
   worker_id: string,
 ): IsolationRequirement | null {
-  const cooldownCutoff = new Date(Date.now() - WORKER_HELD_COOLDOWN_MS).toISOString();
+  const nowMs = services.clock === undefined ? Date.now() : services.clock().getTime();
+  const cooldownCutoff = new Date(nowMs - workerHeldCooldownMs(services)).toISOString();
   const rows = services.db
     .query<{ handoff_id: string }, [string, string]>(
       `SELECT handoff_id FROM handoffs
@@ -505,7 +520,7 @@ export function handoffsShareLineage(
  */
 export function ambientStarterRequirement(
   req: Request,
-  services: IsolationDb,
+  services: WorkerHoldDb,
 ): IsolationRequirement | null {
   const principal = getPrincipal(req);
   const held =

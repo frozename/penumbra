@@ -66,3 +66,19 @@ for (const raw of ["0", "-1", "1.5", "banana"]) {
     expect(settings).toHaveProperty("laneOrphanSweeperNonTrivialGraceMinutes", 1440);
   });
 }
+
+test("the worker-held cool-down defaults to 15 minutes and accepts an env override", () => {
+  expect(SettingsDefaults.build({ env: {}, input: {} }).workerHeldCooldownMinutes).toBe(15);
+  expect(
+    SettingsDefaults.build({
+      env: { PENUMBRA_WORKER_HELD_COOLDOWN_MINUTES: "0" },
+      input: {},
+    }).workerHeldCooldownMinutes,
+  ).toBe(0);
+  const { settings, warnings } = SettingsDefaults.buildWithWarnings({
+    env: { PENUMBRA_WORKER_HELD_COOLDOWN_MINUTES: "-5" },
+    input: {},
+  });
+  expect(settings.workerHeldCooldownMinutes).toBe(15);
+  expect(warnings[0]).toMatch(/PENUMBRA_WORKER_HELD_COOLDOWN_MINUTES/);
+});
