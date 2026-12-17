@@ -67,7 +67,7 @@ test("agentic seat definition carries the confinement contract", async () => {
   expect(seat.max_in_flight).toBe(1);
   expect(seat.options.terminal).toBe(false);
   expect(seat.options.mcpServers).toEqual([]);
-  expect(seat.options.allowed_tools).toEqual(["fs.write_text_file"]);
+  expect(seat.options.allowed_tools).toEqual(["fs.read_text_file", "fs.write_text_file"]);
   expect(seat.options.fsReadTextFile).toBe(true);
   expect(seat.options.fsWriteTextFile).toBe(true);
   // Single-request timeout under the Sirius (90 s) and relay (100 s) cutoffs.

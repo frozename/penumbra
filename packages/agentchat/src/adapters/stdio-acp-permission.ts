@@ -107,6 +107,13 @@ function seatToolIdentity(input: DispatchInput, toolName: string): string {
   return input.deny_sensitive_reads === true ? canonicalToolIdentity(toolName) : toolName;
 }
 
+// Agentic seats only: marks the call so an exact fs.read_text_file /
+// fs.write_text_file allowed_tools entry can approve the canonicalized Pi
+// read/write/edit (see matchCanonicalDelegatedFs). Legacy seats get no marker.
+function agenticDelegatedFsMarker(input: DispatchInput): { canonicalDelegatedFs?: true } {
+  return input.deny_sensitive_reads === true ? { canonicalDelegatedFs: true } : {};
+}
+
 function isBypassOptionId(optionId: unknown): boolean {
   // eslint-disable-next-line regexp/no-unused-capturing-group -- Preserve the established trust-all policy expression.
   return typeof optionId === "string" && /^(switch_)?bypass$/i.test(optionId);
@@ -406,6 +413,7 @@ async function resolvePermissionOutcome(
       toolName: canonicalName,
       rawInput: permissionContext.rawInput,
       dispatchId: input.handoff_id ?? input.conversation.id,
+      ...agenticDelegatedFsMarker(input),
     });
   } catch (err) {
     console.warn("stdio-acp: permission request failed; rejecting", {

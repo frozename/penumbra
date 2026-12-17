@@ -1119,6 +1119,11 @@ function registerFsHandlers(ctx: DispatchTurnContext, opts: StdioAcpOptions): vo
                     : 0,
               },
               dispatchId: ctx.input.handoff_id ?? "unknown",
+              // Agentic seats only. Legacy seats leave it unset, so a
+              // fs.write_text_file entry there still takes the daemon round-trip.
+              ...(ctx.input.deny_sensitive_reads === true
+                ? { canonicalDelegatedFs: true as const }
+                : {}),
             },
           );
           succeeded = true;

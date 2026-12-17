@@ -10,6 +10,8 @@ import type { StdioAcpHandle } from "@src/adapters/stdio-acp-server.js";
 import type { StdioAcpOptions } from "@src/adapters/stdio-acp.js";
 import { redactTerminalErrorMessage, StdioAcpAdapter } from "@src/adapters/stdio-acp.js";
 import type { DispatchInput } from "@src/sdk/adapter.js";
+import { createPermissionCallback } from "@src/worker/permission-callback.js";
+import type { PermissionDaemonClient } from "@src/worker/permission-daemon-client.js";
 import {
   OperationRejectedError,
   OutsideWorktreeError,
@@ -2001,5 +2003,127 @@ describe("deny_sensitive_reads write fence and trust posture", () => {
     const { error } = await captureError(harness.runDispatch());
     expect(error).toBeInstanceOf(Error);
     expect(error?.message).toContain("trust_mode=all");
+  });
+});
+
+// The executor gate runs createPermissionCallback on every seat, with the
+// adapter-supplied dotted names fs.write_text_file and terminal.create. Dotted
+// allowed_tools entries must keep taking the daemon round-trip on legacy seats;
+// only agentic (deny_sensitive_reads) delegated fs writes may auto-approve.
+describe("StdioAcpAdapter executor gate with dotted allowed_tools entries (trust config)", () => {
+  const LEGACY_DOTTED_ALLOWLIST = ["fs.write_text_file", "terminal.create"];
+
+  function gatedExecutor(allowedTools: readonly string[]): {
+    executor: MockExecutor;
+    daemonRequest: ReturnType<typeof vi.fn<PermissionDaemonClient["requestPermission"]>>;
+  } {
+    const daemonRequest = vi.fn<PermissionDaemonClient["requestPermission"]>(() =>
+      Promise.resolve({ decision: "reject", remember: null, reason: null }),
+    );
+    const gate = createPermissionCallback({
+      trustMode: "config",
+      allowedTools,
+      handoffId: "handoff-1",
+      conversationId: "conv-1",
+      agentName: "seat",
+      ttlSeconds: 300,
+      daemonClient: { requestPermission: daemonRequest },
+      perDispatchAllowlist: new Set<string>(),
+    });
+    const run = async (ctx: unknown): Promise<void> => {
+      const decision = await gate(ctx as Parameters<typeof gate>[0]);
+      if (decision !== "approve") throw new OperationRejectedError("permission denied");
+    };
+    return {
+      daemonRequest,
+      executor: {
+        writeTextFile: async (_args, ctx): Promise<unknown> => {
+          await run(ctx);
+          return { bytesWritten: 5, sha256: "abc" };
+        },
+        terminalCreate: async (_args, ctx): Promise<unknown> => {
+          await run(ctx);
+          return { terminal_id: "term-1" };
+        },
+      },
+    };
+  }
+
+  test("legacy seat: fs.write_text_file entry does not auto-approve the delegated write", async () => {
+    const { executor, daemonRequest } = gatedExecutor(LEGACY_DOTTED_ALLOWLIST);
+    const harness = createHarness({ fsWriteTextFile: true }, executor, { trust_mode: "config" });
+    await harness.runDispatch();
+
+    const { error } = await captureError(
+      harness.getHandler("fs/write_text_file")?.({ path: "/tmp/file.txt", content: "hello" }),
+    );
+
+    expect(daemonRequest).toHaveBeenCalledTimes(1);
+    expect(daemonRequest.mock.calls[0]?.[0].tool_name).toBe("fs.write_text_file");
+    expect(errorCode(error)).toBe(-32004);
+  });
+
+  test("legacy seat: terminal.create entry does not auto-approve a shell spawn", async () => {
+    const { executor, daemonRequest } = gatedExecutor(LEGACY_DOTTED_ALLOWLIST);
+    const harness = createHarness({ terminal: true }, executor, { trust_mode: "config" });
+    await harness.runDispatch();
+
+    const { error } = await captureError(
+      harness.getHandler("terminal/create")?.({ command: "printf ok", cwd: "/tmp" }),
+    );
+
+    expect(daemonRequest).toHaveBeenCalledTimes(1);
+    expect(daemonRequest.mock.calls[0]?.[0].tool_name).toBe("terminal.create");
+    expect(error).toBeInstanceOf(Error);
+  });
+
+  test("agentic seat: fs.write_text_file entry auto-approves the worktree write", async () => {
+    const worktreeRoot = await realpath(await mkdtemp(path.join(os.tmpdir(), "penumbra-agentic-")));
+    try {
+      const { executor, daemonRequest } = gatedExecutor(["fs.write_text_file"]);
+      const harness = createHarness(
+        { fsWriteTextFile: true, fsReadTextFile: true, cwd: worktreeRoot },
+        { ...executor, worktreeRoot },
+        { trust_mode: "config", deny_sensitive_reads: true },
+      );
+      await harness.runDispatch();
+
+      const { error } = await captureError(
+        harness.getHandler("fs/write_text_file")?.({
+          path: path.join(worktreeRoot, "file.txt"),
+          content: "hello",
+        }),
+      );
+
+      expect(error).toBeNull();
+      expect(daemonRequest).not.toHaveBeenCalled();
+    } finally {
+      await rm(worktreeRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("agentic seat: without the entry the delegated write still takes the daemon round-trip", async () => {
+    const worktreeRoot = await realpath(await mkdtemp(path.join(os.tmpdir(), "penumbra-agentic-")));
+    try {
+      const { executor, daemonRequest } = gatedExecutor(["fs.read_text_file"]);
+      const harness = createHarness(
+        { fsWriteTextFile: true, fsReadTextFile: true, cwd: worktreeRoot },
+        { ...executor, worktreeRoot },
+        { trust_mode: "config", deny_sensitive_reads: true },
+      );
+      await harness.runDispatch();
+
+      const { error } = await captureError(
+        harness.getHandler("fs/write_text_file")?.({
+          path: path.join(worktreeRoot, "file.txt"),
+          content: "hello",
+        }),
+      );
+
+      expect(daemonRequest).toHaveBeenCalledTimes(1);
+      expect(errorCode(error)).toBe(-32004);
+    } finally {
+      await rm(worktreeRoot, { recursive: true, force: true });
+    }
   });
 });
