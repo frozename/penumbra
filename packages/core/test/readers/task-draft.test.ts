@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { migrate } from "@src/db/migrations.js";
 import { loadSqliteVec } from "@src/db/sqlite-vec.js";
 import { TaskDraftReader } from "@src/readers/task-draft.js";
+import { canonicalizeTaskDraftId } from "@src/schemas/task-draft.js";
 
 try {
   if (process.platform === "darwin") {
@@ -588,6 +589,91 @@ describe("TaskDraftReader.getPromotionInfo", () => {
   });
 });
 
+// #713 r11: a legacy row may carry an uppercase draft id. Readers compare
+// lower() on both sides and normalise the surfaced id, so one draft can never
+// have two identities differing only in case.
+describe("TaskDraftReader canonical draft ids", () => {
+  let db: Database;
+  let reader: TaskDraftReader;
+
+  beforeEach(() => {
+    db = freshDb();
+    reader = new TaskDraftReader({ db });
+  });
+
+  test("a legacy uppercase draft row is found by its canonical id and read back lowercase", () => {
+    const canonical = "abcdef12-3456-4abc-8def-0123456789ab";
+    insertDraft(db, {
+      event_id: "e1",
+      ts: "2026-05-16T00:00:00.000Z",
+      ingest_ts: "2026-05-16T00:00:01.000Z",
+      project_id: "p1",
+      event_type: "task_draft",
+      draft_id: canonical.toUpperCase(),
+      payload: {
+        draft_id: canonical.toUpperCase(),
+        prompt: "legacy uppercase draft",
+        affects_projects: ["a"],
+        evidence: {},
+        auto_ok: true,
+        filed_by_agent: "task-refiner-primary",
+        filed_via: "skill_inline",
+        parent_draft_id: null,
+      },
+    });
+
+    expect(reader.getPromotionInfo(canonical).exists).toBe(true);
+    expect(reader.getPromotionInfo(canonical.toUpperCase()).exists).toBe(true);
+    const pending = reader.listPending({ latest_event_type: "task_draft", project_id: "p1" });
+    expect(pending.map((row) => row.draft_id)).toEqual([canonical]);
+  });
+
+  test("uppercase and lowercase variants of one id rank as the same draft", () => {
+    const canonical = "abcdef12-3456-4abc-8def-0123456789ab";
+    insertDraft(db, {
+      event_id: "e1",
+      ts: "2026-05-16T00:00:00.000Z",
+      ingest_ts: "2026-05-16T00:00:01.000Z",
+      project_id: "p1",
+      event_type: "task_draft",
+      draft_id: canonical,
+      payload: {
+        draft_id: canonical,
+        prompt: "original",
+        affects_projects: ["a"],
+        evidence: {},
+        auto_ok: true,
+        filed_by_agent: "task-refiner-primary",
+        filed_via: "skill_inline",
+        parent_draft_id: null,
+      },
+    });
+    insertDraft(db, {
+      event_id: "e2",
+      ts: "2026-05-16T00:01:00.000Z",
+      ingest_ts: "2026-05-16T00:01:01.000Z",
+      project_id: "p1",
+      event_type: "task_draft",
+      draft_id: canonical.toUpperCase(),
+      payload: {
+        draft_id: canonical.toUpperCase(),
+        prompt: "uppercase variant",
+        affects_projects: ["a"],
+        evidence: {},
+        auto_ok: false,
+        filed_by_agent: "some-worker",
+        filed_via: "skill_inline",
+        parent_draft_id: null,
+      },
+    });
+
+    const pending = reader.listPending({ latest_event_type: "task_draft", project_id: "p1" });
+    expect(pending).toHaveLength(1);
+    expect(pending[0]?.event_id).toBe("e2");
+    expect(pending[0]?.draft_id).toBe(canonical);
+  });
+});
+
 describe("TaskDraftReader.listStuckRefining", () => {
   let db: Database;
   let reader: TaskDraftReader;
@@ -713,6 +799,108 @@ describe("TaskDraftReader.listStuckRefining", () => {
     expect(out.map((r) => r.event_id)).toEqual(["old-refining-latest"]);
     expect(out[0]?.project_id).toBe("p1");
   });
+
+  // #713 r12: the stuck decision must use the server-side ingest time, not
+  // the caller-supplied ts. A forged far-future ts ages nothing: the row is
+  // not stuck until its real ingest window has elapsed.
+  test("a refining event with a forged far-future ts is not stuck before the real window elapses", () => {
+    const draftId = "bbbbbbb1-bbbb-4bbb-8bbb-bbbbbbbbbbb1";
+    insertDraft(db, {
+      event_id: "forged-draft",
+      ts: "2026-05-16T00:00:00.000Z",
+      ingest_ts: "2026-05-16T00:00:01.000Z",
+      project_id: "p1",
+      event_type: "task_draft",
+      draft_id: draftId,
+      payload: {
+        draft_id: draftId,
+        prompt: "real",
+        affects_projects: ["a"],
+        evidence: {},
+        auto_ok: true,
+        filed_by_agent: "agent",
+        filed_via: "skill_inline",
+        parent_draft_id: null,
+      },
+    });
+    insertDraft(db, {
+      event_id: "forged-refining",
+      ts: "2099-01-01T00:00:00.000Z",
+      ingest_ts: "2026-05-16T00:29:59.000Z",
+      project_id: "p1",
+      event_type: "task_draft_refining",
+      draft_id: draftId,
+      payload: { draft_id: draftId },
+    });
+
+    // The forged ts is 70+ years past any cutoff, yet the ingest time is
+    // still inside the 30-minute window.
+    const out = reader.listStuckRefining({
+      now: Date.parse("2026-05-16T00:30:00.000Z"),
+      olderThanMs: 30 * 60 * 1000,
+    });
+    expect(out.map((r) => r.event_id)).toEqual([]);
+
+    // Once the real ingest window elapses, the same row becomes stuck.
+    const later = reader.listStuckRefining({
+      now: Date.parse("2026-05-16T01:00:00.000Z"),
+      olderThanMs: 30 * 60 * 1000,
+    });
+    expect(later.map((r) => r.event_id)).toEqual(["forged-refining"]);
+  });
+
+  // ...and a forged far-past ts cannot pull a freshly-ingested row into the
+  // stuck window early.
+  test("a refining event with a forged far-past ts is not treated as stuck early", () => {
+    const draftId = "bbbbbbb2-bbbb-4bbb-8bbb-bbbbbbbbbbb2";
+    insertDraft(db, {
+      event_id: "epoch-draft",
+      ts: "2026-05-16T00:28:00.000Z",
+      ingest_ts: "2026-05-16T00:28:01.000Z",
+      project_id: "p1",
+      event_type: "task_draft",
+      draft_id: draftId,
+      payload: {
+        draft_id: draftId,
+        prompt: "real",
+        affects_projects: ["a"],
+        evidence: {},
+        auto_ok: true,
+        filed_by_agent: "agent",
+        filed_via: "skill_inline",
+        parent_draft_id: null,
+      },
+    });
+    insertDraft(db, {
+      event_id: "epoch-refining",
+      ts: "1970-01-01T00:00:00.000Z",
+      ingest_ts: "2026-05-16T00:29:59.000Z",
+      project_id: "p1",
+      event_type: "task_draft_refining",
+      draft_id: draftId,
+      payload: { draft_id: draftId },
+    });
+
+    const out = reader.listStuckRefining({
+      now: Date.parse("2026-05-16T00:30:00.000Z"),
+      olderThanMs: 30 * 60 * 1000,
+    });
+    expect(out.map((r) => r.event_id)).toEqual([]);
+  });
+});
+
+// #713 r12: the observations boundary canonicalizes parent_draft_id with the
+// same shared helper as draft_id, so a stored payload never carries a
+// mixed-case parent reference. The boundary's canonicalization is a
+// draft_id-only edit in one function — this test fails when it drops the
+// parent half, independently of the daemon observations tests.
+test("the shared canonical id helper lowercases a parent draft id", () => {
+  const upperParent = "CCCCCCCC-2222-4222-8222-222222222222";
+  expect(canonicalizeTaskDraftId(upperParent)).toBe(upperParent.toLowerCase());
+  const mixedOrigin = "DDDDdddd-3333-4333-8333-333333333333";
+  expect(canonicalizeTaskDraftId(`draft:${mixedOrigin}`)).toBe(
+    `draft:${mixedOrigin.toLowerCase()}`,
+  );
 });
 
 describe("TaskDraftReader.listPendingEscalations", () => {

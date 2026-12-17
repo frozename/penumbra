@@ -6,6 +6,8 @@ import { join } from "node:path";
 
 import type { DaemonFetch } from "./workflow.js";
 
+import { ambientHandoffHeaders } from "./ambient-handoff.js";
+
 export interface MapOpts {
   project: string | null;
   sessionId: string | null;
@@ -129,7 +131,11 @@ export function defaultLifecycleForwardFn(
     try {
       const res = await fetchFn(`${daemon.baseUrl}/workflows/trigger`, {
         method: "POST",
-        headers: { authorization: `Bearer ${daemon.token}`, "content-type": "application/json" },
+        headers: {
+          authorization: `Bearer ${daemon.token}`,
+          "content-type": "application/json",
+          ...ambientHandoffHeaders(),
+        },
         body: JSON.stringify({
           event,
           cwd,
@@ -450,7 +456,11 @@ export async function runHook(opts: RunHookOpts): Promise<number> {
   try {
     await fetch(`${daemon.baseUrl}/observations`, {
       method: "POST",
-      headers: { authorization: `Bearer ${daemon.token}`, "content-type": "application/json" },
+      headers: {
+        authorization: `Bearer ${daemon.token}`,
+        "content-type": "application/json",
+        ...ambientHandoffHeaders(),
+      },
       body: JSON.stringify(event),
     });
   } catch {

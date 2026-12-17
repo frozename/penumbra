@@ -22,7 +22,13 @@ import {
   executeImplementation,
   type ImplementationPin,
 } from "./chain-implement.js";
+import { handoffNonce } from "./included-nonce.js";
 import { parseScopedSeat, type ScopedRole } from "./scoped-seat.js";
+
+/** Most model turns one scoped job may use. The seat gate enforces the same bound. */
+export const MAX_TURNS = 12;
+/** Job deadline, kept 30 s inside the seat gate's 600 s permit horizon. */
+export const WORK_DEADLINE_MS = 570000;
 
 interface Work {
   project_id: string;
@@ -70,7 +76,7 @@ export function parseWork(value: unknown): Job {
     ) ||
     !Number.isInteger(j.maxTurns) ||
     j.maxTurns < 2 ||
-    j.maxTurns > 6 ||
+    j.maxTurns > MAX_TURNS ||
     (edit &&
       (!text(j.target, 240) ||
         !/^(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.ts$/.test(j.target) ||
@@ -418,7 +424,7 @@ export async function conduct(
   parent: string,
   dispatch: (
     marker: string,
-    tick: (state: string) => void,
+    tick: (state: string, handoff: string) => void,
   ) => Promise<{ agent: string; handoff_id: string }>,
   fullReview = false,
 ): Promise<Session> {
@@ -426,11 +432,15 @@ export async function conduct(
   const id = crypto.randomUUID(),
     dir = join(parent, id);
   mkdirSync(dir, { mode: 0o700 });
-  const until = Date.now() + 150000;
+  const until = Date.now() + WORK_DEADLINE_MS;
   let index = 0,
-    done = false;
+    done = false,
+    handoff = "";
   const isComplete = (): boolean => done;
-  const tick = (state: string): void => {
+  const tick = (state: string, id: string): void => {
+    // Every turn of one job belongs to one handoff; its nonce marks each request.
+    if (handoff ? id !== handoff : !text(id, 100)) throw new Error("Unexpected dispatch identity");
+    handoff = id;
     if (done) return;
     if (Date.now() >= until) throw new Error("Work deadline reached");
     const reply = join(dir, "answer-" + String(index));
@@ -452,6 +462,7 @@ export async function conduct(
         limit: job.maxTurns,
         until,
         prompt: loop.prompt(),
+        nonce: handoffNonce(handoff),
       };
       writeFileSync(path + ".tmp", JSON.stringify(permit), { flag: "wx", mode: 0o600 });
       renameSync(path + ".tmp", path);
@@ -459,7 +470,7 @@ export async function conduct(
   };
   try {
     const answer = await dispatch("PENUMBRA_WORK_" + id, tick);
-    if (answer.agent !== job.agent || !isComplete() || !answer.handoff_id)
+    if (answer.agent !== job.agent || !isComplete() || answer.handoff_id !== handoff)
       throw new Error("Unverified session");
     return { agent: answer.agent, handoff_id: answer.handoff_id, ...loop.result() };
   } finally {

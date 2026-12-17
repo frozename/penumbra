@@ -2,6 +2,7 @@ import {
   type ChainRoutingAdvisory,
   type ChainRoutingWarning,
   ChainStartResponseSchema,
+  type IsolationRequirement,
 } from "@penumbra/api-contract";
 import { WORKLOADS } from "@penumbra/config";
 import {
@@ -49,6 +50,16 @@ import { enforceMaestroBudget } from "../maestro/chain-budget-gate.js";
 import { json } from "./_helpers.js";
 import { chainStartAdmissionDrainGuard } from "./admission-drain.js";
 import { availableBranchNameBestEffort } from "./chains-branch-precheck.js";
+import {
+  ambientStarterRequirement,
+  conversationJoinIsolationRefusal,
+  isolationRequirementOf,
+  raiseChainStartRequirementForStarter,
+  recordIsolationRequirement,
+  recordSessionContentProvenance,
+  resolveIsolationRequirementForServices,
+  strongestIsolationRequirement,
+} from "./isolation-requirement.js";
 import {
   firstAgentOutsideCooldown,
   readActiveRoutingBiases,
@@ -542,12 +553,13 @@ export async function chainStartFromInput(
 }
 
 export async function chainsStartRoute(req: Request, services: Services): Promise<Response> {
-  const raw = await safeJson(req);
-  if (raw === null)
+  const parsedRaw = await safeJson(req);
+  if (parsedRaw === null)
     return json(
       { error: { code: "invalid_json", message: "request body was not valid JSON" } },
       400,
     );
+  const raw = raiseChainStartRequirementForStarter(parsedRaw, req, services);
   return await chainStartFromInput(raw, services, {
     applyMaestroBudgetGate: true,
     requireActiveWorker: true,
@@ -1386,6 +1398,22 @@ function enforcePermissionProfileSeatGate(
   );
 }
 
+/**
+ * The chain start's resolved isolation requirement. #713 r16: a t1 start may
+ * not join an existing conversation that holds unconstrained dispatches (see
+ * conversationJoinIsolationRefusal).
+ */
+function resolveChainStartIsolation(
+  input: ChainStartRequestWithLongLived,
+  services: Services,
+): ReturnType<typeof resolveIsolationRequirementForServices> {
+  const gate = resolveIsolationRequirementForServices(input, services);
+  if (gate.errorResponse || gate.requirement !== "t1_required") return gate;
+  if (input.conversation_id === undefined) return gate;
+  const joinRefusal = conversationJoinIsolationRefusal(services, input.conversation_id);
+  return joinRefusal ? { requirement: null, errorResponse: joinRefusal } : gate;
+}
+
 interface PersistChainStartArgs {
   services: Services;
   input: ChainStartRequestWithLongLived;
@@ -1400,6 +1428,7 @@ interface PersistChainStartArgs {
   handoffMessage: string;
   route: InitialRoute | null;
   isolatedInstall: boolean | null;
+  isolationRequirement: IsolationRequirement | null;
   openPrOnReviewBool: boolean | undefined;
   lane_id: string | null;
   taskClass: TaskClass | undefined;
@@ -1423,6 +1452,7 @@ function persistChainStart(args: PersistChainStartArgs): void {
     handoffMessage,
     route,
     isolatedInstall,
+    isolationRequirement,
     openPrOnReviewBool,
     lane_id,
     taskClass,
@@ -1454,6 +1484,17 @@ function persistChainStart(args: PersistChainStartArgs): void {
       payload_summary: input.message.slice(0, 240),
       origin: null,
     });
+    // #713: createApproved emits the row on the HandoffEventBus synchronously,
+    // and the worker dispatches from that SSE row, so the requirement event has
+    // to be visible to the emit — record it first, inside this transaction.
+    recordIsolationRequirement(services, handoff_id, isolationRequirement, ts);
+    // #713 r16: the user-prompt event above lands under the conversation id,
+    // which the caller may choose, and the stumble extractor reads it. Stamp
+    // the session's content provenance in the same transaction so a t1
+    // caller's prompt can only ever escalate that session's summary drafts.
+    if (isolationRequirement === "t1_required") {
+      recordSessionContentProvenance(services, conversation_id, ts);
+    }
     services.handoffWriter.createApproved({
       handoff_id,
       ts,
@@ -2123,6 +2164,8 @@ async function startActiveChain(
   const openPrOnReviewBool = typeof openPrOnReview === "boolean" ? openPrOnReview : undefined;
   const taskClass = (input as { task_class?: TaskClass }).task_class;
   const isolatedInstall = resolveIsolatedInstall(input, services, taskClass);
+  const isolationGate = resolveChainStartIsolation(input, services);
+  if (isolationGate.errorResponse) return isolationGate.errorResponse;
   const branchName = await (async (): Promise<string | null> => {
     if (input.use_worktree === false) return null;
     // input.message is the raw, pre-stamp/pre-recall message (stamped/handoffMessage
@@ -2184,6 +2227,7 @@ async function startActiveChain(
     handoffMessage,
     route,
     isolatedInstall,
+    isolationRequirement: isolationGate.requirement,
     openPrOnReviewBool,
     lane_id,
     taskClass,
@@ -2677,6 +2721,24 @@ export async function chainSendMessageRoute(
     );
   }
 
+  // #713: a caller under a STRONGER ambient requirement than the target's
+  // recorded one may not inject a user turn — a constrained dispatch must not
+  // be able to steer an unconstrained chain it does not itself require isolation for.
+  const ambient = ambientStarterRequirement(req, services);
+  const target = isolationRequirementOf(services, handoff_id);
+  if (ambient === "t1_required" && target !== "t1_required") {
+    return json(
+      {
+        error: {
+          code: "isolation_required",
+          message:
+            "a t1_required dispatch may not inject messages into a chain that does not itself require isolation",
+        },
+      },
+      409,
+    );
+  }
+
   const workerManager = services.workerManager;
   if (!workerManager || typeof workerManager.lookupSession !== "function") {
     return json({ error: { code: "not_found", message: `handoff ${handoff_id} not found` } }, 404);
@@ -2717,6 +2779,16 @@ export async function chainSendMessageRoute(
     );
   }
 
+  // #713 r16: the injected turn and the agent's reply land in the chain's
+  // conversation. When either side is t1, stamp that session's content
+  // provenance before the content exists, so its summary drafts escalate.
+  if (strongestIsolationRequirement(ambient, target) === "t1_required") {
+    recordSessionContentProvenance(
+      services,
+      handoff.conversation_id,
+      services.clock().toISOString(),
+    );
+  }
   await session.inject({ role: "user", text: normalizedContent });
   return json({ ok: true });
 }

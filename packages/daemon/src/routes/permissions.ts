@@ -6,8 +6,80 @@ import {
   PermissionStatusSchema,
 } from "@penumbra/core";
 
+import { getPrincipal } from "../auth.js";
 import { json } from "./_helpers.js";
+import {
+  ambientHandoffIdFromRequest,
+  ambientStarterRequirement,
+  handoffsShareLineage,
+  isolationRequirementOf,
+  workerHoldsHandoff,
+} from "./isolation-requirement.js";
+
 const DEFAULT_TTL_SECONDS = 300;
+
+/**
+ * #713: a caller under a t1_required ambient must not decide a permission
+ * request belonging to its own dispatch family — self-approval would wave
+ * through the very commands isolation enforcement exists to block. The
+ * family covers the same handoff, the same conversation, the parent
+ * handoff_id lineage in either direction (chain_start children get a fresh
+ * conversation, so the conversation check alone misses them), and any
+ * handoff the worker principal holds. The constraint also counts a
+ * worker-held requirement, not just the declared ambient handoff's.
+ * Operators (no ambient declaration, no held dispatch) still decide freely.
+ *
+ * #713 r12: chain_start.parent_handoff_id is caller-chosen, so a t1 ambient
+ * could unlink its own child and approve its permission through the side
+ * door. The check now also refuses whenever the permission row's own handoff
+ * records a t1 requirement, whatever the lineage: an operator (no ambient
+ * declaration) and a t0 ambient — the maestro approving its fleet — still
+ * decide t1 rows.
+ */
+function selfPermissionDecisionRefusal(
+  req: Request,
+  permission_id: string,
+  services: Services,
+): Response | null {
+  if (ambientStarterRequirement(req, services) !== "t1_required") return null;
+  const row = services.permissionReader.get(permission_id);
+  if (row === null) return null;
+  const ambientId = ambientHandoffIdFromRequest(req);
+  const rowHandoffRequirement = isolationRequirementOf(services, row.parent_handoff_id);
+  if (rowHandoffRequirement === "t1_required") {
+    return json(
+      {
+        error: {
+          code: "isolation_required",
+          message:
+            "a t1_required ambient caller cannot decide a permission row whose handoff requires t1 isolation",
+        },
+      },
+      409,
+    );
+  }
+  const ambientHandoff = ambientId === undefined ? null : services.handoffReader.get(ambientId);
+  const principal = getPrincipal(req);
+  const workerId = principal?.kind === "worker" ? principal.worker_id : null;
+  const sameHandoff = ambientId !== undefined && row.parent_handoff_id === ambientId;
+  const sameConversation =
+    ambientHandoff !== null && row.conversation_id === ambientHandoff.conversation_id;
+  const sameLineage =
+    ambientId !== undefined && handoffsShareLineage(services, ambientId, row.parent_handoff_id);
+  const workerHoldsRow =
+    workerId !== null && workerHoldsHandoff(services, workerId, row.parent_handoff_id);
+  if (!sameHandoff && !sameConversation && !sameLineage && !workerHoldsRow) return null;
+  return json(
+    {
+      error: {
+        code: "isolation_required",
+        message:
+          "a t1_required ambient caller cannot approve permissions for its own handoff, conversation or handoff lineage",
+      },
+    },
+    409,
+  );
+}
 
 interface PermissionAbortRegistry {
   isPermissionAborted(permissionId: string): boolean;
@@ -200,6 +272,9 @@ export async function permissionsDecideRoute(
       400,
     );
   }
+
+  const selfApprovalRefusal = selfPermissionDecisionRefusal(req, permission_id, services);
+  if (selfApprovalRefusal !== null) return selfApprovalRefusal;
 
   const decided_at = services.clock().toISOString();
   const decided_by = parsed.data.resolved_by ?? services.machineId.get();

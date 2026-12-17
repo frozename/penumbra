@@ -1,4 +1,5 @@
 import type { loadShellConfig } from "@penumbra/agentchat/worker/shell-config";
+import type { IsolationRequirement } from "@penumbra/api-contract";
 
 import { getAgentDescriptor } from "@penumbra/agentchat";
 import {
@@ -164,6 +165,10 @@ import {
   type ResolveBuildInfoOpts,
   startBuildInfoProbe,
 } from "./routes/health.js";
+import {
+  isolationRequirementOf,
+  recordIsolationRequirement,
+} from "./routes/isolation-requirement.js";
 import { lanesCloseRoute, lanesOpenRoute, lanesRecentRoute } from "./routes/lanes.js";
 import { longLivedFederationHealthRoute } from "./routes/long-lived-federation-health.js";
 import { longLivedFederationToolsRoute } from "./routes/long-lived-federation-tools.js";
@@ -1099,7 +1104,7 @@ const ROUTES: Route[] = [
     tasksHeartbeatRoute(req, id, ctx.taskWriter),
   ),
   regexRoute("POST", /^\/tasks\/([^/]+)\/complete$/, (req, ctx, id) =>
-    tasksCompleteRoute(req, id, ctx.taskWriter, ctx.ghTaskSyncService),
+    tasksCompleteRoute(req, id, ctx.taskWriter, ctx.ghTaskSyncService, ctx.services),
   ),
   regexRoute("POST", /^\/tasks\/([^/]+)\/fail$/, (req, ctx, id) =>
     tasksFailRoute(req, id, ctx.taskWriter, ctx.ghTaskSyncService),
@@ -1107,7 +1112,9 @@ const ROUTES: Route[] = [
   regexRoute("GET", /^\/tasks\/([^/]+)$/, (req, ctx, id) => tasksGetRoute(req, id, ctx.taskWriter)),
   // permissions + mcp-events
   staticRoute("POST", "/permissions", (req, ctx) => permissionsCreateRoute(req, ctx.services)),
-  staticRoute("POST", "/mcp-events/publish", (req) => mcpEventsPublishRoute(req)),
+  staticRoute("POST", "/mcp-events/publish", (req, ctx) =>
+    mcpEventsPublishRoute(req, ctx.services),
+  ),
   staticRoute("GET", "/permissions", (req, ctx) => permissionsListRoute(req, ctx.services)),
   staticRoute("GET", "/permissions/events", (req, ctx) =>
     permissionsEventsRoute(req, ctx.services),
@@ -1495,6 +1502,17 @@ function buildReactorStack(deps: ReactorStackDeps): ReactorStack {
     worktreeManager: deps.services.worktreeManager,
     log: deps.services.log,
     now: (): number => deps.services.clock().getTime(),
+    isolationRequirement: {
+      of: (plan_id): IsolationRequirement | null => isolationRequirementOf(deps.services, plan_id),
+      record: (task_id, requirement): void => {
+        recordIsolationRequirement(
+          deps.services,
+          task_id,
+          requirement,
+          deps.services.clock().toISOString(),
+        );
+      },
+    },
     isAgenticSeat: (seat: string): boolean => seatDeclaresReadPolicy(deps.services, seat),
     isKnownSeat: (seat: string): boolean => seatKnownInConfig(deps.services, seat),
   });
@@ -1508,6 +1526,8 @@ function buildReactorStack(deps: ReactorStackDeps): ReactorStack {
     chainCancel: (chain_handoff_id: string): Promise<void> =>
       cancelChainByHandoffId(deps.services, chain_handoff_id),
     chainStart: (request: ChainStartRequest) => chainStartForOrchestrate(deps.services, request),
+    isolationRequirementOf: (task_id): IsolationRequirement | null =>
+      isolationRequirementOf(deps.services, task_id),
     resolveAgent: deps.resolveAgent,
     defaults: {
       wall_clock_ms: 1_800_000,

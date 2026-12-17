@@ -1,4 +1,4 @@
-import { HandoffFailRequestSchema } from "@penumbra/api-contract";
+import { HandoffFailRequestSchema, type IsolationRequirement } from "@penumbra/api-contract";
 import {
   agentEnforcesPermissionProfile,
   ApproveHandoffRequestSchema,
@@ -39,6 +39,17 @@ import { json } from "./_helpers.js";
 import { admissionDrainGuardUnlessContinuation } from "./admission-drain.js";
 import { enforceRecursionDepthGuard, getNearestAgents } from "./chains.js";
 import { claimCancelRequestedResponse, completeCancelFallback } from "./handoffs-cancel.js";
+import {
+  ambientStarterRequirement,
+  attachIsolationContext,
+  attachIsolationContextToRow,
+  type IsolationRequirementResolution,
+  isolationStateOf,
+  raisedByAmbient,
+  recordIsolationRequirement,
+  recordSessionContentProvenance,
+  resolveIsolationRequirementForServices,
+} from "./isolation-requirement.js";
 import {
   resolveSingleRoute,
   RouterHardConstraintExhaustedError,
@@ -594,6 +605,22 @@ function cwdOverrideGateResponse(
   return scratchBoundaryGateResponse(data, services);
 }
 
+function createGates(
+  data: {
+    isolation_requirement?: IsolationRequirement | null;
+    parent_handoff_id?: string | null;
+    conversation_id: string;
+  },
+  services: Services,
+): IsolationRequirementResolution & { response: Response | null } {
+  const parentResponse = validateParentHandoff(data, services);
+  if (parentResponse) {
+    return { requirement: null, errorResponse: parentResponse, response: parentResponse };
+  }
+  const isolation = resolveIsolationRequirementForServices(data, services);
+  return { ...isolation, response: isolation.errorResponse };
+}
+
 export async function handoffsCreateRoute(req: Request, services: Services): Promise<Response> {
   const raw = await safeJson(req);
   if (raw === null)
@@ -619,8 +646,13 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
   const draining = admissionDrainGuardUnlessContinuation(services, parsed.data.parent_handoff_id);
   if (draining) return draining;
 
-  const parentResponse = validateParentHandoff(parsed.data, services);
-  if (parentResponse) return parentResponse;
+  const gates = createGates(parsed.data, services);
+  if (gates.response) return gates.response;
+  // #713: consistent with /chains/start, the starter's ambient requirement
+  // raises the resolved requirement strongest-wins — a worker may not open an
+  // unconstrained sibling of a dispatch it holds, and neither may an MCP
+  // server running inside one via an undeclared header-less request.
+  const requirement = raisedByAmbient(gates.requirement, ambientStarterRequirement(req, services));
 
   const depthResponse = enforceRecursionDepthGuard(parsed.data, services);
   if (depthResponse) return depthResponse;
@@ -727,6 +759,16 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
       payload_summary: parsed.data.message.slice(0, 240),
     });
 
+    // #713: record the requirement before the row write so every surface that
+    // resolves the handoff — including one reached through a later emit — sees
+    // the same event the daemon wrote beside it.
+    recordIsolationRequirement(services, handoff_id, requirement, ts);
+    // #713 r16: the hop's conversation id is caller-supplied and names the
+    // session its content lands under; a t1 hop stamps that session's
+    // provenance like a t1 chain start does.
+    if (requirement === "t1_required") {
+      recordSessionContentProvenance(services, parsed.data.conversation_id, ts);
+    }
     services.handoffWriter.create({
       handoff_id,
       ts,
@@ -961,14 +1003,17 @@ function handoffsListPendingWithStatus(
     });
     return json({ done });
   }
-  const handoffs = services.handoffReader
-    .listByStatus({
-      statuses: statuses as HandoffStatus[],
-      conversation_id: conv,
-      project_id,
-      to_agent: agentParam ?? undefined,
-    })
-    .map(coerceHandoffBooleans);
+  const handoffs = attachIsolationContext(
+    services,
+    services.handoffReader
+      .listByStatus({
+        statuses: statuses as HandoffStatus[],
+        conversation_id: conv,
+        project_id,
+        to_agent: agentParam ?? undefined,
+      })
+      .map(coerceHandoffBooleans),
+  );
   return json({ handoffs });
 }
 
@@ -1018,7 +1063,10 @@ export function handoffsListPendingRoute(req: Request, services: DaemonServices)
     to_agent: agentParam ?? undefined,
     project_id,
   };
-  const handoffs = services.handoffReader.listPending(pendingOpts).map(coerceHandoffBooleans);
+  const handoffs = attachIsolationContext(
+    services,
+    services.handoffReader.listPending(pendingOpts).map(coerceHandoffBooleans),
+  );
   return json({ handoffs });
 }
 
@@ -1656,7 +1704,10 @@ export function handoffsGetRoute(_req: Request, handoff_id: string, services: Se
   if (!handoff) {
     return json({ error: { code: "not_found", message: `handoff ${handoff_id} not found` } }, 404);
   }
-  return json({ handoff });
+  // #713: the requirement and sub-state are not columns, so the row is
+  // completed from its dispatch events here — the same fields the list route
+  // and the SSE stream attach, through the same helper.
+  return json({ handoff: attachIsolationContextToRow(services, handoff) });
 }
 
 export function handoffsStatusRoute(
@@ -1685,6 +1736,9 @@ export function handoffsStatusRoute(
       ? (row.resolution_reason.split("\n")[0]?.slice(0, 200) ?? null)
       : null;
   const reliability = buildDispatchAuditReportForHandoff(services, row);
+  // #713: additive and unset for almost every dispatch, so it is omitted rather
+  // than sent as null: the lean status shape stays byte-identical for the rest.
+  const isolationState = isolationStateOf(services, handoff_id, row.status);
 
   return json({
     handoff_id,
@@ -1695,6 +1749,7 @@ export function handoffsStatusRoute(
     started_at,
     resolved_at,
     latency_seconds,
+    ...(isolationState === null ? {} : { isolation_state: isolationState }),
     reliability: {
       status: reliability.status,
       trustworthy: reliability.trustworthy,

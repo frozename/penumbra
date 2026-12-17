@@ -633,3 +633,51 @@ test("workflowWait sends no AbortSignal so long-poll routes keep owning their ow
   expect(called).toBe(true);
   expect(seenSignal).toBeUndefined();
 });
+
+// #713: the daemon authenticates the penumbra MCP server with the shared
+// config token, so the only identity it can inherit an isolation requirement
+// from is the dispatch the MCP declares via PENUMBRA_HANDOFF_ID. The header
+// must ride every central request, not just chain starts, so the daemon can
+// enforce the raise server-side on every on-behalf start path.
+function withAmbientHandoffEnv(value: string | undefined, run: () => Promise<void>): Promise<void> {
+  const previous = process.env["PENUMBRA_HANDOFF_ID"];
+  if (value === undefined) {
+    delete process.env["PENUMBRA_HANDOFF_ID"];
+  } else {
+    process.env["PENUMBRA_HANDOFF_ID"] = value;
+  }
+  return run().finally((): void => {
+    if (previous === undefined) {
+      delete process.env["PENUMBRA_HANDOFF_ID"];
+    } else {
+      process.env["PENUMBRA_HANDOFF_ID"] = previous;
+    }
+  });
+}
+
+test("every central daemon request declares the ambient handoff header", async () => {
+  const headers: (string | null)[] = [];
+  mockFetch((_input: FetchInput, init?: FetchInit) => {
+    headers.push(new Headers(init?.headers).get("x-penumbra-handoff-id"));
+    return Promise.resolve(Response.json({ handoff: { handoff_id: "h1", status: "running" } }));
+  });
+  await withAmbientHandoffEnv("h-ambient-1", async (): Promise<void> => {
+    const c = new DaemonClient({ baseUrl: "http://localhost:1234", token: "tk" });
+    await c.getHandoff("h1");
+    await c.taskSyncGhNow();
+  });
+  expect(headers).toEqual(["h-ambient-1", "h-ambient-1"]);
+});
+
+test("no ambient handoff header is sent when the dispatch env is unset", async () => {
+  const headers: (string | null)[] = [];
+  mockFetch((_input: FetchInput, init?: FetchInit) => {
+    headers.push(new Headers(init?.headers).get("x-penumbra-handoff-id"));
+    return Promise.resolve(Response.json({ handoff: { handoff_id: "h1", status: "running" } }));
+  });
+  await withAmbientHandoffEnv(undefined, async (): Promise<void> => {
+    const c = new DaemonClient({ baseUrl: "http://localhost:1234", token: "tk" });
+    await c.getHandoff("h1");
+  });
+  expect(headers).toEqual([null]);
+});

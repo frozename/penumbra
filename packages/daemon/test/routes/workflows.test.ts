@@ -1829,6 +1829,8 @@ test("fileSessionSummarizeStumbles forwards the active project to the extractor"
     log: { error: () => undefined },
     machineId: { get: () => "machine-1" },
     t0Writer: { write: () => undefined },
+    // #713 r15: the stumble window is anchored on the server clock.
+    clock: (): Date => new Date("2026-11-17T12:00:00Z"),
   });
   let seenInput: ExtractStumblesInput | undefined;
   await fileSessionSummarizeStumbles({

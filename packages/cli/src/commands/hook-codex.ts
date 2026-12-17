@@ -4,6 +4,7 @@ import { resolveProjectId } from "@penumbra/core";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { ambientHandoffHeaders } from "./ambient-handoff.js";
 import {
   type CodexHookLaunchContext,
   normalizeCodexHook,
@@ -238,6 +239,7 @@ async function forwardCodexHook(opts: {
   daemon: DaemonConnection;
   fetchFn: typeof fetch;
   monotonicNow: () => number;
+  env: NodeJS.ProcessEnv;
 }): Promise<string | null> {
   const deadlineAt = opts.monotonicNow() + TOTAL_BUDGET_MS;
   const controller = new AbortController();
@@ -260,6 +262,7 @@ async function forwardCodexHook(opts: {
         headers: {
           authorization: `Bearer ${opts.daemon.token}`,
           "content-type": "application/json",
+          ...ambientHandoffHeaders(opts.env),
         },
         body: JSON.stringify(body),
         signal: controller.signal,
@@ -331,6 +334,7 @@ export async function runCodexHook(opts: RunCodexHookOptions): Promise<number> {
             daemon,
             fetchFn: opts.fetchFn ?? fetch,
             monotonicNow: opts.now ?? defaultNow,
+            env,
           });
         }
       }

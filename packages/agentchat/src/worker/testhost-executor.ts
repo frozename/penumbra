@@ -63,6 +63,8 @@ export interface ResolvedRemoteHeavyConfig {
   shadowSnapshotBudget?: Partial<import("./shadow-snapshot.js").SnapshotBudget>;
   terminals: boolean;
   reconciler: boolean;
+  /** #713: refusal policy; absent means "local" (the historical host fallback). */
+  onRefusal?: "local" | "block";
   deadlineSlackMs: number;
 }
 
@@ -80,6 +82,7 @@ interface RemoteHeavyConfigInput {
     shadow_snapshot_timeout_ms?: number;
     terminals?: boolean;
     reconciler?: boolean;
+    on_refusal?: "local" | "block";
     deadline_slack_s?: number;
   };
 }
@@ -122,6 +125,7 @@ export function resolveRemoteHeavyConfig(
     ...(backend === "shadow" ? resolveShadowControls(remote) : {}),
     terminals: remote.terminals ?? true,
     reconciler: remote.reconciler ?? true,
+    ...(remote.on_refusal === undefined ? {} : { onRefusal: remote.on_refusal }),
     deadlineSlackMs: (remote.deadline_slack_s ?? 420) * 1000,
   };
 }
@@ -256,6 +260,8 @@ export interface RemoteHeavyRunRequest {
   repo?: string;
   outputMaxBytes?: number;
   signal?: AbortSignal;
+  /** Caps the launch at the attempt's remaining wall clock (#713 retry clamp). */
+  maxDurationMs?: number;
   placement?: RemoteHeavyPlacement;
   /** Adds firstOutputAtMs (epoch ms of the first stdout/stderr chunk, null if none) to the result. */
   recordTimings?: true;

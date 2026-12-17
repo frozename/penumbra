@@ -9,6 +9,7 @@ import type { ShellConfig } from "./command-policy.js";
 import { json } from "./_helpers.js";
 import { matchedDangerousPatterns, requestCommandPermission } from "./command-policy.js";
 import { checkWorkerOwnership } from "./fs.js";
+import { hostExecutionIsolationRefusal } from "./isolation-requirement.js";
 
 const ShellRunInputSchema = z.object({
   handoff_id: z.string().min(1),
@@ -291,6 +292,11 @@ export async function shellRunRoute(req: Request, _services: Services): Promise<
   if (!parsed.success) {
     return json({ error: { code: "invalid_params", issues: parsed.error.issues } }, 400);
   }
+
+  // #713: refuse BEFORE session resolution, any permission prompt, or spawn —
+  // a t1_required target handoff or ambient caller must never land a host shell.
+  const isolationRefusal = hostExecutionIsolationRefusal(req, parsed.data.handoff_id, services);
+  if (isolationRefusal !== null) return isolationRefusal;
 
   const handoff = runnableHandoff(req, services, parsed.data);
   if (handoff instanceof Response) return handoff;

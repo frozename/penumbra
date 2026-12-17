@@ -2,6 +2,7 @@ import type { T0Writer } from "@penumbra/core";
 import type { Database } from "bun:sqlite";
 
 import { TaskDraftPayloadSchema, TaskDraftStalePayloadSchema } from "@penumbra/core";
+import { canonicalizeTaskDraftId } from "@penumbra/core/schemas/task-draft";
 
 interface StuckRow {
   event_id: string;
@@ -50,11 +51,19 @@ function writeRecoveryDraft(
   recoveryCount: number,
 ): void {
   const originalPayload = JSON.parse(original.payload_json) as Record<string, unknown>;
-  const payload = TaskDraftPayloadSchema.parse({
+  const parsed = TaskDraftPayloadSchema.parse({
     ...originalPayload,
     recovery_count: recoveryCount + 1,
     recovered_from: "refining_stuck",
   });
+  // Writes are canonical as of #713 r11: a pre-r11 row may carry an
+  // uppercase draft id, and the recovered row must not perpetuate it.
+  const payload = {
+    ...parsed,
+    draft_id: canonicalizeTaskDraftId(parsed.draft_id),
+    parent_draft_id:
+      parsed.parent_draft_id === null ? null : canonicalizeTaskDraftId(parsed.parent_draft_id),
+  };
   const at = new Date(ctx.nowMs).toISOString();
   ctx.t0Writer.write({
     event_id: ctx.uuid(),
@@ -88,8 +97,11 @@ function writeStaleDraft(
   details: string,
   summary: string,
 ): void {
+  // #713 r15 nit: mirror writeRecoveryDraft — a stored draft id may carry
+  // the uppercase form z.uuid() accepts, and the stale event must not
+  // perpetuate a second spelling of the same draft.
   const payload = TaskDraftStalePayloadSchema.parse({
-    draft_id: draftId,
+    draft_id: canonicalizeTaskDraftId(draftId),
     stale_reason: reason,
     details,
   });
@@ -240,12 +252,12 @@ function getCurrentRecoveryCount(db: Database, draftId: string): number {
     .query<{ recovery_count: number | null }, [string]>(
       `SELECT json_extract(payload_json, '$.recovery_count') AS recovery_count
        FROM t0_events
-       WHERE json_extract(payload_json, '$.draft_id') = ?
+       WHERE lower(json_extract(payload_json, '$.draft_id')) = ?
          AND event_type = 'task_draft'
        ORDER BY ingest_ts DESC, ts DESC, event_id DESC
        LIMIT 1`,
     )
-    .get(draftId);
+    .get(canonicalizeTaskDraftId(draftId));
   return row?.recovery_count ?? 0;
 }
 
@@ -255,11 +267,11 @@ function getOriginalDraftEvent(db: Database, draftId: string): DraftEventRow | n
       .query<DraftEventRow, [string]>(
         `SELECT event_id, ts, ingest_ts, project_id, payload_json
          FROM t0_events
-         WHERE json_extract(payload_json, '$.draft_id') = ?
+         WHERE lower(json_extract(payload_json, '$.draft_id')) = ?
            AND event_type = 'task_draft'
          ORDER BY ts ASC, ingest_ts ASC, event_id ASC
          LIMIT 1`,
       )
-      .get(draftId) ?? null
+      .get(canonicalizeTaskDraftId(draftId)) ?? null
   );
 }

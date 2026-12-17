@@ -14,6 +14,7 @@ import { z } from "zod";
 
 import { getPrincipal } from "../auth.js";
 import { json } from "./_helpers.js";
+import { ambientStarterRequirement, recordIsolationRequirement } from "./isolation-requirement.js";
 
 // Cap the plan file readFile() to bound memory usage. Prevents an attacker
 // pointing file_path at /dev/zero or a multi-GB file and forcing the daemon
@@ -171,6 +172,20 @@ export async function plansRegisterRoute(req: Request, services: Services): Prom
       return json({ error: "plan_already_registered", plan_id: err.plan_id }, 409);
     }
     throw err;
+  }
+
+  // #713: the plan's tasks are dispatched asynchronously by the plan-runtime
+  // sweeper, long after this request is gone. The starter's ambient isolation
+  // requirement rides the event stream on the plan id (no FK, like the
+  // sweeper's own plan.quarantined events) and is copied onto each fired task.
+  const ambientRequirement = ambientStarterRequirement(req, services);
+  if (ambientRequirement !== null && ambientRequirement !== "none") {
+    recordIsolationRequirement(
+      services,
+      plan_id,
+      ambientRequirement,
+      services.clock().toISOString(),
+    );
   }
 
   return json({ plan_id, status: "running" }, 201);

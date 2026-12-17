@@ -1,3 +1,4 @@
+import type { IsolationRequirement } from "@penumbra/api-contract";
 import type {
   PlanTaskRecord,
   PlanWriter,
@@ -83,6 +84,16 @@ export interface PlanRuntimeSweeperOpts {
   intervalMs?: number;
   log?: PlanRuntimeLog;
   now?: () => number;
+  /**
+   * #713: the plan's ambient isolation requirement, recorded at registration
+   * on the plan id, copied onto each fired task so the orchestrate reactor's
+   * chain inherits it. Optional: a sweeper without it fires unconstrained
+   * tasks exactly as before.
+   */
+  isolationRequirement?: {
+    of: (plan_id: string) => IsolationRequirement | null;
+    record: (task_id: string, requirement: IsolationRequirement) => void;
+  };
   // Reports whether a seat declares read_policy deny_sensitive. When any
   // fan-in ancestor came from such a seat, merge staging runs hook-less.
   isAgenticSeat?: (seatName: string) => boolean;
@@ -380,16 +391,29 @@ async function fireLeaf(
     const allowAgents = [taskMeta.preferred_agent, taskMeta.fallback_agent].filter(
       (agent): agent is string => Boolean(agent),
     );
-    const result = ctx.opts.taskWriter.file({
-      kind: "orchestrate",
-      project_id: effectiveProject,
-      prompt: deriveLeafPrompt(taskMeta, ctx.header, ctx.plan.file_path),
-      created_by_kind: "workflow",
-      created_by_id: "plan-runtime",
-      eligibility: { allow_agents: allowAgents },
-      bounds: ctx.header.plan_defaults?.bounds ?? defaultBounds,
-      branch_base: branchBase,
-    });
+    // #713 r8: record the requirement in the filer's beforePublish hook, so
+    // a bindTaskToBoard throw below cannot leave the already-published
+    // orchestrate task failing open to an unconstrained dispatch.
+    const planRequirement = ctx.opts.isolationRequirement?.of(ctx.plan.plan_id) ?? null;
+    const result = ctx.opts.taskWriter.file(
+      {
+        kind: "orchestrate",
+        project_id: effectiveProject,
+        prompt: deriveLeafPrompt(taskMeta, ctx.header, ctx.plan.file_path),
+        created_by_kind: "workflow",
+        created_by_id: "plan-runtime",
+        eligibility: { allow_agents: allowAgents },
+        bounds: ctx.header.plan_defaults?.bounds ?? defaultBounds,
+        branch_base: branchBase,
+      },
+      {
+        beforePublish: (filedTaskId): void => {
+          if (planRequirement === "t1_required") {
+            ctx.opts.isolationRequirement?.record(filedTaskId, planRequirement);
+          }
+        },
+      },
+    );
     ctx.opts.plans.bindTaskToBoard(ctx.plan.plan_id, taskMeta.id, result.task_id);
     return { fired: true };
   } catch (error: unknown) {

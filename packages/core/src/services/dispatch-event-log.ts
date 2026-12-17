@@ -102,4 +102,14 @@ export class DispatchEventLog {
       .query("SELECT * FROM dispatch_events WHERE handoff_id = ? ORDER BY ts ASC, id ASC")
       .all(handoff_id) as DispatchEventRow[];
   }
+
+  /** Newest row of one kind for a handoff, or null. Uses the handoff+kind index. */
+  latestByKind(handoff_id: string, kind: DispatchEventKind): DispatchEventRow | null {
+    return this.db
+      .query<DispatchEventRow, [string, string]>(
+        `SELECT * FROM dispatch_events WHERE handoff_id = ? AND kind = ?
+           ORDER BY ts DESC, id DESC LIMIT 1`,
+      )
+      .get(handoff_id, kind);
+  }
 }

@@ -1,11 +1,11 @@
+import type { IsolationRequirement, IsolationState } from "@penumbra/api-contract";
 import type { HeavyJobGate, Logger } from "@penumbra/core";
 
 import { isResourceKill, wrapResourceScopeArgv } from "@penumbra/core";
-import { accessSync, constants, existsSync } from "node:fs";
-import { realpath } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, isAbsolute, join, relative } from "node:path";
 
+import type { RemoteAttempt } from "./remote-heavy-routing.js";
 import type { ShadowHeavyRunner, ShadowPreparation, ShadowResult } from "./shadow-heavy.js";
 
 import {
@@ -15,6 +15,15 @@ import {
   type HeavyCommandClass,
   isProjectBuildTypecheck,
 } from "./heavy-command-classifier.js";
+import {
+  isolationBlockedResult,
+  type IsolationEmit,
+  isolationEnforcementActive,
+  isolationGateBlock,
+  runIsolationRetries,
+} from "./isolation-policy.js";
+import { routeRemoteHeavy } from "./remote-heavy-routing.js";
+import { buildSandboxEnv, isExecutableMissingError } from "./sandbox-spawn-env.js";
 import {
   createOutputCapture,
   processGroupAlive,
@@ -27,7 +36,6 @@ import {
   buildTesthostEnv,
   createRemoteHeavyLegRunner,
   interpretTesthostExit,
-  remoteArgvFor,
   type RemoteHeavyClass,
   type RemoteHeavyExecutor,
   remoteHeavyExecutorFor,
@@ -35,7 +43,6 @@ import {
   type RemoteHeavyRunRequest,
   type RemoteHeavyRunResult,
   type ResolvedRemoteHeavyConfig,
-  TESTHOST_FORWARDED_ENV,
 } from "./testhost-executor.js";
 
 export { analyzeHeavyCommand, classifyHeavyCommand, isProjectBuildTypecheck };
@@ -75,6 +82,16 @@ export interface SpawnSandboxedOpts {
   remoteRepo?: string;
   /** jobs.jsonl tag for a remote terminal check. */
   remoteTag?: string;
+  /**
+   * #713: the dispatcher's isolation requirement for this dispatch. "t1_required"
+   * arms must-block enforcement: a sandbox refusal retries within the attempt's
+   * wall clock and then blocks, never falling back to the host.
+   */
+  isolationRequirement?: IsolationRequirement | undefined;
+  /** #713: terminal-path audit sink for sandbox.refused / sandbox.blocked events. */
+  isolationEvents?: IsolationEmit | undefined;
+  /** #713: fake-clock seam for the isolation retry loop (tests only). */
+  isolationRetryTiming?: { nowMs: () => number; sleepMs: (ms: number) => Promise<void> };
 }
 
 export const SANDBOX_EXEC_PATH = "/usr/bin/sandbox-exec";
@@ -151,49 +168,17 @@ export interface SpawnSandboxedResult {
    * routing reason (`remote_disabled`, `not_heavy`, ...).
    */
   executorFallbackReason?: string;
+  /** #713: additive block marker; present only when must-block enforcement fired. */
+  isolationState?: IsolationState;
+  /** #713: the routing or refusal reason the block carries. */
+  isolationBlockReason?: string;
 }
 
-const BASE_ENV_KEYS = ["PATH", "HOME", "CI", "TERM"] as const;
-const PASS_THROUGH_ENV_KEYS = ["LANG", "LC_ALL"] as const;
-
-function isExecutableMissingError(err: unknown): boolean {
-  if (typeof err !== "object" || err === null) return false;
-  const code = (err as { code?: unknown }).code;
-  if (code === "ENOENT") return true;
-  const message = (err as { message?: unknown }).message;
-  if (typeof message !== "string") return false;
-  return /Executable not found/i.test(message);
-}
-
-function buildSandboxEnv(opts: SpawnSandboxedOpts): Record<string, string> {
-  const env: Record<string, string> = {
-    PATH: opts.path ?? "/usr/bin:/bin",
-    HOME: opts.cwd,
-    CI: "true",
-    TERM: "dumb",
-  };
-  for (const key of PASS_THROUGH_ENV_KEYS) {
-    const v = Bun.env[key];
-    if (v !== undefined) env[key] = v;
-  }
-  for (const [k, v] of Object.entries(opts.envOverride ?? {})) env[k] = v;
-  return env;
-}
-
-/**
- * Returns the env var names the sandbox will expose to a child, matching
- * buildSandboxEnv's shape without the values. Kept in lockstep with
- * buildSandboxEnv via shared BASE_ENV_KEYS / PASS_THROUGH_ENV_KEYS constants so
- * security-audit events cannot silently drift from the real spawn env.
- */
-export function computeSandboxEnvKeys(envOverride?: Record<string, string>): string[] {
-  const keys = new Set<string>(BASE_ENV_KEYS);
-  for (const key of PASS_THROUGH_ENV_KEYS) {
-    if (Bun.env[key] !== undefined) keys.add(key);
-  }
-  for (const key of Object.keys(envOverride ?? {})) keys.add(key);
-  return [...keys];
-}
+export {
+  buildSandboxEnv,
+  computeSandboxEnvKeys,
+  isExecutableMissingError,
+} from "./sandbox-spawn-env.js";
 
 const KILL_ESCALATION_MS = 2000;
 
@@ -221,54 +206,6 @@ async function terminateProcessGroup(pid: number): Promise<void> {
   clearTimeout(escalation);
 }
 
-function isExecutableFile(path: string): boolean {
-  try {
-    accessSync(path, constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function basename(token: string): string {
-  const idx = Math.max(token.lastIndexOf("/"), token.lastIndexOf("\\"));
-  return idx >= 0 ? token.slice(idx + 1) : token;
-}
-
-function executableOnPath(binary: string, searchPath: string): boolean {
-  return searchPath
-    .split(delimiter)
-    .filter(Boolean)
-    .some((dir) => isExecutableFile(join(dir, binary)));
-}
-
-function bunAvailableForRemote(argv: readonly string[], searchPath: string): boolean {
-  const first = argv[0];
-  if (
-    first !== undefined &&
-    isAbsolute(first) &&
-    (basename(first) === "bun" || basename(first) === "bunx")
-  ) {
-    return isExecutableFile(first);
-  }
-  return executableOnPath("bun", searchPath);
-}
-
-async function cwdInsideWorktreeRoot(worktreeRoot: string, cwd: string): Promise<boolean> {
-  try {
-    const [rootReal, cwdReal] = await Promise.all([realpath(worktreeRoot), realpath(cwd)]);
-    const rel = relative(rootReal, cwdReal);
-    return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
-  } catch {
-    return false;
-  }
-}
-
-function envOverrideIsForwarded(envOverride: Record<string, string> | undefined): boolean {
-  const forwarded: readonly string[] = TESTHOST_FORWARDED_ENV;
-  return Object.keys(envOverride ?? {}).every((key) => forwarded.includes(key));
-}
-
 interface RunSpawnedControl {
   timeoutMs?: number;
   holdUntilGroupExits?: boolean;
@@ -281,17 +218,6 @@ interface SandboxSpawnContext {
   envKeys: string[];
   analysis: HeavyCommandAnalysis | null;
 }
-
-interface RemoteAttempt {
-  cfg: ResolvedRemoteHeavyConfig;
-  jobClass: RemoteHeavyClass;
-  remoteArgv: string[];
-  sandboxPath: string;
-}
-
-type RemoteHeavyRouting =
-  | { kind: "remote"; attempt: RemoteAttempt }
-  | { kind: "local"; reason: string };
 
 type SpawnKillReason = NonNullable<SpawnSandboxedResult["killReason"]>;
 
@@ -382,41 +308,6 @@ function newSessionRefusal(context: SandboxSpawnContext): SpawnSandboxedResult |
   };
 }
 
-/**
- * Decides whether a spawned command runs through a remote heavy executor. When it does
- * not, `reason` says why the local path runs instead, so the spawn result carries an
- * executor fallback reason even without a remote attempt.
- */
-async function routeRemoteHeavy(
-  opts: SpawnSandboxedOpts,
-  analysis: HeavyCommandAnalysis | null,
-  cfg: ResolvedRemoteHeavyConfig | null,
-): Promise<RemoteHeavyRouting> {
-  if (!cfg?.terminals) return { kind: "local", reason: "remote_disabled" };
-  if (analysis === null) return { kind: "local", reason: "not_heavy" };
-  if (analysis.jobClass === "build" || analysis.background || opts.worktreeRoot === undefined) {
-    return { kind: "local", reason: "remote_ineligible" };
-  }
-  // DEC-6: at the first cutover the cell sandbox backend keeps project builds local;
-  // only typecheck-without-emit, test and lint route to the cell client.
-  if (cfg.backend === "llamactl" && isProjectBuildTypecheck(opts.argv)) {
-    return { kind: "local", reason: "tsc_build_local" };
-  }
-  if (!envOverrideIsForwarded(opts.envOverride)) {
-    return { kind: "local", reason: "env_not_forwarded" };
-  }
-  const remoteArgv = remoteArgvFor(opts.argv);
-  if (remoteArgv === null) return { kind: "local", reason: "argv_not_remote_safe" };
-  const sandboxPath = opts.path ?? "/usr/bin:/bin";
-  if (!(await cwdInsideWorktreeRoot(opts.worktreeRoot, opts.cwd))) {
-    return { kind: "local", reason: "cwd_outside_worktree" };
-  }
-  if (!bunAvailableForRemote(opts.argv, sandboxPath)) {
-    return { kind: "local", reason: "bun_unavailable" };
-  }
-  return { kind: "remote", attempt: { cfg, jobClass: analysis.jobClass, remoteArgv, sandboxPath } };
-}
-
 function remoteTesthostEnv(opts: SpawnSandboxedOpts, sandboxPath: string): Record<string, string> {
   return buildTesthostEnv(
     { ...Bun.env, ...(opts.envOverride ?? {}) },
@@ -481,7 +372,9 @@ function remoteTerminalLeg(
         env,
         Object.keys(env),
         {
-          timeoutMs: opts.timeoutMs + cfg.deadlineSlackMs,
+          // #713: a clamped retry launch runs no longer than the attempt's
+          // remaining wall clock, so it can never outlive the attempt's deadline.
+          timeoutMs: req.maxDurationMs ?? opts.timeoutMs + cfg.deadlineSlackMs,
         },
       );
       const verdict = terminalRemoteVerdict(result, req.jobClass);
@@ -518,7 +411,9 @@ async function runRemoteHeavySpawn(
     repo: opts.remoteRepo,
   };
   const run = remoteTerminalLeg(opts, attempt);
-  const launch = (): Promise<TerminalRemoteResult> => run(request);
+  const launch = (maxDurationMs?: number): Promise<TerminalRemoteResult> =>
+    run(maxDurationMs === undefined ? request : { ...request, maxDurationMs });
+  const attemptStartedAtMs = performance.now();
   const { result: remoteResult, verdict } = await (opts.remoteShadow?.runPrimaryWithShadow(
     attempt.cfg,
     request,
@@ -527,18 +422,68 @@ async function runRemoteHeavySpawn(
     ({ result, verdict: legVerdict }) => terminalEvidence(result, legVerdict),
     preparation,
   ) ?? launch());
+  const finishRemote = (
+    finished: SpawnSandboxedResult,
+    finishedVerdict: Extract<TerminalVerdict, { ran: true }>,
+  ): SpawnSandboxedResult => ({
+    ...finished,
+    exitCode: terminalExitCode(finished, finishedVerdict),
+    executor: remoteHeavyExecutorFor(attempt.cfg.backend),
+    killReason: finishedVerdict.timedOut ? "timeout" : finished.killReason,
+  });
   if (!verdict.ran) {
-    if (opts.signal?.aborted) {
-      // The abort discarded the remote attempt before it produced a verdict: nothing
-      // ran remotely, so the result is labelled local with the abort as its reason.
-      return {
-        ...remoteResult,
-        output: "",
-        truncated: false,
-        executor: "local",
-        executorFallbackReason: "cancelled",
-      };
-    }
+    return await resolveRemoteRefusal({
+      opts,
+      context,
+      attempt,
+      remoteResult,
+      refusal: verdict,
+      attemptStartedAtMs,
+      launch,
+      finishRemote,
+    });
+  }
+  return finishRemote(remoteResult, verdict);
+}
+
+interface RemoteRefusalInput {
+  opts: SpawnSandboxedOpts;
+  context: SandboxSpawnContext;
+  attempt: RemoteAttempt;
+  remoteResult: SpawnSandboxedResult;
+  refusal: Extract<TerminalVerdict, { ran: false }>;
+  attemptStartedAtMs: number;
+  launch: (maxDurationMs?: number) => Promise<TerminalRemoteResult>;
+  finishRemote: (
+    result: SpawnSandboxedResult,
+    verdict: Extract<TerminalVerdict, { ran: true }>,
+  ) => SpawnSandboxedResult;
+}
+
+function cancelledRemoteResult(finished: SpawnSandboxedResult): SpawnSandboxedResult {
+  // The attempt never produced a verdict: nothing ran remotely, so the result is
+  // labelled local with the abort as its reason.
+  return {
+    ...finished,
+    output: "",
+    truncated: false,
+    executor: "local",
+    executorFallbackReason: "cancelled",
+  };
+}
+
+/**
+ * What a refused remote attempt does next (#713). Without must-block enforcement the
+ * refusal falls through to the host (pre-existing behavior). With it, the refusal
+ * retries inside the attempt's wall clock and then blocks: a host fallback from here
+ * would defeat the isolation requirement.
+ */
+async function resolveRemoteRefusal(input: RemoteRefusalInput): Promise<SpawnSandboxedResult> {
+  const { opts, context, attempt, remoteResult, refusal, attemptStartedAtMs } = input;
+  if (opts.signal?.aborted) {
+    return cancelledRemoteResult(remoteResult);
+  }
+  if (!isolationEnforcementActive(opts.isolationRequirement, attempt.cfg.onRefusal)) {
     const localResult = await runLocalHeavySpawn(
       opts,
       context.argv,
@@ -546,14 +491,39 @@ async function runRemoteHeavySpawn(
       context.envKeys,
       context.analysis,
     );
-    return { ...localResult, executor: "local", executorFallbackReason: verdict.reason };
+    return { ...localResult, executor: "local", executorFallbackReason: refusal.reason };
   }
-  return {
-    ...remoteResult,
-    exitCode: terminalExitCode(remoteResult, verdict),
-    executor: remoteHeavyExecutorFor(attempt.cfg.backend),
-    killReason: verdict.timedOut ? "timeout" : remoteResult.killReason,
-  };
+  const outcome = await runIsolationRetries<TerminalRemoteResult>({
+    reason: refusal.reason,
+    // The retry budget is the attempt's wall-clock deadline, not the
+    // per-command timeout: every launch gets timeoutMs + deadlineSlackMs, so
+    // a budget of timeoutMs alone would outlive the attempt's own deadline.
+    budgetMs: opts.timeoutMs + attempt.cfg.deadlineSlackMs,
+    nowMs:
+      opts.isolationRetryTiming?.nowMs ?? ((): number => performance.now() - attemptStartedAtMs),
+    sleepMs: opts.isolationRetryTiming?.sleepMs ?? Bun.sleep,
+    isAborted: (): boolean => opts.signal?.aborted === true,
+    emit: opts.isolationEvents,
+    retry: input.launch,
+    observe: (candidate: TerminalRemoteResult): TerminalVerdict => candidate.verdict,
+  });
+  if (outcome.kind === "ran") {
+    const ranVerdict = outcome.attempt.verdict;
+    if (ranVerdict.ran) return input.finishRemote(outcome.attempt.result, ranVerdict);
+    throw new Error("isolation retry driver returned an unrun verdict");
+  }
+  if (outcome.kind === "aborted") {
+    return cancelledRemoteResult(remoteResult);
+  }
+  return isolationBlockedResult({
+    reason: outcome.reason,
+    jobClass: attempt.jobClass,
+    state: outcome.state,
+    durationMs: performance.now() - attemptStartedAtMs,
+    argv: opts.argv,
+    envKeys: remoteResult.envKeys,
+    emit: undefined,
+  });
 }
 
 export async function spawnSandboxed(opts: SpawnSandboxedOpts): Promise<SpawnSandboxedResult> {
@@ -562,6 +532,44 @@ export async function spawnSandboxed(opts: SpawnSandboxedOpts): Promise<SpawnSan
   if (refusal !== null) return refusal;
 
   const cfg = opts.remoteHeavy?.() ?? null;
+  // #713 must-block gate: under enforcement every local route except not_heavy,
+  // and every remote route that cannot satisfy the requirement, blocks instead
+  // of running the command on the host. It is decided before any remote
+  // preparation, so a blocked spawn does no snapshot work either.
+  const gateInput = {
+    enforcement: isolationEnforcementActive(opts.isolationRequirement, cfg?.onRefusal),
+    t1Required: opts.isolationRequirement === "t1_required",
+    jobClass: context.analysis?.jobClass ?? null,
+  };
+  const blocked = (reason: string): SpawnSandboxedResult =>
+    isolationBlockedResult({
+      reason,
+      jobClass: gateInput.jobClass,
+      state: "blocked_isolation",
+      durationMs: 0,
+      argv: context.argv,
+      envKeys: context.envKeys,
+      emit: opts.isolationEvents,
+    });
+  const routing = await routeRemoteHeavy(opts, context.analysis, cfg);
+  const gateBlock = isolationGateBlock({
+    ...gateInput,
+    ...(routing.kind === "remote"
+      ? { routing: { kind: "remote", backend: routing.attempt.cfg.backend } }
+      : { routing }),
+  });
+  if (gateBlock !== null) return blocked(gateBlock);
+  if (routing.kind === "local") {
+    const localResult = await runLocalHeavySpawn(
+      opts,
+      context.argv,
+      context.env,
+      context.envKeys,
+      context.analysis,
+    );
+    return { ...localResult, executor: "local", executorFallbackReason: routing.reason };
+  }
+
   const owned =
     opts.remotePreparation === undefined &&
     cfg?.terminals === true &&
@@ -581,25 +589,16 @@ export async function spawnSandboxed(opts: SpawnSandboxedOpts): Promise<SpawnSan
           signal: opts.signal,
         })
       : undefined;
-  const prep = opts.remotePreparation ?? owned;
-  let routing: RemoteHeavyRouting;
   try {
-    routing = await routeRemoteHeavy(opts, context.analysis, cfg);
-    if (routing.kind === "remote") {
-      return await runRemoteHeavySpawn(opts, context, routing.attempt, prep);
-    }
+    return await runRemoteHeavySpawn(
+      opts,
+      context,
+      routing.attempt,
+      opts.remotePreparation ?? owned,
+    );
   } finally {
     owned?.dispose();
   }
-
-  const localResult = await runLocalHeavySpawn(
-    opts,
-    context.argv,
-    context.env,
-    context.envKeys,
-    context.analysis,
-  );
-  return { ...localResult, executor: "local", executorFallbackReason: routing.reason };
 }
 
 function spawnProcess(

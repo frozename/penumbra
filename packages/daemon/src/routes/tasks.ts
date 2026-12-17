@@ -16,7 +16,6 @@ import {
   OrchestrateRequiresAllowAgents,
   ReviewParentInvalidState,
   type Services,
-  TaskDraftPromotedPayloadSchema,
   type TaskInclude,
   TaskKindSchema,
   TaskNotFound,
@@ -27,12 +26,22 @@ import {
 // Deep import (core/src, not the @penumbra/core barrel): the barrel's built .d.ts
 // lags newly-added exports, so the daemon typecheck wouldn't see this function.
 import { getTaskDraftPromotionInfo } from "@penumbra/core";
+import { canonicalizeTaskDraftId } from "@penumbra/core/schemas/task-draft";
 import { z } from "zod";
 
 import type { GhTaskSyncService, GhTaskSyncSummary } from "../sweepers/gh-task-sync.js";
 
 import { getPrincipal } from "../auth.js";
 import { bodyJson, json } from "./_helpers.js";
+import {
+  ambientHandoffIdFromRequest,
+  recordIsolationRequirement,
+  strongestIsolationRequirement,
+  t1AmbientRouteRefusal,
+  taskFileRequirement,
+  type WorkerHoldDb,
+} from "./isolation-requirement.js";
+import { emitTaskDraftPromotedEvent } from "./tasks-draft-promoted.js";
 const TaskIncludeSchema = z.enum(["lease", "events", "descendants"]);
 
 const ListTasksQuerySchema = z
@@ -175,6 +184,7 @@ function parseIncludeParam(url: URL): TaskInclude[] | Response {
 type TaskFileServices = Pick<
   Services,
   | "db"
+  | "dispatchEventLog"
   | "projectRegistry"
   | "taskDraftReader"
   | "t0Writer"
@@ -248,49 +258,6 @@ function processRefinerPromotionInput(
       eligibility: { ...(input.eligibility ?? {}), allow_agents: resolved.allowAgents },
     },
   };
-}
-
-function emitTaskDraftPromotedEvent(
-  draftId: string,
-  task_id: string,
-  input: FileTaskInput,
-  services: TaskFileServices,
-): void {
-  try {
-    const payload = TaskDraftPromotedPayloadSchema.parse({
-      draft_id: draftId,
-      task_ids: [task_id],
-    });
-    const now = services.clock().toISOString();
-    services.t0Writer.write({
-      event_id: services.uuid(),
-      ts: now,
-      ingest_ts: now,
-      source: "daemon",
-      source_detail: "task_file:refiner_promoted",
-      project_id: input.project_id ?? null,
-      user_id: services.machineId.get(),
-      machine_id: services.machineId.get(),
-      session_id: null,
-      event_type: "task_draft_promoted",
-      lane: "unknown",
-      provider: null,
-      model: null,
-      tokens_in: null,
-      tokens_out: null,
-      cost_usd: null,
-      latency_ms: null,
-      request_id: null,
-      payload_json: payload,
-      payload_summary: null,
-      origin: null,
-    });
-  } catch (err) {
-    services.log.warn(
-      { err: String(err), task_id, draft_id: draftId },
-      "task_file: failed to emit task_draft_promoted",
-    );
-  }
 }
 
 function handleGhCreate(
@@ -374,7 +341,7 @@ function resolveFileTaskInput(
   let inputForFile = parsedInput;
   let draftId: string | null = null;
   if (isRefinerPromotion) {
-    draftId = origin.slice("draft:".length).toLowerCase();
+    draftId = canonicalizeTaskDraftId(origin.slice("draft:".length));
     const refined = processRefinerPromotionInput(parsedInput, draftId, services);
     if ("error" in refined) return refined;
     inputForFile = refined.inputForFile;
@@ -412,7 +379,26 @@ export async function tasksFileRoute(
 
   let task_id = "";
   try {
-    const result = writer.file(inputWithDefaults);
+    const result = writer.file(inputWithDefaults, {
+      // #713: record the ambient / source-draft requirement before the bus
+      // surfaces the filed task, so the orchestrate reactor never sees an
+      // unconstrained orchestrate task filed from inside a constrained one.
+      beforePublish: (filedTaskId): void => {
+        // #713 r8: the raise-only body field is a raise like any other — it
+        // merges strongest-wins and never lowers the ambient or draft value.
+        const requirement = strongestIsolationRequirement(
+          taskFileRequirement(req, draftId, services),
+          parsed.data.isolation_requirement_raise ?? null,
+        );
+        if (requirement === null || requirement === "none") return;
+        recordIsolationRequirement(
+          services,
+          filedTaskId,
+          requirement,
+          services.clock().toISOString(),
+        );
+      },
+    });
     task_id = result.task_id;
   } catch (err) {
     return mapTaskError(err);
@@ -641,6 +627,7 @@ export async function tasksCompleteRoute(
   task_id: string,
   writer: TaskWriter,
   ghSync?: GhTaskSyncService,
+  isolation?: WorkerHoldDb,
 ): Promise<Response> {
   const raw = await bodyJson(req);
   if (raw === null) return invalidInput([{ message: "request body was not valid JSON" }]);
@@ -656,6 +643,8 @@ export async function tasksCompleteRoute(
     // Positive allowlist: only the shared (operator/maestro) principal may
     // complete without a lease; any future principal kind must opt in here.
     if (principal.kind === "shared" && parsed.data.lease_id === undefined) {
+      const refusal = leaselessCompleteIsolationRefusal(req, isolation);
+      if (refusal) return refusal;
       const result = writer.completeWithoutLease(
         { task_id, ...parsed.data },
         principalActor(principal),
@@ -677,6 +666,31 @@ export async function tasksCompleteRoute(
   } catch (err) {
     return mapTaskError(err);
   }
+}
+
+/**
+ * #713 r16: a leaseless completion is refused from a t1 ambient (see
+ * t1AmbientRouteRefusal). Without the isolation read surface the route cannot
+ * resolve the ambient, so a request that declares one fails closed.
+ */
+function leaselessCompleteIsolationRefusal(
+  req: Request,
+  isolation: WorkerHoldDb | undefined,
+): Response | null {
+  if (isolation !== undefined) {
+    return t1AmbientRouteRefusal(req, isolation, "a leaseless task completion");
+  }
+  if (ambientHandoffIdFromRequest(req) === undefined) return null;
+  return json(
+    {
+      error: {
+        code: "isolation_required",
+        message:
+          "a leaseless task completion that declares an ambient handoff cannot be checked here",
+      },
+    },
+    409,
+  );
 }
 
 export async function tasksFailRoute(

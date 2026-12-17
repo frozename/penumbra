@@ -69,11 +69,39 @@ Replace base with the registered checkout's full HEAD. Named files authorize the
 
 Planners and reviewers must inspect source before returning a summary. Executors additionally require target and acceptance fields in the same format as chain implement. For an existing target, include its path in files. Only a standalone TypeScript module is supported. The model chooses when to submit a complete candidate. The CLI runs a sandboxed strict TypeScript check and the local sandbox suite. The model can receive bounded compiler codes and line numbers or a generic test failure before submitting another candidate. Acceptance code and raw logs remain local. A passing candidate is checked again before placement in a detached Git worktree. Review its content independently. There is no automatic commit, push or merge.
 
-Choose maxTurns from 2 to 6. Every read, search, test or finish consumes one model turn. The cap bounds the number of separately admitted calls under the active tariff, without reserving the whole task. A fixed 130-second worker deadline still applies. Budget for a final answer. A provider error, an invalid action, a consumed permit or a lost CLI stops further work. A completed daemon handoff alone does not prove that the workflow passed. Require a successful CLI exit and inspect the returned actions, handoff_id and summary or candidate digest. Capture stdout privately. Never automatically resubmit a failed job.
+Choose maxTurns from 2 to 12. Every read, search, test or finish consumes one model turn. The cap bounds the number of separately admitted calls under the active tariff, without reserving the whole task. Budget for a final answer. A provider error, an invalid action, a consumed permit or a lost CLI stops further work.
+
+#### Caps
+
+The caps are constants in the CLI and in work-session.ts; there is no config key for them. Change them in code, together, and keep the relationships below.
+
+| Cap | Value | Where |
+| --- | --- | --- |
+| Model turns per job (`maxTurns`) | 2 to 12 | `chain-work.ts` refuses the work file; `work-session.ts` refuses the permit |
+| Prompt permit horizon | 600 seconds | `work-session.ts` refuses a permit whose `until` is further out |
+| Job deadline | 570 seconds from the start of the job | `chain-work.ts`, 30 seconds inside the permit horizon |
+| Handoff polling horizon | 600 seconds per handoff | `chain-implement.ts`; past it the outcome is reported unknown and nothing is resent |
+| Seat wall clock (`max_wall_clock_ms` in `seat.json`) | 660 seconds | must stay above the permit horizon plus a 30-second margin; a test asserts this |
+| Output tokens (`maxTokens`) | 4096 | the review tier of the fast profiles; unchanged |
+| Prompt length | 85,000 characters, nonce line included | `work-session.ts` |
+
+The seat template's `max_wall_clock_ms` is an operator file once deployed. Raise the deployed seat profiles before running jobs that need the longer horizon; until then the deployed wall clock still ends a long session.
+
+#### Per-handoff nonce
+
+Every prompt permit carries the handoff nonce: the first 12 hex characters of sha256 of the handoff ID. The seat gate appends it to the user message as a final line of its own, `[handoff:<nonce>]`, and the exact-prompt check accepts that message with exactly this suffix and nothing else. The nonce is stable across retries of one handoff and differs between handoffs, so re-dispatching the same task text sends a different request body and the gateway's identical-body refusal does not block it. The CLI binds a job to the first handoff it observes and refuses a session that reports a different one.
+
+#### Failure after admission
+
+A provider error after the gateway admits a turn keeps the gateway's durable hold; nothing releases it automatically. A job that fails after admission can therefore leave a hold that the operator resolves at the gateway. The work loop never retries. A handoff that fails with `409 admission_refused` is reported as a gateway admission refusal for that handoff ID, and the CLI does not resend it. Inspect the gateway for a hold on that handoff before submitting new work.
+
+#### Releases
+
+The scoped runner executes the CLI from the daemon build. When the CLI changes, rebuild the scoped-runner release (the scoped launch units) from the same daemon commit, and install the matching work-session.ts and work-extension.ts in each scoped HOME. A CLI that writes nonce permits needs a gate that reads them: the new gate refuses permits without a nonce, so update both sides together. A completed daemon handoff alone does not prove that the workflow passed. Require a successful CLI exit and inspect the returned actions, handoff_id and summary or candidate digest. Capture stdout privately. Never automatically resubmit a failed job.
 
 ### Installation and recovery
 
-Install work-session.ts next to the private loopback.ts from scoped-preload.ts. Install work-extension.ts as profile/extensions/work.ts in each scoped HOME. Keep all built-in tools and retries disabled. The seat directory basename must match the agent name. Link jobs under each scoped HOME to the host operator's mode 0700 ~/.local/share/penumbra/scoped-jobs. The CLI creates a private UUID directory there per dispatch. Each turn receives a separate short-lived prompt permit bound to the project and seat. Process-local checks require exactly that prompt. Atomic exclusive claim files prevent replay. The coordinator checks the daemon identity and handoff destination before releasing content. Local channel privacy assumes a trusted account. Keep unrelated processes and untrusted work away from that account.
+Install work-session.ts next to the private loopback.ts from scoped-preload.ts. Install work-extension.ts as profile/extensions/work.ts in each scoped HOME. Keep all built-in tools and retries disabled. The seat directory basename must match the agent name. Link jobs under each scoped HOME to the host operator's mode 0700 ~/.local/share/penumbra/scoped-jobs. The CLI creates a private UUID directory there per dispatch. Each turn receives a separate short-lived prompt permit bound to the project and seat. Process-local checks require exactly that prompt followed by its handoff nonce line. Atomic exclusive claim files prevent replay. The coordinator checks the daemon identity and handoff destination before releasing content. Local channel privacy assumes a trusted account. Keep unrelated processes and untrusted work away from that account.
 
 On failure, inspect the handoff, session, CLI receipt and ledger before deciding whether new work is warranted. The CLI removes its per-job directory on ordinary exit. After forced termination check for abandoned directories containing sensitive data. Verify no owner or handoff is active before removal. Roll back only after the affected sessions drain. Restore the prior CLI and loopback.ts first, then remove the dedicated extension, work-session.ts and jobs link. No provider, credential, grant or daemon migration is required.
 

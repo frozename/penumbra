@@ -29,6 +29,7 @@
     "./writers/t2-settle": "./src/writers/t2-settle.ts",
     "./readers/handoff-token-usage": "./src/readers/handoff-token-usage.ts",
     "./normalize/shadow-check-output": "./src/normalize/shadow-check-output.ts",
+    "./schemas/task-draft": "./src/schemas/task-draft.ts",
     "./evals/*": "./src/evals/*.ts"
   },
   "dependencies": {

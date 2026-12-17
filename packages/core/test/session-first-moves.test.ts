@@ -91,6 +91,75 @@ test("collectSessionFirstMoves reads gate deltas and pin share from the injected
   }
 });
 
+// #713 r12: z.uuid() accepts uppercase, so one draft can carry events under
+// both cases. The pending-draft partition must be case-insensitive, or an
+// uppercase write opens a parallel draft identity.
+test("pending task drafts partition case-insensitively across the same draft id", () => {
+  const db = freshDb();
+  try {
+    db.run(`
+      INSERT INTO t0_events(event_id, ts, ingest_ts, source, project_id, user_id, machine_id, session_id, event_type, lane, payload_json)
+      VALUES
+        ('e1', '2026-05-01T00:00:00.000Z', '2026-05-01T00:00:00.000Z', 'test', 'penumbra', 'u1', 'm1', 's1', 'task_draft', 'system', '{"draft_id":"aaaaaaaa-1111-4111-8111-111111111111"}'),
+        ('e2', '2026-05-01T00:00:01.000Z', '2026-05-01T00:00:01.000Z', 'test', 'penumbra', 'u1', 'm1', 's1', 'task_draft_refining', 'system', '{"draft_id":"AAAAAAAA-1111-4111-8111-111111111111"}')
+    `);
+    db.run(`
+      INSERT INTO t0_events(event_id, ts, ingest_ts, source, project_id, user_id, machine_id, session_id, event_type, lane, payload_json)
+      VALUES ('e3', '2026-05-01T00:00:02.000Z', '2026-05-01T00:00:02.000Z', 'test', 'penumbra', 'u1', 'm1', 's1', 'task_draft', 'system', '{"draft_id":"bbbbbbbb-2222-4222-8222-222222222222"}')
+    `);
+
+    const result = collectSessionFirstMoves({
+      db,
+      git_status_dirty_count: 0,
+      head_sha: "head",
+      origin_main_sha: "origin",
+      daemon_pid: 123,
+      daemon_healthy: true,
+      worker_count: 4,
+      project_id: "penumbra",
+    });
+
+    // One identity, not two: draft a's latest event is the uppercase
+    // refining one, which folds into the lowercase draft, so only draft b
+    // is still pending. The case-sensitive partition would count a's
+    // lowercase task_draft partition too and report 2.
+    expect(result.pending_task_drafts).toBe(1);
+  } finally {
+    db.close();
+  }
+});
+
+test("an uppercase task_draft event folds into the lowercase draft identity", () => {
+  const db = freshDb();
+  try {
+    db.run(`
+      INSERT INTO t0_events(event_id, ts, ingest_ts, source, project_id, user_id, machine_id, session_id, event_type, lane, payload_json)
+      VALUES
+        ('e1', '2026-05-01T00:00:00.000Z', '2026-05-01T00:00:00.000Z', 'test', 'penumbra', 'u1', 'm1', 's1', 'task_draft', 'system', '{"draft_id":"aaaaaaaa-1111-4111-8111-111111111111"}'),
+        ('e2', '2026-05-01T00:00:01.000Z', '2026-05-01T00:00:01.000Z', 'test', 'penumbra', 'u1', 'm1', 's1', 'task_draft', 'system', '{"draft_id":"AAAAAAAA-1111-4111-8111-111111111111"}')
+    `);
+
+    const result = collectSessionFirstMoves({
+      db,
+      git_status_dirty_count: 0,
+      head_sha: "head",
+      origin_main_sha: "origin",
+      daemon_pid: 123,
+      daemon_healthy: true,
+      worker_count: 4,
+      project_id: "penumbra",
+    });
+
+    // One pending draft, not two: the uppercase task_draft lands in the
+    // same partition as its lowercase twin instead of opening a second
+    // draft identity. Under the case-sensitive partition both partitions
+    // end on a task_draft and the count would be 2.
+    expect(result.pending_task_drafts).toBe(1);
+  } finally {
+    db.close();
+  }
+});
+
 test("collectSessionFirstMoves preserves unknown worker count and null pin-share aggregates", () => {
   const db = freshDb();
   try {

@@ -8,8 +8,10 @@ import type {
 import { DispatchEventKindSchema } from "@penumbra/api-contract";
 import { z } from "zod";
 
+import { getPrincipal } from "../auth.js";
 import { json } from "./_helpers.js";
 import { sseIteratorStream } from "./_sse.js";
+import { ISOLATION_REQUIREMENT_EVENT_KIND } from "./isolation-requirement.js";
 
 // Every DispatchEventKind the POST route accepts and records. DERIVED from the
 // api-contract schema (the single source of truth), with an explicit heartbeat
@@ -36,6 +38,65 @@ const BatchSchema = z.object({
   events: z.array(EventSchema).min(1).max(50),
 });
 
+// #713: the sandbox markers are the only channel by which a dispatch reports
+// that required isolation could not be met, and they drive the sub-state the
+// status route reports. Only the worker that holds the dispatch (or the daemon
+// itself) may post them: a marker is checked against the handoff's own claim,
+// not against a worker_id the caller picks.
+const ISOLATION_EVENT_KINDS: ReadonlySet<DispatchEventKind> = new Set<DispatchEventKind>([
+  "sandbox.refused",
+  "sandbox.blocked",
+]);
+
+function isolationEventForbidden(): Response {
+  return json(
+    {
+      error: {
+        code: "isolation_event_forbidden",
+        message: "sandbox events require the credential of the worker that holds the handoff",
+      },
+    },
+    403,
+  );
+}
+
+function isolationEventAuthError(
+  events: DispatchEventInput[],
+  req: Request,
+  services: Services,
+): Response | null {
+  const principal = getPrincipal(req);
+  for (const event of events) {
+    if (!ISOLATION_EVENT_KINDS.has(event.kind)) continue;
+    if (principal === null) return isolationEventForbidden();
+    if (principal.kind === "shared") return null;
+    if (services.handoffReader.get(event.handoff_id)?.worker_id === principal.worker_id) continue;
+    return isolationEventForbidden();
+  }
+  return null;
+}
+
+// #713: the isolation requirement is dispatcher intent. Only the daemon's
+// chain start/hop/child paths write it, and they record it beside the row
+// directly — never through this route. Refuse the kind from every principal so
+// no client-supplied ts can reorder or dilute the resolved requirement.
+const DAEMON_ONLY_EVENT_KINDS: ReadonlySet<DispatchEventKind> = new Set<DispatchEventKind>([
+  ISOLATION_REQUIREMENT_EVENT_KIND,
+]);
+
+function daemonOnlyEventForbidden(): Response {
+  return json(
+    {
+      error: {
+        code: "isolation_requirement_forbidden",
+        message:
+          "the dispatch.isolation_requirement event is written only by the daemon's chain start/hop/child paths",
+      },
+    },
+    403,
+  );
+}
+
 export async function dispatchEventsPostRoute(req: Request, services: Services): Promise<Response> {
   let body: unknown;
   try {
@@ -48,8 +109,14 @@ export async function dispatchEventsPostRoute(req: Request, services: Services):
     return json({ error: "invalid_payload", issues: parsed.error.issues }, 400);
   }
 
-  services.dispatchEventLog.recordBatch(parsed.data.events as DispatchEventInput[]);
-  return json({ recorded: parsed.data.events.length });
+  const events = parsed.data.events as DispatchEventInput[];
+  if (events.some((event) => DAEMON_ONLY_EVENT_KINDS.has(event.kind))) {
+    return daemonOnlyEventForbidden();
+  }
+  const denied = isolationEventAuthError(events, req, services);
+  if (denied !== null) return denied;
+  services.dispatchEventLog.recordBatch(events);
+  return json({ recorded: events.length });
 }
 
 export function dispatchEventsGetRoute(req: Request, services: Services): Response {
