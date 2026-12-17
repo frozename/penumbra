@@ -276,6 +276,10 @@ export function longLivedStreamRoute(_req: Request, _id: string, _services: Serv
   });
 }
 
+// #713: pause and retire are deliberately NOT refused under a t1_required
+// ambient dispatch — they only ever stop work, so they cannot start an
+// unconstrained chain the way tick, inject-goal, approve, resume or a
+// working_memory write can.
 export function longLivedPauseRoute(_req: Request, id: string, services: Services): Response {
   try {
     return json(handleLongLivedPause(services.db, { id }));
@@ -284,8 +288,12 @@ export function longLivedPauseRoute(_req: Request, id: string, services: Service
   }
 }
 
-export function longLivedResumeRoute(_req: Request, id: string, services: Services): Response {
+export function longLivedResumeRoute(req: Request, id: string, services: Services): Response {
   try {
+    // Resume re-arms the cron of a paused agent, so the next scheduled tick
+    // runs the same unconstrained chain the tick refusal exists to block.
+    const refusal = ambientIsolationTickRefusal(req, services);
+    if (refusal) return refusal;
     return json(handleLongLivedResume(services.db, { id }));
   } catch (error) {
     return errorJson(error);
@@ -346,6 +354,16 @@ export async function longLivedStateSetRoute(
 ): Promise<Response> {
   try {
     const body = (await req.json()) as Record<string, unknown>;
+    // #713: a working_memory write can plant pending_goals that the next
+    // scheduled tick renders into its prompt and runs unconstrained, so it
+    // carries the same risk as inject-goal under a t1_required dispatch.
+    const partial = body["partial"];
+    const touchesWorkingMemory =
+      typeof partial === "object" && partial !== null && "working_memory" in partial;
+    if (touchesWorkingMemory) {
+      const refusal = ambientIsolationTickRefusal(req, services);
+      if (refusal) return refusal;
+    }
     return json(handleLongLivedStateSet(services.db, { id, ...body }));
   } catch (error) {
     return errorJson(error);

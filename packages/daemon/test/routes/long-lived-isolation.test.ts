@@ -240,6 +240,7 @@ describe("long-lived tick routes refuse an ambient t1_required caller", () => {
       services,
     );
     expect(res.status).toBe(409);
+    expect(await errorCode(res)).toBe("ambient_isolation_required");
   });
 
   test("POST resume passes the gate for a none ambient handoff", async () => {
