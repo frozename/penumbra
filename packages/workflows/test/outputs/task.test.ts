@@ -270,3 +270,123 @@ test("taskOutput propagates workflow origin", async () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// #713: a workflow run started inside a constrained dispatch carries that
+// ambient isolation context, and the task sink must re-declare it toward the
+// daemon task-file route so the filed task inherits the requirement.
+test("taskOutput forwards the ambient handoff declaration to the task-file route", async () => {
+  const realFetch = globalThis.fetch;
+  const root = mkdtempSync(join(tmpdir(), "task-out-"));
+  writeFileSync(join(root, "port"), "54321");
+  writeFileSync(join(root, "token"), "test-token");
+  try {
+    let capturedHeaders: Record<string, string> | null = null;
+    globalThis.fetch = ((_input: FetchInput, init?: FetchInit) => {
+      capturedHeaders = init?.headers as Record<string, string>;
+      return Promise.resolve(
+        new Response(JSON.stringify({ task_id: "task-1" }), {
+          status: 201,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    }) as typeof globalThis.fetch;
+
+    const result = await taskOutput(
+      { kind: "task", prompt: "file under the ambient dispatch" },
+      {
+        workflow: { name: "task-wf", origin: undefined },
+        now: (): Date => new Date("2026-05-05T08:00:00Z"),
+        project: "penumbra",
+        sessionStart: "2026-05-05T07:00:00Z",
+        tz: "UTC",
+        storageRoot: root,
+        ambientHandoffId: "h-ambient",
+        ambientIsolationRequirement: "t1_required",
+      },
+    );
+
+    expect(result.warnings).toEqual([]);
+    const headers = capturedHeaders as Record<string, string> | null;
+    expect(headers?.["x-penumbra-handoff-id"]).toBe("h-ambient");
+  } finally {
+    globalThis.fetch = realFetch;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("taskOutput fails closed on an orchestrate task the run cannot declare isolation for", async () => {
+  const realFetch = globalThis.fetch;
+  const root = mkdtempSync(join(tmpdir(), "task-out-"));
+  writeFileSync(join(root, "port"), "54321");
+  writeFileSync(join(root, "token"), "test-token");
+  try {
+    let fetched = false;
+    globalThis.fetch = ((_input: FetchInput, init?: FetchInit) => {
+      fetched = true;
+      return Promise.resolve(
+        new Response(JSON.stringify({ task_id: "task-1" }), {
+          status: 201,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    }) as typeof globalThis.fetch;
+
+    const result = await taskOutput(
+      { kind: "task", prompt: "constrained orchestrate", task_kind: "orchestrate" },
+      {
+        workflow: { name: "task-wf", origin: undefined },
+        now: (): Date => new Date("2026-05-05T08:00:00Z"),
+        project: "penumbra",
+        sessionStart: "2026-05-05T07:00:00Z",
+        tz: "UTC",
+        storageRoot: root,
+        ambientIsolationRequirement: "t1_required",
+      },
+    );
+
+    expect(fetched).toBe(false);
+    expect(result.taskId).toBeUndefined();
+    expect(result.warnings.length).toBe(1);
+  } finally {
+    globalThis.fetch = realFetch;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("taskOutput files an unconstrained work task with no ambient declaration", async () => {
+  const realFetch = globalThis.fetch;
+  const root = mkdtempSync(join(tmpdir(), "task-out-"));
+  writeFileSync(join(root, "port"), "54321");
+  writeFileSync(join(root, "token"), "test-token");
+  try {
+    let capturedHeaders: Record<string, string> | null = null;
+    globalThis.fetch = ((_input: FetchInput, init?: FetchInit) => {
+      capturedHeaders = init?.headers as Record<string, string>;
+      return Promise.resolve(
+        new Response(JSON.stringify({ task_id: "task-1" }), {
+          status: 201,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    }) as typeof globalThis.fetch;
+
+    await taskOutput(
+      { kind: "task", prompt: "unconstrained work task" },
+      {
+        workflow: { name: "task-wf", origin: undefined },
+        now: (): Date => new Date("2026-05-05T08:00:00Z"),
+        project: "penumbra",
+        sessionStart: "2026-05-05T07:00:00Z",
+        tz: "UTC",
+        storageRoot: root,
+        ambientIsolationRequirement: "t1_required",
+      },
+    );
+
+    const headers = capturedHeaders as Record<string, string> | null;
+    expect("x-penumbra-handoff-id" in (headers ?? {})).toBe(false);
+  } finally {
+    globalThis.fetch = realFetch;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
