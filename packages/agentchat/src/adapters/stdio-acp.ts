@@ -32,6 +32,7 @@ import {
   type AcpWarmPoolPrewarmEviction,
   poolKeyFor,
 } from "./acp-warm-pool.js";
+import { agenticPromptText } from "./agentic-handoff-nonce.js";
 import { StdioAcpClient } from "./stdio-acp-client.js";
 import {
   bindStdioAcpFleetReceiptBroker,
@@ -47,6 +48,7 @@ import {
   type StartStdioAcpServerOptions,
   type StdioAcpHandle,
 } from "./stdio-acp-server.js";
+import { cumulativeUsageTokens, usageTokenCounts } from "./stdio-acp-usage.js";
 
 export function detectStdioAcpClassifierDecline(input: {
   finalText: string | null | undefined;
@@ -1552,32 +1554,6 @@ function narrowUsageCost(cost: unknown): { amount: number; currency: string } | 
   return { amount: obj.amount, currency: obj.currency };
 }
 
-function finiteTokenCount(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
-}
-
-function cumulativeUsageTokens(update: AcpSessionUpdate): number | undefined {
-  const keys = ["cumulative_used", "cumulativeUsed", "cumulative_tokens", "cumulativeTokens"];
-  const record = update as unknown as Record<string, unknown>;
-  for (const key of keys) {
-    const direct = finiteTokenCount(record[key]);
-    if (direct !== undefined) return direct;
-  }
-  const meta = record._meta;
-  if (typeof meta !== "object" || meta === null) return undefined;
-  const metaRecord = meta as Record<string, unknown>;
-  const containers = [metaRecord, metaRecord.penumbra, metaRecord.piAcp, metaRecord.pi_acp];
-  for (const container of containers) {
-    if (typeof container !== "object" || container === null) continue;
-    const containerRecord = container as Record<string, unknown>;
-    for (const key of keys) {
-      const nested = finiteTokenCount(containerRecord[key]);
-      if (nested !== undefined) return nested;
-    }
-  }
-  return undefined;
-}
-
 function handleUsageUpdate(ctx: DispatchTurnContext, update: AcpSessionUpdate): void {
   const used = typeof update.used === "number" ? update.used : Number.NaN;
   const size = typeof update.size === "number" ? update.size : Number.NaN;
@@ -1589,6 +1565,7 @@ function handleUsageUpdate(ctx: DispatchTurnContext, update: AcpSessionUpdate): 
     size,
     cost: narrowUsageCost(update.cost),
     ...(cumulativeUsed === undefined ? {} : { cumulative_used: cumulativeUsed }),
+    ...usageTokenCounts(update),
   });
 }
 
@@ -2129,7 +2106,7 @@ export class StdioAcpAdapter implements Adapter {
   private buildPromptParams(sessionId: string, input: DispatchInput): SessionPromptParams {
     const params: SessionPromptParams = {
       sessionId,
-      prompt: [{ type: "text", text: input.prompt }],
+      prompt: [{ type: "text", text: agenticPromptText(input) }],
     };
     if (input.handoff_id !== undefined) {
       params._meta = {
