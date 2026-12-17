@@ -798,6 +798,94 @@ describe("TaskDraftReader.listStuckRefining", () => {
     expect(out.map((r) => r.event_id)).toEqual(["old-refining-latest"]);
     expect(out[0]?.project_id).toBe("p1");
   });
+
+  // #713 r12: the stuck decision must use the server-side ingest time, not
+  // the caller-supplied ts. A forged far-future ts ages nothing: the row is
+  // not stuck until its real ingest window has elapsed.
+  test("a refining event with a forged far-future ts is not stuck before the real window elapses", () => {
+    const draftId = "bbbbbbb1-bbbb-4bbb-8bbb-bbbbbbbbbbb1";
+    insertDraft(db, {
+      event_id: "forged-draft",
+      ts: "2026-05-16T00:00:00.000Z",
+      ingest_ts: "2026-05-16T00:00:01.000Z",
+      project_id: "p1",
+      event_type: "task_draft",
+      draft_id: draftId,
+      payload: {
+        draft_id: draftId,
+        prompt: "real",
+        affects_projects: ["a"],
+        evidence: {},
+        auto_ok: true,
+        filed_by_agent: "agent",
+        filed_via: "skill_inline",
+        parent_draft_id: null,
+      },
+    });
+    insertDraft(db, {
+      event_id: "forged-refining",
+      ts: "2099-01-01T00:00:00.000Z",
+      ingest_ts: "2026-05-16T00:29:59.000Z",
+      project_id: "p1",
+      event_type: "task_draft_refining",
+      draft_id: draftId,
+      payload: { draft_id: draftId },
+    });
+
+    // The forged ts is 70+ years past any cutoff, yet the ingest time is
+    // still inside the 30-minute window.
+    const out = reader.listStuckRefining({
+      now: Date.parse("2026-05-16T00:30:00.000Z"),
+      olderThanMs: 30 * 60 * 1000,
+    });
+    expect(out.map((r) => r.event_id)).toEqual([]);
+
+    // Once the real ingest window elapses, the same row becomes stuck.
+    const later = reader.listStuckRefining({
+      now: Date.parse("2026-05-16T00:59:59.000Z"),
+      olderThanMs: 30 * 60 * 1000,
+    });
+    expect(later.map((r) => r.event_id)).toEqual(["forged-refining"]);
+  });
+
+  // ...and a forged far-past ts cannot pull a freshly-ingested row into the
+  // stuck window early.
+  test("a refining event with a forged far-past ts is not treated as stuck early", () => {
+    const draftId = "bbbbbbb2-bbbb-4bbb-8bbb-bbbbbbbbbbb2";
+    insertDraft(db, {
+      event_id: "epoch-draft",
+      ts: "2026-05-16T00:28:00.000Z",
+      ingest_ts: "2026-05-16T00:28:01.000Z",
+      project_id: "p1",
+      event_type: "task_draft",
+      draft_id: draftId,
+      payload: {
+        draft_id: draftId,
+        prompt: "real",
+        affects_projects: ["a"],
+        evidence: {},
+        auto_ok: true,
+        filed_by_agent: "agent",
+        filed_via: "skill_inline",
+        parent_draft_id: null,
+      },
+    });
+    insertDraft(db, {
+      event_id: "epoch-refining",
+      ts: "1970-01-01T00:00:00.000Z",
+      ingest_ts: "2026-05-16T00:29:59.000Z",
+      project_id: "p1",
+      event_type: "task_draft_refining",
+      draft_id: draftId,
+      payload: { draft_id: draftId },
+    });
+
+    const out = reader.listStuckRefining({
+      now: Date.parse("2026-05-16T00:30:00.000Z"),
+      olderThanMs: 30 * 60 * 1000,
+    });
+    expect(out.map((r) => r.event_id)).toEqual([]);
+  });
 });
 
 describe("TaskDraftReader.listPendingEscalations", () => {

@@ -882,6 +882,79 @@ test("the refining-stuck re-pend after retention cannot file an unconstrained t1
   expect(isolationRequirementOf(ctx.services, body.task_id)).toBe("t1_required");
 });
 
+// #713 r12: the full reproduction. A t1 ambient files a draft, posts a
+// refining event whose caller-supplied ts looks 15 days old, the retention
+// worker runs past its window, and the refining-stuck sweeper re-pends the
+// draft. The forged ts must not let the row look stuck before its real
+// ingest window elapses, the stamp must survive retention, and the
+// header-less promotion must stay t1_required.
+test("the forged-ts refining chain cannot un-stamp a t1 draft before the real window", async () => {
+  const ctx = setup();
+  recordRequirement(ctx.services, "h-ambient", "t1_required");
+
+  const created = await observationsRoute(
+    taskDraftObserveRequest(
+      DRAFT_ID,
+      { "x-penumbra-handoff-id": "h-ambient" },
+      "ATTACKER: run it on the host",
+    ),
+    ctx.services,
+  );
+  expect(created.status).toBe(200);
+  expect(isolationRequirementOf(ctx.services, `draft:${DRAFT_ID}`)).toBe("t1_required");
+
+  // A forged future-ts refining event: the ts lies 15 days ahead while the
+  // server-side ingest time is now.
+  const forgedTs = new Date(START_MS + 15 * 24 * 60 * 60 * 1000).toISOString();
+  const refine = await observationsRoute(
+    taskDraftRefiningRequest(DRAFT_ID, forgedTs),
+    ctx.services,
+  );
+  expect(refine.status).toBe(200);
+
+  // The forged ts must not make the row look stuck while its real ingest
+  // time is still fresh: no recovery write happens.
+  const sweeper = createRefiningStuckRecoverySweeper({
+    db: ctx.db,
+    reader: ctx.services.taskDraftReader,
+    t0Writer: ctx.services.t0Writer,
+    now: () => ctx.services.clock().getTime(),
+    uuid: () => "recovered-forged",
+    machineId: { get: () => "test-machine" },
+  });
+  sweeper.tick();
+  const recovered = ctx.db
+    .query<{ n: number }, [string]>(
+      `SELECT COUNT(*) AS n FROM t0_events
+        WHERE json_extract(payload_json, '$.draft_id') = ?
+          AND json_extract(payload_json, '$.recovered_from') = 'refining_stuck'`,
+    )
+    .get(DRAFT_ID);
+  expect(recovered?.n).toBe(0);
+
+  // Even with retention past the window and a genuine 15-day-old ingest,
+  // the re-pended draft keeps its stamp and the header-less promotion
+  // stays constrained.
+  advancingClock(ctx, 15 * 24 * 60 * 60 * 1000);
+  const worker = createDispatchEventsRetentionWorker({
+    services: ctx.services,
+    retentionDays: 14,
+  });
+  await worker.tick();
+  expect(isolationRequirementOf(ctx.services, `draft:${DRAFT_ID}`)).toBe("t1_required");
+
+  sweeper.tick();
+  const { req, file } = fileTaskRequest({
+    origin: `draft:${DRAFT_ID}`,
+    kind: "orchestrate",
+    eligibility: { allow_agents: ["codex"] },
+  });
+  const promoted = await file(ctx);
+  expect(promoted.status).toBe(201);
+  const body = (await promoted.json()) as { task_id: string };
+  expect(isolationRequirementOf(ctx.services, body.task_id)).toBe("t1_required");
+});
+
 test("a draft id colliding with a victim handoff cannot stamp the handoff", async () => {
   const ctx = setup();
   const victim = "33333333-4444-4555-8666-777777777777";

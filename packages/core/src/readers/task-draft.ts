@@ -281,7 +281,12 @@ export class TaskDraftReader {
       FROM ranked
       WHERE rn = 1
         AND event_type = 'task_draft_refining'
-        AND ts < ?
+        -- #713 r12: the stuck decision uses the server-side ingest time, not
+        -- the caller-supplied ts — a forged far-future ts must not age the
+        -- row out of the stuck window, and a forged far-past ts must not
+        -- pull it in early. The returned ts stays the row's own ts so the
+        -- recovery writer keeps its ordering context.
+        AND ingest_ts < ?
       ORDER BY ts ASC, ingest_ts ASC, event_id ASC
       LIMIT ?`;
     return this.opts.db.query<StuckRefiningTaskDraft, [string, number]>(sql).all(cutoffIso, limit);
