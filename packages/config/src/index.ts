@@ -29,6 +29,14 @@ export {
 } from "./files/agent-pool.js";
 export { type AgentChatConfig } from "./files/agentchat-types.js";
 export {
+  AGENTIC_DEFAULT_POST_WINDOW_MS,
+  AGENTIC_DEFAULT_REQUEST_TIMEOUT_MS,
+  AGENTIC_SETTLE_MARGIN_MS,
+  type AgenticSettleVerdict,
+  evaluateAgenticSettleRule,
+  refineAgenticSettleRule,
+} from "./files/agentic-settle-rule.js";
+export {
   ADAPTER_SPECIFIC_OPTION_KEYS,
   type AgentConfig,
   AgentConfigSchema,

@@ -686,6 +686,14 @@ export function createDispatchGuard(
     parent.addEventListener("abort", onParentAbort, { once: true });
   }
 
+  // Settle-before-kill invariant (agentic read_policy seats): this wall-clock
+  // trip aborts the dispatch, which kills the agent child mid-call if one is
+  // in flight. The config schema refuses any read_policy seat whose post
+  // window + requestTimeoutMs + 30 s margin is not below max_wall_clock_ms
+  // (@penumbra/config refineAgenticSettleRule), so by the time this fires the
+  // preload has stopped starting POSTs and the last admitted call has had its
+  // full watchdog to settle. The adapter's cancel grace then holds the
+  // provider slot while the gateway finishes any abandoned upstream call.
   const wallClockMs = bounds.max_wall_clock_ms;
   const wallClockTimer =
     wallClockMs === undefined

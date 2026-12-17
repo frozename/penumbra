@@ -118,6 +118,26 @@ test("settle-before-kill: a POST admitted at the window edge settles inside the 
   expect(windowMs + (requestTimeoutMs ?? 0)).toBeLessThan(wallClockMs ?? 0);
 });
 
+test("settle-before-kill is enforced: the worker schema refuses a seat without the 30 s margin", async () => {
+  const raw = JSON.parse(
+    (await sample("agentic-seat.json"))
+      .replaceAll("@HOME@", "/seat/home")
+      .replaceAll("@ALIAS@", "anthropic-review")
+      .replaceAll("@PROVIDER@", "anthropic")
+      .replaceAll("@PI_PACKAGE@", "/pi-pkg")
+      .replaceAll("@PI@", "/pi")
+      .replaceAll("@BUN@", "/bun"),
+  ) as Record<string, unknown>;
+  expect(AgentConfigSchema.safeParse(raw).success).toBe(true);
+  // 1,200,000 + 85,000 + 30,000 = 1,315,000: a wall clock at the sum is refused.
+  const tight = AgentConfigSchema.safeParse({ ...raw, max_wall_clock_ms: 1_315_000 });
+  expect(tight.success).toBe(false);
+  expect(tight.error?.issues.map((issue) => issue.message).join("\n")).toContain(
+    "settle-before-kill",
+  );
+  expect(AgentConfigSchema.safeParse({ ...raw, max_wall_clock_ms: 1_315_001 }).success).toBe(true);
+});
+
 test("the seat stays unreachable from executor and implementer routing", async () => {
   const seat = await renderSeat("anthropic-review", "anthropic", {
     home: "/seat/home",
