@@ -465,8 +465,10 @@ export class WriteToolsExecutor {
     try {
       await this.gate(ctx);
       const cwd = await this.resolveTerminalCwd(args.cwd);
-      const terminalSandbox = await this.terminalSandboxSpec();
-      const config = terminalSandbox?.seatTmp === undefined ? this.opts.remoteHeavy?.() : null;
+      const config =
+        this.opts.sandboxConfig.terminalSandbox === "read_confined"
+          ? null
+          : this.opts.remoteHeavy?.();
       const analysis =
         config?.backend === "shadow" && config.terminals ? analyzeHeavyCommand(args.argv) : null;
       if (config && analysis !== null && analysis.jobClass !== "build" && !analysis.background) {
@@ -476,6 +478,7 @@ export class WriteToolsExecutor {
       const controller = new AbortController();
       const outputMaxBytes = args.output_byte_limit ?? this.opts.sandboxConfig.outputMaxBytes;
       const argv = args.argv;
+      const terminalSandbox = await this.terminalSandboxSpec();
 
       const done = this.spawnTerminalProcess({
         argv,
@@ -541,7 +544,9 @@ export class WriteToolsExecutor {
           argv,
           cwd: cwd === this.opts.worktreeRoot ? "/" : path.relative(this.opts.worktreeRoot, cwd),
           env_keys: computeSandboxEnvKeys(
-            terminalSandbox?.seatTmp === undefined ? undefined : { TMPDIR: terminalSandbox.seatTmp },
+            terminalSandbox?.seatTmp === undefined
+              ? undefined
+              : { TMPDIR: terminalSandbox.seatTmp },
           ),
           handoff_id: this.opts.handoffId,
         });

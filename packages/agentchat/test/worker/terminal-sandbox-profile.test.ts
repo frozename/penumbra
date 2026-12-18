@@ -49,8 +49,7 @@ describe("createTerminalSandboxProfile", () => {
       expect(spec.params.WORKTREE).toBe(realWorktree);
       expect(spec.params.SEAT_TMP).toBeDefined();
       expect(spec.params.TOOLCHAIN_ROOT_0).toBe(dirname(realToolchainBin));
-      expect(spec.envOverride.TMPDIR).toBe(spec.params.SEAT_TMP);
-      expect(spec.localOnly).toBe(true);
+      expect(spec.seatTmp).toBe(spec.params.SEAT_TMP);
     } finally {
       await spec.cleanup();
     }
@@ -74,8 +73,7 @@ describe("createTerminalSandboxProfile", () => {
     expect(spec.profile).not.toMatch(/"\/[^"]*"/);
     expect(spec.params.WORKTREE).toBe(await realpath(worktreeRoot));
     expect(spec.params.SEAT_TMP).toBeUndefined();
-    expect(spec.envOverride.TMPDIR).toBeUndefined();
-    expect(spec.localOnly).toBe(false);
+    expect(spec.seatTmp).toBeUndefined();
   });
 
   test("toolchain derivation never widens a bin directory to all of the home directory", async () => {

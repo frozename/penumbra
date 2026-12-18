@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -64,7 +64,7 @@ async function withTcpListener<T>(fn: (port: number) => Promise<T>): Promise<T> 
 }
 
 async function pathExists(path: string): Promise<boolean> {
-  return await readFile(path).then(
+  return await stat(path).then(
     () => true,
     () => false,
   );
@@ -95,11 +95,12 @@ describe.skipIf(process.platform !== "darwin")(
           const result = await runTerminal(executor, [
             "bash",
             "-c",
-            "cat input.txt && echo output > output.txt && echo stdout-ok >/dev/stdout && echo null-ok >/dev/null",
+            "cat input.txt && echo output > output.txt && echo stdout-ok >/dev/stdout && echo stderr-ok >/dev/stderr && echo null-ok >/dev/null",
           ]);
           expect(result.exitCode).toBe(0);
           expect(result.output).toContain("inside");
           expect(result.output).toContain("stdout-ok");
+          expect(result.output).toContain("stderr-ok");
           expect(await readFile(join(worktreeRoot, "output.txt"), "utf8")).toBe("output\n");
         },
         { sandboxConfigOverrides: { terminalSandbox: "read_confined" } },
@@ -155,13 +156,17 @@ describe.skipIf(process.platform !== "darwin")(
 
     test("read_confined sets TMPDIR to a per-command directory and removes it", async () => {
       await withSandboxedExecutor(
-        async ({ executor, worktreeRoot }) => {
+        async ({ executor, events, worktreeRoot }) => {
           const result = await runTerminal(executor, [
             "bash",
             "-c",
             'printf %s "$TMPDIR" > seat-tmp-path && echo probe > "$TMPDIR/probe"',
           ]);
           expect(result.exitCode).toBe(0);
+          const spawned = events.find((event) => event.type === "terminal.spawned");
+          expect((spawned?.payload as { env_keys?: string[] } | undefined)?.env_keys).toContain(
+            "TMPDIR",
+          );
           const seatTmp = await readFile(join(worktreeRoot, "seat-tmp-path"), "utf8");
           expect(seatTmp.length).toBeGreaterThan(0);
           expect(await pathExists(join(seatTmp, "probe"))).toBe(false);
@@ -174,8 +179,13 @@ describe.skipIf(process.platform !== "darwin")(
     test("read_confined keeps a heavy terminal command on the local sandbox", async () => {
       const toolchainDir = dirname(process.execPath);
       await withSandboxedExecutor(
-        async ({ executor, events }) => {
-          const result = await runTerminal(executor, ["bun", "test", "--help"]);
+        async ({ executor, events, worktreeRoot }) => {
+          await writeFile(
+            join(worktreeRoot, "sample.test.ts"),
+            'import { expect, test } from "bun:test";\ntest("smoke", () => expect(1).toBe(1));\n',
+            "utf8",
+          );
+          const result = await runTerminal(executor, ["bun", "test", "sample.test.ts"]);
           expect(result.exitCode).toBe(0);
           const exited = events.find((event) => event.type === "terminal.exited");
           expect(exited?.payload).toMatchObject({

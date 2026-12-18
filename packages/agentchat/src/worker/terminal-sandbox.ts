@@ -1,6 +1,6 @@
-import { mkdtemp, realpath, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import type { TerminalSandboxMode } from "./sandbox-config.js";
 
@@ -21,9 +21,12 @@ const RUNTIME_PATHS = {
   SYS_SYSTEM: "/System",
   SYS_LIBRARY_FRAMEWORKS: "/Library/Frameworks",
   SYS_LIBRARY_DEVELOPER: "/Library/Developer",
+  SYS_APPLE_ROSETTA_LIB: "/Library/Apple/usr/lib",
+  SYS_APPLE_ROSETTA_LIBEXEC: "/Library/Apple/usr/libexec/oah",
   SYS_DYLD_SYSTEM: "/System/Library/dyld",
   SYS_DYLD_CRYPTEX: "/System/Cryptexes/OS/System/Library/dyld",
   SYS_DYLD_VAR: "/var/db/dyld",
+  SYS_OAH_VAR: "/var/db/oah",
 };
 
 const LITERAL_DIRS = {
@@ -39,22 +42,46 @@ const WRITE_DEVICES = {
   DEV_STDOUT: "/dev/stdout",
   DEV_STDERR: "/dev/stderr",
   DEV_TTY: "/dev/tty",
+  DEV_FD_1: "/dev/fd/1",
+  DEV_FD_2: "/dev/fd/2",
 };
 
 const READ_DEVICES = {
   DEV_STDIN: "/dev/stdin",
   DEV_URANDOM: "/dev/urandom",
   DEV_RANDOM: "/dev/random",
+  DEV_FD_0: "/dev/fd/0",
 };
 
-async function optionalRealpath(path: string): Promise<string | undefined> {
+async function resolveThroughExistingAncestor(
+  missingPath: string,
+  missingTail: readonly string[],
+): Promise<string> {
+  const parent = dirname(missingPath);
+  if (parent === missingPath) return resolve(missingPath, ...missingTail);
+  const tail = [basename(missingPath), ...missingTail];
   try {
-    return await realpath(path);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
-    throw err;
+    const realParent = await realpath(parent);
+    return resolve(realParent, ...tail);
+  } catch {
+    return await resolveThroughExistingAncestor(parent, tail);
   }
+}
+
+async function canonicalizePath(input: string): Promise<string> {
+  const abs = resolve(input);
+  try {
+    return await realpath(abs);
+  } catch {
+    return await resolveThroughExistingAncestor(abs, []);
+  }
+}
+
+async function isDirectory(path: string): Promise<boolean> {
+  return await stat(path).then(
+    (entry) => entry.isDirectory(),
+    () => false,
+  );
 }
 
 function covers(root: string, path: string): boolean {
@@ -63,21 +90,30 @@ function covers(root: string, path: string): boolean {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
+function toolchainRootFor(
+  dir: string,
+  home: string,
+  runtimeRoots: readonly string[],
+): string | undefined {
+  if (dir === "/usr/sbin" || runtimeRoots.some((root) => covers(root, dir))) return undefined;
+  if (covers(dir, home)) return undefined;
+  const prefix = ["bin", "sbin"].includes(basename(dir)) ? dirname(dir) : dir;
+  return covers(prefix, home) ? dir : prefix;
+}
+
 async function toolchainRoots(
   terminalPath: string,
   homeDir: string,
   runtimeRoots: readonly string[],
 ): Promise<Set<string>> {
-  const home = (await optionalRealpath(homeDir)) ?? homeDir;
+  const home = await canonicalizePath(homeDir);
   const roots = new Set<string>();
   for (const entry of terminalPath.split(delimiter)) {
     if (!isAbsolute(entry)) continue;
-    const dir = await optionalRealpath(entry);
-    if (dir === undefined || !(await stat(dir)).isDirectory()) continue;
-    if (dir === "/usr/sbin" || runtimeRoots.some((root) => covers(root, dir))) continue;
-    if (covers(dir, home)) continue;
-    const prefix = ["bin", "sbin"].includes(basename(dir)) ? dirname(dir) : dir;
-    roots.add(covers(prefix, home) ? dir : prefix);
+    const dir = await canonicalizePath(entry);
+    if (!(await isDirectory(dir))) continue;
+    const root = toolchainRootFor(dir, home, runtimeRoots);
+    if (root !== undefined) roots.add(root);
   }
   return roots;
 }
@@ -103,16 +139,24 @@ export async function createTerminalSandboxProfile(opts: {
   ): Promise<string[]> => {
     const filters: string[] = [];
     for (const [key, path] of Object.entries(paths)) {
-      const canonical = await optionalRealpath(path);
-      if (canonical === undefined) continue;
-      params[key] = canonical;
+      params[key] = await canonicalizePath(path);
       filters.push(`(${filter} (param "${key}"))`);
     }
     return filters;
   };
+  const deviceFilters = (paths: Record<string, string>): string[] => {
+    const filters: string[] = [];
+    for (const [key, path] of Object.entries(paths)) {
+      params[key] = path;
+      filters.push(`(literal (param "${key}"))`);
+    }
+    return filters;
+  };
 
-  const worktree = subpath("WORKTREE", await realpath(opts.worktreeRoot));
-  const write = [worktree, ...(await filtersFor("literal", WRITE_DEVICES))];
+  const worktree = subpath("WORKTREE", await canonicalizePath(opts.worktreeRoot));
+  // /dev/std* resolves through the builder's own fds, so device paths stay verbatim;
+  // the fd aliases are what Seatbelt matches after symlink resolution.
+  const write = [worktree, ...deviceFilters(WRITE_DEVICES)];
   const deny = (opts.permissionDenyRoots ?? []).map(
     (root, index) => `(deny file-write* ${subpath(`DENY_ROOT_${String(index)}`, root)})`,
   );
@@ -138,12 +182,15 @@ export async function createTerminalSandboxProfile(opts: {
   const read = [
     ...write,
     ...runtime,
-    ...(await filtersFor("literal", { ...LITERAL_DIRS, ...READ_DEVICES })),
+    ...(await filtersFor("literal", LITERAL_DIRS)),
+    ...deviceFilters(READ_DEVICES),
     ...[...roots].map((root, index) => subpath(`TOOLCHAIN_ROOT_${String(index)}`, root)),
   ];
   // Canonicalize the parent first so the parameter and cleanup both use the exact
   // path returned by mkdtemp, even when the worker's TMPDIR has symlinked parents.
-  const seatTmp = await mkdtemp(join(await realpath(opts.tmpDir ?? tmpdir()), "penumbra-seat-"));
+  const tmpBase = opts.tmpDir ?? tmpdir();
+  await mkdir(tmpBase, { recursive: true });
+  const seatTmp = await mkdtemp(join(await canonicalizePath(tmpBase), "penumbra-seat-"));
   const seatTmpFilter = subpath("SEAT_TMP", seatTmp);
   return {
     params,
