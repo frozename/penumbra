@@ -418,10 +418,12 @@ export class WriteToolsExecutor {
         : {
             sandboxProfile: terminalSandbox.profile,
             sandboxProfileParams: terminalSandbox.params,
-            envOverride: terminalSandbox.envOverride,
-            ...(terminalSandbox.localOnly
-              ? { forceLocalReason: "terminal_sandbox_read_confined" }
-              : {}),
+            ...(terminalSandbox.seatTmp === undefined
+              ? {}
+              : {
+                  envOverride: { TMPDIR: terminalSandbox.seatTmp },
+                  forceLocalReason: "terminal_sandbox_read_confined",
+                }),
           }),
       heavyJobGate: this.opts.heavyJobGate,
       worktreeRoot: this.opts.worktreeRoot,
@@ -464,7 +466,7 @@ export class WriteToolsExecutor {
       await this.gate(ctx);
       const cwd = await this.resolveTerminalCwd(args.cwd);
       const terminalSandbox = await this.terminalSandboxSpec();
-      const config = terminalSandbox?.localOnly === true ? null : this.opts.remoteHeavy?.();
+      const config = terminalSandbox?.seatTmp === undefined ? this.opts.remoteHeavy?.() : null;
       const analysis =
         config?.backend === "shadow" && config.terminals ? analyzeHeavyCommand(args.argv) : null;
       if (config && analysis !== null && analysis.jobClass !== "build" && !analysis.background) {
@@ -538,7 +540,9 @@ export class WriteToolsExecutor {
           terminal_id,
           argv,
           cwd: cwd === this.opts.worktreeRoot ? "/" : path.relative(this.opts.worktreeRoot, cwd),
-          env_keys: computeSandboxEnvKeys(terminalSandbox?.envOverride),
+          env_keys: computeSandboxEnvKeys(
+            terminalSandbox?.seatTmp === undefined ? undefined : { TMPDIR: terminalSandbox.seatTmp },
+          ),
           handoff_id: this.opts.handoffId,
         });
       } catch (err) {

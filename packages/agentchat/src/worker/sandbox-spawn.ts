@@ -560,7 +560,7 @@ export async function spawnSandboxed(opts: SpawnSandboxedOpts): Promise<SpawnSan
       emit: opts.isolationEvents,
     });
   const routing =
-    opts.forceLocalReason === undefined
+    opts.forceLocalReason === undefined || context.analysis === null
       ? await routeRemoteHeavy(opts, context.analysis, cfg)
       : { kind: "local" as const, reason: opts.forceLocalReason };
   const gateBlock = isolationGateBlock({
