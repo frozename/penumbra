@@ -294,6 +294,33 @@ describe("wrapSandboxExecArgv", () => {
     expect(argv).toEqual(["/usr/bin/sandbox-exec", "-p", profile, "bash", "-c", "echo hi"]);
   });
 
+  test("passes profile paths as -D parameters, never inside the profile text", () => {
+    const parameterized = '(version 1)\n(allow default)\n(subpath (param "WORKTREE"))\n';
+    const argv = wrapSandboxExecArgv(
+      ["bash", "-c", "echo hi"],
+      parameterized,
+      {
+        platform: "darwin",
+        exists: () => true,
+      },
+      { WORKTREE: "/w", SEAT_TMP: "/seat-tmp" },
+    );
+    expect(argv).toEqual([
+      "/usr/bin/sandbox-exec",
+      "-p",
+      parameterized,
+      "-D",
+      "SEAT_TMP=/seat-tmp",
+      "-D",
+      "WORKTREE=/w",
+      "bash",
+      "-c",
+      "echo hi",
+    ]);
+    expect(argv[2]).not.toContain("/w");
+    expect(argv[2]).not.toContain("/seat-tmp");
+  });
+
   test("fails closed on non-darwin platforms", () => {
     let caught: unknown;
     try {

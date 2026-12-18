@@ -1,5 +1,8 @@
+export type TerminalSandboxMode = "write_confined" | "read_confined";
+
 export interface SandboxConfigInput {
   terminal_path?: string;
+  terminal_sandbox?: TerminalSandboxMode;
   terminal_timeout_s?: number;
   terminal_output_max_bytes?: number;
   terminal_max_concurrent?: number;
@@ -7,6 +10,7 @@ export interface SandboxConfigInput {
 
 export interface SandboxConfig {
   path: string;
+  terminalSandbox: TerminalSandboxMode;
   timeoutMs: number;
   outputMaxBytes: number;
   maxConcurrent: number;
@@ -14,6 +18,7 @@ export interface SandboxConfig {
 
 export const DEFAULT_SANDBOX_CONFIG: SandboxConfig = {
   path: "/usr/bin:/bin",
+  terminalSandbox: "write_confined",
   timeoutMs: 30_000,
   outputMaxBytes: 1_048_576,
   maxConcurrent: 3,
@@ -22,6 +27,7 @@ export const DEFAULT_SANDBOX_CONFIG: SandboxConfig = {
 export function resolveSandboxConfig(opts: SandboxConfigInput): SandboxConfig {
   return {
     path: opts.terminal_path ?? DEFAULT_SANDBOX_CONFIG.path,
+    terminalSandbox: opts.terminal_sandbox ?? DEFAULT_SANDBOX_CONFIG.terminalSandbox,
     timeoutMs: (opts.terminal_timeout_s ?? 30) * 1000,
     outputMaxBytes: opts.terminal_output_max_bytes ?? DEFAULT_SANDBOX_CONFIG.outputMaxBytes,
     maxConcurrent: opts.terminal_max_concurrent ?? DEFAULT_SANDBOX_CONFIG.maxConcurrent,

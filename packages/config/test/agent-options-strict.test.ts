@@ -65,6 +65,7 @@ const fullAgentOptions = {
   terminal_max_concurrent: 3,
   terminal_output_max_bytes: 1048576,
   terminal_path: "/usr/bin:/bin",
+  terminal_sandbox: "read_confined",
   terminal_timeout_s: 30,
   unsetEnv: ["SECRET"],
   unset_env: ["SECRET"],
@@ -129,6 +130,10 @@ describe("AgentOptionsSchema strict key coverage", () => {
 
   test("rejects typoed option keys", () => {
     expect(() => AgentOptionsSchema.parse({ warm_pool_siez: true })).toThrow(/warm_pool_siez/);
+  });
+
+  test("rejects an unknown terminal_sandbox mode", () => {
+    expect(AgentOptionsSchema.safeParse({ terminal_sandbox: "off" }).success).toBe(false);
   });
 
   test("accepts every repo config fixture agent options block", () => {
