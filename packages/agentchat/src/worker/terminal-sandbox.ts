@@ -157,7 +157,8 @@ export async function createTerminalSandboxProfile(opts: {
   // /dev/std* resolves through the builder's own fds, so device paths stay verbatim;
   // the fd aliases are what Seatbelt matches after symlink resolution.
   const write = [worktree, ...deviceFilters(WRITE_DEVICES)];
-  const deny = (opts.permissionDenyRoots ?? []).map(
+  const denyRoots = await Promise.all((opts.permissionDenyRoots ?? []).map(canonicalizePath));
+  const deny = denyRoots.map(
     (root, index) => `(deny file-write* ${subpath(`DENY_ROOT_${String(index)}`, root)})`,
   );
   if (opts.mode === "write_confined") {
