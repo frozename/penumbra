@@ -36,7 +36,7 @@
     "fsWriteTextFile": true,
     "terminal": false,
     "mcpServers": [],
-    "allowed_tools": ["fs.write_text_file"],
+    "allowed_tools": ["fs.read_text_file", "fs.write_text_file"],
     "warm_pool": false,
     "requestTimeoutMs": 85000
   },

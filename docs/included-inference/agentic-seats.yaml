@@ -22,7 +22,17 @@
 # Confinement decisions baked in here:
 #   terminal: false      — no read-confining shell mechanism exists today
 #   mcpServers: []       — no MCP children on an external seat
-#   allowed_tools        — only fs.write_text_file is fine-gated
+#   allowed_tools        — fs.read_text_file and fs.write_text_file. On this
+#                          agentic seat (read_policy: deny_sensitive) Pi's
+#                          read/write/edit are canonicalized to these names, so
+#                          under trust_mode config they auto-approve without an
+#                          operator round-trip. Writes stay worktree-confined
+#                          and the deny_sensitive read fence still applies.
+#                          The literal match is scoped to calls the adapter
+#                          marks as agentic delegated fs, and to these two
+#                          names only. On any other seat a dotted entry (fs.write_text_file,
+#                          terminal.create) keeps its old behaviour: the
+#                          executor gate still asks the operator.
 #   fs tools             — advertised so canary maps read/write/edit onto the
 #                          worker's delegated fs handlers (worktree-confined,
 #                          sensitive-file denial via read_policy)
@@ -61,7 +71,7 @@ agents:
       fsWriteTextFile: true
       terminal: false
       mcpServers: []
-      allowed_tools: ["fs.write_text_file"]
+      allowed_tools: ["fs.read_text_file", "fs.write_text_file"]
       warm_pool: false
       requestTimeoutMs: 85000
     roles: [included-agent]
@@ -106,7 +116,7 @@ agents:
       fsWriteTextFile: true
       terminal: false
       mcpServers: []
-      allowed_tools: ["fs.write_text_file"]
+      allowed_tools: ["fs.read_text_file", "fs.write_text_file"]
       warm_pool: false
       requestTimeoutMs: 85000
     roles: [included-agent]

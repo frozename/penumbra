@@ -7,6 +7,14 @@ export interface ToolCallContext {
   rawInput: unknown;
   /** Phase 1d — dispatch identity for executor scoping (one-shot terminal registry, audit emit) */
   dispatchId: string;
+  /**
+   * Set only by adapter code (never from agent-supplied data) when toolName is
+   * a canonical delegated fs identity produced on an agentic
+   * (deny_sensitive_reads) seat. Only then may an allowed_tools entry of
+   * exactly "fs.read_text_file" / "fs.write_text_file" approve the call
+   * without an operator round-trip. See matchCanonicalDelegatedFs.
+   */
+  canonicalDelegatedFs?: true;
 }
 
 export type PermissionDecision = "approve" | "reject";

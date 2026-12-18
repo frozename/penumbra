@@ -304,3 +304,57 @@ describe("createPermissionCallback (permission_profile gate)", () => {
     );
   });
 });
+
+describe("createPermissionCallback dotted entries at the executor gate", () => {
+  function setup(allowedTools: string[]): {
+    cb: ReturnType<typeof createPermissionCallback>;
+    calls: RequestPermissionInput[];
+  } {
+    const calls: RequestPermissionInput[] = [];
+    const cb = createPermissionCallback({
+      trustMode: "config",
+      allowedTools,
+      handoffId: "h",
+      conversationId: "c",
+      agentName: "seat",
+      ttlSeconds: 300,
+      daemonClient: makeDaemon((input) => {
+        calls.push(input);
+        return Promise.resolve({ decision: "reject", remember: null, reason: null });
+      }),
+      perDispatchAllowlist: new Set<string>(),
+    });
+    return { cb, calls };
+  }
+
+  it("legacy seat: fs.write_text_file and terminal.create entries take the daemon round-trip", async () => {
+    const { cb, calls } = setup(["fs.write_text_file", "terminal.create"]);
+    for (const toolName of ["fs.write_text_file", "terminal.create"]) {
+      expect(await cb({ toolName, rawInput: {}, dispatchId: "d" })).toBe("reject");
+    }
+    expect(calls.map((c) => c.tool_name)).toEqual(["fs.write_text_file", "terminal.create"]);
+  });
+
+  it("agentic flag: canonical fs entries approve without the daemon", async () => {
+    const { cb, calls } = setup(["fs.read_text_file", "fs.write_text_file"]);
+    for (const toolName of ["fs.read_text_file", "fs.write_text_file"]) {
+      expect(
+        await cb({ toolName, rawInput: {}, dispatchId: "d", canonicalDelegatedFs: true }),
+      ).toBe("approve");
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it("agentic flag: terminal.create is never approved by a literal entry", async () => {
+    const { cb, calls } = setup(["terminal.create"]);
+    expect(
+      await cb({
+        toolName: "terminal.create",
+        rawInput: {},
+        dispatchId: "d",
+        canonicalDelegatedFs: true,
+      }),
+    ).toBe("reject");
+    expect(calls).toHaveLength(1);
+  });
+});
