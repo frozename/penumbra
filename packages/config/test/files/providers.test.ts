@@ -191,7 +191,7 @@ anthropic:
       terminal_max_concurrent: 3,
       terminal_output_max_bytes: 65536,
       terminal_path: "/usr/bin:/bin",
-      terminal_sandbox: "read_confined",
+      terminal_sandbox: "read_confined" as const,
       terminal_timeout_s: 120,
     };
     accept(fixture.replace("terminal_timeout_s: 120", "terminal_timeout_s: 1"), {
