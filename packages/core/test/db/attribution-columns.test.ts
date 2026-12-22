@@ -23,6 +23,12 @@ function columnsOf(db: Database, table: string): string[] {
     .map((row) => row.name);
 }
 
+function attributionColumnsOf(db: Database, table: string): string[] {
+  return columnsOf(db, table)
+    .filter((name) => name.startsWith("attribution_"))
+    .sort();
+}
+
 function indexSql(db: Database, name: string): string | null {
   return (
     db
@@ -44,7 +50,7 @@ test("fresh schema has the new columns and indexes", () => {
   const db = freshDb();
   applySchema(db, { embeddingDim: 384 });
   for (const table of ["handoffs", "tasks"]) {
-    expect(columnsOf(db, table)).toEqual(expect.arrayContaining(ATTRIBUTION_COLUMNS));
+    expect(attributionColumnsOf(db, table)).toEqual(ATTRIBUTION_COLUMNS);
   }
   expect(indexSql(db, "handoffs_by_attr_session")).toMatch(
     /ON handoffs\s*\(attribution_session, ts\)\s*WHERE attribution_session IS NOT NULL/,
@@ -101,7 +107,7 @@ test("a store created at the previous schema gains the columns through the gated
     },
   });
   for (const table of ["handoffs", "tasks"]) {
-    expect(columnsOf(db, table)).toEqual(expect.arrayContaining(ATTRIBUTION_COLUMNS));
+    expect(attributionColumnsOf(db, table)).toEqual(ATTRIBUTION_COLUMNS);
   }
   expect(indexSql(db, "handoffs_by_attr_session")).not.toBeNull();
   expect(indexSql(db, "tasks_by_attr_session")).not.toBeNull();

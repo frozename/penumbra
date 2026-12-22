@@ -162,8 +162,12 @@ describe("handoff attribution inheritance", () => {
 });
 
 describe("task attribution inheritance", () => {
-  function fileTask(prompt: string, parent_task_id?: string, supplied?: Attribution | null) {
-    const tasks = new TaskWriter(db, { now: () => 1_000 });
+  function fileTask(
+    prompt: string,
+    parent_task_id?: string,
+    supplied?: Attribution | null,
+  ): string {
+    const tasks = new TaskWriter(db, { now: (): number => 1_000 });
     const attribution = inheritTaskAttribution(db, parent_task_id ?? null, supplied ?? null);
     return tasks.file(
       {
