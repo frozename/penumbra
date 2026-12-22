@@ -6,6 +6,7 @@ import { loadSqliteVec } from "@src/db/sqlite-vec.js";
 import {
   CONVERSATION_EVENTS_MAX_ROWID_SQL,
   CONVERSATION_EVENTS_OLDEST_SQL,
+  ConversationEventFeed,
   conversationEventsPageSql,
   conversationEventsTailSql,
   decodeConversationEventCursor,
@@ -313,6 +314,68 @@ describe("rowid stability", () => {
 
     expect(after.map((event) => event.event_id)).toEqual(["new-row"]);
     expect(Number(after[0]?.cursor)).toBeGreaterThan(Math.max(...delivered));
+  });
+});
+
+describe("ConversationEventFeed", () => {
+  test("catches up in batches, then tails new rows exactly once", () => {
+    const db = freshDb();
+    for (let i = 0; i < 5; i += 1) insert(db, { id: `backlog-${String(i)}` });
+    const feed = new ConversationEventFeed(db, CONV, { batchSize: 2 });
+
+    const caughtUp: string[] = [];
+    for (let i = 0; i < 3; i += 1) caughtUp.push(...feed.next().events.map((e) => e.event_id));
+    expect(caughtUp).toEqual(["backlog-0", "backlog-1", "backlog-2", "backlog-3", "backlog-4"]);
+    expect(feed.next().events).toEqual([]);
+
+    insert(db, { id: "live-0" });
+    insert(db, { id: "noise", session: "conv-b" });
+    insert(db, { id: "live-1", ts: "2026-01-01T00:00:00.000Z" });
+    insert(db, { id: "live-2" });
+    const live = [...feed.next().events, ...feed.next().events, ...feed.next().events];
+    expect(live.map((e) => e.event_id)).toEqual(["live-0", "live-1", "live-2"]);
+    expect(feed.next().events).toEqual([]);
+  });
+
+  test("after catch-up the tail starts at the table's newest row, not the conversation's", () => {
+    const db = freshDb();
+    insert(db, { id: "a" });
+    for (let i = 0; i < 50; i += 1) insert(db, { id: `other-${String(i)}`, session: "conv-b" });
+    const feed = new ConversationEventFeed(db, CONV, { batchSize: 10 });
+
+    expect(feed.next().events.map((e) => e.event_id)).toEqual(["a"]);
+    expect(feed.highWaterMark).toBe(readMaxEventRowid(db));
+
+    const c = insert(db, { id: "c" });
+    expect(feed.next().events.map((e) => e.event_id)).toEqual(["c"]);
+    expect(feed.highWaterMark).toBe(c);
+  });
+
+  test("resumes after the cursor and reports a cursor older than retention", () => {
+    const db = freshDb();
+    const a = insert(db, { id: "a" });
+    const b = insert(db, { id: "b" });
+    insert(db, { id: "c" });
+
+    expect(new ConversationEventFeed(db, CONV, { after: a, batchSize: 10 }).next()).toMatchObject({
+      events: [{ event_id: "b" }, { event_id: "c" }],
+    });
+
+    db.run("DELETE FROM t0_events WHERE event_id IN ('a', 'b')");
+    const step = new ConversationEventFeed(db, CONV, { after: b, batchSize: 10 }).next();
+    expect(step.resync).toEqual({ oldest: readOldestRetainedRowid(db, CONV) });
+    expect(step.events.map((e) => e.event_id)).toEqual(["c"]);
+  });
+
+  test("filters by type in both phases", () => {
+    const db = freshDb();
+    insert(db, { id: "t", type: "agent-thought" });
+    insert(db, { id: "r" });
+    const feed = new ConversationEventFeed(db, CONV, { batchSize: 10, types: ["agent-response"] });
+    expect(feed.next().events.map((e) => e.event_id)).toEqual(["r"]);
+    insert(db, { id: "t-live", type: "agent-thought" });
+    insert(db, { id: "r-live" });
+    expect(feed.next().events.map((e) => e.event_id)).toEqual(["r-live"]);
   });
 });
 

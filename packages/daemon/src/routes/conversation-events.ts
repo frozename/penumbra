@@ -3,21 +3,16 @@ import type { ZodError } from "zod";
 
 import {
   CONVERSATION_EVENTS_DEFAULT_LIMIT,
-  type ConversationEvent,
   ConversationEventsQuerySchema,
   ConversationEventsStreamQuerySchema,
 } from "@penumbra/api-contract";
 import { isConversationEventsEnabled } from "@penumbra/config";
 import {
-  type ConversationEventsBatch,
+  ConversationEventFeed,
+  type ConversationEventFeedStep,
   decodeConversationEventCursor,
   encodeConversationEventCursor,
   getEventsAfter,
-  isCursorBeforeRetention,
-  readConversationEventsAfter,
-  readConversationEventsTail,
-  readMaxEventRowid,
-  readOldestRetainedRowid,
 } from "@penumbra/core/readers/conversation-events";
 
 import { json } from "./_helpers.js";
@@ -127,74 +122,12 @@ export function conversationEventsRoute(
   );
 }
 
-interface FeedStep {
-  events: ConversationEvent[];
-  /** Set when the position precedes retention; the oldest retained rowid, or null for none. */
-  resync?: { oldest: number | null };
-}
-
-/**
- * The stream's position in one conversation. It first pages through the
- * session index until it is caught up, then tails the rowid b-tree from a
- * high-water mark (every row at or below it has already been considered), so
- * an idle poll costs one max(rowid) seek.
- */
-class ConversationEventFeed {
-  private cursor: number;
-  private watermark: number;
-  private catchingUp = true;
-
-  constructor(
-    private readonly db: Services["db"],
-    private readonly conversationId: string,
-    after: number,
-    private readonly types: string[] | undefined,
-    private readonly batchSize: number,
-  ) {
-    this.cursor = after;
-    this.watermark = readMaxEventRowid(db);
-  }
-
-  next(): FeedStep {
-    return this.catchingUp ? this.catchUp() : this.tail();
-  }
-
-  private catchUp(): FeedStep {
-    const { oldest, batch } = this.db.transaction(() => ({
-      oldest: readOldestRetainedRowid(this.db, this.conversationId),
-      batch: readConversationEventsAfter(this.db, this.conversationId, this.readOpts(this.cursor)),
-    }))();
-    const resync = isCursorBeforeRetention(this.cursor, oldest);
-    this.advance(batch);
-    if (!batch.hasMore) this.catchingUp = false;
-    return resync ? { events: batch.events, resync: { oldest } } : { events: batch.events };
-  }
-
-  private tail(): FeedStep {
-    const max = readMaxEventRowid(this.db);
-    if (max <= this.watermark) return { events: [] };
-    const from = Math.max(this.watermark, this.cursor);
-    const batch = readConversationEventsTail(this.db, this.conversationId, this.readOpts(from));
-    this.advance(batch);
-    this.watermark = batch.hasMore ? (batch.lastRowid ?? from) : Math.max(max, this.cursor);
-    return { events: batch.events };
-  }
-
-  private readOpts(after: number): { after: number; limit: number; types?: string[] } {
-    return { after, limit: this.batchSize, types: this.types };
-  }
-
-  private advance(batch: ConversationEventsBatch): void {
-    if (batch.lastRowid !== null) this.cursor = batch.lastRowid;
-  }
-}
-
 function sseEventName(eventType: string): string {
   const name = eventType.replaceAll(/[\r\n]/g, "");
   return name.length > 0 ? name : "message";
 }
 
-function formatStep(step: FeedStep): string {
+function formatStep(step: ConversationEventFeedStep): string {
   let out = "";
   if (step.resync) {
     out +=
@@ -231,7 +164,9 @@ function createEventStream(deps: StreamDeps): ReadableStream<Uint8Array> {
       wake = resolve;
       timer = setTimeout(resolve, ms);
     });
-  const step = (controller: ReadableStreamDefaultController<Uint8Array>): FeedStep | null => {
+  const step = (
+    controller: ReadableStreamDefaultController<Uint8Array>,
+  ): ConversationEventFeedStep | null => {
     try {
       return deps.feed.next();
     } catch (err) {
@@ -299,13 +234,11 @@ export function conversationEventsStreamRoute(
   if (!types.ok) return types.response;
   const after = resumeCursor(req, query.data.after);
   if (!after.ok) return after.response;
-  const feed = new ConversationEventFeed(
-    services.db,
-    id.value,
-    after.value ?? 0,
-    types.value,
-    opts.batchSize ?? CONVERSATION_EVENTS_DEFAULT_LIMIT,
-  );
+  const feed = new ConversationEventFeed(services.db, id.value, {
+    after: after.value,
+    batchSize: opts.batchSize ?? CONVERSATION_EVENTS_DEFAULT_LIMIT,
+    types: types.value,
+  });
   const body = createEventStream({
     feed,
     log: services.log,

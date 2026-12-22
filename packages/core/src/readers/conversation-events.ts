@@ -217,3 +217,76 @@ export function getEventsAfter(
     return page;
   })();
 }
+
+export interface ConversationEventFeedStep {
+  events: ConversationEvent[];
+  /** Set when the position precedes retention: the oldest retained rowid, or null for none. */
+  resync?: { oldest: number | null };
+}
+
+export interface ConversationEventFeedOpts {
+  after?: number;
+  batchSize: number;
+  types?: readonly string[];
+}
+
+/**
+ * A live position in one conversation. It pages through the session index
+ * until caught up, then tails the rowid b-tree from a high-water mark: every
+ * row at or below it has been considered, so an idle poll is one max(rowid)
+ * seek and a busy one walks only the rows inserted since the last poll.
+ */
+export class ConversationEventFeed {
+  private cursor: number;
+  private watermark = 0;
+  private catchingUp = true;
+
+  constructor(
+    private readonly db: Database,
+    private readonly conversationId: string,
+    private readonly opts: ConversationEventFeedOpts,
+  ) {
+    this.cursor = opts.after ?? 0;
+  }
+
+  get highWaterMark(): number {
+    return this.watermark;
+  }
+
+  next(): ConversationEventFeedStep {
+    return this.catchingUp ? this.catchUp() : this.tail();
+  }
+
+  private catchUp(): ConversationEventFeedStep {
+    const { oldest, batch, max } = this.db.transaction(() => ({
+      oldest: readOldestRetainedRowid(this.db, this.conversationId),
+      batch: readConversationEventsAfter(this.db, this.conversationId, this.readOpts(this.cursor)),
+      max: readMaxEventRowid(this.db),
+    }))();
+    const resync = isCursorBeforeRetention(this.cursor, oldest);
+    this.advance(batch);
+    if (!batch.hasMore) {
+      this.catchingUp = false;
+      this.watermark = Math.max(max, this.cursor);
+    }
+    return resync ? { events: batch.events, resync: { oldest } } : { events: batch.events };
+  }
+
+  private tail(): ConversationEventFeedStep {
+    const max = readMaxEventRowid(this.db);
+    if (max <= this.watermark) return { events: [] };
+    const from = Math.max(this.watermark, this.cursor);
+    const batch = readConversationEventsTail(this.db, this.conversationId, this.readOpts(from));
+    this.advance(batch);
+    this.watermark = batch.hasMore ? (batch.lastRowid ?? from) : Math.max(max, this.cursor);
+    return { events: batch.events };
+  }
+
+  private readOpts(after: number): ConversationEventsReadOpts {
+    return { after, limit: this.opts.batchSize, types: this.opts.types };
+  }
+
+  private advance(batch: ConversationEventsBatch): void {
+    if (batch.lastRowid !== null) this.cursor = batch.lastRowid;
+  }
+}
