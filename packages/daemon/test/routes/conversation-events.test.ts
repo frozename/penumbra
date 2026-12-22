@@ -242,6 +242,20 @@ describe("GET /conversations/:id/events", () => {
     expect((await get(`/conversations/${CONV}/events`)).status).toBe(404);
   });
 
+  test("rollback: turning the flag off and on again leaves rows and cursors unchanged", async () => {
+    insert({ id: "a" });
+    insert({ id: "b" });
+    const before = await page({ limit: "1" });
+
+    process.env[FLAG] = "0";
+    expect((await get(`/conversations/${CONV}/events?limit=1`)).status).toBe(404);
+    insert({ id: "c" });
+    process.env[FLAG] = "1";
+
+    expect(await page({ limit: "1" })).toEqual(before);
+    expect(ids(await page({ after: before.next_cursor ?? "" }))).toEqual(["b", "c"]);
+  });
+
   test("the stream route is mounted when the flag is on", async () => {
     const controller = new AbortController();
     const res = await fetch(`${daemon.url}/conversations/${CONV}/events/stream`, {
