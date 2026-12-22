@@ -348,6 +348,11 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
     schema: OptStr,
     description: "Current handoff ID (set by dispatch).",
   },
+  PENUMBRA_ATTRIBUTION: {
+    schema: OptStr,
+    description:
+      "The current handoff's caller attribution envelope as JSON (set by dispatch beside PENUMBRA_HANDOFF_ID when the handoff has one). Informational; never used for authorization.",
+  },
   PENUMBRA_OPENCODE_MODEL: {
     schema: OptStr,
     default: "gpt-5",
