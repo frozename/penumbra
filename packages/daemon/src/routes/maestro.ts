@@ -1,3 +1,5 @@
+import type { Attribution } from "@penumbra/api-contract";
+
 import {
   type AgentDescriptor,
   AgentTaskTypeSchema,
@@ -20,6 +22,11 @@ import {
   t1AmbientRouteRefusal,
   withAmbientIsolationRequirement,
 } from "./isolation-requirement.js";
+import {
+  readStartAttribution,
+  resolveTaskAttribution,
+  withAcceptedAttribution,
+} from "./start-attribution.js";
 
 function isEnvTruthy(value: string | undefined): boolean {
   if (value === undefined) return false;
@@ -214,20 +221,38 @@ export async function maestroSessionStartRoute(
   }
 }
 
-export async function maestroSessionStartAdhocRoute(
-  req: Request,
-  services: Services,
-): Promise<Response> {
+type StartAdhocBody =
+  | {
+      ok: true;
+      data: z.infer<typeof StartAdhocMaestroSessionRequestSchema>;
+      attribution: Attribution | null;
+    }
+  | { ok: false; response: Response };
+
+async function parseStartAdhocBody(req: Request, services: Services): Promise<StartAdhocBody> {
   const body = await safeJson(req);
   if (body === null) {
-    return json(
-      { error: { code: "invalid_json", message: "request body was not valid JSON" } },
-      400,
-    );
+    return {
+      ok: false,
+      response: json(
+        { error: { code: "invalid_json", message: "request body was not valid JSON" } },
+        400,
+      ),
+    };
   }
-  const parsed = StartAdhocMaestroSessionRequestSchema.safeParse(body);
-  if (!parsed.success) {
-    return json(
+  // #714: the envelope is set aside before the strict body schema; the filed
+  // task stores it and the chain started for that task inherits it.
+  const attribution = readStartAttribution(req, body, services);
+  if (!attribution.ok) return attribution;
+  const parsed = StartAdhocMaestroSessionRequestSchema.safeParse(
+    withAcceptedAttribution(body, null),
+  );
+  if (parsed.success) {
+    return { ok: true, data: parsed.data, attribution: attribution.attribution };
+  }
+  return {
+    ok: false,
+    response: json(
       {
         error: {
           code: "validation_error",
@@ -239,8 +264,16 @@ export async function maestroSessionStartAdhocRoute(
         },
       },
       400,
-    );
-  }
+    ),
+  };
+}
+
+export async function maestroSessionStartAdhocRoute(
+  req: Request,
+  services: Services,
+): Promise<Response> {
+  const parsed = await parseStartAdhocBody(req, services);
+  if (!parsed.ok) return parsed.response;
 
   const configAgents = getConfigAgents(services);
   const knownAgents = getKnownAgents(services, configAgents);
@@ -342,6 +375,7 @@ export async function maestroSessionStartAdhocRoute(
       created_by_id: "maestro.session.start_adhoc",
     },
     {
+      attribution: resolveTaskAttribution(services, null, parsed.attribution),
       // #713 r15: the filed task must carry the ambient requirement too, not
       // just the inline chain — a later dispatch of the same task (lease
       // released, reactor backlog) would otherwise run unconstrained.

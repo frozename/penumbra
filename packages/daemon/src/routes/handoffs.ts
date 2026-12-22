@@ -41,8 +41,6 @@ import { enforceRecursionDepthGuard, getNearestAgents } from "./chains.js";
 import { claimCancelRequestedResponse, completeCancelFallback } from "./handoffs-cancel.js";
 import {
   ambientStarterRequirement,
-  attachIsolationContext,
-  attachIsolationContextToRow,
   type IsolationRequirementResolution,
   isolationStateOf,
   raisedByAmbient,
@@ -55,6 +53,14 @@ import {
   RouterHardConstraintExhaustedError,
   RoutingBiasExhaustedError,
 } from "./role-routing.js";
+import {
+  type AttributionListFilter,
+  chainHop,
+  presentHandoff,
+  presentHandoffs,
+  readAttributionListFilter,
+  resolveHandoffAttribution,
+} from "./start-attribution.js";
 import {
   agenticSeatLiveWorkerGateResponse,
   agenticSeatPredicate,
@@ -788,6 +794,12 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
       permission_profile: effectiveProfile,
       caller_cwd: resolveEffectiveCallerCwd(parsed.data, services),
       cwd_override: null,
+      // #714: hops only inherit; no caller (worker or shared) sets one here.
+      attribution: resolveHandoffAttribution(
+        services,
+        chainHop(parsed.data, parsed.data.conversation_id),
+        null,
+      ),
     });
   })();
 
@@ -982,6 +994,7 @@ function handoffsListPendingWithStatus(
   project_id: string | null | undefined,
   services: DaemonServices,
   agentParam: string | null,
+  attributionFilter: AttributionListFilter,
 ): Response {
   const parsed = parseStatusListParam(statusParam);
   if (parsed.error) return parsed.error;
@@ -1003,7 +1016,7 @@ function handoffsListPendingWithStatus(
     });
     return json({ done });
   }
-  const handoffs = attachIsolationContext(
+  const handoffs = presentHandoffs(
     services,
     services.handoffReader
       .listByStatus({
@@ -1013,6 +1026,7 @@ function handoffsListPendingWithStatus(
         to_agent: agentParam ?? undefined,
       })
       .map(coerceHandoffBooleans),
+    attributionFilter,
   );
   return json({ handoffs });
 }
@@ -1027,6 +1041,8 @@ export function handoffsListPendingRoute(req: Request, services: DaemonServices)
   const agentParam = url.searchParams.get("agent");
   const scopeError = validateProjectScopeQuery(projectIdParam, projectScopeParam);
   if (scopeError) return scopeError;
+  const attribution = readAttributionListFilter(url);
+  if (!attribution.ok) return attribution.response;
 
   if (agentParam === "") {
     return json({ error: { code: "validation_error", message: "agent must be non-empty" } }, 400);
@@ -1050,6 +1066,7 @@ export function handoffsListPendingRoute(req: Request, services: DaemonServices)
       project_id,
       services,
       agentParam,
+      attribution.filter,
     );
   }
 
@@ -1063,9 +1080,10 @@ export function handoffsListPendingRoute(req: Request, services: DaemonServices)
     to_agent: agentParam ?? undefined,
     project_id,
   };
-  const handoffs = attachIsolationContext(
+  const handoffs = presentHandoffs(
     services,
     services.handoffReader.listPending(pendingOpts).map(coerceHandoffBooleans),
+    attribution.filter,
   );
   return json({ handoffs });
 }
@@ -1086,7 +1104,7 @@ export function handoffsLatestRoute(req: Request, services: Services): Response 
       404,
     );
   }
-  return json({ handoff });
+  return json({ handoff: presentHandoff(services, handoff) });
 }
 
 export async function handoffsApproveRoute(
@@ -1707,7 +1725,7 @@ export function handoffsGetRoute(_req: Request, handoff_id: string, services: Se
   // #713: the requirement and sub-state are not columns, so the row is
   // completed from its dispatch events here — the same fields the list route
   // and the SSE stream attach, through the same helper.
-  return json({ handoff: attachIsolationContextToRow(services, handoff) });
+  return json({ handoff: presentHandoff(services, handoff) });
 }
 
 export function handoffsStatusRoute(

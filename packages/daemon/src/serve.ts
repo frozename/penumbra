@@ -958,7 +958,7 @@ const ROUTES: Route[] = [
   staticRoute("GET", "/tasks/events", (req, ctx) =>
     tasksEventsRoute(req, ctx.services, ctx.taskEvents),
   ),
-  staticRoute("GET", "/tasks", (req, ctx) => tasksListRoute(req, ctx.taskWriter)),
+  staticRoute("GET", "/tasks", (req, ctx) => tasksListRoute(req, ctx.taskWriter, ctx.services)),
   staticRoute("POST", "/tasks/lease", (req, ctx) =>
     tasksLeaseRoute(req, ctx.taskWriter, ctx.ghTaskSyncService),
   ),
@@ -1109,7 +1109,9 @@ const ROUTES: Route[] = [
   regexRoute("POST", /^\/tasks\/([^/]+)\/fail$/, (req, ctx, id) =>
     tasksFailRoute(req, id, ctx.taskWriter, ctx.ghTaskSyncService),
   ),
-  regexRoute("GET", /^\/tasks\/([^/]+)$/, (req, ctx, id) => tasksGetRoute(req, id, ctx.taskWriter)),
+  regexRoute("GET", /^\/tasks\/([^/]+)$/, (req, ctx, id) =>
+    tasksGetRoute(req, id, ctx.taskWriter, ctx.services),
+  ),
   // permissions + mcp-events
   staticRoute("POST", "/permissions", (req, ctx) => permissionsCreateRoute(req, ctx.services)),
   staticRoute("POST", "/mcp-events/publish", (req, ctx) =>
@@ -1375,6 +1377,7 @@ export function createDaemonFetchHandler(opts: {
           t2Promotion: daemonServices.t2PromotionStatus,
           build: readBuildInfo(),
           admissionDrain: readAdmissionDrain(opts.services.storageRoot, opts.services.clock()),
+          features: { attribution: opts.services.settings.startAttribution },
         });
       }
       // OTLP routes skip bearer auth only while the daemon is loopback-bound, so

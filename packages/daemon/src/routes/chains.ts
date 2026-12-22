@@ -15,7 +15,6 @@ import {
   ChainStartRequestSchema,
   checkPressureCap,
   deriveBranchNameFromMessage,
-  HandoffStatusSchema,
   inferAgentTaskType,
   inferAgentTaskTypeForRole,
   insertLane,
@@ -39,7 +38,6 @@ import {
 } from "@penumbra/core";
 import { isRetiredLongLivedAgent } from "@penumbra/core/long-lived/retired-agents";
 import { join } from "node:path";
-import { z } from "zod";
 
 import { autoRecallForDispatch } from "../dispatch/auto-recall.js";
 import { readCapsuleShadowMode, scheduleCapsuleShadow } from "../dispatch/capsule-shadow.js";
@@ -68,6 +66,13 @@ import {
   RouterHardConstraintExhaustedError,
   RoutingBiasExhaustedError,
 } from "./role-routing.js";
+import {
+  chainHop,
+  readStartAttribution,
+  resolveHandoffAttribution,
+  startResponseAttribution,
+  withAcceptedAttribution,
+} from "./start-attribution.js";
 import {
   agenticSeatLiveWorkerGateResponse,
   profiledLiveWorkerGateResponse,
@@ -559,7 +564,10 @@ export async function chainsStartRoute(req: Request, services: Services): Promis
       { error: { code: "invalid_json", message: "request body was not valid JSON" } },
       400,
     );
-  const raw = raiseChainStartRequirementForStarter(parsedRaw, req, services);
+  const attribution = readStartAttribution(req, parsedRaw, services);
+  if (!attribution.ok) return attribution.response;
+  const accepted = withAcceptedAttribution(parsedRaw, attribution.attribution);
+  const raw = raiseChainStartRequirementForStarter(accepted, req, services);
   return await chainStartFromInput(raw, services, {
     applyMaestroBudgetGate: true,
     requireActiveWorker: true,
@@ -1525,6 +1533,11 @@ function persistChainStart(args: PersistChainStartArgs): void {
       permission_profile: input.permission_profile ?? null,
       caller_cwd: input.caller_cwd ?? null,
       cwd_override: input.cwd_override ?? null,
+      attribution: resolveHandoffAttribution(
+        services,
+        chainHop(input, conversation_id),
+        input.attribution,
+      ),
     });
     if (openPrOnReviewBool !== undefined) {
       services.db
@@ -1614,6 +1627,7 @@ function buildChainStartResponse(args: BuildChainStartResponseArgs): Response {
       : {}),
     ...(args.routingWarning !== undefined ? { routing_warning: args.routingWarning } : {}),
     ...(args.routingAdvisory !== undefined ? { routing_advisory: args.routingAdvisory } : {}),
+    ...startResponseAttribution(args.services, args.handoff_id),
   };
   const parsed = ChainStartResponseSchema.safeParse(body);
   if (parsed.success) return json(parsed.data);
@@ -2684,6 +2698,7 @@ export function chainsResponsesRoute(req: Request, services: Services): Response
   return json({ responses });
 }
 
+export { chainsListRoute } from "./chains-list.js";
 export { chainsMessagesRoute } from "./chains-messages.js";
 
 export async function chainSendMessageRoute(
@@ -2842,45 +2857,6 @@ export function chainsListAgentsRoute(_req: Request, services: Services): Respon
     return health === undefined ? { name } : { name, health };
   });
   return json({ agents });
-}
-
-const ChainsListQuerySchema = z
-  .object({
-    status: HandoffStatusSchema.optional(),
-    project_id: z.string().min(1).optional(),
-    limit: z.coerce.number().int().positive().max(500).optional(),
-    offset: z.coerce.number().int().nonnegative().optional(),
-  })
-  .strict();
-
-export function chainsListRoute(req: Request, services: Services): Response {
-  const url = new URL(req.url);
-  const parsed = ChainsListQuerySchema.safeParse({
-    status: url.searchParams.get("status") ?? undefined,
-    project_id: url.searchParams.get("project_id") ?? undefined,
-    limit: url.searchParams.get("limit") ?? undefined,
-    offset: url.searchParams.get("offset") ?? undefined,
-  });
-  if (!parsed.success) {
-    return json(
-      {
-        error: {
-          code: "invalid_input",
-          details: parsed.error.issues,
-        },
-      },
-      400,
-    );
-  }
-  const limit = parsed.data.limit ?? 100;
-  const offset = parsed.data.offset ?? 0;
-  const chains = services.chainReader.listChains({
-    status: parsed.data.status,
-    project_id: parsed.data.project_id,
-    limit,
-    offset,
-  });
-  return json({ chains, limit, offset });
 }
 
 async function safeJson(req: Request): Promise<unknown> {

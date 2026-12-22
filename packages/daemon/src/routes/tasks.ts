@@ -2,26 +2,12 @@ import { getAgentDescriptor } from "@penumbra/agentchat";
 import {
   CancelTaskInputSchema,
   CompleteTaskInputSchema,
-  EmitCapExceeded,
   FailTaskInputSchema,
   FileTaskInputSchema,
   getGithubRepo,
   HeartbeatTaskInputSchema,
-  InvalidTaskStatus,
-  LeaseConflict,
-  LeaseInvalid,
-  MissingReviewVerdict,
-  OrchestrateAgentNotMaestroCapable,
-  OrchestrateRecursionForbidden,
-  OrchestrateRequiresAllowAgents,
-  ReviewParentInvalidState,
   type Services,
-  type TaskInclude,
-  TaskKindSchema,
-  TaskNotFound,
-  TaskStatusSchema,
   TaskWriter,
-  UnexpectedReviewVerdict,
 } from "@penumbra/core";
 // Deep import (core/src, not the @penumbra/core barrel): the barrel's built .d.ts
 // lags newly-added exports, so the daemon typecheck wouldn't see this function.
@@ -41,21 +27,13 @@ import {
   taskFileRequirement,
   type WorkerHoldDb,
 } from "./isolation-requirement.js";
+import {
+  readStartAttribution,
+  resolveTaskAttribution,
+  withAcceptedAttribution,
+} from "./start-attribution.js";
 import { emitTaskDraftPromotedEvent } from "./tasks-draft-promoted.js";
-const TaskIncludeSchema = z.enum(["lease", "events", "descendants"]);
-
-const ListTasksQuerySchema = z
-  .object({
-    status: TaskStatusSchema.optional(),
-    kind: TaskKindSchema.optional(),
-    eligible_for: z.string().min(1).optional(),
-    parent_task_id: z.string().min(1).optional(),
-    origin: z.string().min(1).optional(),
-    limit: z.coerce.number().int().positive().max(500).optional(),
-    offset: z.coerce.number().int().nonnegative().optional(),
-  })
-  .strict();
-
+import { invalidInput, mapTaskError } from "./tasks-errors.js";
 const LeaseTaskRequestSchema = z
   .object({
     agent_id: z.string().min(1),
@@ -102,76 +80,10 @@ const DEFAULT_ORCHESTRATE_ALLOW_AGENTS = [
   "google-gemini-cli",
 ];
 
+export { tasksGetRoute, tasksListRoute } from "./tasks-read.js";
+
 function noContent(): Response {
   return new Response(null, { status: 204 });
-}
-
-function invalidInput(details: unknown): Response {
-  return json({ error: "invalid_input", details }, 400);
-}
-
-function mapTaskError(err: unknown): Response {
-  if (err instanceof TaskNotFound) {
-    return json({ error: "task_not_found", task_id: err.task_id }, 404);
-  }
-  if (
-    err instanceof InvalidTaskStatus ||
-    err instanceof LeaseInvalid ||
-    err instanceof MissingReviewVerdict ||
-    err instanceof UnexpectedReviewVerdict ||
-    err instanceof ReviewParentInvalidState
-  ) {
-    return json({ error: err.name, message: err.message }, 409);
-  }
-  if (err instanceof LeaseConflict) {
-    return json(
-      { error: err.name, message: err.message, active_lease_id: err.active_lease_id ?? null },
-      409,
-    );
-  }
-  if (err instanceof EmitCapExceeded) {
-    return json(
-      {
-        error: err.name,
-        scope: err.scope,
-        limit: err.limit,
-        observed: err.observed,
-      },
-      429,
-    );
-  }
-  if (err instanceof OrchestrateAgentNotMaestroCapable) {
-    return json(
-      {
-        error: err.name,
-        message: err.message,
-        agent_name: err.agent_name,
-        reason: err.reason,
-      },
-      422,
-    );
-  }
-  if (
-    err instanceof OrchestrateRequiresAllowAgents ||
-    err instanceof OrchestrateRecursionForbidden
-  ) {
-    return json({ error: err.name, message: err.message }, 422);
-  }
-  throw err;
-}
-
-function parseIncludeParam(url: URL): TaskInclude[] | Response {
-  const includeParam = url.searchParams.get("include");
-  if (!includeParam) return [];
-  const items = includeParam
-    .split(",")
-    .map((item) => item.trim())
-    .filter(Boolean);
-  const parsed = z.array(TaskIncludeSchema).safeParse(items);
-  if (!parsed.success) {
-    return invalidInput(parsed.error.issues);
-  }
-  return [...new Set(parsed.data)];
 }
 
 // Status-transition → gh_outbox enqueue is centralized in TaskWriter
@@ -365,7 +277,11 @@ export async function tasksFileRoute(
   const raw = await bodyJson(req);
   if (raw === null) return invalidInput([{ message: "request body was not valid JSON" }]);
 
-  const parsed = FileTaskInputSchema.safeParse(raw);
+  // #714: the envelope is validated (flag on, shared principal) and set aside;
+  // FileTaskInputSchema itself stays strict and attribution-free.
+  const attribution = readStartAttribution(req, raw, services);
+  if (!attribution.ok) return attribution.response;
+  const parsed = FileTaskInputSchema.safeParse(withAcceptedAttribution(raw, null));
   if (!parsed.success) return invalidInput(parsed.error.issues);
 
   const originHeader = req.headers.get("x-penumbra-origin");
@@ -380,6 +296,11 @@ export async function tasksFileRoute(
   let task_id = "";
   try {
     const result = writer.file(inputWithDefaults, {
+      attribution: resolveTaskAttribution(
+        services,
+        inputWithDefaults.parent_task_id,
+        attribution.attribution,
+      ),
       // #713: record the ambient / source-draft requirement before the bus
       // surfaces the filed task, so the orchestrate reactor never sees an
       // unconstrained orchestrate task filed from inside a constrained one.
@@ -409,40 +330,6 @@ export async function tasksFileRoute(
   }
 
   return handleGhCreate(inputWithDefaults, task_id, writer, services, ghSync);
-}
-
-export function tasksListRoute(req: Request, writer: TaskWriter): Response {
-  const url = new URL(req.url);
-  const parsed = ListTasksQuerySchema.safeParse({
-    status: url.searchParams.get("status") ?? undefined,
-    kind: url.searchParams.get("kind") ?? undefined,
-    eligible_for: url.searchParams.get("eligible_for") ?? undefined,
-    parent_task_id: url.searchParams.get("parent_task_id") ?? undefined,
-    origin: url.searchParams.get("origin") ?? undefined,
-    limit: url.searchParams.get("limit") ?? undefined,
-    offset: url.searchParams.get("offset") ?? undefined,
-  });
-  if (!parsed.success) return invalidInput(parsed.error.issues);
-
-  try {
-    const tasks = writer.list(parsed.data);
-    return json({ tasks });
-  } catch (err) {
-    return mapTaskError(err);
-  }
-}
-
-export function tasksGetRoute(req: Request, task_id: string, writer: TaskWriter): Response {
-  const url = new URL(req.url);
-  const include = parseIncludeParam(url);
-  if (include instanceof Response) return include;
-
-  try {
-    const task = writer.get(task_id, include.length > 0 ? { include } : undefined);
-    return json(task);
-  } catch (err) {
-    return mapTaskError(err);
-  }
 }
 
 export async function tasksCancelRoute(
