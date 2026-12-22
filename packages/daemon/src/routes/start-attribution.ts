@@ -12,7 +12,6 @@ import {
   readTaskAttributions,
   withoutAttributionField,
 } from "@penumbra/core/attribution";
-
 import { z } from "zod";
 
 import { getPrincipal } from "../auth.js";
