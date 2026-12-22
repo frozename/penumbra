@@ -14,6 +14,12 @@ if (process.platform === "darwin") {
 }
 
 const ATTRIBUTION_COLUMNS = ["attribution_json", "attribution_run", "attribution_session"];
+const ATTRIBUTION_INDEXES = [
+  "handoffs_by_attr_session",
+  "tasks_by_attr_session",
+  "handoffs_by_attr_run",
+  "tasks_by_attr_run",
+];
 const BUILD_SHA = "c".repeat(40);
 
 function columnsOf(db: Database, table: string): string[] {
@@ -58,6 +64,29 @@ test("fresh schema has the new columns and indexes", () => {
   expect(indexSql(db, "tasks_by_attr_session")).toMatch(
     /ON tasks\s*\(attribution_session, created_at\)\s*WHERE attribution_session IS NOT NULL/,
   );
+  expect(indexSql(db, "handoffs_by_attr_run")).toMatch(
+    /ON handoffs\s*\(attribution_run, ts\)\s*WHERE attribution_run IS NOT NULL/,
+  );
+  expect(indexSql(db, "tasks_by_attr_run")).toMatch(
+    /ON tasks\s*\(attribution_run, created_at\)\s*WHERE attribution_run IS NOT NULL/,
+  );
+});
+
+test("a run-only filter is served by the run index", () => {
+  const db = freshDb();
+  applySchema(db, { embeddingDim: 384 });
+  const plan = (sql: string): string =>
+    db
+      .query<{ detail: string }, [string]>(`EXPLAIN QUERY PLAN ${sql}`)
+      .all("run_1")
+      .map((row) => row.detail)
+      .join("\n");
+  expect(plan("SELECT conversation_id FROM handoffs WHERE attribution_run = ?")).toContain(
+    "USING INDEX handoffs_by_attr_run",
+  );
+  expect(plan("SELECT id FROM tasks WHERE attribution_run = ?")).toContain(
+    "USING INDEX tasks_by_attr_run",
+  );
 });
 
 test("applying the schema twice is a no-op", () => {
@@ -83,8 +112,7 @@ test("applying the schema twice is a no-op", () => {
 test("a store created at the previous schema gains the columns through the gated migration", () => {
   const db = freshDb();
   migrate(db, { embeddingDim: 384 });
-  db.run("DROP INDEX handoffs_by_attr_session");
-  db.run("DROP INDEX tasks_by_attr_session");
+  for (const index of ATTRIBUTION_INDEXES) db.run(`DROP INDEX ${index}`);
   for (const table of ["handoffs", "tasks"]) {
     for (const column of ATTRIBUTION_COLUMNS) db.run(`ALTER TABLE ${table} DROP COLUMN ${column}`);
   }
@@ -109,8 +137,7 @@ test("a store created at the previous schema gains the columns through the gated
   for (const table of ["handoffs", "tasks"]) {
     expect(attributionColumnsOf(db, table)).toEqual(ATTRIBUTION_COLUMNS);
   }
-  expect(indexSql(db, "handoffs_by_attr_session")).not.toBeNull();
-  expect(indexSql(db, "tasks_by_attr_session")).not.toBeNull();
+  for (const index of ATTRIBUTION_INDEXES) expect(indexSql(db, index)).not.toBeNull();
   expect(
     db.query<{ value: string }, []>("SELECT value FROM db_meta WHERE key='schema_version'").get()
       ?.value,
