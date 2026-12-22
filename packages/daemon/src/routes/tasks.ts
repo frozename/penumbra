@@ -1,4 +1,5 @@
 import { getAgentDescriptor } from "@penumbra/agentchat";
+import { FileTaskRequestSchema } from "@penumbra/api-contract";
 import {
   CancelTaskInputSchema,
   CompleteTaskInputSchema,
@@ -277,18 +278,21 @@ export async function tasksFileRoute(
   const raw = await bodyJson(req);
   if (raw === null) return invalidInput([{ message: "request body was not valid JSON" }]);
 
-  // #714: the envelope is validated (flag on, shared principal) and set aside;
-  // FileTaskInputSchema itself stays strict and attribution-free.
-  const attribution = readStartAttribution(req, raw, services);
-  if (!attribution.ok) return attribution.response;
-  const parsed = FileTaskInputSchema.safeParse(withAcceptedAttribution(raw, null));
+  // #714: the envelope is validated (flag on, shared principal) and kept only
+  // when accepted, then the body is checked against the POST /tasks contract.
+  const accepted = readStartAttribution(req, raw, services);
+  if (!accepted.ok) return accepted.response;
+  const parsed = FileTaskRequestSchema.safeParse(
+    withAcceptedAttribution(raw, accepted.attribution),
+  );
   if (!parsed.success) return invalidInput(parsed.error.issues);
+  const { attribution, ...filing } = parsed.data;
 
   const originHeader = req.headers.get("x-penumbra-origin");
-  const bodyOrigin = parsed.data.origin;
+  const bodyOrigin = filing.origin;
   const origin =
     bodyOrigin && DRAFT_ORIGIN_RE.test(bodyOrigin) ? bodyOrigin : (originHeader ?? bodyOrigin);
-  const input = origin !== undefined ? { ...parsed.data, origin } : parsed.data;
+  const input = origin !== undefined ? { ...filing, origin } : filing;
   const resolved = resolveFileTaskInput(input, input.origin, services);
   if ("error" in resolved) return resolved.error;
   const { inputWithDefaults, draftId, originalInput } = resolved;
@@ -296,11 +300,7 @@ export async function tasksFileRoute(
   let task_id = "";
   try {
     const result = writer.file(inputWithDefaults, {
-      attribution: resolveTaskAttribution(
-        services,
-        inputWithDefaults.parent_task_id,
-        attribution.attribution,
-      ),
+      attribution: resolveTaskAttribution(services, inputWithDefaults.parent_task_id, attribution),
       // #713: record the ambient / source-draft requirement before the bus
       // surfaces the filed task, so the orchestrate reactor never sees an
       // unconstrained orchestrate task filed from inside a constrained one.
@@ -309,7 +309,7 @@ export async function tasksFileRoute(
         // merges strongest-wins and never lowers the ambient or draft value.
         const requirement = strongestIsolationRequirement(
           taskFileRequirement(req, draftId, services),
-          parsed.data.isolation_requirement_raise ?? null,
+          filing.isolation_requirement_raise ?? null,
         );
         if (requirement === null || requirement === "none") return;
         recordIsolationRequirement(
