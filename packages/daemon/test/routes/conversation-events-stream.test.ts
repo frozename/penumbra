@@ -79,57 +79,55 @@ function startFixture(opts: ConversationEventsStreamOpts = {}): string {
   return `http://127.0.0.1:${String(server.port)}/conversations/${CONV}/events/stream`;
 }
 
-class SseClient {
-  readonly frames: Frame[] = [];
-  private buffer = "";
-  private readonly decoder = new TextDecoder();
-  private pending: ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]> | undefined;
+interface SseClient {
+  readonly frames: Frame[];
+  events(): ConversationEvent[];
+  until(done: (client: SseClient) => boolean, timeoutMs?: number): Promise<void>;
+  close(): void;
+}
 
-  private constructor(
-    private readonly reader: ReadableStreamDefaultReader<Uint8Array>,
-    readonly controller: AbortController,
-  ) {}
+async function openSse(url: string, headers: Record<string, string> = {}): Promise<SseClient> {
+  const controller = new AbortController();
+  const res = await fetch(url, { headers, signal: controller.signal });
+  expect(res.status).toBe(200);
+  expect(res.headers.get("content-type")).toBe("text/event-stream");
+  if (!res.body) throw new Error("SSE response missing body");
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let pending: ReturnType<typeof reader.read> | undefined;
+  let buffer = "";
 
-  static async open(url: string, headers: Record<string, string> = {}): Promise<SseClient> {
-    const controller = new AbortController();
-    const res = await fetch(url, { headers, signal: controller.signal });
-    expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")).toBe("text/event-stream");
-    if (!res.body) throw new Error("SSE response missing body");
-    return new SseClient(res.body.getReader(), controller);
-  }
-
-  events(): ConversationEvent[] {
-    return this.frames.flatMap((frame) => (frame.data ? [frame.data] : []));
-  }
-
-  async until(done: (client: SseClient) => boolean, timeoutMs = 2000): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (!done(this)) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) throw new Error(`timed out; frames: ${JSON.stringify(this.frames)}`);
-      this.pending ??= this.reader.read();
-      const chunk = await Promise.race([this.pending, Bun.sleep(remaining).then(() => null)]);
-      if (chunk === null) continue;
-      this.pending = undefined;
-      if (chunk.done) throw new Error("stream ended early");
-      this.buffer += this.decoder.decode(chunk.value, { stream: true });
-      const parts = this.buffer.split("\n\n");
-      this.buffer = parts.pop() ?? "";
-      for (const part of parts) if (part.trim() !== "") this.frames.push(parseFrame(part));
-    }
-  }
-
-  close(): void {
-    this.controller.abort();
-  }
+  const client: SseClient = {
+    frames: [],
+    events: () => client.frames.flatMap((frame) => (frame.data ? [frame.data] : [])),
+    async until(done, timeoutMs = 2000): Promise<void> {
+      const deadline = Date.now() + timeoutMs;
+      while (!done(client)) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new Error(`timed out; frames: ${JSON.stringify(client.frames)}`);
+        pending ??= reader.read();
+        const chunk = await Promise.race([pending, Bun.sleep(remaining).then(() => null)]);
+        if (chunk === null) continue;
+        pending = undefined;
+        if (chunk.done) throw new Error("stream ended early");
+        buffer += decoder.decode(chunk.value as Uint8Array, { stream: true });
+        const parts = buffer.split("\n\n");
+        buffer = parts.pop() ?? "";
+        for (const part of parts) if (part.trim() !== "") client.frames.push(parseFrame(part));
+      }
+    },
+    close: (): void => {
+      controller.abort();
+    },
+  };
+  return client;
 }
 
 describe("GET /conversations/:id/events/stream", () => {
   test("frames carry id equal to the cursor", async () => {
     const a = insert("a");
     const b = insert("b", { type: "agent-tool-use" });
-    const client = await SseClient.open(startFixture());
+    const client = await openSse(startFixture());
     try {
       await client.until((c) => c.events().length === 2);
 
@@ -150,7 +148,7 @@ describe("GET /conversations/:id/events/stream", () => {
     insert("d");
     const url = startFixture();
 
-    const client = await SseClient.open(`${url}?after=${cursorOf(1)}`, {
+    const client = await openSse(`${url}?after=${cursorOf(1)}`, {
       "last-event-id": cursorOf(b),
     });
     try {
@@ -160,7 +158,7 @@ describe("GET /conversations/:id/events/stream", () => {
       client.close();
     }
 
-    const fromQuery = await SseClient.open(`${url}?after=${cursorOf(b)}`);
+    const fromQuery = await openSse(`${url}?after=${cursorOf(b)}`);
     try {
       await fromQuery.until((c) => c.events().length === 2);
       expect(fromQuery.events().map((event) => event.event_id)).toEqual(["c", "d"]);
@@ -171,7 +169,7 @@ describe("GET /conversations/:id/events/stream", () => {
 
   test("rows inserted while connected are delivered once", async () => {
     insert("before");
-    const client = await SseClient.open(startFixture({ batchSize: 2 }));
+    const client = await openSse(startFixture({ batchSize: 2 }));
     try {
       await client.until((c) => c.events().length === 1);
       for (let i = 0; i < 5; i += 1) insert(`live-${String(i)}`);
@@ -201,7 +199,7 @@ describe("GET /conversations/:id/events/stream", () => {
   test("a types filter limits the replay and the live tail", async () => {
     insert("thought", { type: "agent-thought" });
     insert("response");
-    const client = await SseClient.open(`${startFixture()}?types=agent-response`);
+    const client = await openSse(`${startFixture()}?types=agent-response`);
     try {
       await client.until((c) => c.events().length === 1);
       insert("thought-live", { type: "agent-thought" });
@@ -219,7 +217,7 @@ describe("GET /conversations/:id/events/stream", () => {
     const c = insert("c");
     daemon.services.db.run("DELETE FROM t0_events WHERE event_id IN ('a', 'b')");
 
-    const client = await SseClient.open(startFixture(), { "last-event-id": cursorOf(a) });
+    const client = await openSse(startFixture(), { "last-event-id": cursorOf(a) });
     try {
       await client.until((cl) => cl.events().length === 1);
       expect(client.frames[0]?.comment).toBe(`resync oldest=${cursorOf(c)}`);
@@ -233,7 +231,7 @@ describe("GET /conversations/:id/events/stream", () => {
     const a = insert("a");
     daemon.services.db.run("DELETE FROM t0_events");
 
-    const client = await SseClient.open(startFixture(), { "last-event-id": cursorOf(a) });
+    const client = await openSse(startFixture(), { "last-event-id": cursorOf(a) });
     try {
       await client.until((cl) => cl.frames.length === 1);
       expect(client.frames[0]?.comment).toBe("resync");
@@ -243,7 +241,7 @@ describe("GET /conversations/:id/events/stream", () => {
   });
 
   test("sends keepalives while idle", async () => {
-    const client = await SseClient.open(startFixture({ keepaliveMs: 30 }));
+    const client = await openSse(startFixture({ keepaliveMs: 30 }));
     try {
       await client.until((c) => c.frames.some((frame) => frame.comment === "keepalive"));
     } finally {
@@ -254,7 +252,7 @@ describe("GET /conversations/:id/events/stream", () => {
   test("closes cleanly on client abort", async () => {
     insert("a");
     const queries = spyOn(daemon.services.db, "query");
-    const client = await SseClient.open(startFixture());
+    const client = await openSse(startFixture());
     await client.until((c) => c.events().length === 1);
     await Bun.sleep(50);
     expect(queries.mock.calls.length).toBeGreaterThan(2);
