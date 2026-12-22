@@ -24,10 +24,14 @@ interface ErrorBody {
   error: { code: string };
 }
 
-function tempServices(): Services {
+function migratedStore(): Database {
   const db = new Database(":memory:");
   loadSqliteVec(db);
   migrate(db, { embeddingDim: 384 });
+  return db;
+}
+
+function tempServices(db = migratedStore()): Services {
   return buildServices({
     env: {},
     input: {},
@@ -530,6 +534,35 @@ test("shadow telemetry stays gated and dedupes only authenticated worker writes"
   expect(readShadowPairs(services.db)).toHaveLength(1);
   runShadowPairsRetention({ ...services, clock: () => new Date("2026-06-01T00:00:00Z") }, 30);
   expect(readShadowPairs(services.db)).toHaveLength(0);
+  services.db.close();
+});
+
+test("the gated 49 to 50 cutover turns shadow pair ingestion on", async () => {
+  const db = migratedStore();
+  db.run("DROP TABLE shadow_pairs");
+  db.run("UPDATE db_meta SET value = '49' WHERE key = 'schema_version'");
+  const sha = "d".repeat(40);
+  migrate(db, {
+    embeddingDim: 384,
+    migrationGate: { env: { PENUMBRA_ALLOW_MIGRATE: sha }, resolveBuildCommit: () => sha },
+  });
+  const services = tempServices(db);
+  const token = "shadow-cutover-token";
+  const handler = createDaemonFetchHandler({ services, token });
+  const { worker_token } = await registerWorkerForTest({
+    baseUrl: "http://x",
+    sharedBearer: token,
+    worker_id: "cutover-worker",
+    fetcher: makeFetcher(handler),
+  });
+  const probe = await handler(
+    new Request("http://x/worker/heartbeat", {
+      method: "POST",
+      headers: { authorization: `Bearer ${worker_token}` },
+      body: JSON.stringify({ worker_id: "cutover-worker", shadow_probe: true }),
+    }),
+  );
+  expect(await probe.json()).toEqual({ available: true });
   services.db.close();
 });
 
