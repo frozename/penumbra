@@ -1144,6 +1144,12 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
     default: 30,
     description: "Days to retain t0 observations.",
   },
+  PENUMBRA_CONVERSATION_EVENTS: {
+    schema: Bool,
+    default: false,
+    description:
+      "Resumable conversation event read: 0 (default) | 1. With 1 the daemon serves GET /conversations/:id/events (paged) and GET /conversations/:id/events/stream (SSE, Last-Event-ID) over the conversation's t0_events rows, keyed by a zero-padded rowid cursor. With 0 both routes answer 404. Boot-time key: a daemon restart is required.",
+  },
   PENUMBRA_DISPATCH_EVENTS_RETENTION_DAYS: {
     schema: PosInt,
     default: 14,
@@ -1827,6 +1833,23 @@ export function getDispatchCapsuleMode(env: NodeJS.ProcessEnv = process.env): Di
     >,
   ).parse(subset);
   return parsed.PENUMBRA_DISPATCH_CAPSULE_MODE as DispatchCapsuleMode;
+}
+
+const CONVERSATION_EVENTS_KEYS = ["PENUMBRA_CONVERSATION_EVENTS"] as const;
+
+/** Conversation event read flag, parsed from only its own key (see getJobResourceEnv). */
+export function isConversationEventsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const subset: Record<string, string | undefined> = {};
+  for (const key of CONVERSATION_EVENTS_KEYS) {
+    if (key in env) subset[key] = env[key];
+  }
+  const parsed: Record<string, unknown> = EnvSchema.pick(
+    Object.fromEntries(CONVERSATION_EVENTS_KEYS.map((key) => [key, true])) as Record<
+      (typeof CONVERSATION_EVENTS_KEYS)[number],
+      true
+    >,
+  ).parse(subset);
+  return parsed.PENUMBRA_CONVERSATION_EVENTS === true;
 }
 
 export const DEFAULT_AGENTIC_CANCEL_GRACE_MS = 110_000;
