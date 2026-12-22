@@ -180,6 +180,17 @@ async function readSseEvents(
   return events;
 }
 
+function insertTaskEvent(
+  daemon: ReturnType<typeof startTestDaemon>,
+  row: { task_id: string; at: number; kind: string; actor: string | null },
+): number {
+  const result = daemon.services.db.run(
+    `INSERT INTO task_events (task_id, at, kind, actor, payload_json) VALUES (?, ?, ?, ?, NULL)`,
+    [row.task_id, row.at, row.kind, row.actor],
+  );
+  return Number(result.lastInsertRowid);
+}
+
 test("GET /tasks/events streams live filed events", async () => {
   const daemon = startTestDaemon();
   try {
@@ -313,6 +324,48 @@ test("GET /tasks/events?kind=orchestrate_spawned,orchestrate_warning,orchestrate
     expect(events.every((event) => event.task_id === taskId)).toBe(true);
     expect(events.every((event) => event.payload?.test === true)).toBe(true);
     expect(events.some((event) => event.kind === "filed")).toBe(false);
+  } finally {
+    daemon.stop();
+  }
+});
+
+test("GET /tasks/events?agent= filter is applied before the replay limit", async () => {
+  const daemon = startTestDaemon();
+  try {
+    const taskId = await fileTask(daemon);
+    for (let i = 0; i < 201; i++) {
+      insertTaskEvent(daemon, { task_id: taskId, at: 1_000 + i, kind: "leased", actor: "other" });
+    }
+    insertTaskEvent(daemon, { task_id: taskId, at: 2_000, kind: "leased", actor: "codex" });
+
+    const res = await daemon.fetch("/tasks/events?since=0&agent=codex", {
+      headers: authHeaders(daemon.token),
+    });
+    if (res.body === null) throw new Error("missing response body");
+    const events = await readSseEvents(res.body, 2, 500);
+    expect(events.map((event) => `${String(event.actor)}:${String(event.at)}`)).toEqual([
+      "codex:2000",
+    ]);
+  } finally {
+    daemon.stop();
+  }
+});
+
+test("GET /tasks/events?kind= filter is applied before the replay limit", async () => {
+  const daemon = startTestDaemon();
+  try {
+    const taskId = await fileTask(daemon);
+    for (let i = 0; i < 201; i++) {
+      insertTaskEvent(daemon, { task_id: taskId, at: 1_000 + i, kind: "leased", actor: "codex" });
+    }
+    insertTaskEvent(daemon, { task_id: taskId, at: 2_000, kind: "released", actor: null });
+
+    const res = await daemon.fetch("/tasks/events?since=0&kind=released", {
+      headers: authHeaders(daemon.token),
+    });
+    if (res.body === null) throw new Error("missing response body");
+    const events = await readSseEvents(res.body, 2, 500);
+    expect(events.map((event) => `${event.kind}:${String(event.at)}`)).toEqual(["released:2000"]);
   } finally {
     daemon.stop();
   }

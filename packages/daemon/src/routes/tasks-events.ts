@@ -20,6 +20,9 @@ const TaskEventsQuerySchema = z
     agent: z.string().min(1).optional(),
   })
   .strict();
+type TaskEventsQuery = z.infer<typeof TaskEventsQuerySchema>;
+
+const REPLAY_LIMIT = 200;
 
 function invalidInput(details: unknown): Response {
   return json({ error: "invalid_input", details }, 400);
@@ -50,6 +53,39 @@ function hydrateTaskEvent(row: TaskEventDbRow): TaskEvent {
   };
 }
 
+// The filters run in SQL so the LIMIT counts matching rows only: filtering
+// after the LIMIT dropped matches that sat behind 200 unrelated rows (#717).
+function replayTaskEvents(
+  services: Services,
+  query: TaskEventsQuery,
+  kindFilter: Set<string> | null,
+): TaskEvent[] {
+  const where: string[] = [];
+  const params: (string | number)[] = [];
+  if (query.since !== undefined) {
+    where.push("at >= ?");
+    params.push(query.since);
+  }
+  if (query.agent) {
+    where.push("actor = ?");
+    params.push(query.agent);
+  }
+  if (kindFilter) {
+    where.push(`kind IN (${[...kindFilter].map(() => "?").join(", ")})`);
+    params.push(...kindFilter);
+  }
+  return services.db
+    .query<TaskEventDbRow, (string | number)[]>(
+      `SELECT task_id, at, kind, actor, payload_json
+       FROM task_events
+       WHERE ${where.join(" AND ")}
+       ORDER BY at ASC, id ASC
+       LIMIT ${String(REPLAY_LIMIT)}`,
+    )
+    .all(...params)
+    .map(hydrateTaskEvent);
+}
+
 export function tasksEventsRoute(req: Request, services: Services, bus: TaskEventBus): Response {
   const url = new URL(req.url);
   const query = TaskEventsQuerySchema.safeParse({
@@ -67,23 +103,11 @@ export function tasksEventsRoute(req: Request, services: Services, bus: TaskEven
     return true;
   };
 
-  const since = query.data.since;
   return sseIteratorStream({
     subscribe: () => bus.subscribe(predicate),
     replay:
-      since === undefined
+      query.data.since === undefined
         ? undefined
-        : (): Iterable<TaskEvent> =>
-            services.db
-              .query<TaskEventDbRow, [number]>(
-                `SELECT task_id, at, kind, actor, payload_json
-                 FROM task_events
-                 WHERE at >= ?
-                 ORDER BY at ASC, id ASC
-                 LIMIT 200`,
-              )
-              .all(since)
-              .map(hydrateTaskEvent)
-              .filter(predicate),
+        : (): TaskEvent[] => replayTaskEvents(services, query.data, kindFilter),
   });
 }
