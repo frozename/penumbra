@@ -1,4 +1,18 @@
-import { ATTRIBUTION_MAX_BYTES, AttributionSchema } from "@penumbra/api-contract";
+import {
+  ATTRIBUTION_MAX_BYTES,
+  AttributionSchema,
+  ChainsListQuerySchema,
+  ChainStartRequestSchema,
+  ChainStartResponseSchema,
+  ChainSummarySchema,
+  FileTaskInputSchema,
+  FileTaskRequestSchema,
+  HandoffRowSchema,
+  HandoffsListQuerySchema,
+  HealthResponseSchema,
+  TaskRowSchema,
+  TasksListQuerySchema,
+} from "@penumbra/api-contract";
 import { describe, expect, test } from "bun:test";
 
 function byteLength(value: unknown): number {
@@ -59,5 +73,53 @@ describe("AttributionSchema", () => {
     const { v: _v, ...noVersion } = ENVELOPE;
     expect(AttributionSchema.safeParse(noVersion).success).toBe(false);
     expect(AttributionSchema.safeParse({ ...ENVELOPE, v: 2 }).success).toBe(false);
+  });
+});
+
+describe("attribution on the start and read contracts", () => {
+  test("start requests accept an optional envelope and validate it", () => {
+    const start = { initial_agent: "executor", message: "do it" };
+    expect(ChainStartRequestSchema.parse({ ...start, attribution: ENVELOPE }).attribution).toEqual(
+      ENVELOPE,
+    );
+    expect(ChainStartRequestSchema.parse(start).attribution).toBeUndefined();
+    expect(
+      ChainStartRequestSchema.safeParse({ ...start, attribution: { v: 1, session: "s" } }).success,
+    ).toBe(false);
+
+    const filing = { prompt: "p", created_by_kind: "human", created_by_id: "op" };
+    expect(FileTaskRequestSchema.parse({ ...filing, attribution: ENVELOPE }).attribution).toEqual(
+      ENVELOPE,
+    );
+    expect(FileTaskRequestSchema.safeParse({ ...filing, unknown_field: 1 }).success).toBe(false);
+    expect(FileTaskInputSchema.safeParse({ ...filing, attribution: ENVELOPE }).success).toBe(false);
+  });
+
+  test("rows carry the envelope and list queries take the dotted filters", () => {
+    expect(
+      ChainStartResponseSchema.parse({
+        conversation_id: "c",
+        handoff_id: "h",
+        attribution: ENVELOPE,
+      }).attribution,
+    ).toEqual(ENVELOPE);
+    expect(ChainSummarySchema.shape.attribution.safeParse(null).success).toBe(true);
+    expect(HandoffRowSchema.shape.attribution.safeParse(ENVELOPE).success).toBe(true);
+    expect(TaskRowSchema.parse({ task_id: "t", attribution: ENVELOPE }).attribution).toEqual(
+      ENVELOPE,
+    );
+    for (const schema of [ChainsListQuerySchema, HandoffsListQuerySchema, TasksListQuerySchema]) {
+      expect(schema.parse({ "attribution.session": "ses_1", "attribution.run": "run_1" })).toEqual({
+        "attribution.session": "ses_1",
+        "attribution.run": "run_1",
+      });
+      expect(schema.safeParse({ "attribution.session": "a b" }).success).toBe(false);
+    }
+  });
+
+  test("health features report the attribution flag", () => {
+    expect(
+      HealthResponseSchema.parse({ status: "ok", features: { attribution: true } }).features,
+    ).toEqual({ attribution: true });
   });
 });

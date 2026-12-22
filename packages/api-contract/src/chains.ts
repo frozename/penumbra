@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { AgentTaskTypeSchema } from "./agent-performance.js";
+import { AttributionIdSchema, AttributionSchema } from "./attribution.js";
 import { HandoffStatusSchema, IsolationRequirementSchema } from "./handoffs.js";
 import { TaskClassSchema } from "./lanes.js";
 import { PermissionProfileSchema } from "./permissions.js";
@@ -12,6 +13,8 @@ export const ChainsListQuerySchema = z
     project_id: z.string().min(1).optional(),
     limit: z.coerce.number().int().positive().max(500).optional(),
     offset: z.coerce.number().int().nonnegative().optional(),
+    "attribution.session": AttributionIdSchema.optional(),
+    "attribution.run": AttributionIdSchema.optional(),
   })
   .strict();
 export type ChainsListQuery = z.infer<typeof ChainsListQuerySchema>;
@@ -29,6 +32,7 @@ export const ChainSummarySchema = z
     worktree_root: z.string().nullable().optional(),
     to_agent: z.string().nullable(),
     to_role: z.string().nullable(),
+    attribution: AttributionSchema.nullable().optional(),
   })
   .loose();
 export type ChainSummary = z.infer<typeof ChainSummarySchema>;
@@ -202,6 +206,7 @@ export const ChainStartRequestSchema = z.object({
    * 'workflow' + a workflow_run_id bound to the scratch's owner marker.
    */
   cwd_override: z.string().min(1).optional(),
+  attribution: AttributionSchema.optional(),
 });
 export type ChainStartRequest = z.infer<typeof ChainStartRequestSchema>;
 
@@ -234,6 +239,7 @@ export const ChainStartResponseSchema = z
     routing_warning: ChainRoutingWarningSchema.optional(),
     routing_advisory: ChainRoutingAdvisorySchema.optional(),
     permission_profile: PermissionProfileSchema.nullable().optional(),
+    attribution: AttributionSchema.nullable().optional(),
   })
   .loose();
 export type ChainStartResponse = z.infer<typeof ChainStartResponseSchema>;

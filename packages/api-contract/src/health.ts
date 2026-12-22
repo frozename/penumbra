@@ -9,12 +9,20 @@ export const HealthReviewBacklogSchema = z
   .loose();
 export type HealthReviewBacklog = z.infer<typeof HealthReviewBacklogSchema>;
 
+export const HealthFeaturesSchema = z
+  .object({
+    attribution: z.boolean().optional(),
+  })
+  .loose();
+export type HealthFeatures = z.infer<typeof HealthFeaturesSchema>;
+
 export const HealthResponseSchema = z
   .object({
     status: z.literal("ok"),
     version: z.string().optional(),
     reviewBacklog: HealthReviewBacklogSchema.optional(),
     lagMs: z.number().optional(),
+    features: HealthFeaturesSchema.optional(),
   })
   .loose();
 export type HealthResponse = z.infer<typeof HealthResponseSchema>;
