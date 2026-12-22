@@ -7,6 +7,7 @@ import { json } from "./_helpers.js";
 import { sseIteratorStream } from "./_sse.js";
 
 interface TaskEventDbRow {
+  id: number;
   task_id: string;
   at: number;
   kind: string;
@@ -17,6 +18,7 @@ interface TaskEventDbRow {
 const TaskEventsQuerySchema = z
   .object({
     since: z.coerce.number().int().nonnegative().optional(),
+    after_id: z.coerce.number().int().nonnegative().optional(),
     agent: z.string().min(1).optional(),
   })
   .strict();
@@ -45,6 +47,7 @@ function parseKindFilter(raw: string | null): Set<string> | Response | null {
 
 function hydrateTaskEvent(row: TaskEventDbRow): TaskEvent {
   return {
+    id: row.id,
     task_id: row.task_id,
     at: row.at,
     kind: TaskEventKindSchema.parse(row.kind),
@@ -66,6 +69,10 @@ function replayTaskEvents(
     where.push("at >= ?");
     params.push(query.since);
   }
+  if (query.after_id !== undefined) {
+    where.push("id > ?");
+    params.push(query.after_id);
+  }
   if (query.agent) {
     where.push("actor = ?");
     params.push(query.agent);
@@ -74,22 +81,31 @@ function replayTaskEvents(
     where.push(`kind IN (${[...kindFilter].map(() => "?").join(", ")})`);
     params.push(...kindFilter);
   }
+  // An id cursor replays in id order, so the last frame's id is a gap-free
+  // resume point.
+  const order = query.after_id === undefined ? "at ASC, id ASC" : "id ASC";
   return services.db
     .query<TaskEventDbRow, (string | number)[]>(
-      `SELECT task_id, at, kind, actor, payload_json
+      `SELECT id, task_id, at, kind, actor, payload_json
        FROM task_events
        WHERE ${where.join(" AND ")}
-       ORDER BY at ASC, id ASC
+       ORDER BY ${order}
        LIMIT ${String(REPLAY_LIMIT)}`,
     )
     .all(...params)
     .map(hydrateTaskEvent);
 }
 
+function formatFrame(event: TaskEvent): string {
+  const idField = event.id === undefined ? "" : `id: ${String(event.id)}\n`;
+  return `${idField}data: ${JSON.stringify(event)}\n\n`;
+}
+
 export function tasksEventsRoute(req: Request, services: Services, bus: TaskEventBus): Response {
   const url = new URL(req.url);
   const query = TaskEventsQuerySchema.safeParse({
     since: url.searchParams.get("since") ?? undefined,
+    after_id: url.searchParams.get("after_id") ?? undefined,
     agent: url.searchParams.get("agent") ?? undefined,
   });
   if (!query.success) return invalidInput(query.error.issues);
@@ -103,11 +119,12 @@ export function tasksEventsRoute(req: Request, services: Services, bus: TaskEven
     return true;
   };
 
+  const replays = query.data.since !== undefined || query.data.after_id !== undefined;
   return sseIteratorStream({
     subscribe: () => bus.subscribe(predicate),
-    replay:
-      query.data.since === undefined
-        ? undefined
-        : (): TaskEvent[] => replayTaskEvents(services, query.data, kindFilter),
+    replay: replays
+      ? (): TaskEvent[] => replayTaskEvents(services, query.data, kindFilter)
+      : undefined,
+    format: formatFrame,
   });
 }

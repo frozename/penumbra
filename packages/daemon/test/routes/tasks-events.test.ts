@@ -35,6 +35,8 @@ function setAgentchatConfig(services: Services, config: TestAgentchatConfig): vo
 }
 
 interface SseEvent {
+  id?: number;
+  frameId?: string;
   task_id: string;
   kind: string;
   actor: string | null;
@@ -172,8 +174,13 @@ async function readSseEvents(
     const frames = buf.split("\n\n");
     buf = frames.pop() ?? "";
     for (const frame of frames) {
-      const dataLine = frame.split("\n").find((line) => line.startsWith("data: "));
-      if (dataLine) events.push(JSON.parse(dataLine.slice(6)) as SseEvent);
+      const lines = frame.split("\n");
+      const dataLine = lines.find((line) => line.startsWith("data: "));
+      if (!dataLine) continue;
+      const event = JSON.parse(dataLine.slice(6)) as SseEvent;
+      const idLine = lines.find((line) => line.startsWith("id: "));
+      if (idLine) event.frameId = idLine.slice(4);
+      events.push(event);
     }
   }
   reader.releaseLock();
@@ -189,6 +196,17 @@ function insertTaskEvent(
     [row.task_id, row.at, row.kind, row.actor],
   );
   return Number(result.lastInsertRowid);
+}
+
+function filedRowId(daemon: ReturnType<typeof startTestDaemon>, taskId: string): number {
+  const row = daemon.services.db
+    .query<
+      { id: number },
+      [string]
+    >(`SELECT id FROM task_events WHERE task_id = ? AND kind = 'filed' ORDER BY id ASC LIMIT 1`)
+    .get(taskId);
+  if (!row) throw new Error(`no filed row for ${taskId}`);
+  return row.id;
 }
 
 test("GET /tasks/events streams live filed events", async () => {
@@ -366,6 +384,90 @@ test("GET /tasks/events?kind= filter is applied before the replay limit", async 
     if (res.body === null) throw new Error("missing response body");
     const events = await readSseEvents(res.body, 2, 500);
     expect(events.map((event) => `${event.kind}:${String(event.at)}`)).toEqual(["released:2000"]);
+  } finally {
+    daemon.stop();
+  }
+});
+
+test("GET /tasks/events replayed frames carry the task_events id", async () => {
+  const daemon = startTestDaemon();
+  try {
+    const taskId = await fileTask(daemon);
+    const rowId = filedRowId(daemon, taskId);
+
+    const res = await daemon.fetch("/tasks/events?since=0&kind=filed", {
+      headers: authHeaders(daemon.token),
+    });
+    if (res.body === null) throw new Error("missing response body");
+    const events = await readSseEvents(res.body, 1, 1000);
+    expect(events).toHaveLength(1);
+    expect(events[0]?.id).toBe(rowId);
+    expect(events[0]?.frameId).toBe(String(rowId));
+  } finally {
+    daemon.stop();
+  }
+});
+
+test("GET /tasks/events live frames from the task writer carry the task_events id", async () => {
+  const daemon = startTestDaemon();
+  try {
+    const res = await daemon.fetch("/tasks/events?kind=filed", {
+      headers: authHeaders(daemon.token),
+    });
+    const taskId = await fileTask(daemon);
+    const rowId = filedRowId(daemon, taskId);
+
+    if (res.body === null) throw new Error("missing response body");
+    const events = await readSseEvents(res.body, 1, 1000);
+    expect(events).toHaveLength(1);
+    expect(events[0]?.task_id).toBe(taskId);
+    expect(events[0]?.id).toBe(rowId);
+    expect(events[0]?.frameId).toBe(String(rowId));
+  } finally {
+    daemon.stop();
+  }
+});
+
+test("GET /tasks/events?after_id= resumes after the given row id, in id order", async () => {
+  const daemon = startTestDaemon();
+  try {
+    const first = await fileTask(daemon);
+    const second = await fileTask(daemon);
+    const third = await fileTask(daemon);
+    const afterId = filedRowId(daemon, first);
+    // `at` runs backwards against insertion order, so id order and at order differ.
+    const lateId = insertTaskEvent(daemon, {
+      task_id: first,
+      at: 1,
+      kind: "released",
+      actor: null,
+    });
+
+    const res = await daemon.fetch(`/tasks/events?after_id=${String(afterId)}`, {
+      headers: authHeaders(daemon.token),
+    });
+    if (res.body === null) throw new Error("missing response body");
+    const events = await readSseEvents(res.body, 10, 500);
+    const ids = events.map((event) => event.id ?? 0);
+    expect(ids.every((id) => id > afterId)).toBe(true);
+    expect(ids).toEqual([...ids].sort((a, b) => a - b));
+    expect(events.filter((event) => event.kind === "filed").map((event) => event.task_id)).toEqual([
+      second,
+      third,
+    ]);
+    expect(ids.at(-1)).toBe(lateId);
+  } finally {
+    daemon.stop();
+  }
+});
+
+test("GET /tasks/events rejects a negative after_id with 400", async () => {
+  const daemon = startTestDaemon();
+  try {
+    const res = await daemon.fetch("/tasks/events?after_id=-1", {
+      headers: authHeaders(daemon.token),
+    });
+    expect(res.status).toBe(400);
   } finally {
     daemon.stop();
   }
