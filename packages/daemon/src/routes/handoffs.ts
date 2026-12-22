@@ -55,6 +55,7 @@ import {
 } from "./role-routing.js";
 import {
   type AttributionListFilter,
+  attributionListFilterFields,
   chainHop,
   presentHandoff,
   presentHandoffs,
@@ -1013,6 +1014,7 @@ function handoffsListPendingWithStatus(
       conversation_id: conv,
       project_id,
       to_agent: agentParam ?? undefined,
+      ...attributionListFilterFields(attributionFilter),
     });
     return json({ done });
   }

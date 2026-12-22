@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 
 import type { HandoffRow, HandoffStatus } from "../schemas/handoff.js";
 
+import { attributionFilterClauses } from "../attribution/store.js";
 import { workerHeartbeatStaleMs } from "../worker-heartbeat-stale.js";
 import { WORKTREE_GC_LIVE_DISPATCH_HARD_BOUND_MS } from "../worktree/gc-candidates.js";
 
@@ -187,6 +188,8 @@ export class HandoffReader {
     conversation_id?: string;
     project_id?: string | null;
     to_agent?: string;
+    attribution_session?: string;
+    attribution_run?: string;
   }): number {
     const conditions = [`status='completed'`, `COALESCE(resolved_at, ts) >= ?`];
     const params: string[] = [opts.since];
@@ -207,6 +210,13 @@ export class HandoffReader {
       conditions.push("to_agent=?");
       params.push(opts.to_agent);
     }
+
+    const attribution = attributionFilterClauses({
+      session: opts.attribution_session,
+      run: opts.attribution_run,
+    });
+    conditions.push(...attribution.where);
+    params.push(...attribution.params);
 
     const sql = `SELECT COUNT(*) AS count FROM handoffs WHERE ${conditions.join(" AND ")}`;
     const row = this.db.query<{ count: number }, string[]>(sql).get(...params);
