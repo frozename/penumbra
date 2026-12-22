@@ -507,6 +507,9 @@ test("shadow telemetry stays gated and dedupes only authenticated worker writes"
     testhost: { ...side, skipReason: undefined, rc: 0, outcome: "pass" },
     sandbox: side,
   };
+  // A fresh schema-50 store already has shadow_pairs; drop it to start from a
+  // store that has not been through the 49 to 50 cutover.
+  services.db.run("DROP TABLE shadow_pairs");
   expect(await (await send({ shadow_probe: true })).json()).toEqual({ available: false });
   expect((await send({ shadow_pair: pair })).status).toBe(503);
   ensureShadowPairsTable(services.db);
