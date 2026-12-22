@@ -380,13 +380,16 @@ describe("ConversationEventFeed", () => {
 });
 
 describe("query plans", () => {
-  test("the page read seeks the existing session index as a covering index", () => {
+  test("the page read walks the conversation in the session index, then sorts by rowid", () => {
     const db = freshDb();
     for (const sql of [conversationEventsPageSql(false), conversationEventsPageSql(true)]) {
       const params = sql.includes("json_each") ? [CONV, 0, '["a"]', 5] : [CONV, 0, 5];
       const detail = plan(db, sql, params);
       expect(detail).toContain("COVERING INDEX t0_by_session_type_ts");
       expect(detail).not.toMatch(/SCAN t0_events\b/);
+      // rowid is not a seekable column of this index: every entry of the
+      // conversation is visited and sorted, so a page costs O(conversation).
+      expect(detail).toContain("USE TEMP B-TREE FOR ORDER BY");
     }
   });
 

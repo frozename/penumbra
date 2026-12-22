@@ -5,15 +5,18 @@ import type { Database } from "bun:sqlite";
  * Resumable read over a conversation's durable transcript (`t0_events` rows
  * whose session_id is the conversation id). The cursor is the table rowid:
  * insertion order, not the worker-supplied `ts`, so a late row with an older
- * `ts` is still delivered after the cursor. SQLite assigns a new rowid above
- * the current maximum, and retention deletes rows by ascending ingest_ts, so a
- * delivered cursor is never handed out again unless the newest row of the
- * whole table is deleted.
+ * `ts` is still delivered after the cursor. t0_events is not AUTOINCREMENT: a
+ * new row gets max(rowid)+1, so a delivered cursor stays unique only while the
+ * table's newest row is never deleted. `penumbra import` lands rows with an
+ * old ingest_ts at the top of the table, so while this flag is on the t0
+ * retention worker holds back the newest row instead of pruning it.
  *
- * No dedicated index: the page and oldest-retained reads walk the conversation's
- * entries in t0_by_session_type_ts (session_id, event_type, ts) as a covering
- * index, so their cost grows with the conversation, not with the table. The
- * live tail walks the rowid b-tree forward from a high-water mark instead.
+ * No dedicated index: the page and oldest-retained reads walk every entry of
+ * the conversation in t0_by_session_type_ts (session_id, event_type, ts) as a
+ * covering index, and the page then sorts the matches by rowid. Their cost is
+ * linear in the conversation's size, not the table's, even for a page near
+ * the tail. The live tail walks the rowid b-tree forward from a high-water
+ * mark instead.
  */
 
 const CURSOR_PATTERN = /^\d{20}$/;
@@ -234,7 +237,9 @@ export interface ConversationEventFeedOpts {
  * A live position in one conversation. It pages through the session index
  * until caught up, then tails the rowid b-tree from a high-water mark: every
  * row at or below it has been considered, so an idle poll is one max(rowid)
- * seek and a busy one walks only the rows inserted since the last poll.
+ * seek and a busy one walks only the rows inserted since the last poll. The
+ * mark spans the whole table, so it relies on max(rowid) never going down
+ * (see the retention note above).
  */
 export class ConversationEventFeed {
   private cursor: number;
