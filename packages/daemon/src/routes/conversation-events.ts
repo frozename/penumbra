@@ -39,6 +39,19 @@ interface Rejected {
 }
 type Parsed<T> = { ok: true; value: T } | Rejected;
 
+/**
+ * The PENUMBRA_CONVERSATION_EVENTS flag. A malformed value reads as off: the
+ * daemon's boot-time env parse rejects it, so this only guards a caller whose
+ * environment was never validated.
+ */
+export function conversationEventsEnabled(env?: NodeJS.ProcessEnv): boolean {
+  try {
+    return isConversationEventsEnabled(env);
+  } catch {
+    return false;
+  }
+}
+
 function notFound(): Response {
   return new Response("not found", { status: 404 });
 }
@@ -104,7 +117,7 @@ export function conversationEventsRoute(
   services: Pick<Services, "db">,
   opts: ConversationEventsRouteOpts = {},
 ): Response {
-  if (!isConversationEventsEnabled(opts.env)) return notFound();
+  if (!conversationEventsEnabled(opts.env)) return notFound();
   const id = decodeConversationId(rawConversationId);
   if (!id.ok) return id.response;
   const query = ConversationEventsQuerySchema.safeParse(queryOf(req));
@@ -225,7 +238,7 @@ export function conversationEventsStreamRoute(
   services: Pick<Services, "db" | "log">,
   opts: ConversationEventsStreamOpts = {},
 ): Response {
-  if (!isConversationEventsEnabled(opts.env)) return notFound();
+  if (!conversationEventsEnabled(opts.env)) return notFound();
   const id = decodeConversationId(rawConversationId);
   if (!id.ok) return id.response;
   const query = ConversationEventsStreamQuerySchema.safeParse(queryOf(req));

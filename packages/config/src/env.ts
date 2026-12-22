@@ -1148,7 +1148,7 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
     schema: Bool,
     default: false,
     description:
-      "Resumable conversation event read: 0 (default) | 1. With 1 the daemon serves GET /conversations/:id/events (paged) and GET /conversations/:id/events/stream (SSE, Last-Event-ID) over the conversation's t0_events rows, keyed by a zero-padded rowid cursor. With 0 both routes answer 404. Boot-time key: a daemon restart is required.",
+      "Resumable conversation event read: 0 (default) | 1. With 1 the daemon serves GET /conversations/:id/events (paged) and GET /conversations/:id/events/stream (SSE, Last-Event-ID) over the conversation's t0_events rows, keyed by a zero-padded rowid cursor. With 0 both routes answer 404. Read from the daemon's environment on each request; that environment is fixed at launch, so a change takes effect on restart. A malformed value fails the daemon's boot-time env check.",
   },
   PENUMBRA_DISPATCH_EVENTS_RETENTION_DAYS: {
     schema: PosInt,

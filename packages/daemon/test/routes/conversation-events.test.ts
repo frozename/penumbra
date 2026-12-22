@@ -242,6 +242,17 @@ describe("GET /conversations/:id/events", () => {
     expect((await get(`/conversations/${CONV}/events`)).status).toBe(404);
   });
 
+  test("a malformed flag value answers 404, not 500", async () => {
+    insert({ id: "a" });
+    process.env[FLAG] = "2";
+
+    for (const path of [`/conversations/${CONV}/events`, `/conversations/${CONV}/events/stream`]) {
+      const res = await get(path);
+      expect(res.status).toBe(404);
+      await res.body?.cancel();
+    }
+  });
+
   test("rollback: turning the flag off and on again leaves rows and cursors unchanged", async () => {
     insert({ id: "a" });
     insert({ id: "b" });

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { isConversationEventsEnabled } from "../src/env.js";
+import { isConversationEventsEnabled, parseEnv } from "../src/env.js";
 
 describe("isConversationEventsEnabled", () => {
   test("is off when the key is unset", () => {
@@ -18,6 +18,12 @@ describe("isConversationEventsEnabled", () => {
 
   test("rejects a malformed value with the key name", () => {
     expect(() => isConversationEventsEnabled({ PENUMBRA_CONVERSATION_EVENTS: "on" })).toThrow(
+      /PENUMBRA_CONVERSATION_EVENTS/,
+    );
+  });
+
+  test("the boot-time env parse rejects a malformed value", () => {
+    expect(() => parseEnv({ PENUMBRA_CONVERSATION_EVENTS: "2" })).toThrow(
       /PENUMBRA_CONVERSATION_EVENTS/,
     );
   });
