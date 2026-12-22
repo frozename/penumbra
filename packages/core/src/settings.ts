@@ -32,6 +32,9 @@ export const SettingsSchema = z.object({
   // hops to a t1 handoff's requirement after that handoff resolves. Dispatched
   // rows always hold; this only bounds the post-resolution window.
   workerHeldCooldownMinutes: z.number().int().nonnegative().default(15),
+  // #714: PENUMBRA_START_ATTRIBUTION. Off: the start routes accept and ignore
+  // the attribution field and nothing new is stored or inherited.
+  startAttribution: z.boolean().default(false),
 });
 
 export type Settings = z.infer<typeof SettingsSchema>;
@@ -55,6 +58,7 @@ const envKeyFor: Record<keyof Settings, string> = {
   reconcileTypecheckTimeoutSec: "PENUMBRA_RECONCILE_TYPECHECK_TIMEOUT_S",
   reconcileTestTimeoutSec: "PENUMBRA_RECONCILE_TEST_TIMEOUT_S",
   workerHeldCooldownMinutes: "PENUMBRA_WORKER_HELD_COOLDOWN_MINUTES",
+  startAttribution: "PENUMBRA_START_ATTRIBUTION",
 };
 
 const parsers: Record<keyof Settings, (raw: string) => unknown> = {
@@ -75,6 +79,7 @@ const parsers: Record<keyof Settings, (raw: string) => unknown> = {
   reconcileTypecheckTimeoutSec: Number,
   reconcileTestTimeoutSec: Number,
   workerHeldCooldownMinutes: Number,
+  startAttribution: (s) => (s === "1" ? true : s === "0" ? false : s),
 };
 
 export const SettingsDefaults = {
