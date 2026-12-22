@@ -125,6 +125,7 @@ export function dispatchEventsGetRoute(req: Request, services: Services): Respon
   if (!handoff_id) return json({ error: "missing_handoff_id" }, 400);
 
   const events = services.dispatchEventLog.listByHandoff(handoff_id).map((row) => ({
+    id: row.id,
     handoff_id: row.handoff_id,
     worker_id: row.worker_id,
     source: row.source,
@@ -138,6 +139,7 @@ export function dispatchEventsGetRoute(req: Request, services: Services): Respon
 const StreamQuerySchema = z
   .object({
     since: z.coerce.number().int().nonnegative().optional(),
+    after_id: z.coerce.number().int().nonnegative().optional(),
     handoff_id: z.string().min(1).optional(),
     source: z.enum(["worker", "daemon"]).optional(),
   })
@@ -147,6 +149,7 @@ type StreamQuery = z.infer<typeof StreamQuerySchema>;
 const REPLAY_LIMIT = 200;
 
 interface DispatchEventDbRow {
+  id: number;
   handoff_id: string;
   worker_id: string | null;
   source: "worker" | "daemon";
@@ -171,6 +174,7 @@ function parseStreamKindFilter(raw: string | null): Set<DispatchEventKind> | Res
 
 function hydrateRow(row: DispatchEventDbRow): DispatchEvent {
   return {
+    id: row.id,
     handoff_id: row.handoff_id,
     worker_id: row.worker_id,
     source: row.source,
@@ -193,6 +197,10 @@ function replayDispatchEvents(
     where.push("ts >= ?");
     params.push(new Date(query.since).toISOString());
   }
+  if (query.after_id !== undefined) {
+    where.push("id > ?");
+    params.push(query.after_id);
+  }
   if (query.handoff_id) {
     where.push("handoff_id = ?");
     params.push(query.handoff_id);
@@ -205,22 +213,31 @@ function replayDispatchEvents(
     where.push(`kind IN (${[...kindFilter].map(() => "?").join(", ")})`);
     params.push(...kindFilter);
   }
+  // An id cursor replays in id order, so the last frame's id is a gap-free
+  // resume point; worker-supplied ts can run against insertion order.
+  const order = query.after_id === undefined ? "ts ASC, id ASC" : "id ASC";
   return services.db
     .query<DispatchEventDbRow, (string | number)[]>(
-      `SELECT handoff_id, worker_id, source, kind, ts, meta_json
+      `SELECT id, handoff_id, worker_id, source, kind, ts, meta_json
        FROM dispatch_events
        WHERE ${where.join(" AND ")}
-       ORDER BY ts ASC, id ASC
+       ORDER BY ${order}
        LIMIT ${String(REPLAY_LIMIT)}`,
     )
     .all(...params)
     .map(hydrateRow);
 }
 
+function formatFrame(event: DispatchEvent): string {
+  const idField = event.id === undefined ? "" : `id: ${String(event.id)}\n`;
+  return `${idField}data: ${JSON.stringify(event)}\n\n`;
+}
+
 export function dispatchEventsStreamRoute(req: Request, services: Services): Response {
   const url = new URL(req.url);
   const query = StreamQuerySchema.safeParse({
     since: url.searchParams.get("since") ?? undefined,
+    after_id: url.searchParams.get("after_id") ?? undefined,
     handoff_id: url.searchParams.get("handoff_id") ?? undefined,
     source: url.searchParams.get("source") ?? undefined,
   });
@@ -236,12 +253,13 @@ export function dispatchEventsStreamRoute(req: Request, services: Services): Res
     return true;
   };
 
+  const replays = query.data.since !== undefined || query.data.after_id !== undefined;
   return sseIteratorStream({
     subscribe: () => services.dispatchEvents.subscribe(predicate),
-    replay:
-      query.data.since === undefined
-        ? undefined
-        : (): DispatchEvent[] => replayDispatchEvents(services, query.data, kindFilter),
+    replay: replays
+      ? (): DispatchEvent[] => replayDispatchEvents(services, query.data, kindFilter)
+      : undefined,
+    format: formatFrame,
   });
 }
 
