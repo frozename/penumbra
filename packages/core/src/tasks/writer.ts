@@ -1,8 +1,10 @@
+import type { Attribution } from "@penumbra/api-contract";
 import type { Database } from "bun:sqlite";
 
 import type { MaestroSessionWriter } from "../maestro/writer.js";
 import type { RouteAgentFn } from "./rank-bridge.js";
 
+import { attributionFilterClauses, writeTaskAttribution } from "../attribution/store.js";
 import { safeParseJSON } from "../utils/json.js";
 import { type AgentRankRow, pickPreferred } from "./auction.js";
 import { type AgentDescriptor, isEligible, TIER_ORDER } from "./eligibility.js";
@@ -159,6 +161,8 @@ export interface ListFilters {
   kind?: TaskKind;
   parent_task_id?: string;
   origin?: string;
+  attribution_session?: string;
+  attribution_run?: string;
   eligible_for?: string;
   cooldowns?: Map<string, Map<string, number>>;
   limit?: number;
@@ -344,12 +348,14 @@ export class TaskWriter {
 
   file(
     input: FileTaskInput,
-    opts: { beforePublish?: (task_id: string) => void } = {},
+    opts: { beforePublish?: (task_id: string) => void; attribution?: Attribution | null } = {},
   ): { task_id: string } {
     const events: TaskEvent[] = [];
-    const filed = this.db.transaction(() =>
-      this._fileInTransaction(input, { emittedEvents: events }),
-    )();
+    const filed = this.db.transaction(() => {
+      const created = this._fileInTransaction(input, { emittedEvents: events });
+      writeTaskAttribution(this.db, created.task_id, opts.attribution ?? null);
+      return created;
+    })();
     // #713: subscribers may read state the filer owes the new row (its
     // isolation requirement rides the dispatch event stream), so the hook
     // runs before the bus can surface the filed event.
@@ -1810,6 +1816,12 @@ function buildListWhereClause(
     where.push("origin = ?");
     params.push(filters.origin);
   }
+  const attribution = attributionFilterClauses({
+    session: filters.attribution_session,
+    run: filters.attribution_run,
+  });
+  where.push(...attribution.where);
+  params.push(...attribution.params);
   if (filters.eligible_for && filters.status === undefined) {
     where.push("status = ?");
     params.push("pending");

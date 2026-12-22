@@ -1,4 +1,8 @@
-import { IsolationRequirementSchema, PermissionProfileSchema } from "@penumbra/api-contract";
+import {
+  AttributionSchema,
+  IsolationRequirementSchema,
+  PermissionProfileSchema,
+} from "@penumbra/api-contract";
 import { z } from "zod";
 
 import { AgentTaskTypeSchema } from "./agent-performance.js";
@@ -73,6 +77,11 @@ export const HandoffRowSchema = z.object({
    * from. Reading it off a HandoffReader row yields undefined (= no requirement).
    */
   isolation_requirement: IsolationRequirementSchema.nullable().optional(),
+  /**
+   * #714: presented from the attribution_* columns by the daemon's read
+   * routes; HandoffReader rows carry the raw columns instead.
+   */
+  attribution: AttributionSchema.nullable().optional(),
 });
 export type HandoffRow = z.infer<typeof HandoffRowSchema>;
 
