@@ -14,6 +14,8 @@ export const ATTRIBUTION_ADDITIVE_COLUMNS: [string, string][] = [
 export const ATTRIBUTION_INDEX_SQL = [
   `CREATE INDEX IF NOT EXISTS handoffs_by_attr_session ON handoffs(attribution_session, ts) WHERE attribution_session IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS tasks_by_attr_session ON tasks(attribution_session, created_at) WHERE attribution_session IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS handoffs_by_attr_run ON handoffs(attribution_run, ts) WHERE attribution_run IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS tasks_by_attr_run ON tasks(attribution_run, created_at) WHERE attribution_run IS NOT NULL`,
 ] as const;
 
 export function ensureAttributionIndexes(db: Database): void {

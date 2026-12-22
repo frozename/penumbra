@@ -159,7 +159,8 @@ export class ChainReader {
       params.push(opts.project_id);
     }
     // #714: a chain matches when any of its handoffs carries the caller's
-    // session/run (the partial attribution_session index serves the lookup).
+    // session/run (the partial attribution_session / attribution_run indexes
+    // serve the lookup).
     const attribution = attributionFilterClauses({
       session: opts.attribution_session,
       run: opts.attribution_run,
