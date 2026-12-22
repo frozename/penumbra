@@ -103,7 +103,8 @@ export function startAttributionDaemon(opts: { flag: boolean }): AttributionDaem
           baseUrl: "http://x",
           sharedBearer: token,
           worker_id: workerId,
-          fetcher: (input, init) => handler(new Request(input, init)),
+          fetcher: ((input: string | URL | Request, init?: RequestInit) =>
+            handler(new Request(input as string, init))) as typeof fetch,
         })
       ).worker_token,
     services,

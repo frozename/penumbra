@@ -1,4 +1,5 @@
 import {
+  type Attribution,
   ATTRIBUTION_MAX_BYTES,
   AttributionSchema,
   ChainsListQuerySchema,
@@ -19,7 +20,7 @@ function byteLength(value: unknown): number {
   return new TextEncoder().encode(JSON.stringify(value)).length;
 }
 
-const ENVELOPE = {
+const ENVELOPE: Attribution = {
   v: 1,
   workspace: "wsp_01JF3K8X0000000000000000AA",
   project: "prj_01JF3K8Y2M5Q7R9T1V3X5Z7B9D",
