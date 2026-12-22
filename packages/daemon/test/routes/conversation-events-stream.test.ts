@@ -5,6 +5,7 @@ import {
   type ConversationEventsStreamOpts,
   conversationEventsStreamRoute,
 } from "@src/routes/conversation-events.js";
+import { createT0RetentionWorker } from "@src/workers/t0-retention.js";
 
 import { makeTempDaemon, type TempDaemon } from "../helpers.js";
 
@@ -42,6 +43,25 @@ function insert(id: string, opts: { type?: string; ts?: string } = {}): number {
   return daemon.services.db
     .query<{ r: number }, [string]>("SELECT rowid AS r FROM t0_events WHERE event_id = ?")
     .get(id)!.r;
+}
+
+/** Rows of an ended session carried over by `penumbra import`: old ingest_ts, newest rowids. */
+function importEndedSession(count: number): void {
+  const old = "2026-01-01T00:00:00.000Z";
+  daemon.services.db.run(
+    `INSERT INTO t1_rollups (rollup_id, project_id, user_id, session_id, started_at, ended_at,
+       n_events, lane_breakdown_json, provider_breakdown_json)
+     VALUES ('r-imported', 'p', 'u', 'imported', ?, ?, ?, '{}', '{}')`,
+    [old, old, count],
+  );
+  for (let i = 0; i < count; i += 1) {
+    daemon.services.db.run(
+      `INSERT INTO t0_events (event_id, ts, ingest_ts, source, user_id, machine_id, session_id,
+         event_type, lane, payload_json)
+       VALUES (?, ?, ?, 'agentchat', 'u', 'm', 'imported', 'agent-response', 'local', '{}')`,
+      [`imported-${String(i)}`, old, old],
+    );
+  }
 }
 
 function cursorOf(rowid: number): string {
@@ -190,6 +210,32 @@ describe("GET /conversations/:id/events/stream", () => {
         "live-4",
         "late-ts",
         "last",
+      ]);
+    } finally {
+      client.close();
+    }
+  });
+
+  test("rows inserted after retention prunes imported rows are still delivered", async () => {
+    insert("before");
+    const client = await openSse(startFixture());
+    try {
+      await client.until((c) => c.events().length === 1);
+      importEndedSession(5);
+      await Bun.sleep(100);
+      await createT0RetentionWorker({
+        services: daemon.services,
+        retentionDays: 30,
+        keepNewestRow: true,
+      }).tick();
+      for (let i = 0; i < 3; i += 1) insert(`live-${String(i)}`);
+
+      await client.until((c) => c.events().length === 4);
+      expect(client.events().map((event) => event.event_id)).toEqual([
+        "before",
+        "live-0",
+        "live-1",
+        "live-2",
       ]);
     } finally {
       client.close();
