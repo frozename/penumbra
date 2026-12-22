@@ -10,8 +10,10 @@ import { z } from "zod";
 import { json } from "./_helpers.js";
 import {
   attributionListFilterFields,
+  attributionListQueryShape,
+  attributionListQueryValues,
   presentTaskAttribution,
-  readAttributionListFilter,
+  splitAttributionListQuery,
 } from "./start-attribution.js";
 import { invalidInput, mapTaskError } from "./tasks-errors.js";
 
@@ -28,6 +30,7 @@ const ListTasksQuerySchema = z
     origin: z.string().min(1).optional(),
     limit: z.coerce.number().int().positive().max(500).optional(),
     offset: z.coerce.number().int().nonnegative().optional(),
+    ...attributionListQueryShape,
   })
   .strict();
 
@@ -51,8 +54,6 @@ export function tasksListRoute(
   services?: Pick<Services, "db">,
 ): Response {
   const url = new URL(req.url);
-  const attribution = readAttributionListFilter(url);
-  if (!attribution.ok) return attribution.response;
   const parsed = ListTasksQuerySchema.safeParse({
     status: url.searchParams.get("status") ?? undefined,
     kind: url.searchParams.get("kind") ?? undefined,
@@ -61,14 +62,13 @@ export function tasksListRoute(
     origin: url.searchParams.get("origin") ?? undefined,
     limit: url.searchParams.get("limit") ?? undefined,
     offset: url.searchParams.get("offset") ?? undefined,
+    ...attributionListQueryValues(url),
   });
   if (!parsed.success) return invalidInput(parsed.error.issues);
+  const { rest, filter } = splitAttributionListQuery(parsed.data);
 
   try {
-    const tasks = writer.list({
-      ...parsed.data,
-      ...attributionListFilterFields(attribution.filter),
-    });
+    const tasks = writer.list({ ...rest, ...attributionListFilterFields(filter) });
     return json({
       tasks: services === undefined ? tasks : presentTaskAttribution(services, tasks),
     });

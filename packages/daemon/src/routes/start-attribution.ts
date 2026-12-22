@@ -13,6 +13,8 @@ import {
   withoutAttributionField,
 } from "@penumbra/core/attribution";
 
+import { z } from "zod";
+
 import { getPrincipal } from "../auth.js";
 import { json } from "./_helpers.js";
 import { attachIsolationContext, attachIsolationContextToRow } from "./isolation-requirement.js";
@@ -170,35 +172,68 @@ export function presentTaskAttribution<T extends { id: string }>(
   return rows.map((row) => presentRow(row, stored.get(row.id)));
 }
 
-/** `?attribution.session=` / `?attribution.run=`; a malformed id is a 400. */
+/**
+ * `?attribution.session=` / `?attribution.run=` for a list route's own strict
+ * query schema, so a malformed id fails in that route's usual error shape.
+ */
+export const attributionListQueryShape = {
+  "attribution.session": AttributionIdSchema.optional(),
+  "attribution.run": AttributionIdSchema.optional(),
+};
+
+type AttributionListQuery = {
+  "attribution.session"?: string | undefined;
+  "attribution.run"?: string | undefined;
+};
+
+export function attributionListQueryValues(url: URL): AttributionListQuery {
+  return {
+    "attribution.session": url.searchParams.get("attribution.session") ?? undefined,
+    "attribution.run": url.searchParams.get("attribution.run") ?? undefined,
+  };
+}
+
+function attributionListFilterOf(query: AttributionListQuery): AttributionListFilter {
+  const session = query["attribution.session"];
+  const run = query["attribution.run"];
+  return {
+    ...(session === undefined ? {} : { session }),
+    ...(run === undefined ? {} : { run }),
+  };
+}
+
+/** A parsed list query split into the route's own fields and the attribution filter. */
+export function splitAttributionListQuery<T extends AttributionListQuery>(
+  query: T,
+): { rest: Omit<T, keyof AttributionListQuery>; filter: AttributionListFilter } {
+  const { "attribution.session": _session, "attribution.run": _run, ...rest } = query;
+  return { rest, filter: attributionListFilterOf(query) };
+}
+
+const AttributionListQuerySchema = z.object(attributionListQueryShape);
+
+/** GET /handoffs: a malformed id is a 400 in the handoff routes' validation_error shape. */
 export function readAttributionListFilter(
   url: URL,
 ): { ok: true; filter: AttributionListFilter } | { ok: false; response: Response } {
-  const filter: AttributionListFilter = {};
-  const issues: { path: string[]; message: string }[] = [];
-  for (const key of ["session", "run"] as const) {
-    const value = url.searchParams.get(`attribution.${key}`);
-    if (value === null) continue;
-    const parsed = AttributionIdSchema.safeParse(value);
-    if (parsed.success) filter[key] = parsed.data;
-    else issues.push({ path: [`attribution.${key}`], message: "must be an attribution id" });
-  }
-  if (issues.length > 0) {
-    return {
-      ok: false,
-      response: json(
-        {
-          error: {
-            code: "validation_error",
-            message: "query failed schema validation",
-            field_errors: issues,
-          },
+  const parsed = AttributionListQuerySchema.safeParse(attributionListQueryValues(url));
+  if (parsed.success) return { ok: true, filter: attributionListFilterOf(parsed.data) };
+  return {
+    ok: false,
+    response: json(
+      {
+        error: {
+          code: "validation_error",
+          message: "query failed schema validation",
+          field_errors: parsed.error.issues.map((issue) => ({
+            path: issue.path.map(String),
+            message: issue.message,
+          })),
         },
-        400,
-      ),
-    };
-  }
-  return { ok: true, filter };
+      },
+      400,
+    ),
+  };
 }
 
 /** The TaskWriter / ChainReader list options for a parsed filter. */
