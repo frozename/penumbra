@@ -295,3 +295,61 @@ test("rejects invalid kind with 400", async () => {
     daemon.stop();
   }
 });
+
+test("handoff filter is applied before the replay limit", async () => {
+  const daemon = startTestDaemon();
+  try {
+    const unrelated = Array.from({ length: 201 }, (_, i) => ({
+      handoff_id: `h-other-${String(i)}`,
+      source: "worker" as const,
+      kind: "heartbeat.received" as const,
+      ts: "2026-04-23T12:00:00.000Z",
+    }));
+    daemon.services.dispatchEventLog.recordBatch(unrelated);
+    daemon.services.dispatchEventLog.record({
+      handoff_id: "h-target",
+      source: "worker",
+      kind: "dispatch.start",
+      ts: "2026-04-23T12:00:01.000Z",
+    });
+
+    const since = new Date("2026-04-23T11:59:59.000Z").getTime();
+    const res = await daemon.fetch(
+      `/dispatch/events/stream?since=${String(since)}&handoff_id=h-target`,
+      { headers: authHeaders(daemon.token) },
+    );
+
+    const { data } = await readSseFrames(res.body!, 1, 1000);
+    expect(data.map((e) => e.handoff_id)).toEqual(["h-target"]);
+  } finally {
+    daemon.stop();
+  }
+});
+
+test("kind and source filters are applied before the replay limit", async () => {
+  const daemon = startTestDaemon();
+  try {
+    const unrelated = Array.from({ length: 201 }, () => ({
+      handoff_id: "h-1",
+      source: "worker" as const,
+      kind: "heartbeat.received" as const,
+      ts: "2026-04-23T12:00:00.000Z",
+    }));
+    daemon.services.dispatchEventLog.recordBatch([
+      ...unrelated,
+      { handoff_id: "h-1", source: "worker", kind: "claim", ts: "2026-04-23T12:00:01.000Z" },
+      { handoff_id: "h-1", source: "daemon", kind: "claim", ts: "2026-04-23T12:00:02.000Z" },
+    ]);
+
+    const since = new Date("2026-04-23T11:59:59.000Z").getTime();
+    const res = await daemon.fetch(
+      `/dispatch/events/stream?since=${String(since)}&kind=claim&source=daemon`,
+      { headers: authHeaders(daemon.token) },
+    );
+
+    const { data } = await readSseFrames(res.body!, 1, 1000);
+    expect(data.map((e) => `${e.source}:${e.kind}`)).toEqual(["daemon:claim"]);
+  } finally {
+    daemon.stop();
+  }
+});

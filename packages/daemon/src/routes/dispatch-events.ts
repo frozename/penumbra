@@ -142,6 +142,9 @@ const StreamQuerySchema = z
     source: z.enum(["worker", "daemon"]).optional(),
   })
   .strict();
+type StreamQuery = z.infer<typeof StreamQuerySchema>;
+
+const REPLAY_LIMIT = 200;
 
 interface DispatchEventDbRow {
   handoff_id: string;
@@ -177,6 +180,43 @@ function hydrateRow(row: DispatchEventDbRow): DispatchEvent {
   };
 }
 
+// The filters run in SQL so the LIMIT counts matching rows only: filtering
+// after the LIMIT dropped matches that sat behind 200 unrelated rows (#717).
+function replayDispatchEvents(
+  services: Services,
+  query: StreamQuery,
+  kindFilter: Set<DispatchEventKind> | null,
+): DispatchEvent[] {
+  const where: string[] = [];
+  const params: (string | number)[] = [];
+  if (query.since !== undefined) {
+    where.push("ts >= ?");
+    params.push(new Date(query.since).toISOString());
+  }
+  if (query.handoff_id) {
+    where.push("handoff_id = ?");
+    params.push(query.handoff_id);
+  }
+  if (query.source) {
+    where.push("source = ?");
+    params.push(query.source);
+  }
+  if (kindFilter) {
+    where.push(`kind IN (${[...kindFilter].map(() => "?").join(", ")})`);
+    params.push(...kindFilter);
+  }
+  return services.db
+    .query<DispatchEventDbRow, (string | number)[]>(
+      `SELECT handoff_id, worker_id, source, kind, ts, meta_json
+       FROM dispatch_events
+       WHERE ${where.join(" AND ")}
+       ORDER BY ts ASC, id ASC
+       LIMIT ${String(REPLAY_LIMIT)}`,
+    )
+    .all(...params)
+    .map(hydrateRow);
+}
+
 export function dispatchEventsStreamRoute(req: Request, services: Services): Response {
   const url = new URL(req.url);
   const query = StreamQuerySchema.safeParse({
@@ -196,26 +236,12 @@ export function dispatchEventsStreamRoute(req: Request, services: Services): Res
     return true;
   };
 
-  const since = query.data.since;
   return sseIteratorStream({
     subscribe: () => services.dispatchEvents.subscribe(predicate),
     replay:
-      since === undefined
+      query.data.since === undefined
         ? undefined
-        : (): Iterable<DispatchEvent> => {
-            const sinceIso = new Date(since).toISOString();
-            return services.db
-              .query<DispatchEventDbRow, [string]>(
-                `SELECT handoff_id, worker_id, source, kind, ts, meta_json
-                 FROM dispatch_events
-                 WHERE ts >= ?
-                 ORDER BY ts ASC, id ASC
-                 LIMIT 200`,
-              )
-              .all(sinceIso)
-              .map(hydrateRow)
-              .filter(predicate);
-          },
+        : (): DispatchEvent[] => replayDispatchEvents(services, query.data, kindFilter),
   });
 }
 
