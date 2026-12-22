@@ -79,6 +79,27 @@ test("GET /handoffs?attribution.session= and GET /chains?attribution.session= fi
   expect(badFilter.status).toBe(400);
 });
 
+test("the completed-since count on GET /handoffs honours the attribution filter", async () => {
+  const d = open(true);
+  for (const attribution of [ROOT_ATTRIBUTION, OTHER_ATTRIBUTION]) {
+    expect((await startChain(d, { attribution })).status).toBe(200);
+  }
+  expect((await startChain(d, {})).status).toBe(200);
+  d.services.db.run("UPDATE handoffs SET status = 'completed'");
+  const done = async (filter: string): Promise<unknown> => {
+    const res = await d.call(
+      "GET",
+      `/handoffs?status=completed&since=2026-12-01T00:00:00.000Z${filter}`,
+    );
+    expect(res.status).toBe(200);
+    return ((await res.json()) as { done: unknown }).done;
+  };
+  expect(await done("")).toBe(3);
+  expect(await done("&attribution.session=ses_a")).toBe(1);
+  expect(await done("&attribution.run=run_a")).toBe(1);
+  expect(await done("&attribution.session=ses_b&attribution.run=run_a")).toBe(0);
+});
+
 test("flag off stores nothing and ignores even a malformed envelope", async () => {
   const d = open(false);
   const valid = await startChain(d, { attribution: ROOT_ATTRIBUTION });
