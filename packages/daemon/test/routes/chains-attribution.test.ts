@@ -77,6 +77,17 @@ test("GET /handoffs?attribution.session= and GET /chains?attribution.session= fi
 
   const badFilter = await d.call("GET", "/chains?attribution.session=not%20an%20id");
   expect(badFilter.status).toBe(400);
+  const badBody = (await badFilter.json()) as {
+    error: { code: string; details: { path: string[] }[] };
+  };
+  expect(badBody.error.code).toBe("invalid_input");
+  expect(badBody.error.details.map((issue) => issue.path)).toEqual([["attribution.session"]]);
+
+  const badHandoffs = await d.call("GET", "/handoffs?status=approved&attribution.run=a/b");
+  expect(badHandoffs.status).toBe(400);
+  expect(((await badHandoffs.json()) as { error: { code: string } }).error.code).toBe(
+    "validation_error",
+  );
 });
 
 test("the completed-since count on GET /handoffs honours the attribution filter", async () => {

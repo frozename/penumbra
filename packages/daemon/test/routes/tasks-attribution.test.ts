@@ -105,7 +105,12 @@ test("GET /tasks?attribution.session= filters and a child task inherits", async 
   expect(await listTaskIds(d, "attribution.run=run_a&kind=work")).toEqual(
     [childId, grandchild.body.task_id as string].sort(),
   );
-  expect((await d.call("GET", "/tasks?attribution.run=a/b")).status).toBe(400);
+  // A malformed filter answers in the route's usual query-error shape.
+  const badFilter = await d.call("GET", "/tasks?attribution.run=a/b");
+  expect(badFilter.status).toBe(400);
+  const badBody = (await badFilter.json()) as { error: unknown; details: { path: string[] }[] };
+  expect(badBody.error).toBe("invalid_input");
+  expect(badBody.details.map((issue) => issue.path)).toEqual([["attribution.run"]]);
 });
 
 test("the review task the board files for an attributed task is listed under its session", async () => {
