@@ -1279,6 +1279,7 @@ export function createDaemonFetchHandler(opts: {
       now: (): number => opts.services.clock().getTime(),
       cooldowns: opts.services.taskCooldowns?.get(),
       bus: taskEvents,
+      attributionEnabled: (): boolean => opts.services.settings.startAttribution,
       resolveAgent: (name: string): AgentDescriptor | undefined => {
         const cfg = opts.services.agentchatConfig;
         return cfg
@@ -1695,6 +1696,7 @@ function setupTaskCollaborators(opts: ServeOpts): TaskCollaborators {
     bus: taskEvents,
     resolveAgent,
     maestroSessions,
+    attributionEnabled: (): boolean => opts.services.settings.startAttribution,
     onOrchestrateCancel: (chain_handoff_id: string): void => {
       void cancelChainByHandoffId(opts.services, chain_handoff_id).catch((err: unknown) => {
         console.warn("[task.cancel] chainCancel failed", err);

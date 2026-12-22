@@ -315,6 +315,7 @@ export async function maestroSessionStartAdhocRoute(
       now: (): number => services.clock().getTime(),
       resolveAgent,
       maestroSessions,
+      attributionEnabled: (): boolean => services.settings.startAttribution,
     });
 
   const maestroCwd = getMaestroCwd(services);
