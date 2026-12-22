@@ -135,8 +135,9 @@ export const FileTaskInputSchema = z
   .strict();
 export type FileTaskInput = z.infer<typeof FileTaskInputSchema>;
 
-// The POST /tasks and POST /maestro/sessions/adhoc body: the filing input plus
-// the caller's attribution envelope, which the daemon stores beside the row.
+// The POST /tasks body: the filing input plus the caller's attribution
+// envelope, which the daemon stores beside the row. FileTaskInputSchema stays
+// attribution-free, so the MCP task_file tool surface is unchanged.
 export const FileTaskRequestSchema = FileTaskInputSchema.extend({
   attribution: AttributionSchema.optional(),
 });
