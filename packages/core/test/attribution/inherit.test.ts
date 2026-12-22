@@ -196,3 +196,51 @@ describe("task attribution inheritance", () => {
     expect(readTaskAttribution(db, child)).toEqual(OTHER_ATTRIBUTION);
   });
 });
+
+describe("review tasks the board files", () => {
+  function reviewChildren(parentId: string): string[] {
+    return db
+      .query<{ id: string }, [string]>(
+        "SELECT id FROM tasks WHERE parent_task_id = ? AND kind = 'review' ORDER BY rowid",
+      )
+      .all(parentId)
+      .map((row) => row.id);
+  }
+
+  function completeForReview(tasks: TaskWriter): string {
+    const parent = tasks.file(
+      { prompt: "implement", created_by_kind: "human", created_by_id: "op", requires_review: true },
+      { attribution: ROOT_ATTRIBUTION },
+    ).task_id;
+    const lease = tasks.lease({ task_id: parent, agent_id: "doer" });
+    tasks.complete({
+      task_id: parent,
+      lease_id: lease.lease_id,
+      result_summary: "implemented",
+      result_artifacts: [{ type: "commit", ref: "abc123" }],
+    });
+    return parent;
+  }
+
+  test("the review task and its refile copy the parent's envelope with task cleared", () => {
+    const tasks = new TaskWriter(db, { attributionEnabled: (): boolean => true });
+    const parent = completeForReview(tasks);
+    const [first] = reviewChildren(parent);
+    if (first === undefined) throw new Error("expected a review task");
+    expect(readTaskAttribution(db, first)).toEqual({ ...ROOT_ATTRIBUTION, task: null });
+
+    const lease = tasks.lease({ task_id: first, agent_id: "reviewer-1" });
+    tasks.fail({ task_id: first, lease_id: lease.lease_id, reason: "unclear" });
+    const refiled = reviewChildren(parent).filter((id) => id !== first);
+    expect(refiled).toHaveLength(1);
+    expect(readTaskAttribution(db, refiled[0] ?? "")).toEqual({ ...ROOT_ATTRIBUTION, task: null });
+  });
+
+  test("with attribution off the board's review task stores nothing", () => {
+    const tasks = new TaskWriter(db, { attributionEnabled: (): boolean => false });
+    const parent = completeForReview(tasks);
+    const [first] = reviewChildren(parent);
+    if (first === undefined) throw new Error("expected a review task");
+    expect(readTaskAttribution(db, first)).toBeNull();
+  });
+});

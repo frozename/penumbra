@@ -108,6 +108,30 @@ test("GET /tasks?attribution.session= filters and a child task inherits", async 
   expect((await d.call("GET", "/tasks?attribution.run=a/b")).status).toBe(400);
 });
 
+test("the review task the board files for an attributed task is listed under its session", async () => {
+  for (const flag of [true, false]) {
+    const d = open(flag);
+    const filed = await fileTask(d, { requires_review: true, attribution: ROOT_ATTRIBUTION });
+    expect(filed.status).toBe(201);
+    const parentId = filed.body.task_id as string;
+    const completed = await d.call("POST", `/tasks/${parentId}/complete`, {
+      result_summary: "implemented",
+    });
+    expect(completed.status).toBe(200);
+    const reviews = await listTaskIds(d, `parent_task_id=${parentId}&kind=review`);
+    expect(reviews).toHaveLength(1);
+    const reviewId = reviews[0] ?? "";
+    if (flag) {
+      expect(await taskAttribution(d, reviewId)).toEqual({ ...ROOT_ATTRIBUTION, task: null });
+      expect(await listTaskIds(d, "attribution.session=ses_a&kind=review")).toEqual([reviewId]);
+    } else {
+      expect(await taskAttribution(d, reviewId)).toBeUndefined();
+    }
+    d.stop();
+    daemon = undefined;
+  }
+});
+
 test("POST /tasks with the flag on rejects a malformed envelope and ignores a worker's", async () => {
   const d = open();
   const malformed = await fileTask(d, { attribution: { v: 1, workspace: "wsp", session: "a b" } });
