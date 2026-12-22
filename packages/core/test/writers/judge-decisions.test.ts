@@ -180,7 +180,14 @@ describe("judge_decisions shadow sink", () => {
     db.run("DROP TABLE judge_decisions");
     db.run("UPDATE db_meta SET value = '45' WHERE key = 'schema_version'");
 
-    migrate(db, { embeddingDim: 384 });
+    const buildSha = "e".repeat(40);
+    migrate(db, {
+      embeddingDim: 384,
+      migrationGate: {
+        env: { PENUMBRA_ALLOW_MIGRATE: buildSha },
+        resolveBuildCommit: () => buildSha,
+      },
+    });
 
     const table = db
       .query<

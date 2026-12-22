@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 49,
+  "schemaVersion": 50,
   "tables": {
     "agent_performance": [
       "agent_kind",
@@ -127,6 +127,9 @@
       "task_id"
     ],
     "handoffs": [
+      "attribution_json",
+      "attribution_run",
+      "attribution_session",
       "branch_base",
       "branch_name",
       "caller_cwd",
@@ -635,6 +638,9 @@
     ],
     "tasks": [
       "acceptance_criteria",
+      "attribution_json",
+      "attribution_run",
+      "attribution_session",
       "bounds_cost_cents",
       "bounds_max_sub_dispatches",
       "bounds_started_at",
@@ -713,6 +719,7 @@
     "claude_code_sessions_by_last_seen",
     "gh_outbox_status_created_at",
     "gh_outbox_task_id_status",
+    "handoffs_by_attr_session",
     "handoffs_by_conv",
     "handoffs_pending",
     "handoffs_root_by_conv",
@@ -804,6 +811,7 @@
     "task_events_task_id_at",
     "task_leases_agent_id_released_at",
     "task_leases_task_id_released_at",
+    "tasks_by_attr_session",
     "tasks_by_gh",
     "tasks_chain_id",
     "tasks_created_by_id",

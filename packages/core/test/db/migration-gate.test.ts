@@ -72,14 +72,14 @@ test("migrate refuses an older store when PENUMBRA_ALLOW_MIGRATE is not set", ()
   expect(message).toMatch(/PENUMBRA_ALLOW_MIGRATE/);
   expect(message).toMatch(/not set/);
   expect(message).toMatch(CUTOVER_DOC);
-  expect(message).not.toContain("#schema-49-to-50-cutover");
+  expect(message).toContain("#schema-49-to-50-cutover");
   expect(message).toContain(OLDER_VERSION);
   expect(message).toContain(CURRENT_VERSION);
   expect(readSchemaVersion(db)).toBe(OLDER_VERSION);
 });
 
-test("schema 50 remains deferred and the cutover runbook documents 49 to 50", () => {
-  expect(SCHEMA_VERSION).toBe(49);
+test("schema 50 is current and the cutover runbook documents 49 to 50", () => {
+  expect(SCHEMA_VERSION).toBe(50);
   expect(migrations.SCHEMA_CUTOVER_RUNBOOK).toBe("docs/operations/schema-49-cutover.md");
   const runbook = readFileSync(
     resolve(import.meta.dir, "../../../../docs/operations/schema-49-cutover.md"),

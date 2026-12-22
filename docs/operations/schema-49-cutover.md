@@ -538,13 +538,23 @@ preference:
 
 ## Schema 49 to 50 cutover
 
-Schema 50 is deferred until the testhost-versus-sandbox shadow pipeline has its
-production writer, reader, and executor in the same deployable unit. The
-current build remains at schema 49; it must not stamp a live store as schema
-50. Do not set `PENUMBRA_ALLOW_MIGRATE` to authorize this cutover before that
-pipeline is available and the schema-50 release is approved.
+A schema-50 build refuses to open a schema-49 store until
+`PENUMBRA_ALLOW_MIGRATE` names its exact commit. What the first gated boot
+does:
 
-When that release is ready, use this section for the one-way 49 to 50 cutover:
+| Step | Where | Cost on a large store |
+| --- | --- | --- |
+| `handoffs` and `tasks` gain `attribution_json`, `attribution_session`, `attribution_run` (nullable `TEXT`) | `applySchema`, additive column lists | Metadata-only `ALTER TABLE`; existing rows read NULL, nothing is backfilled |
+| `handoffs_by_attr_session`, `tasks_by_attr_session` (partial, `WHERE attribution_session IS NOT NULL`) | `ensureAttributionIndexes`, inside the boot transaction | One scan of `handoffs` and of `tasks`; the indexes start empty |
+| `shadow_pairs` table and its indexes | `applySchema49To50` | `CREATE TABLE IF NOT EXISTS`; no data is copied |
+| `db_meta.schema_version = 50` | `migrate` | One-way (step 4) |
+
+The attribution columns stay unused until `PENUMBRA_START_ATTRIBUTION=1`
+(see `docs/operations/attribution-idempotency-events.md`). Do not set
+`PENUMBRA_ALLOW_MIGRATE` to authorize this cutover before the schema-50
+release is approved.
+
+Use this section for the one-way 49 to 50 cutover:
 
 1. Verify that the exact schema-50 build includes and enables the production
    shadow writer, reader, and executor, and record its full commit as

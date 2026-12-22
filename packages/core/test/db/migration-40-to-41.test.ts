@@ -4,6 +4,16 @@ import { expect, test } from "bun:test";
 import { migrate } from "@src/db/migrations.js";
 import { loadSqliteVec } from "@src/db/sqlite-vec.js";
 
+// Re-migrating a downgraded store crosses the gated schema 50 bump.
+const BUILD_SHA = "d".repeat(40);
+const MIGRATE_OPTS = {
+  embeddingDim: 384,
+  migrationGate: {
+    env: { PENUMBRA_ALLOW_MIGRATE: BUILD_SHA },
+    resolveBuildCommit: (): string => BUILD_SHA,
+  },
+};
+
 try {
   if (process.platform === "darwin") {
     Database.setCustomSQLite("/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib");
@@ -15,7 +25,7 @@ try {
 function makeV40Db(): Database {
   const db = new Database(":memory:");
   loadSqliteVec(db);
-  migrate(db, { embeddingDim: 384 });
+  migrate(db, MIGRATE_OPTS);
   db.run("DROP TABLE IF EXISTS registrar_events");
   db.run("DROP TABLE IF EXISTS registrar_phases");
   db.run("DROP TABLE IF EXISTS registrar_entries");
@@ -32,7 +42,7 @@ test("migrate() adds the three registrar tables to a v40 database without touchi
   );
   const before = db.query("SELECT * FROM plans WHERE plan_id = 'legacy-plan'").get();
 
-  migrate(db, { embeddingDim: 384 });
+  migrate(db, MIGRATE_OPTS);
 
   const tables = db
     .query<{ name: string }, []>(
