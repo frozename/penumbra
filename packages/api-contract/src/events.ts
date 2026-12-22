@@ -15,6 +15,8 @@ export const HandoffsEventsPayloadSchema = z
 
 export const TasksEventsPayloadSchema = z
   .object({
+    // task_events row id; absent on frames not backed by a row id.
+    id: z.number().int().positive().optional(),
     task_id: z.string(),
     at: z.number(),
     kind: z.string(),
