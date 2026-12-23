@@ -1,8 +1,10 @@
-import { ConversationTurnResponseSchema } from "@penumbra/api-contract";
+import { ConversationTurnResponseSchema, type HandoffContinuation } from "@penumbra/api-contract";
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 
 import { probeBranch } from "@src/routes/chains-branch-precheck.js";
+import { chainStartFromInput } from "@src/routes/chains.js";
+import { continuationsFor } from "@src/routes/conversation-continuation.js";
 
 import {
   type AttributionDaemon,
@@ -222,6 +224,49 @@ describe("POST /conversations/:id/turns", () => {
       agent_session_id: null,
       reason: "agent_without_session_load",
     });
+  });
+
+  test("a plan made for another seat than routing picks is re-planned for the routed seat", async () => {
+    const d = open();
+    const prior = await startPrior(d);
+    finish(d, prior.handoff_id);
+    const plan: HandoffContinuation = {
+      v: 1,
+      continues_handoff_id: prior.handoff_id,
+      resume: "prefer",
+      agent: "seat-gone",
+      agent_session_id: "sess-1",
+      planned: "resume",
+      reason: null,
+    };
+    const start = (continuation: HandoffContinuation): Promise<Response> =>
+      chainStartFromInput({ initial_agent: MAESTRO_AGENT, message: "m" }, d.services, {
+        continuation,
+      });
+
+    const res = await start(plan);
+    expect(res.status).toBe(200);
+    const { handoff_id } = (await res.json()) as { handoff_id: string };
+    expect(continuationsFor(d.services, [handoff_id]).get(handoff_id)).toEqual({
+      ...plan,
+      agent: MAESTRO_AGENT,
+      agent_session_id: null,
+      planned: "replay",
+      reason: "agent_changed",
+    });
+
+    const before = d.services.db
+      .query<{ n: number }, []>("SELECT COUNT(*) AS n FROM handoffs")
+      .get()?.n;
+    const refused = await start({ ...plan, resume: "require" });
+    expect(refused.status).toBe(409);
+    expect(((await refused.json()) as { error: unknown }).error).toMatchObject({
+      code: "resume_unsupported",
+      reason: "agent_changed",
+    });
+    expect(
+      d.services.db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM handoffs").get()?.n,
+    ).toBe(before);
   });
 
   test("resume never replays even when a loadable session exists", async () => {
