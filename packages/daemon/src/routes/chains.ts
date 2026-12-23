@@ -101,7 +101,13 @@ interface RouterHarnessHints {
   dispatchKind?: string;
   tool_free?: boolean;
   permission_profile?: PermissionProfile;
+  expiringCreditWithheld?: string;
 }
+
+// A retry under a classifier-declined parent routes as with
+// prefer_expiring_credit off: a boost onto a project-scoped seat would make
+// the decline fallback move it and chain start refuse scoped_fallback_denied.
+const DECLINED_PARENT_CREDIT_REASON = "parent handoff was declined by the provider classifier";
 
 type AgentChatConfigLike = {
   agents?: {
@@ -868,18 +874,26 @@ function rejectUnknownAgent(
   );
 }
 
+/** The parent handoff id when this start is a classifier-decline retry, else null. */
+function classifierDeclinedParentId(
+  input: ChainStartRequestWithLongLived,
+  services: Services,
+): string | null {
+  if (!input.parent_handoff_id || !input.task_type) return null;
+  return parentClassifierDeclined(services, input.parent_handoff_id)
+    ? input.parent_handoff_id
+    : null;
+}
+
 function applyClassifierDeclineFallback(
   input: ChainStartRequestWithLongLived,
   services: Services,
+  declinedParentId: string | null,
 ): { fallbackAgent: string | undefined; response: Response | null } {
-  if (
-    !input.parent_handoff_id ||
-    !input.task_type ||
-    !parentClassifierDeclined(services, input.parent_handoff_id)
-  ) {
+  if (declinedParentId === null) {
     return { fallbackAgent: undefined, response: null };
   }
-  if (hasClassifierDeclinedAncestor(services, input.parent_handoff_id)) {
+  if (hasClassifierDeclinedAncestor(services, declinedParentId)) {
     return {
       fallbackAgent: undefined,
       response: json(
@@ -1720,6 +1734,7 @@ function resolveRoutingWithFallbacks(
   const { forceExactAgent } = stripped;
   const requestedAgent = initialAgent;
   let routingResolutionReason: string | null = null;
+  const declinedParentId = classifierDeclinedParentId(input, services);
 
   const {
     route: initialRoute,
@@ -1737,6 +1752,9 @@ function resolveRoutingWithFallbacks(
       dispatchKind: input.dispatch_kind,
       tool_free: input.tool_free,
       permission_profile: input.permission_profile,
+      ...(declinedParentId === null
+        ? {}
+        : { expiringCreditWithheld: DECLINED_PARENT_CREDIT_REASON }),
     },
   });
   let route = initialRoute;
@@ -1787,7 +1805,7 @@ function resolveRoutingWithFallbacks(
     routingResolutionReason = "role_route";
   }
 
-  const classifierFallback = applyClassifierDeclineFallback(input, services);
+  const classifierFallback = applyClassifierDeclineFallback(input, services, declinedParentId);
   if (classifierFallback.response) {
     return {
       response: classifierFallback.response,

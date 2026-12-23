@@ -130,6 +130,9 @@ export interface RouterRoutingHints {
   // Forwarded to routeAgent's permission-profile hard filter; absent keeps
   // the handoff chain-hop caller (handoffs.ts) byte-identical.
   permission_profile?: PermissionProfile;
+  // prefer_expiring_credit: the caller withholds every credit boost on this
+  // route for the given reason, so the route ranks as with the policy off.
+  expiringCreditWithheld?: string;
   // Populated as a side effect when the router computes a decision. Needed
   // because chain_start mints handoff_id AFTER routing resolves (chains.ts
   // :1531 vs :1542), so the caller can't get a decisionId-bearing return
@@ -357,6 +360,7 @@ export function resolveSingleRoute(
       taskType: resolvedTaskType,
       candidates: agents.map((agent) => agent.name),
       localOnly: hints?.localOnly,
+      withheldReason: hints?.expiringCreditWithheld,
     },
     activeBiases,
   );

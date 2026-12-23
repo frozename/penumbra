@@ -290,10 +290,14 @@ describe("classifier-decline fallback with prefer_expiring_credit", () => {
     expect(outcomes[1]).toEqual(outcomes[0]);
   });
 
-  test("the scoped-fallback guard still refuses to move a credit-steered route off its scoped seat", async () => {
-    const svc = services("capable_roles");
-    const outcome = await start(svc, "proj", { parent_handoff_id: seedDeclinedParent(svc) });
-    expect(outcome).toEqual({ status: 503, code: "scoped_fallback_denied", toAgent: null });
+  test("inside the seat's allowlist a retry under a declined parent is not credit-steered", async () => {
+    const outcomes: StartOutcome[] = [];
+    for (const policy of ["off", "capable_roles"] as const) {
+      const svc = services(policy);
+      outcomes.push(await start(svc, "proj", { parent_handoff_id: seedDeclinedParent(svc) }));
+    }
+    expect(outcomes[0]).toEqual({ status: 200, code: null, toAgent: "alpha" });
+    expect(outcomes[1]).toEqual(outcomes[0]);
   });
 
   test("an exact scoped-seat dispatch is refused the same way with the policy on or off", async () => {

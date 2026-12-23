@@ -130,10 +130,29 @@ function partitionBySlot(
   return { boosts, withheld };
 }
 
+function withholdAll(
+  eligible: readonly ExpiringCreditBoost[],
+  reason: string,
+): { boosts: ExpiringCreditBoost[]; withheld: ExpiringCreditWithheld[] } {
+  return {
+    boosts: [],
+    withheld: eligible.map((boost) => ({ agent: boost.agent, pool_id: boost.pool_id, reason })),
+  };
+}
+
+export interface ExpiringCreditRouteInput {
+  role: string;
+  taskType: string;
+  candidates: readonly string[];
+  localOnly?: boolean;
+  /** Set by the caller to withhold every boost on this route, with the reason recorded. */
+  withheldReason?: string;
+}
+
 /** null when the policy is off, the route is local-only, or the evaluation failed. */
 export function expiringCreditForRoute(
   services: Services,
-  route: { role: string; taskType: string; candidates: readonly string[]; localOnly?: boolean },
+  route: ExpiringCreditRouteInput,
   activeBiases: RoutingBias[] | undefined,
 ): ExpiringCreditRouting | null {
   const config = services.agentchatConfig?.prefer_expiring_credit;
@@ -142,7 +161,10 @@ export function expiringCreditForRoute(
   try {
     const { view, seats } = currentCreditPolicy(services, activeBiases);
     const eligible = expiringCreditBoosts(view, seats, route);
-    const { boosts, withheld } = partitionBySlot(services, eligible, config.pools);
+    const { boosts, withheld } =
+      route.withheldReason === undefined
+        ? partitionBySlot(services, eligible, config.pools)
+        : withholdAll(eligible, route.withheldReason);
     const unknown = unknownCreditPools(view, seats, route);
     const biases =
       boosts.length === 0

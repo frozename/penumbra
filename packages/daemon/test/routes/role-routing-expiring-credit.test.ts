@@ -373,6 +373,25 @@ describe("resolveSingleRoute with prefer_expiring_credit", () => {
     );
   });
 
+  test("a caller-withheld route gets no preference and records why", () => {
+    seedHistory();
+    writeStatus();
+    const svc = services({ policy: "capable_roles" });
+    svc.taskRouterConfig = TaskRouterConfigSchema.parse({ mode: "auto" });
+    svc.modelAliasMap = {};
+    const sink: RouterDecisionSink = { decision: null };
+
+    expect(
+      review(svc, { decisionSink: sink, expiringCreditWithheld: "parent handoff was declined" }),
+    ).toBe("alpha");
+    expect(sink.decision?.factors).toContainEqual({
+      name: `${INCLUDED}.expiring_credit_withheld`,
+      rawValue: "pool review-a: parent handoff was declined",
+      source: "harness",
+    });
+    expect(review(services({ policy: "capable_roles" }))).toBe(INCLUDED);
+  });
+
   test("auto mode records expiring_credit on the routing decision", () => {
     seedHistory();
     writeStatus();
