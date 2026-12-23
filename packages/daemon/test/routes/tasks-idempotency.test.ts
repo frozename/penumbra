@@ -119,7 +119,7 @@ test("a refused filing stores no key and a retry files the task", async () => {
   expect((await fileTask(d, { ...FILING, unknown_field: 1 })).status).toBe(400);
   const filed = await fileTask(d);
   expect(filed.status).toBe(201);
-  expect(findStartKey(d.services.db, "task_file", KEY)?.id).toBe(filed.body.task_id);
+  expect(findStartKey(d.services.db, "task_file", KEY)?.id).toBe(filed.body.task_id as string);
 });
 
 test("invalid key format returns 400 and files nothing", async () => {
@@ -157,7 +157,7 @@ test("flag off ignores the header and shadow records start.idempotency_shadow", 
     expect(result.body.idempotent).toBeUndefined();
   }
   expect(count(shadow, "SELECT COUNT(*) AS n FROM tasks")).toBe(3);
-  expect(findStartKey(shadow.services.db, "task_file", KEY)?.id).toBe(first.body.task_id);
+  expect(findStartKey(shadow.services.db, "task_file", KEY)?.id).toBe(first.body.task_id as string);
   const events = shadow.services.db
     .query<{ handoff_id: string; meta_json: string }, []>(
       "SELECT handoff_id, meta_json FROM dispatch_events WHERE kind = 'start.idempotency_shadow' ORDER BY id",
@@ -166,11 +166,11 @@ test("flag off ignores the header and shadow records start.idempotency_shadow", 
     .map((row) => ({ id: row.handoff_id, meta: JSON.parse(row.meta_json) as unknown }));
   expect(events).toEqual([
     {
-      id: first.body.task_id,
+      id: first.body.task_id as string,
       meta: { route: "tasks.file", decision: "replay", original_kind: "task" },
     },
     {
-      id: first.body.task_id,
+      id: first.body.task_id as string,
       meta: { route: "tasks.file", decision: "reuse_conflict", original_kind: "task" },
     },
   ]);

@@ -191,7 +191,9 @@ test("a guard rejection stores no key and a retry executes", async () => {
   const retried = await start(d);
   expect(retried.status).toBe(200);
   expect(retried.body.idempotent).toBeUndefined();
-  expect(findStartKey(d.services.db, "chain_start", KEY)?.id).toBe(retried.body.handoff_id);
+  expect(findStartKey(d.services.db, "chain_start", KEY)?.id).toBe(
+    retried.body.handoff_id as string,
+  );
 });
 
 test("invalid key format returns 400", async () => {
@@ -230,7 +232,7 @@ test("shadow mode executes and records start.idempotency_shadow", async () => {
   const d = open("shadow");
   const first = await start(d);
   expect(first.status).toBe(200);
-  expect(findStartKey(d.services.db, "chain_start", KEY)?.id).toBe(first.body.handoff_id);
+  expect(findStartKey(d.services.db, "chain_start", KEY)?.id).toBe(first.body.handoff_id as string);
   expect(shadowEvents(d)).toEqual([]);
 
   const again = await start(d);
@@ -306,7 +308,9 @@ test("rollback rehearsal: a restart with the flag off ignores stored keys, and o
     expect(ignored.status).toBe(200);
     expect(ignored.body.idempotent).toBeUndefined();
     expect(ignored.body.handoff_id).not.toBe(first.body.handoff_id);
-    expect(findStartKey(off.services.db, "chain_start", KEY)?.id).toBe(first.body.handoff_id);
+    expect(findStartKey(off.services.db, "chain_start", KEY)?.id).toBe(
+      first.body.handoff_id as string,
+    );
     off.stop();
 
     const again = open("on", false, store);
