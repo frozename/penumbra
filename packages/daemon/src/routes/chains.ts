@@ -52,6 +52,7 @@ import { json } from "./_helpers.js";
 import { chainStartAdmissionDrainGuard } from "./admission-drain.js";
 import { availableBranchNameBestEffort } from "./chains-branch-precheck.js";
 import { continuationForRoutedAgent, recordContinuation } from "./conversation-continuation.js";
+import { type CreditSlotReservation, reserveCreditSlot } from "./credit-slots.js";
 import {
   ambientStarterRequirement,
   conversationJoinIsolationRefusal,
@@ -102,7 +103,13 @@ interface RouterHarnessHints {
   dispatchKind?: string;
   tool_free?: boolean;
   permission_profile?: PermissionProfile;
+  expiringCreditWithheld?: string;
 }
+
+// A retry under a classifier-declined parent routes as with
+// prefer_expiring_credit off: a boost onto a project-scoped seat would make
+// the decline fallback move it and chain start refuse scoped_fallback_denied.
+const DECLINED_PARENT_CREDIT_REASON = "parent handoff was declined by the provider classifier";
 
 type AgentChatConfigLike = {
   agents?: {
@@ -872,18 +879,26 @@ function rejectUnknownAgent(
   );
 }
 
+/** The parent handoff id when this start is a classifier-decline retry, else null. */
+function classifierDeclinedParentId(
+  input: ChainStartRequestWithLongLived,
+  services: Services,
+): string | null {
+  if (!input.parent_handoff_id || !input.task_type) return null;
+  return parentClassifierDeclined(services, input.parent_handoff_id)
+    ? input.parent_handoff_id
+    : null;
+}
+
 function applyClassifierDeclineFallback(
   input: ChainStartRequestWithLongLived,
   services: Services,
+  declinedParentId: string | null,
 ): { fallbackAgent: string | undefined; response: Response | null } {
-  if (
-    !input.parent_handoff_id ||
-    !input.task_type ||
-    !parentClassifierDeclined(services, input.parent_handoff_id)
-  ) {
+  if (declinedParentId === null) {
     return { fallbackAgent: undefined, response: null };
   }
-  if (hasClassifierDeclinedAncestor(services, input.parent_handoff_id)) {
+  if (hasClassifierDeclinedAncestor(services, declinedParentId)) {
     return {
       fallbackAgent: undefined,
       response: json(
@@ -1728,6 +1743,7 @@ function resolveRoutingWithFallbacks(
   const { forceExactAgent } = stripped;
   const requestedAgent = initialAgent;
   let routingResolutionReason: string | null = null;
+  const declinedParentId = classifierDeclinedParentId(input, services);
 
   const {
     route: initialRoute,
@@ -1745,6 +1761,9 @@ function resolveRoutingWithFallbacks(
       dispatchKind: input.dispatch_kind,
       tool_free: input.tool_free,
       permission_profile: input.permission_profile,
+      ...(declinedParentId === null
+        ? {}
+        : { expiringCreditWithheld: DECLINED_PARENT_CREDIT_REASON }),
     },
   });
   let route = initialRoute;
@@ -1795,7 +1814,7 @@ function resolveRoutingWithFallbacks(
     routingResolutionReason = "role_route";
   }
 
-  const classifierFallback = applyClassifierDeclineFallback(input, services);
+  const classifierFallback = applyClassifierDeclineFallback(input, services, declinedParentId);
   if (classifierFallback.response) {
     return {
       response: classifierFallback.response,
@@ -1974,7 +1993,18 @@ export async function chainStartInternal(
   if (retirementResponse) return retirementResponse;
   const drainResponse = chainStartAdmissionDrainGuard(services, input);
   if (drainResponse) return drainResponse;
-  return await startActiveChain(input, services, opts);
+  // prefer_expiring_credit: from routing until its handoff row is written, a
+  // start counts against its routed seat so parallel starts see it.
+  const creditSlot: CreditSlotHold = { reservation: null };
+  try {
+    return await startActiveChain(input, services, { ...opts, creditSlot });
+  } finally {
+    creditSlot.reservation?.release();
+  }
+}
+
+interface CreditSlotHold {
+  reservation: CreditSlotReservation | null;
 }
 
 function rejectCooledAnalyzer(
@@ -2050,18 +2080,30 @@ function chainSeatGate(
   return null;
 }
 
+interface StartActiveChainOpts extends ChainStartInternalOpts {
+  creditSlot?: CreditSlotHold;
+}
+
+/** Applies the permission-profile default and inheritance; a Response refuses the start. */
+function resolveStartPermissionProfile(
+  input: ChainStartRequestWithLongLived,
+  services: Services,
+): Response | null {
+  applyPermissionProfileDefault(input);
+  return (
+    applyParentProfileInheritance(input, services) ?? rejectUnsupportedPermissionProfile(input)
+  );
+}
+
 // eslint-disable-next-line sonarjs/cognitive-complexity -- Preserve chain-start orchestration while grandfathering its pre-existing complexity.
 async function startActiveChain(
   input: ChainStartRequestWithLongLived,
   services: Services,
-  opts?: ChainStartInternalOpts,
+  opts?: StartActiveChainOpts,
 ): Promise<Response> {
   const applyMaestroBudgetGate = opts?.applyMaestroBudgetGate ?? false;
-  applyPermissionProfileDefault(input);
-  const parentInheritanceResponse = applyParentProfileInheritance(input, services);
-  if (parentInheritanceResponse) return parentInheritanceResponse;
-  const unsupportedProfileResponse = rejectUnsupportedPermissionProfile(input);
-  if (unsupportedProfileResponse) return unsupportedProfileResponse;
+  const profileResponse = resolveStartPermissionProfile(input, services);
+  if (profileResponse) return profileResponse;
 
   const explicitProjectIdResponse = enforceExplicitProjectIdGate(input, services);
   if (explicitProjectIdResponse) return explicitProjectIdResponse;
@@ -2130,6 +2172,7 @@ async function startActiveChain(
     routingResolutionReason,
     routingDecision,
   } = routing;
+  if (opts?.creditSlot) opts.creditSlot.reservation = reserveCreditSlot(services, routedAgent);
 
   const scope = services.agentchatConfig?.agents?.find(
     (a) => a.name === routedAgent,
