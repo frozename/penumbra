@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import type { TerminalSandboxMode } from "./sandbox-config.js";
 
+import { mirroredDependencyRoots } from "./terminal-sandbox-dependencies.js";
 import {
   canonicalizePath,
   resolveWorktreeGitDirs,
@@ -123,6 +124,7 @@ function gitExecutableStateDeny(params: ProfileParams, git: WorktreeGitDirs | un
 
 interface ProfileParts {
   params: ProfileParams;
+  worktreeRoot: string;
   writable: string[];
   git: WorktreeGitDirs | undefined;
   tail: string[];
@@ -139,8 +141,14 @@ function writeConfinedProfile({ params, writable, git, tail }: ProfileParts): st
   ];
 }
 
+function indexedSubpaths(params: ProfileParams, prefix: string, roots: Iterable<string>): string[] {
+  return [...roots].map((root, index) =>
+    params.filter("subpath", `${prefix}_${String(index)}`, root),
+  );
+}
+
 async function readConfinedProfile(
-  { params, writable, git, tail }: ProfileParts,
+  { params, worktreeRoot, writable, git, tail }: ProfileParts,
   opts: TerminalSandboxTemplateOpts,
 ): Promise<string[]> {
   const runtime = await params.canonicalFilters("subpath", RUNTIME_PATHS);
@@ -151,10 +159,9 @@ async function readConfinedProfile(
     ...runtime,
     ...(await params.canonicalFilters("literal", LITERAL_DIRS)),
     ...params.filters("literal", READ_DEVICES),
-    ...[...roots].map((root, index) =>
-      params.filter("subpath", `TOOLCHAIN_ROOT_${String(index)}`, root),
-    ),
+    ...indexedSubpaths(params, "TOOLCHAIN_ROOT", roots),
     ...(git === undefined ? [] : [params.filter("subpath", "GIT_COMMON_DIR", git.commonDir)]),
+    ...indexedSubpaths(params, "DEPENDENCY_ROOT", await mirroredDependencyRoots(worktreeRoot, git)),
   ];
   return [
     "(version 1)",
@@ -193,12 +200,11 @@ export async function createTerminalSandboxTemplate(
   const denyRoots = await Promise.all((opts.permissionDenyRoots ?? []).map(canonicalizePath));
   const tail = [
     ...gitExecutableStateDeny(params, git),
-    ...denyRoots.map(
-      (root, index) =>
-        `(deny file-write* ${params.filter("subpath", `DENY_ROOT_${String(index)}`, root)})`,
+    ...indexedSubpaths(params, "DENY_ROOT", denyRoots).map(
+      (filter) => `(deny file-write* ${filter})`,
     ),
   ];
-  const parts = { params, writable, git, tail };
+  const parts = { params, worktreeRoot, writable, git, tail };
   const lines =
     opts.mode === "write_confined"
       ? writeConfinedProfile(parts)

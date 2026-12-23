@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -11,7 +11,10 @@ import {
   type TerminalSandboxTemplateOpts,
 } from "@src/worker/terminal-sandbox.js";
 
-import { withLinkedGitWorktree } from "../helpers/git-worktree-fixture.js";
+import {
+  seedMirroredDependencies,
+  withLinkedGitWorktree,
+} from "../helpers/git-worktree-fixture.js";
 
 async function isDirectory(path: string): Promise<boolean> {
   return await stat(path).then(
@@ -243,6 +246,114 @@ describe("createTerminalSandboxProfile", () => {
     expect(spec.profile).toContain('(deny file-write* (subpath (param "DENY_ROOT_0")))');
     expect(spec.params.DENY_ROOT_0).toBe(await realpath(denyRoot));
     expect(spec.profile).not.toContain(await realpath(denyRoot));
+  });
+});
+
+describe("read_confined grants for a linked symlink_mirror worktree", () => {
+  async function readConfinedSpec(worktreeRoot: string): Promise<TerminalSandboxProfileSpec> {
+    return await createTerminalSandboxProfile({
+      mode: "read_confined",
+      worktreeRoot,
+      terminalPath: "/usr/bin:/bin",
+      tmpDir: fixtureRoot,
+    });
+  }
+
+  function paramsWithPrefix(spec: TerminalSandboxProfileSpec, prefix: string): string[] {
+    return Object.entries(spec.params)
+      .filter(([key]) => key.startsWith(prefix))
+      .map(([, value]) => value);
+  }
+
+  function ruleFor(spec: TerminalSandboxProfileSpec, operation: string): string {
+    return spec.profile.split("\n").find((line) => line.startsWith(`(allow ${operation} `)) ?? "";
+  }
+
+  test("reads, but never writes, the git common dir", async () => {
+    await withLinkedGitWorktree(async ({ worktreeRoot, commonDir }) => {
+      const spec = await readConfinedSpec(worktreeRoot);
+      try {
+        expect(spec.params.GIT_COMMON_DIR).toBe(commonDir);
+        expect(ruleFor(spec, "file-read-data")).toContain('(subpath (param "GIT_COMMON_DIR"))');
+        expect(ruleFor(spec, "file-write*")).not.toContain("GIT_COMMON_DIR");
+        expect(spec.profile).not.toContain(commonDir);
+      } finally {
+        await spec.cleanup();
+      }
+    });
+  });
+
+  test("reads the mirrored node_modules target and the workspace packages it links to", async () => {
+    await withLinkedGitWorktree(async ({ mainRoot, worktreeRoot }) => {
+      await seedMirroredDependencies(mainRoot, worktreeRoot);
+      const spec = await readConfinedSpec(worktreeRoot);
+      try {
+        expect(paramsWithPrefix(spec, "DEPENDENCY_ROOT_")).toEqual([
+          join(mainRoot, "node_modules"),
+          join(mainRoot, "packages", "fixture-lib"),
+        ]);
+        expect(ruleFor(spec, "file-read-data")).toContain('(subpath (param "DEPENDENCY_ROOT_1"))');
+        expect(ruleFor(spec, "file-write*")).not.toContain("DEPENDENCY_ROOT");
+      } finally {
+        await spec.cleanup();
+      }
+    });
+  });
+
+  test("reads a workspace's mirrored node_modules", async () => {
+    await withLinkedGitWorktree(async ({ mainRoot, worktreeRoot }) => {
+      const mainModules = join(mainRoot, "packages", "app", "node_modules");
+      await mkdir(mainModules, { recursive: true });
+      await mkdir(join(worktreeRoot, "packages", "app"), { recursive: true });
+      await writeFile(
+        join(worktreeRoot, "package.json"),
+        JSON.stringify({ workspaces: ["packages/*"] }),
+        "utf8",
+      );
+      await symlink(mainModules, join(worktreeRoot, "packages", "app", "node_modules"), "dir");
+      const spec = await readConfinedSpec(worktreeRoot);
+      try {
+        expect(paramsWithPrefix(spec, "DEPENDENCY_ROOT_")).toEqual([mainModules]);
+      } finally {
+        await spec.cleanup();
+      }
+    });
+  });
+
+  test("ignores node_modules links that name the main checkout itself or leave it", async () => {
+    await withLinkedGitWorktree(async ({ mainRoot, worktreeRoot }) => {
+      const outside = await realpath(await mkdtemp(join(fixtureRoot, "outside-modules-")));
+      const outsideModules = join(outside, "node_modules");
+      await mkdir(outsideModules);
+      await mkdir(join(worktreeRoot, "a"), { recursive: true });
+      await writeFile(
+        join(worktreeRoot, "package.json"),
+        JSON.stringify({ workspaces: ["a", "../escape"] }),
+        "utf8",
+      );
+      await symlink(mainRoot, join(worktreeRoot, "node_modules"), "dir");
+      await symlink(outsideModules, join(worktreeRoot, "a", "node_modules"), "dir");
+      const spec = await readConfinedSpec(worktreeRoot);
+      try {
+        expect(paramsWithPrefix(spec, "DEPENDENCY_ROOT_")).toEqual([]);
+      } finally {
+        await spec.cleanup();
+      }
+    });
+  });
+
+  test("grants no dependency roots outside a linked worktree", async () => {
+    const plain = await realpath(await mkdtemp(join(fixtureRoot, "plain-modules-")));
+    const elsewhere = await realpath(await mkdtemp(join(fixtureRoot, "elsewhere-modules-")));
+    await mkdir(join(elsewhere, "node_modules"));
+    await symlink(join(elsewhere, "node_modules"), join(plain, "node_modules"), "dir");
+    const spec = await readConfinedSpec(plain);
+    try {
+      expect(paramsWithPrefix(spec, "DEPENDENCY_ROOT_")).toEqual([]);
+      expect(spec.params.GIT_COMMON_DIR).toBeUndefined();
+    } finally {
+      await spec.cleanup();
+    }
   });
 });
 

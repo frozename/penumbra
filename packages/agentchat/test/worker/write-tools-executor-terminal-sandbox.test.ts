@@ -8,7 +8,11 @@ import { DEFAULT_SANDBOX_CONFIG, type TerminalSandboxMode } from "@src/worker/sa
 import { SandboxUnavailableError } from "@src/worker/sandbox-spawn.js";
 import type { WriteToolsExecutor } from "@src/worker/write-tools-executor.js";
 
-import { FIXTURE_GIT_IDENTITY, withLinkedGitWorktree } from "../helpers/git-worktree-fixture.js";
+import {
+  FIXTURE_GIT_IDENTITY,
+  seedMirroredDependencies,
+  withLinkedGitWorktree,
+} from "../helpers/git-worktree-fixture.js";
 import { withSandboxedExecutor } from "../helpers/sandbox-fixtures.js";
 
 const CTX = { toolName: "terminal.create", rawInput: {}, dispatchId: "d-test" } as const;
@@ -213,6 +217,55 @@ describe.skipIf(process.platform !== "darwin")(
         );
       });
     }
+
+    test("read_confined runs git and resolves mirrored dependencies in a linked worktree", async () => {
+      const toolchainDir = dirname(process.execPath);
+      await withLinkedGitWorktree(async ({ mainRoot, worktreeRoot, git }) => {
+        await seedMirroredDependencies(mainRoot, worktreeRoot);
+        await writeFile(join(mainRoot, "secret.txt"), "secret-value", "utf8");
+        await writeFile(
+          join(worktreeRoot, "mirror.test.ts"),
+          [
+            'import { expect, test } from "bun:test";',
+            'import { dep } from "fixture-dep";',
+            'import { lib } from "@fixture/lib";',
+            'test("mirrored", () => expect(dep + lib).toBe(42));',
+            "",
+          ].join("\n"),
+          "utf8",
+        );
+        await withSandboxedExecutor(
+          async ({ executor }) => {
+            const status = await runTerminal(executor, ["git", "status", "--porcelain"]);
+            expect(status.exitCode).toBe(0);
+            expect(status.output).toContain("?? mirror.test.ts");
+
+            const log = await runTerminal(executor, ["git", "log", "--format=%s"]);
+            expect(log.exitCode).toBe(0);
+            expect(log.output.trim()).toBe("fixture");
+
+            const tests = await runTerminal(executor, ["bun", "test", "mirror.test.ts"]);
+            expect(tests.output).toContain("1 pass");
+            expect(tests.exitCode).toBe(0);
+
+            const canary = await runTerminal(executor, ["cat", join(mainRoot, "secret.txt")]);
+            expect(canary.exitCode).not.toBe(0);
+            expect(canary.output).not.toContain("secret-value");
+
+            const add = await runTerminal(executor, ["git", "add", "mirror.test.ts"]);
+            expect(add.exitCode).not.toBe(0);
+            expect(git(worktreeRoot, "diff", "--cached", "--name-only")).toBe("");
+          },
+          {
+            worktreeRoot,
+            sandboxConfigOverrides: {
+              terminalSandbox: "read_confined",
+              path: `${toolchainDir}:${DEFAULT_SANDBOX_CONFIG.path}`,
+            },
+          },
+        );
+      });
+    });
 
     test("write_confined commits in a linked git worktree", async () => {
       await withLinkedGitWorktree(async ({ mainRoot, worktreeRoot, git }) => {

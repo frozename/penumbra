@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -48,4 +48,28 @@ export async function withLinkedGitWorktree<T>(
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+}
+
+/**
+ * The symlink_mirror layout: the worktree's node_modules links to the main
+ * checkout's, where a third-party package is a real directory and a workspace
+ * package is a relative link back into the main checkout's packages/.
+ */
+export async function seedMirroredDependencies(
+  mainRoot: string,
+  worktreeRoot: string,
+): Promise<void> {
+  const dep = join(mainRoot, "node_modules", "fixture-dep");
+  const lib = join(mainRoot, "packages", "fixture-lib");
+  await mkdir(dep, { recursive: true });
+  await mkdir(lib, { recursive: true });
+  await mkdir(join(mainRoot, "node_modules", "@fixture"), { recursive: true });
+  const manifest = (name: string): string =>
+    JSON.stringify({ name, version: "1.0.0", main: "index.js" });
+  await writeFile(join(dep, "package.json"), manifest("fixture-dep"), "utf8");
+  await writeFile(join(dep, "index.js"), "module.exports = { dep: 40 };\n", "utf8");
+  await writeFile(join(lib, "package.json"), manifest("@fixture/lib"), "utf8");
+  await writeFile(join(lib, "index.js"), "module.exports = { lib: 2 };\n", "utf8");
+  await symlink("../../packages/fixture-lib", join(mainRoot, "node_modules", "@fixture", "lib"));
+  await symlink(join(mainRoot, "node_modules"), join(worktreeRoot, "node_modules"), "dir");
 }
