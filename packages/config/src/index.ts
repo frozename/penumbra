@@ -14,6 +14,7 @@ export {
   getSessionExtractMaxCharsPerChunk,
   getSessionExtractMaxChunks,
   getUpdateEnv,
+  isConversationEventsEnabled,
   isMcpInvocationLogEnabled,
   type JobResourceEnv,
   parseEnv,

@@ -107,6 +107,10 @@ import {
   chainsStartRoute,
   chainStartInternal,
 } from "./routes/chains.js";
+import {
+  conversationEventsRoute,
+  conversationEventsStreamRoute,
+} from "./routes/conversation-events.js";
 import { conversationStreamRoute } from "./routes/conversation-stream.js";
 import { conversationsCancelRoute } from "./routes/conversations.js";
 import {
@@ -965,6 +969,13 @@ const ROUTES: Route[] = [
   // conversation stream
   regexRoute("GET", /^\/conversations\/([^/]+)\/stream$/, (req, ctx, id) =>
     conversationStreamRoute(req, id, ctx.services),
+  ),
+  // durable conversation events (PENUMBRA_CONVERSATION_EVENTS; 404 when off)
+  regexRoute("GET", /^\/conversations\/([^/]+)\/events$/, (req, ctx, id) =>
+    conversationEventsRoute(req, id, ctx.services),
+  ),
+  regexRoute("GET", /^\/conversations\/([^/]+)\/events\/stream$/, (req, ctx, id) =>
+    conversationEventsStreamRoute(req, id, ctx.services),
   ),
   // handoff events + worker control
   staticRoute("GET", "/handoffs/events", (req, ctx) => handoffsEventsRoute(req, ctx.services)),
