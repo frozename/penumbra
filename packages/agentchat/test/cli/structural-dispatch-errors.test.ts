@@ -32,3 +32,11 @@ test("execution_group_fenced before the child stderr tail still classifies as fe
   expect(isExecutionGroupFencedErrorMessage(message)).toBe(true);
   expect(isNonRetryableStructuralErrorMessage(message)).toBe(true);
 });
+
+test("resume_unsupported is a non-retryable structural dispatch error", () => {
+  expect(
+    isNonRetryableStructuralErrorMessage(
+      "resume_unsupported: the prior agent session cannot be resumed",
+    ),
+  ).toBe(true);
+});

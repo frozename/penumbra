@@ -38,6 +38,9 @@ export const SettingsSchema = z.object({
   // #715: PENUMBRA_START_IDEMPOTENCY. off ignores the Idempotency-Key header;
   // shadow stores keys and records what on would have answered.
   startIdempotency: z.enum(["off", "shadow", "on"]).default("off"),
+  // PENUMBRA_CHAIN_CONTINUE_ENABLED. Off: POST /conversations/:id/turns
+  // answers 404 and no follow-up turn is created.
+  chainContinue: z.boolean().default(false),
   // PENUMBRA_CONTRACT_HANDSHAKE. On: /health adds the contract block (API
   // contract version and enabled features). Off: /health is unchanged.
   contractHandshake: z.boolean().default(false),
@@ -66,6 +69,7 @@ const envKeyFor: Record<keyof Settings, string> = {
   workerHeldCooldownMinutes: "PENUMBRA_WORKER_HELD_COOLDOWN_MINUTES",
   startAttribution: "PENUMBRA_START_ATTRIBUTION",
   startIdempotency: "PENUMBRA_START_IDEMPOTENCY",
+  chainContinue: "PENUMBRA_CHAIN_CONTINUE_ENABLED",
   contractHandshake: "PENUMBRA_CONTRACT_HANDSHAKE",
 };
 
@@ -89,6 +93,7 @@ const parsers: Record<keyof Settings, (raw: string) => unknown> = {
   workerHeldCooldownMinutes: Number,
   startAttribution: (s) => (s === "1" ? true : s === "0" ? false : s),
   startIdempotency: (s) => s,
+  chainContinue: (s) => (s === "1" ? true : s === "0" ? false : s),
   contractHandshake: (s) => (s === "1" ? true : s === "0" ? false : s),
 };
 

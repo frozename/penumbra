@@ -25,7 +25,10 @@ export interface DispatchEventRow {
 }
 
 const MAX_META_JSON_LENGTH = 4096;
-const STRICT_META_JSON_EVENT_KINDS: ReadonlySet<DispatchEventKind> = new Set(["dispatch.end"]);
+const STRICT_META_JSON_EVENT_KINDS: ReadonlySet<DispatchEventKind> = new Set([
+  "dispatch.end",
+  "dispatch.continuation",
+]);
 
 function normalizeEventMeta(
   kind: DispatchEventKind,

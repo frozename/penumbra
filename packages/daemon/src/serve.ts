@@ -113,6 +113,7 @@ import {
   conversationEventsStreamRoute,
 } from "./routes/conversation-events.js";
 import { conversationStreamRoute } from "./routes/conversation-stream.js";
+import { conversationTurnsRoute } from "./routes/conversation-turns.js";
 import { conversationsCancelRoute } from "./routes/conversations.js";
 import {
   curatorPatternsAddRoute,
@@ -1167,6 +1168,9 @@ const ROUTES: Route[] = [
   regexRoute("POST", /^\/conversations\/([^/]+)\/cancel$/, (req, ctx, id) =>
     conversationsCancelRoute(req, id, ctx.services),
   ),
+  regexRoute("POST", /^\/conversations\/([^/]+)\/turns$/, (req, ctx, id) =>
+    conversationTurnsRoute(req, decodeURIComponent(id), ctx.services),
+  ),
   // plans
   staticRoute("POST", "/plans", (req, ctx) => plansRegisterRoute(req, ctx.services)),
   staticRoute("GET", "/plans", (req, ctx) => plansListRoute(req, ctx.services)),
@@ -1393,6 +1397,7 @@ export function createDaemonFetchHandler(opts: {
           features: {
             attribution: opts.services.settings.startAttribution,
             start_idempotency: opts.services.settings.startIdempotency,
+            chain_continue: opts.services.settings.chainContinue,
           },
           contract: contractHandshake(opts.services.settings),
         });
