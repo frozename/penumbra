@@ -7,7 +7,6 @@ import {
   HandoffContinuationSchema,
   HandoffRowSchema,
   HealthResponseSchema,
-  REPLAY_TURNS_MAX,
 } from "@penumbra/api-contract";
 import { describe, expect, test } from "bun:test";
 
@@ -19,7 +18,6 @@ const CONTINUATION = {
   agent_session_id: "sess-1",
   planned: "resume",
   reason: null,
-  replay: { turns: [{ speaker: "user", text: "Add the index." }], omitted_turns: 0 },
 } as const;
 
 describe("ConversationTurnRequestSchema", () => {
@@ -68,17 +66,22 @@ describe("HandoffContinuationSchema", () => {
     ).toBe(true);
   });
 
-  test("rejects an unknown plan, an unknown reason and too many replay turns", () => {
+  test("rejects an unknown plan, an unknown reason, an oversized session id and extra keys", () => {
     expect(HandoffContinuationSchema.safeParse({ ...CONTINUATION, planned: "fresh" }).success).toBe(
       false,
     );
     expect(
       HandoffContinuationSchema.safeParse({ ...CONTINUATION, reason: "because" }).success,
     ).toBe(false);
-    const turns = Array.from({ length: REPLAY_TURNS_MAX + 1 }, () => ({ speaker: "u", text: "t" }));
     expect(
-      HandoffContinuationSchema.safeParse({ ...CONTINUATION, replay: { turns, omitted_turns: 0 } })
+      HandoffContinuationSchema.safeParse({ ...CONTINUATION, agent_session_id: "s".repeat(513) })
         .success,
+    ).toBe(false);
+    expect(
+      HandoffContinuationSchema.safeParse({
+        ...CONTINUATION,
+        replay: { turns: [], omitted_turns: 0 },
+      }).success,
     ).toBe(false);
   });
 

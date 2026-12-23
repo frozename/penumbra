@@ -405,7 +405,6 @@ test("HandoffRowSchema accepts a presented continuation and rejects a malformed 
     agent_session_id: "sess-1",
     planned: "resume",
     reason: null,
-    replay: { turns: [{ speaker: "user", text: "first" }], omitted_turns: 0 },
   };
   const ok = HandoffRowSchema.safeParse({ ...base, continuation });
   expect(ok.success).toBe(true);
