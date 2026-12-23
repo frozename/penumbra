@@ -31,6 +31,7 @@ export function isNonRetryableStructuralErrorMessage(message: string): boolean {
     message.startsWith("worktree_missing:") ||
     message.startsWith("daemon_read_policy_mismatch:") ||
     message.startsWith("max_wall_clock_exceeded:") ||
-    message.startsWith("max_tokens_exceeded:")
+    message.startsWith("max_tokens_exceeded:") ||
+    message.startsWith("resume_unsupported:")
   );
 }

@@ -105,6 +105,7 @@ describe("request hash", () => {
     expect(startRequestHash("maestro.sessions.adhoc", body)).not.toBe(
       startRequestHash("tasks.file", body),
     );
+    expect(startRequestHash("conversations.turns", body)).not.toBe(hash);
   });
 });
 

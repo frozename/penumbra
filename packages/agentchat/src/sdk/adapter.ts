@@ -2,6 +2,7 @@ import type { Attribution } from "@penumbra/api-contract";
 import type { DispatchEventInput, PermissionProfile } from "@penumbra/core";
 
 import type { WriteToolsExecutor } from "../worker/write-tools-executor.js";
+import type { DispatchContinuation } from "./continuation.js";
 
 export interface ToolCallContext {
   toolName: string;
@@ -69,6 +70,12 @@ export interface DispatchInput {
    * PENUMBRA_HANDOFF_ID; nothing reads it for authorization.
    */
   attribution?: Attribution | null;
+  /**
+   * Set on the first handoff of a follow-up turn. An adapter that
+   * declares continuesAcpSessions resumes or replays it itself; every other
+   * adapter gets the replay composed into the prompt before dispatch.
+   */
+  continuation?: DispatchContinuation;
   executor?: WriteToolsExecutor;
   eventContext?: { handoffId: string; workerId?: string };
   onEvent?: (event: DispatchEventInput) => void;
@@ -104,6 +111,8 @@ export type DispatchEvent =
 
 export interface Adapter {
   readonly kind: string;
+  /** The adapter opens follow-up turns itself (session/load or replay). */
+  readonly continuesAcpSessions?: true;
   dispatch(input: DispatchInput): Promise<DispatchOutput>;
   dispatchStream?(input: DispatchInput): AsyncIterable<DispatchEvent>;
   healthcheck?(): Promise<{ ok: boolean; detail?: string }>;

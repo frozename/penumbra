@@ -46,6 +46,7 @@ type StoredDecision =
 
 const ROUTE_NAMESPACE: Record<StartRoute, StartKeyNamespace> = {
   "chains.start": "chain_start",
+  "conversations.turns": "chain_start",
   "maestro.sessions.adhoc": "task_file",
   "tasks.file": "task_file",
 };
@@ -219,7 +220,7 @@ async function runWithClaim(
     if (route === "maestro.sessions.adhoc") releaseTaskStartKey(services.db, claim);
     return response;
   }
-  return route === "chains.start"
+  return ROUTE_NAMESPACE[route] === "chain_start"
     ? await keepChainStartResponse(services, claim, response)
     : response;
 }
