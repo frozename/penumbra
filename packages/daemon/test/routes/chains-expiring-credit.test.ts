@@ -14,7 +14,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { chainsStartRoute } from "@src/routes/chains.js";
+import { chainsStartRoute, chainStartInternal } from "@src/routes/chains.js";
 
 try {
   if (process.platform === "darwin") {
@@ -250,6 +250,32 @@ describe("POST /chains/start with prefer_expiring_credit", () => {
     expect(await startReview(svc, "proj")).toBe(INCLUDED);
     expect(await startReview(svc, "proj")).toBe("alpha");
     expect(await startReview(svc, "proj")).toBe("alpha");
+  });
+
+  test("a parallel fan-out sends at most one start to the included seat", async () => {
+    const svc = services("capable_roles");
+    const agents = await Promise.all(Array.from({ length: 5 }, () => startReview(svc, "proj")));
+    expect(agents.filter((agent) => agent === INCLUDED)).toHaveLength(1);
+    expect(agents.filter((agent) => agent === "alpha")).toHaveLength(4);
+  });
+
+  test("a start refused after routing releases its slot for the next start", async () => {
+    const svc = services("capable_roles");
+    // cwd_override outside a workflow dispatch is refused after the route is chosen.
+    const refused = await chainStartInternal(
+      {
+        initial_agent: "reviewer",
+        message: "review this change",
+        task_type: "review_adversarial",
+        task_class: "TRIVIAL",
+        project_id: "proj",
+        cwd_override: join(dir, "not-a-scratch"),
+      },
+      svc,
+    );
+    const body = (await refused.json()) as { error?: { code?: string } };
+    expect(body.error?.code).toBe("cwd_override_requires_workflow_dispatch");
+    expect(await startReview(svc, "proj")).toBe(INCLUDED);
   });
 });
 

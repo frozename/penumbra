@@ -16,6 +16,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { reserveCreditSlot } from "@src/routes/credit-slots.js";
 import { resolveSingleRoute, type RouterDecisionSink } from "@src/routes/role-routing.js";
 
 if (process.platform === "darwin") {
@@ -302,6 +303,46 @@ describe("resolveSingleRoute with prefer_expiring_credit", () => {
     seedHandoff("h-sibling", SIBLING, "dispatched");
     expect(review(services({ policy: "capable_roles", capacityGroup: 1 }))).toBe("alpha");
     expect(review(services({ policy: "capable_roles", capacityGroup: 2 }))).toBe(INCLUDED);
+  });
+
+  test("a start still writing its handoff withholds the preference until it releases", () => {
+    seedHistory();
+    writeStatus();
+    const svc = services({ policy: "capable_roles" });
+    const reservation = reserveCreditSlot(svc, INCLUDED);
+    expect(review(svc)).toBe("alpha");
+    reservation.release();
+    expect(review(svc)).toBe(INCLUDED);
+  });
+
+  test("a start on a sibling seat counts against a shared capacity group", () => {
+    seedHistory();
+    writeStatus();
+    const svc = services({ policy: "capable_roles", capacityGroup: 1 });
+    const reservation = reserveCreditSlot(svc, SIBLING);
+    expect(review(svc)).toBe("alpha");
+    reservation.release();
+    expect(review(svc)).toBe(INCLUDED);
+  });
+
+  test("a slot reservation that is never released lapses after five minutes", () => {
+    seedHistory();
+    writeStatus({}, "2026-12-20T12:04:30.000Z");
+    let now = NOW;
+    const svc = services({ policy: "capable_roles" });
+    svc.clock = (): Date => new Date(now);
+    reserveCreditSlot(svc, INCLUDED);
+    now = "2026-12-20T12:04:59.000Z";
+    expect(review(svc)).toBe("alpha");
+    now = "2026-12-20T12:05:00.000Z";
+    expect(review(svc)).toBe(INCLUDED);
+  });
+
+  test("slot reservations are not kept while the policy is off", () => {
+    seedHistory();
+    writeStatus();
+    reserveCreditSlot(services({ policy: "off" }), INCLUDED);
+    expect(review(services({ policy: "capable_roles" }))).toBe(INCLUDED);
   });
 
   test("finished work on the pool's seat does not withhold the preference", () => {

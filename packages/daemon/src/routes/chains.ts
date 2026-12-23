@@ -50,6 +50,7 @@ import { enforceMaestroBudget } from "../maestro/chain-budget-gate.js";
 import { json } from "./_helpers.js";
 import { chainStartAdmissionDrainGuard } from "./admission-drain.js";
 import { availableBranchNameBestEffort } from "./chains-branch-precheck.js";
+import { type CreditSlotReservation, reserveCreditSlot } from "./credit-slots.js";
 import {
   ambientStarterRequirement,
   conversationJoinIsolationRefusal,
@@ -1959,7 +1960,18 @@ export async function chainStartInternal(
   if (retirementResponse) return retirementResponse;
   const drainResponse = chainStartAdmissionDrainGuard(services, input);
   if (drainResponse) return drainResponse;
-  return await startActiveChain(input, services, opts);
+  // prefer_expiring_credit: from routing until its handoff row is written, a
+  // start counts against its routed seat so parallel starts see it.
+  const creditSlot: CreditSlotHold = { reservation: null };
+  try {
+    return await startActiveChain(input, services, { ...opts, creditSlot });
+  } finally {
+    creditSlot.reservation?.release();
+  }
+}
+
+interface CreditSlotHold {
+  reservation: CreditSlotReservation | null;
 }
 
 function rejectCooledAnalyzer(
@@ -2027,6 +2039,7 @@ async function startActiveChain(
   input: ChainStartRequestWithLongLived,
   services: Services,
   opts?: { applyMaestroBudgetGate?: boolean; idempotency?: StartIdempotencyClaim | null },
+  opts?: { applyMaestroBudgetGate?: boolean; creditSlot?: CreditSlotHold },
 ): Promise<Response> {
   const applyMaestroBudgetGate = opts?.applyMaestroBudgetGate ?? false;
   applyPermissionProfileDefault(input);
@@ -2102,6 +2115,7 @@ async function startActiveChain(
     routingResolutionReason,
     routingDecision,
   } = routing;
+  if (opts?.creditSlot) opts.creditSlot.reservation = reserveCreditSlot(services, routedAgent);
 
   const scope = services.agentchatConfig?.agents?.find(
     (a) => a.name === routedAgent,

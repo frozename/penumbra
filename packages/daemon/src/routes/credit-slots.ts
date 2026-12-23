@@ -14,10 +14,60 @@ import {
  * same unheld pool. Work is counted on the claim gate's terms
  * (countProviderInFlight: dispatched plus live-terminal rows) together with
  * handoffs already approved or redirected to a seat but not yet claimed, so
- * each route sees the routes just before it.
+ * each route sees the routes just before it. Chain start awaits between
+ * routing and inserting its row, so it also holds an in-process slot
+ * reservation on the routed seat from routing until the start returns.
  */
 
 type SlotServices = Pick<Services, "db" | "agentchatConfig" | "providerQuotas" | "clock">;
+
+// Backstop only: every chain start releases its reservation in a finally.
+const RESERVATION_TTL_MS = 5 * 60_000;
+
+interface Reservation {
+  seat: string;
+  expiresAtMs: number;
+}
+
+const reservationsByDb = new WeakMap<object, Set<Reservation>>();
+
+export interface CreditSlotReservation {
+  release(): void;
+}
+
+const NO_RESERVATION: CreditSlotReservation = { release: () => undefined };
+
+/**
+ * Counts a routed start against its seat until release(), so routes made
+ * before its handoff row is written still see it. A no-op while the policy is off.
+ */
+export function reserveCreditSlot(services: SlotServices, seat: string): CreditSlotReservation {
+  if (services.agentchatConfig?.prefer_expiring_credit?.mode !== "capable_roles") {
+    return NO_RESERVATION;
+  }
+  const reservations = reservationsByDb.get(services.db) ?? new Set<Reservation>();
+  reservationsByDb.set(services.db, reservations);
+  const entry = { seat, expiresAtMs: services.clock().getTime() + RESERVATION_TTL_MS };
+  reservations.add(entry);
+  return {
+    release: (): void => {
+      reservations.delete(entry);
+    },
+  };
+}
+
+function reservedFor(services: SlotServices, seats: readonly string[]): number {
+  const reservations = reservationsByDb.get(services.db);
+  if (reservations === undefined || reservations.size === 0) return 0;
+  const now = services.clock().getTime();
+  const names = new Set(seats);
+  let count = 0;
+  for (const entry of reservations) {
+    if (entry.expiresAtMs <= now) reservations.delete(entry);
+    else if (names.has(entry.seat)) count += 1;
+  }
+  return count;
+}
 
 interface SeatCap {
   label: string;
@@ -41,10 +91,14 @@ function queuedFor(services: SlotServices, seats: readonly string[]): number {
   );
 }
 
-/** Handoffs in flight or queued on any of a pool's seats; Penumbra treats them as a hold. */
+function pendingFor(services: SlotServices, seats: readonly string[]): number {
+  return queuedFor(services, seats) + reservedFor(services, seats);
+}
+
+/** Handoffs in flight, queued or being started on any of a pool's seats; Penumbra treats them as a hold. */
 export function poolWorkCount(services: SlotServices, poolSeats: readonly string[]): number {
   const seats = [...new Set(poolSeats)];
-  return countProviderInFlight(services, seats) + queuedFor(services, seats);
+  return countProviderInFlight(services, seats) + pendingFor(services, seats);
 }
 
 function seatCaps(services: SlotServices, seat: string): SeatCap[] {
@@ -83,7 +137,7 @@ function seatCaps(services: SlotServices, seat: string): SeatCap[] {
 /** The first concurrency cap over the seat that new work would queue behind, or undefined. */
 export function fullSeatCap(services: SlotServices, seat: string): string | undefined {
   for (const cap of seatCaps(services, seat)) {
-    const used = cap.inFlight + queuedFor(services, cap.seats);
+    const used = cap.inFlight + pendingFor(services, cap.seats);
     if (used >= cap.max) {
       return `${cap.label} ${String(used)}/${String(cap.max)} in flight or queued`;
     }
