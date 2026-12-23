@@ -33,7 +33,13 @@ export const MAESTRO_AGENT = "planner";
 export interface AttributionDaemon {
   fetch: (path: string, init?: RequestInit) => Promise<Response>;
   /** JSON request with the shared token (or a worker token when given). */
-  call: (method: string, path: string, body?: unknown, bearer?: string) => Promise<Response>;
+  call: (
+    method: string,
+    path: string,
+    body?: unknown,
+    bearer?: string,
+    headers?: Record<string, string>,
+  ) => Promise<Response>;
   workerToken: (workerId: string) => Promise<string>;
   services: Services;
   token: string;
@@ -45,7 +51,11 @@ export interface AttributionDaemon {
  * PENUMBRA_START_ATTRIBUTION flag set through the same Settings env path the
  * real daemon reads. One maestro-capable agent, a live-worker stub.
  */
-export function startAttributionDaemon(opts: { flag: boolean }): AttributionDaemon {
+export function startAttributionDaemon(opts: {
+  flag: boolean;
+  /** Further daemon env (e.g. PENUMBRA_START_IDEMPOTENCY), read through the same Settings path. */
+  env?: Record<string, string>;
+}): AttributionDaemon {
   const db = new Database(":memory:");
   loadSqliteVec(db);
   migrate(db, { embeddingDim: 384 });
@@ -54,7 +64,7 @@ export function startAttributionDaemon(opts: { flag: boolean }): AttributionDaem
   mkdirSync(mainRepoDir, { recursive: true });
   let n = 0;
   const services = buildServices({
-    env: opts.flag ? { PENUMBRA_START_ATTRIBUTION: "1" } : {},
+    env: { ...(opts.flag ? { PENUMBRA_START_ATTRIBUTION: "1" } : {}), ...opts.env },
     input: {},
     storageRoot: root,
     db,
@@ -91,10 +101,14 @@ export function startAttributionDaemon(opts: { flag: boolean }): AttributionDaem
     handler(new Request(`http://x${path}`, init));
   return {
     fetch: fetchPath,
-    call: (method, path, body, bearer = token) =>
+    call: (method, path, body, bearer = token, headers = {}) =>
       fetchPath(path, {
         method,
-        headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" },
+        headers: {
+          ...headers,
+          authorization: `Bearer ${bearer}`,
+          "content-type": "application/json",
+        },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       }),
     workerToken: async (workerId) =>

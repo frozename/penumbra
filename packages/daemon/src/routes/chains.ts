@@ -1,3 +1,5 @@
+import type { StartIdempotencyClaim } from "@penumbra/core/idempotency";
+
 import {
   type ChainRoutingAdvisory,
   type ChainRoutingWarning,
@@ -73,6 +75,7 @@ import {
   startResponseAttribution,
   withAcceptedAttribution,
 } from "./start-attribution.js";
+import { startIdempotently } from "./start-idempotency.js";
 import {
   agenticSeatLiveWorkerGateResponse,
   profiledLiveWorkerGateResponse,
@@ -482,6 +485,7 @@ export async function chainStartFromInput(
     // In-process workflow dispatch only (D8): the HTTP chain-start surface
     // must not let callers smuggle a cwd override into a dispatch.
     allowCwdOverride?: boolean;
+    idempotency?: StartIdempotencyClaim | null;
   },
 ): Promise<Response> {
   const requireActiveWorker = opts?.requireActiveWorker ?? true;
@@ -554,6 +558,7 @@ export async function chainStartFromInput(
 
   return await chainStartInternal(normalizedInput, services, {
     applyMaestroBudgetGate: opts?.applyMaestroBudgetGate ?? true,
+    idempotency: opts?.idempotency ?? null,
   });
 }
 
@@ -564,6 +569,17 @@ export async function chainsStartRoute(req: Request, services: Services): Promis
       { error: { code: "invalid_json", message: "request body was not valid JSON" } },
       400,
     );
+  return await startIdempotently(req, services, "chains.start", parsedRaw, (claim) =>
+    startChainFromRequest(req, parsedRaw, services, claim),
+  );
+}
+
+async function startChainFromRequest(
+  req: Request,
+  parsedRaw: unknown,
+  services: Services,
+  idempotency: StartIdempotencyClaim | null,
+): Promise<Response> {
   const attribution = readStartAttribution(req, parsedRaw, services);
   if (!attribution.ok) return attribution.response;
   const accepted = withAcceptedAttribution(parsedRaw, attribution.attribution);
@@ -571,6 +587,7 @@ export async function chainsStartRoute(req: Request, services: Services): Promis
   return await chainStartFromInput(raw, services, {
     applyMaestroBudgetGate: true,
     requireActiveWorker: true,
+    idempotency,
   });
 }
 
@@ -1443,6 +1460,7 @@ interface PersistChainStartArgs {
   recalled_memory_ids: string[];
   recalled_query: string | null;
   branchName: string | null;
+  idempotency: StartIdempotencyClaim | null;
 }
 
 function persistChainStart(args: PersistChainStartArgs): void {
@@ -1467,6 +1485,7 @@ function persistChainStart(args: PersistChainStartArgs): void {
     recalled_memory_ids,
     recalled_query,
     branchName,
+    idempotency,
   } = args;
   services.db.transaction(() => {
     services.t0Writer.write({
@@ -1538,6 +1557,7 @@ function persistChainStart(args: PersistChainStartArgs): void {
         chainHop(input, conversation_id),
         input.attribution,
       ),
+      idempotency,
     });
     if (openPrOnReviewBool !== undefined) {
       services.db
@@ -1932,7 +1952,7 @@ function rejectRetiredAgent(agentId?: string | null): Response | null {
 export async function chainStartInternal(
   input: ChainStartRequestWithLongLived,
   services: Services,
-  opts?: { applyMaestroBudgetGate?: boolean },
+  opts?: { applyMaestroBudgetGate?: boolean; idempotency?: StartIdempotencyClaim | null },
 ): Promise<Response> {
   const retirementResponse =
     rejectRetiredAgent(input.initial_agent) ?? rejectRetiredAgent(input.long_lived_agent_id);
@@ -2006,7 +2026,7 @@ function chainSeatGate(
 async function startActiveChain(
   input: ChainStartRequestWithLongLived,
   services: Services,
-  opts?: { applyMaestroBudgetGate?: boolean },
+  opts?: { applyMaestroBudgetGate?: boolean; idempotency?: StartIdempotencyClaim | null },
 ): Promise<Response> {
   const applyMaestroBudgetGate = opts?.applyMaestroBudgetGate ?? false;
   applyPermissionProfileDefault(input);
@@ -2248,6 +2268,7 @@ async function startActiveChain(
     recalled_memory_ids,
     recalled_query,
     branchName,
+    idempotency: opts?.idempotency ?? null,
   });
 
   maybeScheduleCapsuleShadow(services, input, projectRegistryEntries, handoff_id, autoRecall);
