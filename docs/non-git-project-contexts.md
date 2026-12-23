@@ -17,6 +17,9 @@ decision; everything else is a proposal that the implementation PRs can follow.
 - A non-git dispatch always runs in its own attempt directory under one daemon-owned workspaces
   root. It never runs in the source directory, never shares a cwd with another attempt, and never
   invokes git, creates a branch, or touches GitHub.
+- Only a worker that declared non-git support at registration can claim a non-git handoff, and a
+  chain started from inside a non-git attempt stays in that attempt's project. Neither case falls
+  back to a git checkout.
 - The stages that only make sense for a branch (rebase, PR, `dispatch_land`, plan stacking,
   worktree GC) refuse a non-git handoff with a typed error. They are not emulated.
 - The reconciler gives a non-git attempt a files verdict: what changed against the seeded copy,
@@ -43,6 +46,9 @@ decision; everything else is a proposal that the implementation PRs can follow.
 | Worktree GC decides by probing whether the branch landed; the prompt routing guard runs `git cat-file` against `branch_base`. | `packages/daemon/src/sweepers/worktree-gc.ts:127`, `packages/core/src/services/dispatch-routing-guard.ts:128` |
 | The daemon's fs, shell and `worktree_inspect` routes resolve a handoff's worktree and confine paths to it. A handoff without one gets `not_found`. | `packages/daemon/src/routes/worktree-resolve.ts:42`, `packages/daemon/src/routes/fs.ts` |
 | With a non-empty registry, a start that names an unknown `project_id` is rejected with `unknown_project`, but an internal hop drops the id and continues without a project, in the default checkout. | `packages/daemon/src/routes/chains.ts:1089` |
+| A start that names no `project_id` passes that guard; the explicit-project gate is opt-in (`PENUMBRA_DAEMON_REQUIRE_EXPLICIT_PROJECT_ID`). A hop copies only the permission profile and `caller_cwd` from its parent. The MCP server sends the ambient handoff id (`x-penumbra-handoff-id`) on every request, but the daemon reads it only for the isolation requirement (#713). The worker builds a project-less worktree from its own checkout. | `packages/daemon/src/routes/chains.ts:599`, `:1347`, `packages/daemon/src/routes/isolation-requirement.ts:434`, `packages/agentchat/src/worker/worktree-integration.ts:95` |
+| The MCP `chain_start` tool resolves a missing `project_id` from the MCP server's cwd and fails with `cwd_not_registered` when nothing matches, unless the call passes `project_id: null` or `use_worktree: false`. | `packages/mcp/src/tools/chain-start.ts:312` |
+| The claim gate keeps permission-profiled, scratch and `read_policy` handoffs away from workers that did not declare the matching capability in their registration metadata (`supports_scratch_worktrees` and the like), and the start route answers 503 when no fresh worker declares it. | `packages/daemon/src/routes/handoffs.ts:1356`, `packages/daemon/src/routes/worker-profile-gate.ts:152` |
 | A seat with `allowed_project_ids` serves exactly those ids; a seat without it serves every project. | `packages/core/src/permissions/project.ts:1` |
 | The task taxonomy is software-shaped (`plan_refine`, `implement_small`, ..., `unknown`) and drives stale thresholds, TTLs and routing. `task_type` columns are plain `TEXT`. | `packages/api-contract/src/agent-performance.ts:3`, `packages/core/src/db/schema.ts:383` |
 | No test dispatches against a non-git root. | none found |
@@ -51,7 +57,10 @@ Mechanisms this design reuses rather than reinvents:
 
 - the scratch dispatch path (`cwd_override`), where the daemon chooses a directory and the worker
   re-validates it as strictly as the daemon did
-  (`packages/agentchat/src/worker/scratch-dispatch.ts:55`);
+  (`packages/agentchat/src/worker/scratch-dispatch.ts:55`), together with the claim-time
+  capability gate and the start-time no-capable-worker check that guard it;
+- the #713 ambient handoff declaration, which the daemon already resolves on every start, here
+  used to keep a nested start in its parent's project;
 - the #713 must-block policy (`isolation_requirement`, `blocked_isolation`) and the job scopes and
   heavy-stage gate that every reconciler command already runs under;
 - the `/health` `features` block and the tri-state flag shape of `PENUMBRA_START_IDEMPOTENCY`;
@@ -146,13 +155,46 @@ At dispatch, on `POST /chains/start` and `POST /handoffs` for a non-git project:
   is shadowed or its root is unavailable (409 `project_not_dispatchable`, with `reason`
   `flag_off`, `disabled`, `shadowed` or `root_unavailable`). Such an id stays known to the
   registry, so the internal-hop path that drops an unknown `project_id` and continues never
-  applies to it: continuing without the project would run the hop in the default checkout.
+  applies to it: continuing without the project would run the hop in the default checkout;
+- a start made from inside a non-git dispatch that would leave that dispatch's project (the
+  lineage rule below);
+- a non-git start while no fresh worker declares non-git support (503
+  `workspace_capable_worker_unavailable`, section 6.1), so the handoff cannot wait in `approved`
+  with nobody able to claim it. This is the same check scratch dispatches already have.
+
+**Lineage rule.** A chain started from inside a non-git attempt must not reach a git checkout by
+naming no project. An agent in an attempt directory can easily do that. The MCP cwd resolver
+finds no project for the attempt directory. Today the tool then fails with `cwd_not_registered`,
+but a call with `project_id: null` or `use_worktree: false`, or a request sent straight to the
+daemon, arrives with no project. So before any project guard runs, the start routes
+(`POST /chains/start` and `POST /handoffs`) look at two handoffs: the parent (`parent_handoff_id`)
+and the ambient handoff the caller declares in `x-penumbra-handoff-id`. If either has a workspace
+context, its `project_id` is the lineage project. The rule applies at every flag value:
+
+- a start that omits `project_id` inherits the lineage project, the way a hop already inherits
+  its parent's permission profile, and gets a new workspace context of its own;
+- a start that passes `project_id: null` answers 400 `workspace_lineage_project_mismatch` with
+  the lineage project, and in v1 so does a start that names another project, git or non-git
+  (decision D13);
+- if the parent and the ambient handoff have different lineage projects, the start answers the
+  same 400;
+- the inherited id then goes through every check above, so a lineage project that has since been
+  disabled answers 409 `project_not_dispatchable` rather than being dropped.
+
+Unlike the isolation rule, the handoffs a worker principal holds are not folded in. One worker
+holds git and non-git dispatches side by side, and the parent and ambient ids already name the
+lineage exactly. The MCP side cooperates but is not the enforcement point (section 6.5). A caller
+that declares neither id, such as an agent's own shell calling the daemon with the bearer, is not
+covered. That is the same residual #713 accepts for the ambient isolation requirement, and section
+7.2 explains why it adds no capability.
 
 Entry points that are git-shaped or not yet designed for files answer 409
 `project_kind_unsupported` in v1: `POST /tasks` and the orchestrate and ad-hoc session routes,
-`plan_start`, and follow-up turns (`POST /conversations/:id/turns`). `dispatch_land` answers
-409 `land_unsupported_for_kind` (section 6.4). Decision D9 covers whether v1 should support
-any of these.
+workflow runs, `plan_start`, and follow-up turns (`POST /conversations/:id/turns`). They answer the
+same 409 when they name a non-git project and when the lineage rule finds a lineage project, so
+none of them can be used from inside an attempt to reach a git checkout. `dispatch_land` answers
+409 `land_unsupported_for_kind` (section 6.4). Decision D9 covers whether v1 should support any of
+these.
 
 ## 4. Registration API
 
@@ -167,6 +209,12 @@ PENUMBRA_NON_GIT_PROJECTS=<value>, using default`.
 | `off` (default) | Nothing new is served. `/projects` routes answer 404. YAML entries with a non-git `kind` still load, so the file stays valid, but starting work on them answers 409 `project_not_dispatchable` (`flag_off`). Registered rows are kept and not used. The workspace GC does not run. |
 | `yaml` | Non-git entries from `projects.yaml` are dispatchable. `GET /projects` is served; registration writes answer 409 `registration_disabled`. Registered rows stay undispatchable. |
 | `on` | Registration writes are served and registered projects are dispatchable. |
+
+The setting is introduced before the runtime it controls, but the environment variable is read
+only from the slice that completes that runtime (slice 5, section 8.1). Until then the setting is
+fixed at `off` whatever the environment says, and tests set it directly. No build on `main` can
+therefore make a non-git project dispatchable without the worker side, the claim gate, the lineage
+rule, the land refusal and the files reconcile.
 
 `yaml` lets the runtime be proven on one operator-written entry before the API is opened. The
 `/health` `features` block gains `non_git_projects` with the current value. In the contract
@@ -376,6 +424,24 @@ removing non-git entries from the file first. This is the same caveat AGENTS.md 
 
 ### 6.1 Worktree: the attempt directory
 
+**Who may claim it.** Only a worker that declared non-git support at registration can claim a
+non-git handoff, in the same way that scratch handoffs are kept from workers without
+`supports_scratch_worktrees`. When its `PENUMBRA_WORKSPACES_ROOT` is set and resolves, a worker
+adds two fields to its registration metadata: `workspace_contexts: 1`, the highest context version
+it implements, and `workspaces_root_sha256`, the SHA-256 of that root's realpath. The digest
+travels instead of the path, so the metadata carries no host path and the comparison stays on the
+daemon. `claimCapabilityGateResponse` refuses a handoff that has `workspace_context_json` with 403
+`workspace_worker_not_capable` if the presenting worker declares no version, a version below the
+context's `v`, or a root digest that differs from the digest of the daemon's own realpath'd root.
+The handoff stays unclaimed for a capable worker. The start routes apply the same predicate to
+fresh workers, with `workers.yaml` project isolation, for the 503 in section 3.4, as
+`countFreshScratchCapableWorkers` does for scratch dispatches.
+
+A worker from before slice 4 declares neither field. A worker restarted without the root, or with
+a different one, stops declaring them or declares another digest. In a mixed fleet neither kind of
+worker claims a non-git handoff, so none fails a handoff that a capable worker could run, and none
+treats a `directory` root as a git checkout or as a shared cwd.
+
 The worker branches on `workspace_context` before any worktree or cwd resolution, so a non-git
 dispatch never reaches `WorktreeManager`, `resolveDispatchCwd` or the registry-reload-on-miss
 path. New module `packages/agentchat/src/worker/workspace-context.ts`:
@@ -508,9 +574,9 @@ PRs has nothing to do for them.
 | Daemon fs, shell and exec routes | Resolve the current attempt directory as the root (computed by the daemon) and confine paths with the existing `resolveInsideWorktree`; the #713 host-execution refusal applies unchanged. |
 | `worktree_inspect` | 409 `not_a_git_workspace` with the workspace context and the latest workspace event counts. |
 | Daemon worktree GC, `penumbra worktree gc`, `worktree strip-node-modules` | Skip non-git entries: they have no `-worktrees` base and must never be probed with git. |
-| MCP cwd resolver | Unchanged: it reads `projects.yaml` for git checkouts. A registered project is never inferred from a cwd; pass `project_id`. |
+| MCP `chain_start` and the cwd resolver | The resolver is unchanged: it reads `projects.yaml` for git checkouts and never infers a non-git project from a cwd. When a call names no project and the ambient handoff, which the tool already fetches for the isolation requirement, has a `workspace_context`, the tool sends that context's `project_id` and skips cwd resolution, so an agent in an attempt directory gets a working start instead of `cwd_not_registered`. The daemon's lineage rule (section 3.4) is the enforcement; this only makes the common call succeed. |
 | Claim affinity and prewarm | A non-git dispatch has no repo affinity and is never prewarmed. |
-| Extra workers (`workers.yaml`) | A `project_id` may name a non-git project; `hard` isolation works by id as today. |
+| Extra workers (`workers.yaml`) | A `project_id` may name a non-git project; `hard` isolation works by id as today. Such a worker claims non-git handoffs only if it declares `workspace_contexts` with the same root digest (section 6.1). |
 | Dreaming | Acts only on entries with a `dreaming` block; registered projects have none. |
 | Memory recall at dispatch | Uses the handoff's `project_id`, unchanged. Events an agent's own hooks record from inside an attempt directory resolve to no project, because the directory has no git root and no marker file. Accepted for v1. |
 
@@ -581,13 +647,23 @@ for any contract change in the same PR.
 1. This design note and the ADR.
 2. Contract and registry: `projects.ts` contract types, the `kind` key in the YAML parser, the
    composed registry interface, the non-git skips in GC and CLI consumers, and the
-   `reconcileModeOf` regression tests. No schema change; with the flag `off` nothing is
+   `reconcileModeOf` regression tests. The start routes answer 409 `project_not_dispatchable`
+   (`flag_off`) for every non-git entry. The worker fails a handoff whose project its registry
+   marks non-git but which carries no workspace context (`workspace_context_missing`), so a `kind`
+   entry is never run as a git root or a shared cwd. No schema change, and nothing non-git is
    dispatchable.
 3. Schema 51 (`registered_projects`, `handoffs.workspace_context_json`) with its cutover section,
-   the `/projects` routes, the flag, and the `/health` feature.
-4. Worker workspace contexts: validation, seeding, attempt and state directories, workspace
-   events, start and hop validation and refusals, fs route resolution, and the workspace GC.
-5. Files reconcile, the `dispatch_land` refusal, outcome capture and the reliability classifier.
+   the `/projects` routes, the `nonGitProjects` setting fixed at `off` (section 4.1), the
+   `/health` feature, and the `dispatch_land` and `worktree_inspect` refusals keyed on the new
+   column, so that they are in place before any handoff can carry a context.
+4. Worker side and daemon guards: validation, seeding, attempt and state directories and
+   workspace events; the worker's registration capability, the claim gate and the start-time
+   503; start and hop validation and refusals; the lineage rule on the daemon and in the MCP
+   tool; fs route resolution; and the workspace GC. Tested with the setting injected.
+5. Files reconcile, outcome capture and the reliability classifier, and reading
+   `PENUMBRA_NON_GIT_PROJECTS` from the environment. This is the first slice after which a
+   deployed daemon can leave `off`, and it ships with every guard of slices 2 to 4 already on
+   `main`.
 6. Task types and thresholds (separable).
 7. The runbook `docs/operations/non-git-projects.md`, the `non_git_projects` handshake feature,
    and the end-to-end acceptance test.
@@ -609,12 +685,14 @@ schema 51 cutover first.
 1. Run the schema 50 to 51 cutover in an approved idle window, with the flag `off`.
 2. Create a dedicated workspaces directory on a volume with room for the expected inputs, set
    `PENUMBRA_WORKSPACES_ROOT` for the daemon and every worker, rebuild the scoped units from the
-   daemon source, and restart in the window.
-3. Set `PENUMBRA_NON_GIT_PROJECTS=yaml`. Add one `kind: scratch` entry to `projects.yaml`,
-   reload, and run one chain on a local seat. Check: `/health` shows `non_git_projects: "yaml"`,
-   the handoff has a `workspace_context`, `dispatch.workspace_ready` and a
-   `reconciler.files_verdict` were recorded, the attempt directory has no `.git`, no branch was
-   recorded, and `dispatch_land` answers 409.
+   daemon source, and restart in the window. Confirm that each worker meant to run non-git work
+   registered with `workspace_contexts` and the matching root digest. A worker that did not will
+   not claim non-git handoffs.
+3. Steps 3 and 4 need a build that includes slice 5. Set `PENUMBRA_NON_GIT_PROJECTS=yaml`, add
+   one `kind: scratch` entry to `projects.yaml`, reload, and run one chain on a local seat.
+   Check: `/health` shows `non_git_projects: "yaml"`, the handoff has a `workspace_context`,
+   `dispatch.workspace_ready` and a `reconciler.files_verdict` were recorded, the attempt
+   directory has no `.git`, no branch was recorded, and `dispatch_land` answers 409.
 4. Set `PENUMBRA_PROJECT_REGISTRATION_ROOTS` and `PENUMBRA_NON_GIT_PROJECTS=on`, register one
    `directory` project through `POST /projects`, and repeat the check. The platform's project
    work (WP-031) can then register through the API.
@@ -627,12 +705,15 @@ schema 51 cutover first.
    failed at claim with `project_not_dispatchable` (`flag_off`) instead of waiting forever. YAML
    entries still parse, rows stay, attempt directories stay, and the workspace GC stops, so no
    data is removed.
-3. Back to a schema-50 build: remove non-git `kind` entries from `projects.yaml` first, then
+3. Rolling back a worker alone to a build from before slice 4 is safe at any flag value. That
+   worker stops declaring `workspace_contexts` and never claims a non-git handoff. If no capable
+   worker remains, new non-git starts answer 503 `workspace_capable_worker_unavailable`.
+4. Back to a schema-50 build: remove non-git `kind` entries from `projects.yaml` first, then
    restore the backup taken before the cutover (the standard Penumbra release rollback; a
    schema-50 build refuses a schema-51 store). Registrations exist only in the database, so they
    are lost with it and are registered again after the next upgrade. Attempt directories remain on
    disk and can be removed by hand.
-4. Rehearse steps 1 to 3 on a throwaway storage root before activation, as WP-007 did. The
+5. Rehearse steps 1 to 4 on a throwaway storage root before activation, as WP-007 did. The
    rehearsal is recorded in the implementing PR.
 
 ## 9. Test plan
@@ -646,14 +727,18 @@ Every test uses temp directories, port-0 fixture servers and the fixture ACP age
 | Composition | YAML wins on an id clash and the row reads `shadowed`; disabled rows are excluded; the flag value controls which entries are dispatchable. |
 | Registration checks | Refused: outside the registration roots, through a symlink that escapes them, `/`, the home directory, the storage root, the config directory, the workspaces root, overlap with another root in either direction, inside a git work tree, a `.git` entry, not a directory, missing; `scratch` with a `root_path`. Accepted: a plain directory inside a registration root. |
 | Routes | 404 at `off`; writes 409 at `yaml`; 201, idempotent 200 and 409 conflict at `on`; worker token 403; unknown agent in `eligible_agents` 400; disable then start 409; YAML project disable 409. |
+| Flag | Before slice 5 the environment value is ignored and the setting reads `off`. From slice 5 each value is honoured, and an invalid one reads `off` with the warning. |
 | Schema | A schema-50 store gains the table and column only through the migrate gate; applying twice is a no-op; a fresh store has both; the schema snapshot fixture is updated in the same PR. |
 | Start and hop | Each refused field returns 400 with its name; `expected_outputs` on a git project 400; seat outside `eligible_agents` 409; an internal hop naming a disabled non-git project is refused, not dropped to the default checkout; the start response and `GET /handoffs/:id` carry `workspace_context`. |
+| Lineage | With `PENUMBRA_DAEMON_REQUIRE_EXPLICIT_PROJECT_ID` unset: a start with no `project_id` whose `parent_handoff_id` names a non-git handoff inherits its project and gets its own context, and so does one that carries only the `x-penumbra-handoff-id` header; naming another project (git or non-git) or `project_id: null` answers 400 `workspace_lineage_project_mismatch`; a parent and an ambient handoff with different lineage projects answer 400; a lineage project disabled since answers 409; workflow runs, tasks, plans and sessions started under a non-git ambient handoff answer 409 `project_kind_unsupported`. Across these cases no stored handoff with a non-git lineage lacks a project, and the worker's worktree manager is a spy that is never called. Git parents and git ambient handoffs behave exactly as before. |
+| MCP | `chain_start` with a non-git ambient handoff and no project sends the lineage project and does not fail with `cwd_not_registered`; with a git ambient handoff, or none, cwd resolution is unchanged. |
+| Claim gate | A worker with no `workspace_contexts`, a lower version or a different root digest gets 403 `workspace_worker_not_capable`, and the handoff stays claimable for a capable worker, which then claims it; with no fresh capable worker the start answers 503 `workspace_capable_worker_unavailable`, and `workers.yaml` hard isolation is honoured in that count; a worker started without `PENUMBRA_WORKSPACES_ROOT` declares neither field; git handoffs stay claimable by workers without the capability. |
 | Worker | Seeding copies regular files and skips symlinks, special files and `.git`; the seed limits stop the copy; simulated `ENOSPC` and a missing root fail before the agent starts with their codes; a source swapped for a symlink fails; a mismatched workspaces root fails; paths in the payload are ignored. |
 | Concurrency | Two handoffs of one project run at once and each sees only its own files; a requeued handoff runs in `attempt-2` and never in `attempt-1`. |
 | No git | The non-git dispatch, reconcile, land refusal and GC run with a `git` shim first on `PATH` that records any call and exits 1, and a `gh` shim likewise. Assert zero calls, no `.git` anywhere under the workspaces root or the source, no `branch_name` on the handoff. |
 | Files verdict | Created, modified and deleted counts; a missing expected output gives `test_failed`; `verify` pass and fail on a YAML project; `t1_required` ends `blocked_isolation` and runs nothing on the host. |
 | Land | `dispatch_land` answers 409 before any git call (the route's git runner is a spy that must not be called), with and without `force`. |
-| Other routes | fs read of `../` from the attempt directory is refused; `worktree_inspect` answers 409; turns, tasks and plans answer 409 `project_kind_unsupported`. |
+| Other routes | fs read of `../` from the attempt directory is refused; `worktree_inspect` answers 409; turns, tasks, plans and workflow runs answer 409 `project_kind_unsupported`. |
 | GC | Reaps only terminal handoffs past the grace; a symlink planted under the workspaces root is removed as a link and its target survives; does nothing while the flag is `off`. |
 | End to end | With the e2e sandbox daemon: register a `scratch` project, start a chain on a fixture agent that writes `report.md`, and check the WP-023 acceptance: the attempt completes with a status and a verdict and creates no `.git`, branch or GitHub object. |
 | Unchanged | With the flag at its default, the existing chains, handoffs, worktree, reconciler and land suites pass unedited; the MCP registered-tool set test passes unchanged; no source file exceeds 700 lines. |
@@ -697,10 +782,11 @@ Each item states a proposal. None is decided.
 | D6 | Seat exposure of a registered project. | Require a non-empty `eligible_agents` on registration, enforced at start, on hops and in role routing. Required now can become optional later without breaking a client; the reverse cannot. |
 | D7 | Default reconcile level for non-git kinds. | `outputs`: a verdict with no commands. The platform API design proposed `off`. |
 | D8 | Statuses for files verdicts. | Reuse `verified`, `test_failed` and `no_changes`. The alternative is a new `outputs_missing` status, which touches outcome capture and routing. |
-| D9 | Entry points in v1. | `POST /chains/start` and hops only. Follow-up turns, board tasks and orchestrate sessions, plans and reviewer seeding answer 409 until a later slice adds `seed_from_handoff`, the files counterpart of `branch_base`. |
+| D9 | Entry points in v1. | `POST /chains/start` and hops only. Follow-up turns, board tasks, orchestrate sessions, workflow runs, plans and reviewer seeding answer 409, both for a non-git project and from inside a non-git attempt, until a later slice adds `seed_from_handoff`, the files counterpart of `branch_base`. |
 | D10 | Attempt directory retention. | 72 hours after the handoff is terminal, configurable, with the GC stopped while the flag is `off`. |
 | D11 | Task types. | Add `research`, `analysis`, `document` and `ask` with the thresholds in section 6.6, as the last slice of this package; or move them to their own issue if the owner prefers. |
 | D12 | Seed limits. | 1 GiB and 10,000 files per attempt, with symlinks, special files and `.git` entries skipped and counted. |
+| D13 | Starts from inside a non-git attempt that name another project. | Refuse them in v1 (400 `workspace_lineage_project_mismatch`): an attempt's chains stay in its project. A prompt written inside an attempt can carry the private inputs to seats outside the project's `eligible_agents`, and a git child would leave work that is not traceable to the files workspace. Allowing named cross-project hops later does not break a client; refusing them after allowing them would. |
 
 ## 12. Out of scope
 
@@ -710,5 +796,6 @@ Each item states a proposal. None is decided.
   Penumbra reads it.
 - Deleting projects, API registration of git projects, per-user permissions, and per-project
   quotas beyond the seed limits.
-- Follow-up turns, plans and orchestrate sessions on non-git projects (decision D9).
+- Follow-up turns, plans, workflow runs and orchestrate sessions on non-git projects (decision
+  D9), and starts from inside a non-git attempt into another project (decision D13).
 - Console changes beyond showing the kind.

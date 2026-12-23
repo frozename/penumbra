@@ -39,22 +39,32 @@ such a project without editing an operator file.
    context when it creates the handoff and stores it on the handoff row. The worker validates it
    against its own configuration and computes every path itself, as it already does for scratch
    dispatches. No path travels from a worker or an agent to the daemon as an authority.
-4. **Git-shaped stages refuse non-git handoffs.** Rebase, pull request creation, `dispatch_land`,
+4. **Only a capable worker claims a non-git handoff.** A worker declares the context version it
+   implements and a digest of its workspaces root in its registration metadata. The claim gate
+   leaves a non-git handoff unclaimed for any other worker, as it already does for scratch and
+   permission-profiled handoffs. A start answers 503 when no fresh worker is capable.
+5. **A chain started inside a non-git attempt stays in its project.** If the parent handoff or the
+   declared ambient handoff has a workspace context, a start that names no project inherits that
+   project, and a start that passes `project_id: null` is refused. A start from inside an attempt
+   can therefore never fall through to the default checkout. The design proposes that v1 also
+   refuses a start that names another project (open decision D13).
+6. **Git-shaped stages refuse non-git handoffs.** Rebase, pull request creation, `dispatch_land`,
    plan stacking and worktree GC answer with typed errors. They are never emulated, for example
    with a throwaway repository.
-5. **Non-git projects get a files verdict.** The reconciler compares the attempt directory with
+7. **Non-git projects get a files verdict.** The reconciler compares the attempt directory with
    the listing taken when it was seeded, checks the outputs the dispatch declared, and optionally
    runs the project's `verify` commands under the existing job scopes and must-block policy. It
    reuses the existing result statuses and never reports a merge.
-6. **Registrations live in the daemon's database.** `POST /projects` writes a
+8. **Registrations live in the daemon's database.** `POST /projects` writes a
    `registered_projects` row; the daemon composes those rows with `projects.yaml`, where a YAML
    entry always wins. The daemon never writes `projects.yaml` or `agents.yaml`, and registration
    never adds a project to any seat's allowlist.
-7. **Off by default.** Everything is behind `PENUMBRA_NON_GIT_PROJECTS` (default `off`), and the
+9. **Off by default.** Everything is behind `PENUMBRA_NON_GIT_PROJECTS` (default `off`), and the
    new table and handoff column arrive through the commit-gated schema migration
-   (`PENUMBRA_ALLOW_MIGRATE`).
-8. **The isolation label does not change.** An attempt directory is a host directory, not
-   isolated, until agents run inside sandbox leases (WP-079).
+   (`PENUMBRA_ALLOW_MIGRATE`). The variable is read only once every guard and the files
+   reconcile are on `main`. Until then the setting stays `off` whatever the environment says.
+10. **The isolation label does not change.** An attempt directory is a host directory, not
+    isolated, until agents run inside sandbox leases (WP-079).
 
 ## Consequences
 
@@ -65,6 +75,8 @@ such a project without editing an operator file.
 - Each non-git attempt costs a copy of its inputs. Clones make this cheap where the file system
   supports them; the seed limits and a free-space check bound it otherwise, and a workspace GC
   reclaims the space.
+- Non-git work needs at least one worker that declares support. Other workers in a mixed fleet
+  keep running git work and never claim a non-git handoff.
 - A non-git dispatch starts its agent cold: the ACP warm pool is not used for attempt directories.
 - Files cannot be landed. Delivery is through the artifact manifest and the platform.
 - Rolling back past the schema change means restoring the pre-cutover backup, which drops the
@@ -92,18 +104,22 @@ such a project without editing an operator file.
 - **One directory per handoff, adopted by a requeued attempt.** Mirrors worktree adoption, but needs
   the prior-attempt liveness proof to avoid two agents in one directory. A new directory per
   attempt needs no proof. Rejected for v1.
+- **Rely on the agent's environment to name the project**, so the MCP server always sends it. A
+  caller that ignores the environment would still reach the default checkout. The MCP tool does
+  use the ambient handoff to name the project, but the daemon's lineage rule is the enforcement.
+  Rejected as the only control.
 - **Carry the context on a creation-time event, as `isolation_requirement` does.** Avoids a column,
   but the package needs a schema change anyway, and an event carrier would add another kind to the
   retention exemption list. Rejected.
 
 ## Open decisions
 
-Section 11 of the design note lists twelve owner decisions as proposals: kind names, the flag
+Section 11 of the design note lists thirteen owner decisions as proposals: kind names, the flag
 shape, where the workspaces root lives, what the API may register, which host directories it may
 point at, seat exposure of registered projects, the default reconcile level, verdict statuses,
-entry points in v1, retention, task types and seed limits. This ADR stands under any of the
-proposed answers; if the owner rejects one, the design note changes and this record is amended to
-say so.
+entry points in v1, retention, task types, seed limits, and starts from inside an attempt that
+name another project. This ADR stands under any of the proposed answers; if the owner rejects
+one, the design note changes and this record is amended to say so.
 
 ## References
 
