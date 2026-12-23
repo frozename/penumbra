@@ -190,7 +190,7 @@ after a timeout or a dropped connection does not start the work twice.
   `tasks.idempotency_request_hash`, with the unique partial indexes
   `handoffs_idempotency_key` and `tasks_idempotency_key`
   (`WHERE idempotency_key IS NOT NULL`). They arrive with the schema 50
-  cutover. The handoff read routes do not return these columns.
+  cutover. The handoff and task read routes do not return these columns.
 - Keys do not expire. A key stays bound to its row for the row's lifetime.
 - Clients: the typed daemon client in `packages/mcp/src/daemon-client.ts`
   takes an `idempotencyKey` option on `startChain`, `taskFile` and
