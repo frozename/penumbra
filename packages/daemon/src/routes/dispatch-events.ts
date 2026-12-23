@@ -30,18 +30,11 @@ const KIND_VALUES = [
   "agent.heartbeat",
 ] as const satisfies readonly DispatchEventKind[];
 
-const IngestEventKindSchema = z
-  .enum(KIND_VALUES)
-  .refine(
-    (kind) => kind !== COMPLETION_EVIDENCE_EVENT && kind !== REVIEW_TARGET_EVENT,
-    "event kind is owned by the daemon",
-  );
-
 const EventSchema = z.object({
   handoff_id: z.string(),
   worker_id: z.string().nullish(),
   source: z.enum(["worker", "daemon"]),
-  kind: IngestEventKindSchema,
+  kind: z.enum(KIND_VALUES),
   ts: z.string().min(1),
   meta: z.record(z.string(), z.unknown()).optional(),
 });
@@ -88,25 +81,50 @@ function isolationEventAuthError(
   return null;
 }
 
-// #713: the isolation requirement is dispatcher intent. Only the daemon's
-// chain start/hop/child paths write it, and they record it beside the row
-// directly — never through this route. Refuse the kind from every principal so
-// no client-supplied ts can reorder or dilute the resolved requirement.
-const DAEMON_ONLY_EVENT_KINDS: ReadonlySet<DispatchEventKind> = new Set<DispatchEventKind>([
-  ISOLATION_REQUIREMENT_EVENT_KIND,
+interface DaemonOnlyRefusal {
+  code: string;
+  message: string;
+}
+
+// Kinds only the daemon writes, beside the row they describe — never through
+// this route. Refuse them from every principal so no client can forge or
+// reorder them. #713: the isolation requirement is dispatcher intent from the
+// chain start/hop/child paths. Completion evidence is recorded by the
+// completion route for the claimed attempt, and a review target by the
+// post-implementation review admission that links the reviewer.
+const DAEMON_ONLY_EVENT_KINDS: ReadonlyMap<DispatchEventKind, DaemonOnlyRefusal> = new Map([
+  [
+    ISOLATION_REQUIREMENT_EVENT_KIND,
+    {
+      code: "isolation_requirement_forbidden",
+      message:
+        "the dispatch.isolation_requirement event is written only by the daemon's chain start/hop/child paths",
+    },
+  ],
+  [
+    COMPLETION_EVIDENCE_EVENT,
+    {
+      code: "completion_evidence_forbidden",
+      message:
+        "the dispatch.completion_evidence event is written only by the daemon's completion route",
+    },
+  ],
+  [
+    REVIEW_TARGET_EVENT,
+    {
+      code: "review_target_forbidden",
+      message:
+        "the dispatch.review_target event is written only by the daemon's post-implementation review admission",
+    },
+  ],
 ]);
 
-function daemonOnlyEventForbidden(): Response {
-  return json(
-    {
-      error: {
-        code: "isolation_requirement_forbidden",
-        message:
-          "the dispatch.isolation_requirement event is written only by the daemon's chain start/hop/child paths",
-      },
-    },
-    403,
-  );
+function daemonOnlyEventRefusal(events: DispatchEventInput[]): Response | null {
+  for (const event of events) {
+    const refusal = DAEMON_ONLY_EVENT_KINDS.get(event.kind);
+    if (refusal !== undefined) return json({ error: refusal }, 403);
+  }
+  return null;
 }
 
 // The continuation plan is written only by the follow-up turn route, beside
@@ -180,9 +198,8 @@ export async function dispatchEventsPostRoute(req: Request, services: Services):
   }
 
   const events = parsed.data.events as DispatchEventInput[];
-  if (events.some((event) => DAEMON_ONLY_EVENT_KINDS.has(event.kind))) {
-    return daemonOnlyEventForbidden();
-  }
+  const daemonOnly = daemonOnlyEventRefusal(events);
+  if (daemonOnly !== null) return daemonOnly;
   if (events.some((event) => event.kind === CONTINUATION_EVENT_KIND)) {
     return continuationEventForbidden();
   }
