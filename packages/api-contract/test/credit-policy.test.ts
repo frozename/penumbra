@@ -35,6 +35,15 @@ const activeFixture: CreditPolicyResponse = {
       ],
     },
   ],
+  hand_set_boosts: [
+    {
+      bias_id: "bias-1",
+      agent: "included-review-a",
+      pool_id: "review-a",
+      weight: 2,
+      expires_at: "2026-12-31T00:00:00.000Z",
+    },
+  ],
 };
 
 const offFixture: CreditPolicyResponse = {
@@ -45,6 +54,7 @@ const offFixture: CreditPolicyResponse = {
   max_boost: 2,
   status: null,
   pools: [],
+  hand_set_boosts: [],
 };
 
 describe("CreditPolicyResponseSchema", () => {
@@ -95,6 +105,24 @@ describe("CreditPolicyResponseSchema", () => {
     expect(CreditPolicyResponseSchema.safeParse({ ...activeFixture, pools: [pool] }).success).toBe(
       false,
     );
+  });
+
+  test("requires hand_set_boosts and rejects unknown keys in an entry", () => {
+    const { hand_set_boosts: _omitted, ...withoutBoosts } = offFixture;
+    expect(CreditPolicyResponseSchema.safeParse(withoutBoosts).success).toBe(false);
+    const [boost] = activeFixture.hand_set_boosts;
+    expect(
+      CreditPolicyResponseSchema.safeParse({
+        ...activeFixture,
+        hand_set_boosts: [{ ...boost, scope: "agent" }],
+      }).success,
+    ).toBe(false);
+    expect(
+      CreditPolicyResponseSchema.safeParse({
+        ...activeFixture,
+        hand_set_boosts: [{ ...boost, weight: null }],
+      }).success,
+    ).toBe(true);
   });
 
   test("rejects a boost below one and non-integer nano amounts", () => {

@@ -132,6 +132,7 @@ describe("evaluateExpiringCredit", () => {
       max_boost: 2,
       status: null,
       pools: [],
+      hand_set_boosts: [],
     });
     expect(
       expiringCreditBoosts(view, SEATS, { role: "reviewer", candidates: ALL_CANDIDATES }),
@@ -288,6 +289,46 @@ describe("evaluateExpiringCredit", () => {
   test("a configured pool missing from a fresh snapshot is unknown", () => {
     const view = evaluate(status([pool({ pool_id: "agent-a" })]));
     expect(reviewA(view).reason).toBe("credit_status_unknown");
+  });
+
+  test("reports hand-set agent boost biases that target a pool seat", () => {
+    const bias = {
+      scope: "agent" as const,
+      mode: "boost" as const,
+      weight: 2,
+      reason: "included credit",
+      created_at: "2026-12-01T00:00:00.000Z",
+      expires_at: "2026-12-31T00:00:00.000Z",
+    };
+    const view = evaluateExpiringCredit({
+      config: config(),
+      status: status(),
+      seats: SEATS,
+      now: NOW,
+      biases: [
+        { ...bias, bias_id: "b-review", value: "included-review-a" },
+        { ...bias, bias_id: "b-alpha", value: "alpha" },
+        { ...bias, bias_id: "b-provider", scope: "provider", value: "included-review-a" },
+        { ...bias, bias_id: "b-divert", value: "included-plan-a", mode: "divert", weight: 0.5 },
+        { ...bias, bias_id: "b-agent", value: "included-agent-a", weight: null },
+      ],
+    });
+    expect(view.hand_set_boosts).toEqual([
+      {
+        bias_id: "b-review",
+        agent: "included-review-a",
+        pool_id: "review-a",
+        weight: 2,
+        expires_at: "2026-12-31T00:00:00.000Z",
+      },
+      {
+        bias_id: "b-agent",
+        agent: "included-agent-a",
+        pool_id: "agent-a",
+        weight: null,
+        expires_at: "2026-12-31T00:00:00.000Z",
+      },
+    ]);
   });
 
   test("seat eligibility excludes unknown and paid seats", () => {

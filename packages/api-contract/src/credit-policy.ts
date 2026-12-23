@@ -49,6 +49,17 @@ export const CreditStatusFreshnessSchema = z.strictObject({
 });
 export type CreditStatusFreshness = z.infer<typeof CreditStatusFreshnessSchema>;
 
+// An operator-set agent boost bias on a pool seat. While the policy is on it
+// multiplies with the policy's own boost, and it does not end at the cutoff.
+export const CreditPolicyHandSetBoostSchema = z.strictObject({
+  bias_id: z.string().min(1),
+  agent: z.string().min(1),
+  pool_id: z.string().min(1),
+  weight: z.number().nonnegative().nullable(),
+  expires_at: z.iso.datetime(),
+});
+export type CreditPolicyHandSetBoost = z.infer<typeof CreditPolicyHandSetBoostSchema>;
+
 export const CreditPolicyResponseSchema = z.strictObject({
   policy: z.literal("prefer_expiring_credit"),
   mode: z.enum(["off", "capable_roles"]),
@@ -57,5 +68,6 @@ export const CreditPolicyResponseSchema = z.strictObject({
   max_boost: z.number().gt(1),
   status: CreditStatusFreshnessSchema.nullable(),
   pools: z.array(CreditPolicyPoolSchema),
+  hand_set_boosts: z.array(CreditPolicyHandSetBoostSchema),
 });
 export type CreditPolicyResponse = z.infer<typeof CreditPolicyResponseSchema>;

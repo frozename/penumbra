@@ -8,6 +8,7 @@ import {
   type ExpiringCreditBoost,
   expiringCreditBoosts,
   MAX_CREDIT_STATUS_BYTES,
+  readRoutingBiases,
   type RoutingBias,
   type RoutingDecision,
   type Services,
@@ -60,7 +61,10 @@ function creditSeatFacts(services: Services): CreditSeatFacts[] {
   }));
 }
 
-function currentCreditPolicy(services: Services): {
+function currentCreditPolicy(
+  services: Services,
+  biases: readonly RoutingBias[] | undefined,
+): {
   view: CreditPolicyResponse;
   seats: CreditSeatFacts[];
 } {
@@ -72,12 +76,21 @@ function currentCreditPolicy(services: Services): {
     status: statusPath === undefined ? undefined : readCreditStatusFile(statusPath),
     seats,
     now: services.clock(),
+    biases,
   });
   return { view, seats };
 }
 
+function activeRoutingBiases(services: Services): RoutingBias[] | undefined {
+  try {
+    return readRoutingBiases(services.db, { now: services.clock() });
+  } catch {
+    return undefined;
+  }
+}
+
 export function creditPolicyRoute(services: Services): Response {
-  return json(currentCreditPolicy(services).view);
+  return json(currentCreditPolicy(services, activeRoutingBiases(services)).view);
 }
 
 export interface ExpiringCreditRouting {
@@ -96,7 +109,7 @@ export function expiringCreditForRoute(
   if (services.agentchatConfig?.prefer_expiring_credit?.mode !== "capable_roles") return null;
   if (route.localOnly === true) return null;
   try {
-    const { view, seats } = currentCreditPolicy(services);
+    const { view, seats } = currentCreditPolicy(services, activeBiases);
     const boosts = expiringCreditBoosts(view, seats, route);
     const biases =
       boosts.length === 0

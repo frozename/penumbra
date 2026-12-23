@@ -1,4 +1,5 @@
 import type {
+  CreditPolicyHandSetBoost,
   CreditPolicyPool,
   CreditPolicyResponse,
   CreditPolicySeat,
@@ -78,6 +79,8 @@ export interface ExpiringCreditInput {
   status: unknown;
   seats: readonly CreditSeatFacts[];
   now: Date;
+  /** Active routing biases; agent boosts on pool seats are reported as hand_set_boosts. */
+  biases?: readonly RoutingBias[];
 }
 
 export interface ExpiringCreditRoute {
@@ -117,7 +120,9 @@ export function evaluateExpiringCredit(input: ExpiringCreditInput): CreditPolicy
     evaluated_at: input.now.toISOString(),
     max_boost: config.max_boost,
   };
-  if (config.mode === "off") return { ...base, active: false, status: null, pools: [] };
+  if (config.mode === "off") {
+    return { ...base, active: false, status: null, pools: [], hand_set_boosts: [] };
+  }
 
   const { freshness, snapshot } = classifyStatus(input.status, input.now, config.max_age_seconds);
   const seatsByName = new Map(input.seats.map((seat) => [seat.name, seat]));
@@ -138,6 +143,7 @@ export function evaluateExpiringCredit(input: ExpiringCreditInput): CreditPolicy
     active: pools.some((p) => p.reason === "expiring_credit" && p.eligible_roles.length > 0),
     status: freshness,
     pools,
+    hand_set_boosts: handSetBoosts(config, input.biases),
   };
 }
 
@@ -163,6 +169,31 @@ export function expiringCreditBoosts(
           (!editsFiles || seatWritesFiles(seatsByName.get(seat.agent))),
       )
       .map((seat) => ({ agent: seat.agent, pool_id: pool.pool_id, boost: pool.boost, until }));
+  });
+}
+
+function handSetBoosts(
+  config: PreferExpiringCreditConfig,
+  biases: readonly RoutingBias[] | undefined,
+): CreditPolicyHandSetBoost[] {
+  const poolBySeat = new Map(
+    Object.entries(config.pools).flatMap(([poolId, seatNames]) =>
+      seatNames.map((seat) => [seat, poolId] as const),
+    ),
+  );
+  return (biases ?? []).flatMap((bias) => {
+    if (bias.scope !== "agent" || bias.mode !== "boost") return [];
+    const poolId = poolBySeat.get(bias.value);
+    if (poolId === undefined) return [];
+    return [
+      {
+        bias_id: bias.bias_id,
+        agent: bias.value,
+        pool_id: poolId,
+        weight: bias.weight,
+        expires_at: bias.expires_at,
+      },
+    ];
   });
 }
 

@@ -1,6 +1,12 @@
 import { CreditPolicyResponseSchema } from "@penumbra/api-contract";
 import { PreferExpiringCreditConfigSchema } from "@penumbra/config";
-import { createLogger, loadSqliteVec, migrate, type Services } from "@penumbra/core";
+import {
+  createLogger,
+  loadSqliteVec,
+  migrate,
+  type Services,
+  setRoutingBias,
+} from "@penumbra/core";
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -119,6 +125,28 @@ describe("GET /routing/credit-policy", () => {
       boost: 2,
       until: CUTOFF,
       eligible_roles: ["reviewer"],
+    });
+  });
+
+  test("reports hand-set boost biases on pool seats so the operator can clear them", async () => {
+    writeStatus();
+    const svc = services(enabled());
+    setRoutingBias(svc.db, {
+      scope: "agent",
+      value: "included-review-a",
+      mode: "boost",
+      weight: 2,
+      reason: "included credit",
+      expires_at: "2026-12-31T00:00:00.000Z",
+      now: new Date(NOW),
+    });
+    const body = CreditPolicyResponseSchema.parse(await (await get(svc)).json());
+    expect(body.hand_set_boosts).toHaveLength(1);
+    expect(body.hand_set_boosts[0]).toMatchObject({
+      agent: "included-review-a",
+      pool_id: "review-a",
+      weight: 2,
+      expires_at: "2026-12-31T00:00:00.000Z",
     });
   });
 
