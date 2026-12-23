@@ -1108,8 +1108,19 @@ describe("dispatchLandRoute", () => {
     expect(perf).toEqual({ outcome: "no_changes", gate_outcome: null });
   });
 
-  const gates = ["passed", "automated_pass", "failed", "review_debt", "unlinked", "open"] as const;
-  test.each([...gates])("land memory verification for latest gate %s", async (gate) => {
+  // The latest closed lane with a reviewer authorizes, as for manual review,
+  // unless the post-implementation reviewer closed it: that verdict covers a
+  // pinned head, which landing can change.
+  const expectedReviewer = {
+    passed: "h-reviewer-authz",
+    automated_pass: null,
+    failed: "h-reviewer-authz",
+    review_debt: "h-reviewer-authz",
+    unlinked: "h-reviewer-prior",
+    open: "h-reviewer-prior",
+  } as const;
+  const gates = Object.keys(expectedReviewer) as (keyof typeof expectedReviewer)[];
+  test.each(gates)("land memory verification for latest gate %s", async (gate) => {
     const svc = services();
     seedHandoff(svc, "h-land-authz", "c-land-authz");
     seedHandoff(svc, "h-reviewer-prior", "c-reviewer-prior");
@@ -1212,17 +1223,18 @@ describe("dispatchLandRoute", () => {
        WHERE memory_id = ?`,
       )
       .get("m-land-authz");
-    if (gate !== "passed") {
+    const reviewer = expectedReviewer[gate];
+    if (reviewer === null) {
       expect(row).toBeNull();
       return;
     }
     expect(row).toBeDefined();
     expect(row?.session_id).toBe("h-land-authz");
     expect(row?.basis_type).toBe("dispatch_land");
-    expect(row?.authorized_by_handoff).toBe("h-reviewer-authz");
+    expect(row?.authorized_by_handoff).toBe(reviewer);
     const basis = JSON.parse(row?.basis ?? "{}") as Record<string, unknown>;
     expect(basis.kind).toBe("dispatch_land");
-    expect(basis.reviewer_handoff).toBe("h-reviewer-authz");
+    expect(basis.reviewer_handoff).toBe(reviewer);
     expect(basis.merge_commit).toBe(realCommit);
   });
 
