@@ -69,14 +69,56 @@ function latestTaskClass(services: Services, conversation_id: string): string | 
   return parsed.success ? parsed.data : undefined;
 }
 
-async function branchBaseFor(services: Services, prior: HandoffRow): Promise<string | null> {
+// dispatch_land and worktree-gc delete a branch only once its commits are in
+// the base, so after either the default base already holds the prior work.
+function priorBranchLanded(services: Services, prior: HandoffRow, branch: string): boolean {
+  const landed = services.db
+    .query<{ found: number }, [string, string, string]>(
+      `SELECT 1 AS found FROM t0_events
+         WHERE event_type = 'dispatch.landed' AND session_id = ?
+           AND (json_extract(payload_json, '$.handoff_id') = ?
+             OR json_extract(payload_json, '$.branch') = ?)
+         LIMIT 1`,
+    )
+    .get(prior.conversation_id, prior.handoff_id, branch);
+  if (landed !== null) return true;
+  const reaped = services.db
+    .query<{ found: number }, [string]>(
+      `SELECT 1 AS found FROM dispatch_events
+         WHERE handoff_id = ? AND kind = 'worktree.gc' AND source = 'daemon'
+           AND json_extract(meta_json, '$.land_status') = 'landed'
+         LIMIT 1`,
+    )
+    .get(prior.handoff_id);
+  return reaped !== null;
+}
+
+/**
+ * The branch the new worktree is cut from: the prior turn's, while it exists.
+ * A missing branch falls back to the project's default base only when that
+ * base holds the prior work (the branch landed) or there was none (the prior
+ * turn never started); otherwise the conversation's work is gone and the turn
+ * is refused.
+ */
+async function branchBaseFor(
+  services: Services,
+  prior: HandoffRow,
+): Promise<string | null | Response> {
   const branch = prior.branch_name ?? null;
   if (asFlag(prior.use_worktree) === false || branch === null) return null;
   const repoRoot =
     prior.project_id === null
       ? services.worktreeManager.mainRepoDir
       : services.worktreeManager.projectRootFor(prior.project_id);
-  return (await probeBranch(repoRoot, branch)) === "absent" ? null : branch;
+  if ((await probeBranch(repoRoot, branch)) !== "absent") return branch;
+  const started = (prior.last_dispatch_started_at ?? null) !== null;
+  if (!started || priorBranchLanded(services, prior, branch)) return null;
+  return errorResponse(
+    409,
+    "prior_branch_missing",
+    "the prior turn's branch is gone and its work never landed; start a new chain in the conversation to continue without it",
+    { continues_handoff_id: prior.handoff_id, branch_name: branch },
+  );
 }
 
 function priorRefusal(services: Services, conversation_id: string): Response | HandoffRow {
@@ -177,6 +219,7 @@ async function startTurn(
     return resumeUnsupportedResponse(plan);
   }
   const branchBase = await branchBaseFor(services, prior);
+  if (branchBase instanceof Response) return branchBase;
   const body = chainStartBody(services, prior, parsed.data.message, branchBase);
   const accepted = withAcceptedAttribution(body, parsed.data.attribution ?? null);
   const response = await chainStartFromInput(

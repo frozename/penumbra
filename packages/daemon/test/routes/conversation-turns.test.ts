@@ -344,17 +344,80 @@ describe("POST /conversations/:id/turns", () => {
     expect(handoffCount(d, b.conversation_id)).toBe(1);
   });
 
-  test("cuts the new worktree from the default base when the prior branch is gone", async () => {
-    const d = open();
-    const repo = d.services.worktreeManager.mainRepoDir;
-    expect(spawnSync("git", ["-C", repo, "init", "-q"]).status).toBe(0);
-    const prior = await startPrior(d);
-    finish(d, prior.handoff_id);
-    const res = await turn(d, prior.conversation_id, { message: "m" });
-    expect(res.status).toBe(201);
-    const body = ConversationTurnResponseSchema.parse(res.body);
-    expect(body.continuation.branch_base).toBeNull();
-    expect(d.services.handoffReader.get(body.handoff_id)?.branch_base ?? null).toBeNull();
+  describe("when the prior turn's branch is gone", () => {
+    async function goneBranch(
+      d: AttributionDaemon,
+      opts: { started: boolean },
+    ): Promise<{ conversation_id: string; handoff_id: string; branch: string }> {
+      const repo = d.services.worktreeManager.mainRepoDir;
+      expect(spawnSync("git", ["-C", repo, "init", "-q"]).status).toBe(0);
+      const prior = await startPrior(d);
+      finish(d, prior.handoff_id);
+      if (opts.started) {
+        d.services.db
+          .query("UPDATE handoffs SET last_dispatch_started_at = ? WHERE handoff_id = ?")
+          .run("2026-12-01T11:00:00.000Z", prior.handoff_id);
+      }
+      const branch = d.services.handoffReader.get(prior.handoff_id)?.branch_name ?? "";
+      expect(branch).not.toBe("");
+      return { ...prior, branch };
+    }
+
+    function expectDefaultBase(d: AttributionDaemon, res: { status: number; body: unknown }): void {
+      expect(res.status).toBe(201);
+      const body = ConversationTurnResponseSchema.parse(res.body);
+      expect(body.continuation.branch_base).toBeNull();
+      expect(d.services.handoffReader.get(body.handoff_id)?.branch_base ?? null).toBeNull();
+    }
+
+    test("refuses the turn when the work never landed", async () => {
+      const d = open();
+      const prior = await goneBranch(d, { started: true });
+      const res = await turn(d, prior.conversation_id, { message: "m" });
+      expect(res.status).toBe(409);
+      expect(res.body.error).toMatchObject({
+        code: "prior_branch_missing",
+        continues_handoff_id: prior.handoff_id,
+        branch_name: prior.branch,
+      });
+      expect(handoffCount(d, prior.conversation_id)).toBe(1);
+    });
+
+    test("cuts the new worktree from the default base once the branch was landed", async () => {
+      const d = open();
+      const prior = await goneBranch(d, { started: true });
+      d.services.db
+        .query(
+          `INSERT INTO t0_events (event_id, ts, ingest_ts, source, user_id, machine_id, session_id,
+             event_type, lane, payload_json)
+           VALUES ('evt-landed', ?1, ?1, 'mcp', 'penumbra', 'm', ?2, 'dispatch.landed', 'local', ?3)`,
+        )
+        .run(
+          "2026-12-01T11:30:00.000Z",
+          prior.conversation_id,
+          JSON.stringify({ handoff_id: prior.handoff_id, branch: prior.branch }),
+        );
+      expectDefaultBase(d, await turn(d, prior.conversation_id, { message: "m" }));
+    });
+
+    test("cuts the new worktree from the default base once worktree-gc reaped it as landed", async () => {
+      const d = open();
+      const prior = await goneBranch(d, { started: true });
+      d.services.dispatchEventLog.record({
+        handoff_id: prior.handoff_id,
+        source: "daemon",
+        kind: "worktree.gc",
+        ts: "2026-12-01T11:30:00.000Z",
+        meta: { branch_name: prior.branch, branch_deleted: true, land_status: "landed" },
+      });
+      expectDefaultBase(d, await turn(d, prior.conversation_id, { message: "m" }));
+    });
+
+    test("cuts the new worktree from the default base when the prior turn never started", async () => {
+      const d = open();
+      const prior = await goneBranch(d, { started: false });
+      expectDefaultBase(d, await turn(d, prior.conversation_id, { message: "m" }));
+    });
   });
 
   test("the continuation event cannot be posted, and session starts bind to the holder", async () => {
