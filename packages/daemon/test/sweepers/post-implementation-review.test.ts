@@ -8,6 +8,7 @@ import {
   ProjectRegistry,
   type Services,
 } from "@penumbra/core";
+import { findStartKey } from "@penumbra/core/idempotency";
 import { TestEmbedder } from "@penumbra/core/testing";
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
@@ -17,7 +18,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { setPrincipalForTest } from "@src/auth.js";
+import { chainStartInternal } from "@src/routes/chains.js";
 import { handoffsClaimRoute, handoffsCompleteRoute } from "@src/routes/handoffs.js";
+import {
+  isolationRequirementOf,
+  recordIsolationRequirement,
+} from "@src/routes/isolation-requirement.js";
 import type { DaemonServices } from "@src/serve.js";
 import { runOrphanLanesSweep, startOrphanLanesSweeper } from "@src/sweepers/orphan-lanes.js";
 import { runPostImplementationReviewSweep } from "@src/sweepers/post-implementation-review.js";
@@ -601,4 +607,125 @@ test("an old worker cannot claim a reviewer that requires attempt-bound completi
   expect(legacy.status).toBe(403);
   expect(fixture.services.handoffReader.get(id!)?.status).toBe("approved");
   expect(await claim(fixture, id!)).toBe(1);
+});
+
+test("a refused reviewer link leaves a keyed, continued start with nothing recorded", async () => {
+  const fixture = setup(REVIEWER);
+  const { db, services, repo, base, head } = fixture;
+  await completeImplementation(fixture);
+  const counts = (): unknown =>
+    db
+      .query(
+        `SELECT (SELECT COUNT(*) FROM handoffs) AS handoffs,
+                (SELECT COUNT(*) FROM t0_events) AS t0,
+                (SELECT COUNT(*) FROM dispatch_events) AS events`,
+      )
+      .get();
+  const before = counts();
+  const start = (signal: AbortSignal): Promise<Response> =>
+    chainStartInternal(
+      {
+        initial_agent: `agent:${REVIEWER}`,
+        project_id: PROJECT_ID,
+        parent_handoff_id: IMPLEMENTER_HANDOFF,
+        task_type: "review_adversarial",
+        trust_mode: "config",
+        permission_profile: "review_readonly",
+        use_worktree: false,
+        max_hops: 1,
+        caller_cwd: repo,
+        message: "Review the pinned commit.",
+      },
+      services,
+      {
+        idempotency: { key: "review-start-key", request_hash: "review-start-hash" },
+        continuation: {
+          v: 1,
+          continues_handoff_id: IMPLEMENTER_HANDOFF,
+          resume: "prefer",
+          agent: REVIEWER,
+          agent_session_id: null,
+          planned: "replay",
+          reason: null,
+        },
+        postImplementationReview: {
+          laneId: LANE_ID,
+          implementerHandoff: IMPLEMENTER_HANDOFF,
+          projectId: PROJECT_ID,
+          reviewer: REVIEWER,
+          signal,
+          target: { base, head },
+        },
+      },
+    );
+
+  const aborted = new AbortController();
+  aborted.abort();
+  const refused = await start(aborted.signal);
+  expect(refused.status).toBe(409);
+  expect(await refused.json()).toEqual({
+    error: { code: "post_implementation_review_no_longer_eligible" },
+  });
+  expect(counts()).toEqual(before);
+  expect(findStartKey(db, "chain_start", "review-start-key")).toBeNull();
+  expect(getLane(db, LANE_ID)?.reviewer_handoff).toBeNull();
+
+  const admitted = await start(new AbortController().signal);
+  expect(admitted.status).toBe(200);
+  const { handoff_id: reviewerId } = (await admitted.json()) as { handoff_id: string };
+  expect(findStartKey(db, "chain_start", "review-start-key")?.id).toBe(reviewerId);
+  expect(getLane(db, LANE_ID)?.reviewer_handoff).toBe(reviewerId);
+  expect(
+    services.dispatchEventLog
+      .listByHandoff(reviewerId)
+      .map((event) => event.kind)
+      .sort(),
+  ).toEqual(["dispatch.continuation", "dispatch.review_target"]);
+});
+
+test("a reviewer for an isolation-required implementation on a read_policy seat is admitted and claimed", async () => {
+  const fixture = setup(REVIEWER);
+  const { db, services } = fixture;
+  services.agentchatConfig = {
+    agents: [
+      { name: IMPLEMENTER, roles: ["executor"], adapter: "claude-cli" },
+      {
+        name: REVIEWER,
+        roles: ["reviewer"],
+        adapter: "openai-compat-http",
+        read_policy: "deny_sensitive",
+      },
+    ],
+  };
+  db.run("UPDATE worker_tokens SET metadata_json=?", [
+    JSON.stringify({
+      enforces_permission_profiles: ["review_readonly"],
+      supports_completion_evidence: true,
+      agentic_enforcement: true,
+    }),
+  ]);
+  await completeImplementation(fixture);
+  recordIsolationRequirement(
+    services,
+    IMPLEMENTER_HANDOFF,
+    "t1_required",
+    new Date().toISOString(),
+  );
+  await runReviewTick(fixture);
+  const id = getLane(db, LANE_ID)?.reviewer_handoff;
+  expect(id).toBeTruthy();
+  expect(isolationRequirementOf(services, id!)).toBe("t1_required");
+
+  const res = await handoffsClaimRoute(
+    jsonRequest({ worker_id: WORKER, completion_evidence: true }),
+    id!,
+    services as DaemonServices,
+  );
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual({
+    handoff_id: id,
+    status: "dispatched",
+    seat_read_policy: "deny_sensitive",
+    dispatch_attempt: 1,
+  });
 });
