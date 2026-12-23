@@ -14,6 +14,7 @@ import {
   type ProjectEntry,
   type Services,
 } from "@penumbra/core";
+import { hooklessGitEnv } from "@penumbra/core/worktree/git-hooks";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
@@ -95,7 +96,7 @@ async function readGit(cwd: string, signal: AbortSignal, args: string[]): Promis
       signal,
       timeout: 3000,
       maxBuffer: MAX_DIFF_BYTES,
-      env: { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" },
+      env: { ...hooklessGitEnv(), GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" },
       encoding: "buffer",
     });
     return new TextDecoder("utf-8", { fatal: true }).decode(stdout);
