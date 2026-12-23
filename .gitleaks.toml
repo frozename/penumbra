@@ -53,3 +53,10 @@ targetRules = ["generic-api-key"]
 condition = "AND"
 paths = ['''(^|/)packages/core/test/idempotency/start-keys\.test\.ts$''']
 regexes = ['''^key-0123456789abcdef$''']
+
+[[allowlists]]
+description = "Literal synthetic Idempotency-Key used by the conversation turns route test"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(^|/)packages/daemon/test/routes/conversation-turns\.test\.ts$''']
+regexes = ['''^turn-5d2c9a7e41b04f8e$''']
