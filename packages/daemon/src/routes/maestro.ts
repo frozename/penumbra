@@ -1,4 +1,5 @@
 import type { Attribution } from "@penumbra/api-contract";
+import type { StartIdempotencyClaim } from "@penumbra/core/idempotency";
 
 import {
   type AgentDescriptor,
@@ -27,6 +28,7 @@ import {
   resolveTaskAttribution,
   withAcceptedAttribution,
 } from "./start-attribution.js";
+import { startIdempotently } from "./start-idempotency.js";
 
 function isEnvTruthy(value: string | undefined): boolean {
   if (value === undefined) return false;
@@ -229,17 +231,7 @@ type StartAdhocBody =
     }
   | { ok: false; response: Response };
 
-async function parseStartAdhocBody(req: Request, services: Services): Promise<StartAdhocBody> {
-  const body = await safeJson(req);
-  if (body === null) {
-    return {
-      ok: false,
-      response: json(
-        { error: { code: "invalid_json", message: "request body was not valid JSON" } },
-        400,
-      ),
-    };
-  }
+function parseStartAdhocBody(req: Request, body: unknown, services: Services): StartAdhocBody {
   // #714: the envelope is set aside before the strict body schema; the filed
   // task stores it and the chain started for that task inherits it.
   const attribution = readStartAttribution(req, body, services);
@@ -272,7 +264,26 @@ export async function maestroSessionStartAdhocRoute(
   req: Request,
   services: Services,
 ): Promise<Response> {
-  const parsed = await parseStartAdhocBody(req, services);
+  const body = await safeJson(req);
+  if (body === null) {
+    return json(
+      { error: { code: "invalid_json", message: "request body was not valid JSON" } },
+      400,
+    );
+  }
+  // #715: the filed task holds the key (task_file namespace).
+  return await startIdempotently(req, services, "maestro.sessions.adhoc", body, (claim) =>
+    startAdhocSession(req, body, services, claim),
+  );
+}
+
+async function startAdhocSession(
+  req: Request,
+  body: unknown,
+  services: Services,
+  idempotency: StartIdempotencyClaim | null,
+): Promise<Response> {
+  const parsed = parseStartAdhocBody(req, body, services);
   if (!parsed.ok) return parsed.response;
 
   const configAgents = getConfigAgents(services);
@@ -377,6 +388,7 @@ export async function maestroSessionStartAdhocRoute(
     },
     {
       attribution: resolveTaskAttribution(services, null, parsed.attribution),
+      idempotency,
       // #713 r15: the filed task must carry the ambient requirement too, not
       // just the inline chain — a later dispatch of the same task (lease
       // released, reactor backlog) would otherwise run unconstrained.
