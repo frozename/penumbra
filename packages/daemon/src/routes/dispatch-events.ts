@@ -11,6 +11,7 @@ import { z } from "zod";
 import { getPrincipal } from "../auth.js";
 import { json } from "./_helpers.js";
 import { sseIteratorStream } from "./_sse.js";
+import { CONTINUATION_EVENT_KIND } from "./conversation-continuation.js";
 import { ISOLATION_REQUIREMENT_EVENT_KIND } from "./isolation-requirement.js";
 
 // Every DispatchEventKind the POST route accepts and records. DERIVED from the
@@ -97,6 +98,56 @@ function daemonOnlyEventForbidden(): Response {
   );
 }
 
+// WP-016: the continuation plan is written only by the follow-up turn route,
+// beside the row it creates.
+function continuationEventForbidden(): Response {
+  return json(
+    {
+      error: {
+        code: "continuation_event_forbidden",
+        message:
+          "the dispatch.continuation event is written only by the daemon's follow-up turn route",
+      },
+    },
+    403,
+  );
+}
+
+// WP-016: a follow-up turn resumes the agent session named by the prior
+// handoff's acp.session.start event, so while follow-up turns are enabled that
+// event needs the credential of the worker holding the handoff (or a shared
+// principal), like the sandbox markers.
+function sessionEventAuthError(
+  events: DispatchEventInput[],
+  req: Request,
+  services: Services,
+): Response | null {
+  if (!services.settings.chainContinue) return null;
+  const principal = getPrincipal(req);
+  if (principal?.kind === "shared") return null;
+  for (const event of events) {
+    if (event.kind !== "acp.session.start") continue;
+    if (
+      principal !== null &&
+      event.worker_id === principal.worker_id &&
+      services.handoffReader.get(event.handoff_id)?.worker_id === principal.worker_id
+    ) {
+      continue;
+    }
+    return json(
+      {
+        error: {
+          code: "session_event_forbidden",
+          message:
+            "acp.session.start events require the credential of the worker that holds the handoff",
+        },
+      },
+      403,
+    );
+  }
+  return null;
+}
+
 export async function dispatchEventsPostRoute(req: Request, services: Services): Promise<Response> {
   let body: unknown;
   try {
@@ -113,7 +164,11 @@ export async function dispatchEventsPostRoute(req: Request, services: Services):
   if (events.some((event) => DAEMON_ONLY_EVENT_KINDS.has(event.kind))) {
     return daemonOnlyEventForbidden();
   }
-  const denied = isolationEventAuthError(events, req, services);
+  if (events.some((event) => event.kind === CONTINUATION_EVENT_KIND)) {
+    return continuationEventForbidden();
+  }
+  const denied =
+    isolationEventAuthError(events, req, services) ?? sessionEventAuthError(events, req, services);
   if (denied !== null) return denied;
   services.dispatchEventLog.recordBatch(events);
   return json({ recorded: events.length });

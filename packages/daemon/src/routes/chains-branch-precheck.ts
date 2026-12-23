@@ -43,3 +43,26 @@ export async function availableBranchNameBestEffort(
   }
   throw new Error(`branch_name_collision_exhausted: ${requestedName}`);
 }
+
+export type BranchPresence = "present" | "absent" | "unknown";
+
+/**
+ * WP-016: whether a branch exists in the daemon's checkout. Only git's own
+ * "no such ref" exit (1) counts as absent; any other failure is unknown,
+ * because the worker that builds the worktree may see a different checkout.
+ */
+export async function probeBranch(
+  repoRoot: string | undefined,
+  branchName: string,
+  runGit: BranchProbeRunner = defaultRunGit,
+): Promise<BranchPresence> {
+  if (repoRoot === undefined) return "unknown";
+  try {
+    await runGit(["-C", repoRoot, "show-ref", "--verify", "--quiet", `refs/heads/${branchName}`], {
+      timeout: BRANCH_PROBE_TIMEOUT_MS,
+    });
+    return "present";
+  } catch (err) {
+    return (err as { code?: unknown } | null)?.code === 1 ? "absent" : "unknown";
+  }
+}

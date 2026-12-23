@@ -128,6 +128,7 @@ describe("conversation turn response and events", () => {
         planned: "replay",
         agent_session_id: null,
         reason: "agent_without_session_load",
+        branch_base: "feat/index",
       },
     });
     expect(parsed.continuation.planned).toBe("replay");

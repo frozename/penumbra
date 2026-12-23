@@ -1,0 +1,351 @@
+import { ConversationTurnResponseSchema } from "@penumbra/api-contract";
+import { afterEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+
+import { probeBranch } from "@src/routes/chains-branch-precheck.js";
+
+import {
+  type AttributionDaemon,
+  MAESTRO_AGENT,
+  startAttributionDaemon,
+} from "../helpers/attribution-daemon.js";
+
+const ON = { PENUMBRA_CHAIN_CONTINUE_ENABLED: "1" };
+const KEY = "turn-5d2c9a7e41b04f8e";
+
+let daemon: AttributionDaemon | undefined;
+
+afterEach(() => {
+  daemon?.stop();
+  daemon = undefined;
+});
+
+function open(env: Record<string, string> = ON): AttributionDaemon {
+  daemon = startAttributionDaemon({ flag: false, env });
+  return daemon;
+}
+
+async function startPrior(
+  d: AttributionDaemon,
+): Promise<{ conversation_id: string; handoff_id: string }> {
+  const res = await d.call("POST", "/chains/start", {
+    initial_agent: MAESTRO_AGENT,
+    message: "Add the index.",
+    task_class: "STANDARD",
+  });
+  expect(res.status).toBe(200);
+  return (await res.json()) as { conversation_id: string; handoff_id: string };
+}
+
+function finish(
+  d: AttributionDaemon,
+  handoffId: string,
+  opts: {
+    workerId?: string;
+    session?: { session_id: string; load_session?: boolean; posted_by?: string };
+  } = {},
+): void {
+  const workerId = opts.workerId ?? "w-1";
+  d.services.db
+    .query("UPDATE handoffs SET status = 'completed', worker_id = ? WHERE handoff_id = ?")
+    .run(workerId, handoffId);
+  if (opts.session === undefined) return;
+  const { posted_by, ...meta } = opts.session;
+  d.services.dispatchEventLog.record({
+    handoff_id: handoffId,
+    worker_id: posted_by ?? workerId,
+    source: "worker",
+    kind: "acp.session.start",
+    ts: "2026-12-01T12:00:00.000Z",
+    meta: { adapter: "stdio-acp", ...meta },
+  });
+}
+
+async function turn(
+  d: AttributionDaemon,
+  conversationId: string,
+  body: unknown,
+  opts: { bearer?: string; headers?: Record<string, string> } = {},
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const res = await d.call(
+    "POST",
+    `/conversations/${encodeURIComponent(conversationId)}/turns`,
+    body,
+    opts.bearer,
+    opts.headers,
+  );
+  const text = await res.text();
+  let parsed: Record<string, unknown> = { text };
+  try {
+    parsed = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    /* not JSON */
+  }
+  return { status: res.status, body: parsed };
+}
+
+function handoffCount(d: AttributionDaemon, conversationId: string): number {
+  return (
+    d.services.db
+      .query<
+        { n: number },
+        [string]
+      >("SELECT COUNT(*) AS n FROM handoffs WHERE conversation_id = ?")
+      .get(conversationId)?.n ?? 0
+  );
+}
+
+function errorCode(body: Record<string, unknown>): unknown {
+  return (body.error as { code?: unknown } | undefined)?.code;
+}
+
+describe("POST /conversations/:id/turns", () => {
+  test("answers 404 like an unknown route while PENUMBRA_CHAIN_CONTINUE_ENABLED is off", async () => {
+    const d = open({});
+    const prior = await startPrior(d);
+    finish(d, prior.handoff_id);
+    const res = await turn(d, prior.conversation_id, { message: "Now the tests." });
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ text: "not found" });
+    expect(handoffCount(d, prior.conversation_id)).toBe(1);
+  });
+
+  test("refuses an unknown conversation, an invalid body and a worker credential", async () => {
+    const d = open();
+    expect(errorCode((await turn(d, "conv-missing", { message: "m" })).body)).toBe("not_found");
+    const prior = await startPrior(d);
+    finish(d, prior.handoff_id);
+    for (const body of [
+      { message: "" },
+      { message: "m", initial_agent: "other" },
+      { resume: "x" },
+    ]) {
+      const res = await turn(d, prior.conversation_id, body);
+      expect(res.status).toBe(400);
+      expect(errorCode(res.body)).toBe("validation_error");
+    }
+    const bearer = await d.workerToken("w-turn");
+    const res = await turn(d, prior.conversation_id, { message: "m" }, { bearer });
+    expect(res.status).toBe(403);
+    expect(errorCode(res.body)).toBe("shared_token_required");
+    expect(handoffCount(d, prior.conversation_id)).toBe(1);
+  });
+
+  test("refuses a conversation with a handoff in flight", async () => {
+    const d = open();
+    const prior = await startPrior(d);
+    const res = await turn(d, prior.conversation_id, { message: "Now the tests." });
+    expect(res.status).toBe(409);
+    expect(res.body.error).toMatchObject({
+      code: "conversation_active",
+      active_handoff_id: prior.handoff_id,
+    });
+  });
+
+  test("refuses a conversation that belongs to a workflow dispatch", async () => {
+    const d = open();
+    const prior = await startPrior(d);
+    finish(d, prior.handoff_id);
+    d.services.db
+      .query("UPDATE handoffs SET dispatch_kind = 'workflow' WHERE handoff_id = ?")
+      .run(prior.handoff_id);
+    const res = await turn(d, prior.conversation_id, { message: "Now the tests." });
+    expect(res.status).toBe(409);
+    expect(errorCode(res.body)).toBe("conversation_not_continuable");
+  });
+
+  test("plans a resume when the prior session supports session/load and presents it on the row", async () => {
+    const d = open();
+    const prior = await startPrior(d);
+    finish(d, prior.handoff_id, { session: { session_id: "sess-1", load_session: true } });
+    const priorRow = d.services.handoffReader.get(prior.handoff_id);
+
+    const res = await turn(d, prior.conversation_id, { message: "Now the tests." });
+    expect(res.status).toBe(201);
+    const body = ConversationTurnResponseSchema.parse(res.body);
+    expect(body.conversation_id).toBe(prior.conversation_id);
+    expect(body.continuation).toEqual({
+      continues_handoff_id: prior.handoff_id,
+      resume: "prefer",
+      planned: "resume",
+      agent_session_id: "sess-1",
+      reason: null,
+      branch_base: priorRow?.branch_name ?? null,
+    });
+
+    const row = d.services.handoffReader.get(body.handoff_id);
+    expect(row?.to_agent).toBe(MAESTRO_AGENT);
+    expect(row?.message).toContain("Now the tests.");
+    expect(row?.branch_base).toBe(priorRow?.branch_name ?? null);
+
+    const expected = {
+      v: 1,
+      continues_handoff_id: prior.handoff_id,
+      resume: "prefer",
+      agent: MAESTRO_AGENT,
+      agent_session_id: "sess-1",
+      planned: "resume",
+      reason: null,
+    };
+    const single = (await (await d.call("GET", `/handoffs/${body.handoff_id}`)).json()) as {
+      handoff: Record<string, unknown>;
+    };
+    expect(single.handoff.continuation).toEqual(expected);
+    const list = (await (
+      await d.call(
+        "GET",
+        `/handoffs?status=approved,completed&conversation_id=${prior.conversation_id}`,
+      )
+    ).json()) as { handoffs: Record<string, unknown>[] };
+    const byId = new Map(list.handoffs.map((h) => [h.handoff_id, h]));
+    expect(byId.get(body.handoff_id)?.continuation).toEqual(expected);
+    expect(byId.get(prior.handoff_id)?.continuation).toBeUndefined();
+  });
+
+  test("plans a replay when the session cannot be loaded, and refuses it under require", async () => {
+    const d = open();
+    const prior = await startPrior(d);
+    finish(d, prior.handoff_id, { session: { session_id: "sess-2", load_session: false } });
+
+    const refused = await turn(d, prior.conversation_id, { message: "m", resume: "require" });
+    expect(refused.status).toBe(409);
+    expect(refused.body.error).toMatchObject({
+      code: "resume_unsupported",
+      reason: "agent_without_session_load",
+    });
+    expect(handoffCount(d, prior.conversation_id)).toBe(1);
+
+    const res = await turn(d, prior.conversation_id, { message: "m" });
+    expect(res.status).toBe(201);
+    expect(ConversationTurnResponseSchema.parse(res.body).continuation).toMatchObject({
+      planned: "replay",
+      agent_session_id: null,
+      reason: "agent_without_session_load",
+    });
+  });
+
+  test("resume never replays even when a loadable session exists", async () => {
+    const d = open();
+    const prior = await startPrior(d);
+    finish(d, prior.handoff_id, { session: { session_id: "sess-3", load_session: true } });
+    const res = await turn(d, prior.conversation_id, { message: "m", resume: "never" });
+    expect(res.status).toBe(201);
+    expect(ConversationTurnResponseSchema.parse(res.body).continuation).toMatchObject({
+      resume: "never",
+      planned: "replay",
+      agent_session_id: null,
+      reason: "resume_not_requested",
+    });
+  });
+
+  test("ignores a session start that the holding worker did not post", async () => {
+    const d = open();
+    const prior = await startPrior(d);
+    finish(d, prior.handoff_id, {
+      workerId: "w-holder",
+      session: { session_id: "sess-spoof", load_session: true, posted_by: "w-other" },
+    });
+    const res = await turn(d, prior.conversation_id, { message: "m" });
+    expect(res.status).toBe(201);
+    expect(ConversationTurnResponseSchema.parse(res.body).continuation).toMatchObject({
+      planned: "replay",
+      agent_session_id: null,
+      reason: "no_agent_session",
+    });
+  });
+
+  test("a second follow-up waits for the first turn to finish", async () => {
+    const d = open();
+    const prior = await startPrior(d);
+    finish(d, prior.handoff_id);
+    const [a, b] = await Promise.all([
+      turn(d, prior.conversation_id, { message: "first follow-up" }),
+      turn(d, prior.conversation_id, { message: "second follow-up" }),
+    ]);
+    expect([a.status, b.status].sort()).toEqual([201, 409]);
+    expect(handoffCount(d, prior.conversation_id)).toBe(2);
+  });
+
+  test("an Idempotency-Key replays the turn instead of starting another", async () => {
+    const d = open({ ...ON, PENUMBRA_START_IDEMPOTENCY: "on" });
+    const prior = await startPrior(d);
+    finish(d, prior.handoff_id);
+    const headers = { "Idempotency-Key": KEY };
+    const first = await turn(d, prior.conversation_id, { message: "m" }, { headers });
+    expect(first.status).toBe(201);
+    const again = await turn(d, prior.conversation_id, { message: "m" }, { headers });
+    expect(again.status).toBe(200);
+    expect(again.body).toMatchObject({
+      handoff_id: first.body.handoff_id,
+      continuation: first.body.continuation,
+      idempotent: true,
+    });
+    const other = await turn(d, prior.conversation_id, { message: "other" }, { headers });
+    expect(errorCode(other.body)).toBe("idempotency_key_reuse");
+    expect(handoffCount(d, prior.conversation_id)).toBe(2);
+  });
+
+  test("cuts the new worktree from the default base when the prior branch is gone", async () => {
+    const d = open();
+    const repo = d.services.worktreeManager.mainRepoDir;
+    expect(spawnSync("git", ["-C", repo, "init", "-q"]).status).toBe(0);
+    const prior = await startPrior(d);
+    finish(d, prior.handoff_id);
+    const res = await turn(d, prior.conversation_id, { message: "m" });
+    expect(res.status).toBe(201);
+    const body = ConversationTurnResponseSchema.parse(res.body);
+    expect(body.continuation.branch_base).toBeNull();
+    expect(d.services.handoffReader.get(body.handoff_id)?.branch_base ?? null).toBeNull();
+  });
+
+  test("the continuation event cannot be posted, and session starts bind to the holder", async () => {
+    const d = open();
+    const prior = await startPrior(d);
+    finish(d, prior.handoff_id, { workerId: "w-holder" });
+    const holder = await d.workerToken("w-holder");
+    const other = await d.workerToken("w-other");
+    const post = (bearer: string | undefined, kind: string, workerId: string): Promise<Response> =>
+      d.call(
+        "POST",
+        "/dispatch/events",
+        {
+          events: [
+            {
+              handoff_id: prior.handoff_id,
+              worker_id: workerId,
+              source: "worker",
+              kind,
+              ts: "2026-12-01T12:00:01.000Z",
+              meta: { session_id: "s" },
+            },
+          ],
+        },
+        bearer,
+      );
+    const continuation = await post(undefined, "dispatch.continuation", "w-holder");
+    expect(continuation.status).toBe(403);
+    expect(((await continuation.json()) as Record<string, unknown>).error).toMatchObject({
+      code: "continuation_event_forbidden",
+    });
+    const spoofed = await post(other, "acp.session.start", "w-holder");
+    expect(spoofed.status).toBe(403);
+    expect(((await spoofed.json()) as Record<string, unknown>).error).toMatchObject({
+      code: "session_event_forbidden",
+    });
+    expect((await post(holder, "acp.session.start", "w-holder")).status).toBe(200);
+    expect((await post(undefined, "acp.session.start", "w-any")).status).toBe(200);
+  });
+});
+
+describe("probeBranch", () => {
+  const fail = (code: unknown) => (): Promise<unknown> =>
+    Promise.reject(Object.assign(new Error("git"), { code }));
+
+  test("only git's missing-ref exit counts as absent", async () => {
+    expect(await probeBranch("/repo", "b", () => Promise.resolve())).toBe("present");
+    expect(await probeBranch("/repo", "b", fail(1))).toBe("absent");
+    expect(await probeBranch("/repo", "b", fail(128))).toBe("unknown");
+    expect(await probeBranch("/repo", "b", fail("ENOENT"))).toBe("unknown");
+    expect(await probeBranch(undefined, "b", () => Promise.resolve())).toBe("unknown");
+  });
+});

@@ -17,6 +17,11 @@ import { z } from "zod";
 
 import { getPrincipal } from "../auth.js";
 import { json } from "./_helpers.js";
+import {
+  attachContinuation,
+  attachContinuationToRow,
+  type WithContinuation,
+} from "./conversation-continuation.js";
 import { attachIsolationContext, attachIsolationContextToRow } from "./isolation-requirement.js";
 
 /**
@@ -288,18 +293,25 @@ export function startResponseAttribution(
 
 type IsolationRow = Parameters<typeof attachIsolationContextToRow>[1];
 
+type PresentedRow<T extends IsolationRow> = WithAttribution<
+  WithContinuation<ReturnType<typeof attachIsolationContextToRow<T>>>
+>;
+
 /**
  * Every handoff read surface (list, :id, latest, SSE) presents rows through
- * these: the #713 isolation fields, then the #714 attribution, then the
- * list's attribution filter.
+ * these: the #713 isolation fields, the WP-016 continuation plan, then the
+ * #714 attribution, then the list's attribution filter.
  */
 export function presentHandoffs<T extends IsolationRow>(
   services: Services,
   rows: readonly T[],
   filter: AttributionListFilter = {},
-): WithAttribution<ReturnType<typeof attachIsolationContextToRow<T>>>[] {
+): PresentedRow<T>[] {
   return filterByAttribution(
-    presentHandoffAttribution(services, attachIsolationContext(services, rows)),
+    presentHandoffAttribution(
+      services,
+      attachContinuation(services, attachIsolationContext(services, rows)),
+    ),
     filter,
   );
 }
@@ -307,6 +319,9 @@ export function presentHandoffs<T extends IsolationRow>(
 export function presentHandoff<T extends IsolationRow>(
   services: Services,
   row: T,
-): WithAttribution<ReturnType<typeof attachIsolationContextToRow<T>>> {
-  return presentHandoffAttributionRow(services, attachIsolationContextToRow(services, row));
+): PresentedRow<T> {
+  return presentHandoffAttributionRow(
+    services,
+    attachContinuationToRow(services, attachIsolationContextToRow(services, row)),
+  );
 }

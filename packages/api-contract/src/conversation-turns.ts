@@ -30,6 +30,10 @@ export const ConversationTurnContinuationSchema = z.strictObject({
   planned: ContinuationPlanSchema,
   agent_session_id: z.string().nullable(),
   reason: ContinuationReasonSchema.nullable(),
+  // The prior turn's branch the new worktree is cut from; null when the
+  // prior turn had no worktree or its branch is gone, so the project's
+  // default base applies.
+  branch_base: z.string().nullable(),
 });
 export type ConversationTurnContinuation = z.infer<typeof ConversationTurnContinuationSchema>;
 

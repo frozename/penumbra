@@ -152,11 +152,13 @@ describe("dispatch events routes", () => {
     // isolation guards are the deliberate exceptions: the sandbox markers need
     // the credential of the worker holding the handoff (or a shared principal),
     // and the requirement kind is written only by the daemon's chain
-    // start/hop/child paths, never through this route.
+    // start/hop/child paths, never through this route. The WP-016
+    // continuation plan is likewise written only by the follow-up turn route.
     const guarded = new Set([
       "sandbox.refused",
       "sandbox.blocked",
       "dispatch.isolation_requirement",
+      "dispatch.continuation",
     ]);
     const kinds = DispatchEventKindSchema.options.filter((kind) => !guarded.has(kind));
     const events = kinds.map((kind, i) => ({
