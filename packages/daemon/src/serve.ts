@@ -107,11 +107,11 @@ import {
   chainsStartRoute,
   chainStartInternal,
 } from "./routes/chains.js";
+import { contractHandshake } from "./routes/contract-handshake.js";
 import {
   conversationEventsRoute,
   conversationEventsStreamRoute,
 } from "./routes/conversation-events.js";
-import { contractHandshake } from "./routes/contract-handshake.js";
 import { conversationStreamRoute } from "./routes/conversation-stream.js";
 import { conversationsCancelRoute } from "./routes/conversations.js";
 import {
