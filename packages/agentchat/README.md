@@ -122,9 +122,10 @@ same loop.
 
 ## ACP terminal sandboxing
 
-ACP seats with `options.terminal: true` execute `terminal/create` commands through
-the worker's terminal sandbox. `options.terminal_sandbox` selects the macOS
-Seatbelt profile:
+ACP seats with `options.terminal: true` run `terminal/create` commands with a
+minimal environment that does not pass provider or model credentials.
+`options.terminal_sandbox` opts a seat into a macOS Seatbelt profile for those
+commands. It is off by default:
 
 ```yaml
 - name: local-acp
@@ -136,23 +137,47 @@ Seatbelt profile:
     terminal_sandbox: read_confined
 ```
 
-- `write_confined` is the default: reads and network access keep their historical
-  behavior, while file writes are confined to the dispatch worktree and terminal
-  device output.
-- `read_confined` is opt-in: network access is denied, file contents are readable
-  only inside the worktree, the per-command temporary directory, system runtime
-  paths, and toolchain roots derived from non-system `terminal_path` entries.
-  Each command receives that temporary directory as `TMPDIR`, and the worker
-  removes it when the command exits. The spawn environment remains minimal and
-  does not pass provider or model credentials.
+- Unset (the default): no sandbox. A dispatch with a permission profile keeps its
+  existing profile, which denies writes under the dispatch's protected roots and
+  allows everything else.
+- `write_confined`: reads and network access stay open. Writes are confined to
+  the dispatch worktree, the command's own temporary directory, terminal devices,
+  and the git common dir of a linked worktree, so `git add` and `git commit` work.
+  That git dir's hooks and config stay read-only, because they run as code in
+  later git commands outside the sandbox. Writes through a mirrored
+  `node_modules` into the main checkout are denied.
+- `read_confined`: network access is denied. File contents are readable only in
+  the worktree, the command's temporary directory, system runtime paths,
+  toolchain roots derived from non-system `terminal_path` entries, the git common
+  dir of a linked worktree, and the main checkout's dependency trees that a
+  `symlink_mirror` worktree links to. Writes are confined as under
+  `write_confined`, except that the git common dir is read-only: `git status` and
+  `git log` work, `git add` and `git commit` do not.
 
-A `bin` or `sbin` entry in `terminal_path` grants its toolchain prefix (for
-example `/opt/toolchain` for `/opt/toolchain/bin`), never the whole home
-directory. Profile paths are canonicalized and passed to `sandbox-exec` as `-D`
-parameters rather than interpolated into the SBPL profile. Seatbelt is
-macOS-specific: `read_confined` fails closed where `sandbox-exec` is unavailable;
-the default profile is a no-op outside macOS unless a permission profile already
-requires the sandbox.
+Both modes give each command its own `TMPDIR`, removed when the command exits, and
+keep commands on the local sandbox instead of remote heavy execution
+(`terminal.exited` reports `executor_fallback_reason: terminal_sandbox_<mode>`).
+A permission profile's protected roots stay write-denied on top of either mode.
+Seatbelt is macOS-specific, so both modes fail closed with `sandbox_unavailable`
+where `sandbox-exec` is missing.
+
+How `read_confined` derives its grants:
+
+- A `bin` or `sbin` entry in `terminal_path` outside the home directory grants
+  its toolchain prefix (`/opt/toolchain` for `/opt/toolchain/bin`). An entry
+  under the home directory is granted on its own and never widened to its parent
+  (`~/.cargo/bin`, not `~/.cargo`). The home directory itself is never granted.
+- A linked worktree's git dirs are taken from its `.git` file only when git's own
+  `worktrees/<name>` layout and `gitdir` back-link confirm them.
+- Dependency grants are limited to `node_modules` directories inside the main
+  checkout that the worktree's `node_modules` symlinks (root and workspaces)
+  resolve to, plus the workspace packages linked from them. Workspace patterns
+  are read from the worktree's `package.json`; only literal and trailing `/*`
+  patterns are expanded.
+
+Grants are derived once per dispatch, before its first terminal command runs.
+Profile paths are canonicalized and passed to `sandbox-exec` as `-D` parameters,
+never interpolated into the SBPL profile.
 
 ## Mention semantics
 
