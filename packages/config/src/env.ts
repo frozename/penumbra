@@ -839,6 +839,12 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
     description:
       "Idempotency-Key handling on the start routes. off ignores the header; shadow stores first-use keys and records a start.idempotency_shadow dispatch event where on would have replayed or refused, but runs every request; on replays the original response for the same body and answers 409 idempotency_key_reuse for a different one.",
   },
+  PENUMBRA_CONTRACT_HANDSHAKE: {
+    schema: z.enum(["0", "1"]),
+    default: "0",
+    description:
+      "Add the contract block to /health when set to 1: the API contract version and the names of the contract features the daemon has fully enabled. At 0 /health is unchanged.",
+  },
   PENUMBRA_T2_SOURCE_TRANSCRIPT: {
     schema: z.enum(["0", "1"]),
     default: "0",
