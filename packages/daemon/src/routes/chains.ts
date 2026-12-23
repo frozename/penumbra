@@ -2052,22 +2052,32 @@ function chainSeatGate(
   return null;
 }
 
+type StartActiveChainOpts = {
+  applyMaestroBudgetGate?: boolean;
+  idempotency?: StartIdempotencyClaim | null;
+  creditSlot?: CreditSlotHold;
+};
+
+/** Applies the permission-profile default and inheritance; a Response refuses the start. */
+function resolveStartPermissionProfile(
+  input: ChainStartRequestWithLongLived,
+  services: Services,
+): Response | null {
+  applyPermissionProfileDefault(input);
+  return (
+    applyParentProfileInheritance(input, services) ?? rejectUnsupportedPermissionProfile(input)
+  );
+}
+
 // eslint-disable-next-line sonarjs/cognitive-complexity -- Preserve chain-start orchestration while grandfathering its pre-existing complexity.
 async function startActiveChain(
   input: ChainStartRequestWithLongLived,
   services: Services,
-  opts?: {
-    applyMaestroBudgetGate?: boolean;
-    idempotency?: StartIdempotencyClaim | null;
-    creditSlot?: CreditSlotHold;
-  },
+  opts?: StartActiveChainOpts,
 ): Promise<Response> {
   const applyMaestroBudgetGate = opts?.applyMaestroBudgetGate ?? false;
-  applyPermissionProfileDefault(input);
-  const parentInheritanceResponse = applyParentProfileInheritance(input, services);
-  if (parentInheritanceResponse) return parentInheritanceResponse;
-  const unsupportedProfileResponse = rejectUnsupportedPermissionProfile(input);
-  if (unsupportedProfileResponse) return unsupportedProfileResponse;
+  const profileResponse = resolveStartPermissionProfile(input, services);
+  if (profileResponse) return profileResponse;
 
   const explicitProjectIdResponse = enforceExplicitProjectIdGate(input, services);
   if (explicitProjectIdResponse) return explicitProjectIdResponse;
