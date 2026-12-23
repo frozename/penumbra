@@ -507,6 +507,20 @@ async function failClaimClosedOnUnknownReadPolicy(
   }
 }
 
+function claimOutcomeOf(claimed: Awaited<ReturnType<WorkerDispatcherDeps["claim"]>>): ClaimOutcome {
+  const attempt = claimed.dispatch_attempt;
+  return {
+    ok: true,
+    ...(typeof claimed.prior_attempt_dead === "boolean"
+      ? { priorAttemptDead: claimed.prior_attempt_dead }
+      : {}),
+    ...(claimed.seat_read_policy === "deny_sensitive"
+      ? { seatReadPolicy: claimed.seat_read_policy }
+      : {}),
+    ...(attempt !== undefined && Number.isSafeInteger(attempt) && attempt > 0 ? { attempt } : {}),
+  };
+}
+
 async function attemptClaim(
   deps: WorkerDispatcherDeps,
   handoff: DispatcherHandoff,
@@ -515,22 +529,12 @@ async function attemptClaim(
   try {
     const claimed = await deps.claim(handoff.handoff_id);
     claimRetryState.delete(handoff.handoff_id);
-    const attempt = claimed.dispatch_attempt;
     const unrecognized = unrecognizedReadPolicy(claimed);
     if (unrecognized !== null) {
       await failClaimClosedOnUnknownReadPolicy(deps, handoff, unrecognized);
       return { ok: false };
     }
-    return {
-      ok: true,
-      ...(typeof claimed.prior_attempt_dead === "boolean"
-        ? { priorAttemptDead: claimed.prior_attempt_dead }
-        : {}),
-      ...(claimed.seat_read_policy === "deny_sensitive"
-        ? { seatReadPolicy: claimed.seat_read_policy }
-        : {}),
-      ...(attempt !== undefined && Number.isSafeInteger(attempt) && attempt > 0 ? { attempt } : {}),
-    };
+    return claimOutcomeOf(claimed);
   } catch (err: unknown) {
     const status = err instanceof PenumbraHttpError ? err.status : null;
     const isTerminal = status !== null && isTerminalHttpStatus(status);

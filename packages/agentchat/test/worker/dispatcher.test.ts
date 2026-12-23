@@ -1902,3 +1902,18 @@ test("a review verdict surrounded by prose stays inconclusive", async () => {
   await dispatcher.idle();
   expect(reports[0]?.evidence).toEqual({ attempt: 1, result: null });
 });
+
+test.each([0, -1, 1.5])(
+  "a claim answering dispatch_attempt %p reports no completion evidence",
+  async (dispatchAttempt) => {
+    const { d, reports } = reportTerminalDeps({
+      claim: mock().mockResolvedValue({ status: "dispatched", dispatch_attempt: dispatchAttempt }),
+    });
+    const dispatcher = createWorkerDispatcher(d);
+    await dispatcher.handle({ ...baseHandoff("bad-attempt"), chain_task_type: "implement_small" });
+    await dispatcher.idle();
+    expect(reports).toHaveLength(1);
+    expect(reports[0]?.outcome).toBe("complete");
+    expect(reports[0]?.evidence).toBeUndefined();
+  },
+);
