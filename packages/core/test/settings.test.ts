@@ -100,3 +100,19 @@ test("start attribution is off by default and only PENUMBRA_START_ATTRIBUTION=1 
   expect(settings.startAttribution).toBe(false);
   expect(warnings).toEqual(["invalid PENUMBRA_START_ATTRIBUTION=true, using default"]);
 });
+
+test("start idempotency is off by default and PENUMBRA_START_IDEMPOTENCY selects shadow or on", () => {
+  expect(SettingsDefaults.build({ env: {}, input: {} }).startIdempotency).toBe("off");
+  for (const mode of ["off", "shadow", "on"] as const) {
+    expect(
+      SettingsDefaults.build({ env: { PENUMBRA_START_IDEMPOTENCY: mode }, input: {} })
+        .startIdempotency,
+    ).toBe(mode);
+  }
+  const { settings, warnings } = SettingsDefaults.buildWithWarnings({
+    env: { PENUMBRA_START_IDEMPOTENCY: "1" },
+    input: {},
+  });
+  expect(settings.startIdempotency).toBe("off");
+  expect(warnings).toEqual(["invalid PENUMBRA_START_IDEMPOTENCY=1, using default"]);
+});
