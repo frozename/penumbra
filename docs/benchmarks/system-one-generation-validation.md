@@ -89,7 +89,7 @@ Historical bodies, labels, outputs and resource samples remain private, mode 060
 
 ```sh
 D=docs/benchmarks/results/system-one-judges-2026-11-13-generation-split
-P=/Volumes/AI-DATA/maestro/bench/system-one-judges-20261113-generation
+P="<private bench dir>/system-one-judges-20261113-generation"
 bun "$D/configured-generation-eval.ts" --target macbook \
   --out /tmp/macbook-generation-new.json --live
 bun "$D/configured-generation-eval.ts" --target z13 \
