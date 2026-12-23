@@ -17,7 +17,10 @@ jobs:
     # 900s limit -- 29s of headroom. Runs without it had ranged 566-798s, so a
     # slow runner plus the ~150s e2e shard would have exceeded 900s and failed
     # as an opaque job timeout rather than a named test failure.
-    timeout-minutes: 25
+    # Raised from 25 on 2026-12-23: the median successful run had grown to
+    # about 21 minutes from queue to finish, and 4 of the last 40 runs were
+    # cancelled at the 25-minute limit while still in the lint:strict step.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v1
