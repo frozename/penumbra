@@ -426,36 +426,54 @@ describe("POST /conversations/:id/turns", () => {
     finish(d, prior.handoff_id, { workerId: "w-holder" });
     const holder = await d.workerToken("w-holder");
     const other = await d.workerToken("w-other");
-    const post = (bearer: string | undefined, kind: string, workerId: string): Promise<Response> =>
-      d.call(
-        "POST",
-        "/dispatch/events",
-        {
-          events: [
-            {
-              handoff_id: prior.handoff_id,
-              worker_id: workerId,
-              source: "worker",
-              kind,
-              ts: "2026-12-01T12:00:01.000Z",
-              meta: { session_id: "s" },
-            },
-          ],
-        },
-        bearer,
-      );
-    const continuation = await post(undefined, "dispatch.continuation", "w-holder");
+    const event = (kind: string, workerId: string): Record<string, unknown> => ({
+      handoff_id: prior.handoff_id,
+      worker_id: workerId,
+      source: "worker",
+      kind,
+      ts: "2026-12-01T12:00:01.000Z",
+      meta: { session_id: `s-${kind}-${workerId}` },
+    });
+    const post = (
+      bearer: string | undefined,
+      events: Record<string, unknown>[],
+    ): Promise<Response> => d.call("POST", "/dispatch/events", { events }, bearer);
+    const recorded = (kind: string): unknown[] =>
+      d.services.db
+        .query<{ meta_json: string }, [string, string]>(
+          "SELECT meta_json FROM dispatch_events WHERE handoff_id = ? AND kind = ? ORDER BY id",
+        )
+        .all(prior.handoff_id, kind)
+        .map((row) => (JSON.parse(row.meta_json) as { session_id: unknown }).session_id);
+
+    const continuation = await post(undefined, [event("dispatch.continuation", "w-holder")]);
     expect(continuation.status).toBe(403);
     expect(((await continuation.json()) as Record<string, unknown>).error).toMatchObject({
       code: "continuation_event_forbidden",
     });
-    const spoofed = await post(other, "acp.session.start", "w-holder");
-    expect(spoofed.status).toBe(403);
-    expect(((await spoofed.json()) as Record<string, unknown>).error).toMatchObject({
-      code: "session_event_forbidden",
+
+    const spoofed = await post(other, [
+      event("agent.thought", "w-other"),
+      event("acp.session.start", "w-holder"),
+      event("acp.session.start", "w-other"),
+    ]);
+    expect(spoofed.status).toBe(200);
+    expect(await spoofed.json()).toEqual({
+      recorded: 1,
+      refused: [
+        { index: 1, code: "session_event_forbidden" },
+        { index: 2, code: "session_event_forbidden" },
+      ],
     });
-    expect((await post(holder, "acp.session.start", "w-holder")).status).toBe(200);
-    expect((await post(undefined, "acp.session.start", "w-any")).status).toBe(200);
+    expect(recorded("agent.thought")).toEqual(["s-agent.thought-w-other"]);
+    expect(recorded("acp.session.start")).toEqual([]);
+
+    expect((await post(holder, [event("acp.session.start", "w-holder")])).status).toBe(200);
+    expect((await post(undefined, [event("acp.session.start", "w-any")])).status).toBe(200);
+    expect(recorded("acp.session.start")).toEqual([
+      "s-acp.session.start-w-holder",
+      "s-acp.session.start-w-any",
+    ]);
   });
 });
 

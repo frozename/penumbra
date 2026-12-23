@@ -98,8 +98,8 @@ function daemonOnlyEventForbidden(): Response {
   );
 }
 
-// WP-016: the continuation plan is written only by the follow-up turn route,
-// beside the row it creates.
+// The continuation plan is written only by the follow-up turn route, beside
+// the row it creates.
 function continuationEventForbidden(): Response {
   return json(
     {
@@ -113,39 +113,47 @@ function continuationEventForbidden(): Response {
   );
 }
 
-// WP-016: a follow-up turn resumes the agent session named by the prior
-// handoff's acp.session.start event, so while follow-up turns are enabled that
-// event needs the credential of the worker holding the handoff (or a shared
-// principal), like the sandbox markers.
-function sessionEventAuthError(
+// Defence in depth while follow-up turns are enabled: a worker credential may
+// post acp.session.start only for a handoff it holds, under its own worker id.
+// The guard that matters is on the read side (the plan counts only the holder's
+// own event); these are refused one by one so the rest of the batch is kept.
+function unboundSessionEventIndices(
   events: DispatchEventInput[],
   req: Request,
   services: Services,
-): Response | null {
-  if (!services.settings.chainContinue) return null;
+): number[] {
+  if (!services.settings.chainContinue) return [];
   const principal = getPrincipal(req);
-  if (principal?.kind === "shared") return null;
-  for (const event of events) {
-    if (event.kind !== "acp.session.start") continue;
-    if (
+  if (principal?.kind === "shared") return [];
+  return events.flatMap((event, index) => {
+    if (event.kind !== "acp.session.start") return [];
+    const bound =
       principal !== null &&
       event.worker_id === principal.worker_id &&
-      services.handoffReader.get(event.handoff_id)?.worker_id === principal.worker_id
-    ) {
-      continue;
-    }
-    return json(
-      {
-        error: {
-          code: "session_event_forbidden",
-          message:
-            "acp.session.start events require the credential of the worker that holds the handoff",
-        },
-      },
-      403,
-    );
-  }
-  return null;
+      services.handoffReader.get(event.handoff_id)?.worker_id === principal.worker_id;
+    return bound ? [] : [index];
+  });
+}
+
+function recordPermitted(
+  events: DispatchEventInput[],
+  refused: number[],
+  services: Services,
+): Response {
+  const kept = events.filter((_, index) => !refused.includes(index));
+  if (kept.length > 0) services.dispatchEventLog.recordBatch(kept);
+  services.log.warn(
+    {
+      event: "dispatch_events.session_start_refused",
+      handoff_ids: [...new Set(refused.map((index) => events[index]?.handoff_id))],
+      refused: refused.length,
+    },
+    "acp.session.start events refused: not posted by the worker that holds the handoff",
+  );
+  return json({
+    recorded: kept.length,
+    refused: refused.map((index) => ({ index, code: "session_event_forbidden" })),
+  });
 }
 
 export async function dispatchEventsPostRoute(req: Request, services: Services): Promise<Response> {
@@ -167,9 +175,10 @@ export async function dispatchEventsPostRoute(req: Request, services: Services):
   if (events.some((event) => event.kind === CONTINUATION_EVENT_KIND)) {
     return continuationEventForbidden();
   }
-  const denied =
-    isolationEventAuthError(events, req, services) ?? sessionEventAuthError(events, req, services);
+  const denied = isolationEventAuthError(events, req, services);
   if (denied !== null) return denied;
+  const refused = unboundSessionEventIndices(events, req, services);
+  if (refused.length > 0) return recordPermitted(events, refused, services);
   services.dispatchEventLog.recordBatch(events);
   return json({ recorded: events.length });
 }
