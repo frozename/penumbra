@@ -107,6 +107,7 @@ import {
   chainsStartRoute,
   chainStartInternal,
 } from "./routes/chains.js";
+import { contractHandshake } from "./routes/contract-handshake.js";
 import {
   conversationEventsRoute,
   conversationEventsStreamRoute,
@@ -114,6 +115,7 @@ import {
 import { conversationStreamRoute } from "./routes/conversation-stream.js";
 import { conversationTurnsRoute } from "./routes/conversation-turns.js";
 import { conversationsCancelRoute } from "./routes/conversations.js";
+import { creditPolicyRoute } from "./routes/credit-policy.js";
 import {
   curatorPatternsAddRoute,
   curatorPatternsApproveRoute,
@@ -833,6 +835,7 @@ const ROUTES: Route[] = [
     usageSubscriptionPressureRoute(req, ctx.services),
   ),
   staticRoute("GET", "/routing/bias", (req, ctx) => routingBiasListRoute(req, ctx.services)),
+  staticRoute("GET", "/routing/credit-policy", (_req, ctx) => creditPolicyRoute(ctx.services)),
   staticRoute("POST", "/routing/bias", (req, ctx) => routingBiasSetRoute(req, ctx.services)),
   staticRoute("POST", "/routing/bias/clear", (req, ctx) =>
     routingBiasClearRoute(req, ctx.services),
@@ -1398,6 +1401,7 @@ export function createDaemonFetchHandler(opts: {
             start_idempotency: opts.services.settings.startIdempotency,
             chain_continue: opts.services.settings.chainContinue,
           },
+          contract: contractHandshake(opts.services.settings),
         });
       }
       // OTLP routes skip bearer auth only while the daemon is loopback-bound, so

@@ -1,0 +1,28 @@
+import {
+  API_CONTRACT_VERSION,
+  type ContractFeature,
+  type HealthContract,
+  type StartIdempotencyMode,
+} from "@penumbra/api-contract";
+
+export interface ContractHandshakeSettings {
+  readonly contractHandshake: boolean;
+  readonly startAttribution: boolean;
+  readonly startIdempotency: StartIdempotencyMode;
+  readonly chainContinue: boolean;
+}
+
+/**
+ * The /health contract block (PENUMBRA_CONTRACT_HANDSHAKE), or undefined while
+ * the flag is off. A feature is listed only while it is fully on: in shadow,
+ * start idempotency stores keys but never replays, so a client must not rely
+ * on it. The block carries names and the version only, never a setting value.
+ */
+export function contractHandshake(settings: ContractHandshakeSettings): HealthContract | undefined {
+  if (!settings.contractHandshake) return undefined;
+  const features: ContractFeature[] = [];
+  if (settings.startAttribution) features.push("attribution");
+  if (settings.startIdempotency === "on") features.push("start_idempotency");
+  if (settings.chainContinue) features.push("chain_continue");
+  return { version: API_CONTRACT_VERSION, features };
+}

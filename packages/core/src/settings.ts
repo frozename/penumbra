@@ -41,6 +41,9 @@ export const SettingsSchema = z.object({
   // PENUMBRA_CHAIN_CONTINUE_ENABLED. Off: POST /conversations/:id/turns
   // answers 404 and no follow-up turn is created.
   chainContinue: z.boolean().default(false),
+  // PENUMBRA_CONTRACT_HANDSHAKE. On: /health adds the contract block (API
+  // contract version and enabled features). Off: /health is unchanged.
+  contractHandshake: z.boolean().default(false),
 });
 
 export type Settings = z.infer<typeof SettingsSchema>;
@@ -67,6 +70,7 @@ const envKeyFor: Record<keyof Settings, string> = {
   startAttribution: "PENUMBRA_START_ATTRIBUTION",
   startIdempotency: "PENUMBRA_START_IDEMPOTENCY",
   chainContinue: "PENUMBRA_CHAIN_CONTINUE_ENABLED",
+  contractHandshake: "PENUMBRA_CONTRACT_HANDSHAKE",
 };
 
 const parsers: Record<keyof Settings, (raw: string) => unknown> = {
@@ -90,6 +94,7 @@ const parsers: Record<keyof Settings, (raw: string) => unknown> = {
   startAttribution: (s) => (s === "1" ? true : s === "0" ? false : s),
   startIdempotency: (s) => s,
   chainContinue: (s) => (s === "1" ? true : s === "0" ? false : s),
+  contractHandshake: (s) => (s === "1" ? true : s === "0" ? false : s),
 };
 
 export const SettingsDefaults = {
