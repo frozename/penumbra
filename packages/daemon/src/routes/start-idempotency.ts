@@ -122,7 +122,7 @@ function adhocReplayBody(
 // the dispatch.continuation event written in the chain start transaction, the
 // base from the handoff's branch_base. Retention never prunes that event, so
 // the plan lasts as long as the key. A row whose event was pruned before that
-// exemption answers without one rather than invent a plan, and says so.
+// exemption answers without one rather than invent a plan; sendReplay logs it.
 function withRebuiltContinuation(
   services: IdempotencyServices,
   handoffId: string,
@@ -135,13 +135,7 @@ function withRebuiltContinuation(
       [string]
     >("SELECT branch_base FROM handoffs WHERE handoff_id = ?")
     .get(handoffId);
-  if (plan === undefined || row === null) {
-    services.log.warn(
-      { event: "start_idempotency.replay_without_continuation", handoff_id: handoffId },
-      "a rebuilt turn replay has no continuation: the turn's dispatch.continuation event is gone",
-    );
-    return rebuilt;
-  }
+  if (plan === undefined || row === null) return rebuilt;
   return { ...rebuilt, continuation: turnContinuation(plan, row.branch_base) };
 }
 
@@ -179,6 +173,23 @@ function decide(
   return body === null ? { decision: "in_progress" } : { decision: "replay", body };
 }
 
+// Only a replay that is sent logs a missing continuation: shadow mode decides
+// the same way to record what `on` would answer, then runs the request.
+function sendReplay(
+  services: IdempotencyServices,
+  route: StartRoute,
+  stored: StoredStartKey,
+  body: Record<string, unknown>,
+): Response {
+  if (route === "conversations.turns" && body.continuation === undefined) {
+    services.log.warn(
+      { event: "start_idempotency.replay_without_continuation", handoff_id: stored.id },
+      "a rebuilt turn replay has no continuation: the turn's dispatch.continuation event is gone",
+    );
+  }
+  return json({ ...body, idempotent: true });
+}
+
 function answerStored(
   services: IdempotencyServices,
   route: StartRoute,
@@ -186,7 +197,7 @@ function answerStored(
   stored: StoredStartKey,
 ): Response {
   const outcome = decide(services, route, claim, stored);
-  if (outcome.decision === "replay") return json({ ...outcome.body, idempotent: true });
+  if (outcome.decision === "replay") return sendReplay(services, route, stored, outcome.body);
   if (outcome.decision === "reuse_conflict") {
     return errorResponse(
       409,
