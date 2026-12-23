@@ -6,7 +6,7 @@ Subsequent execution is complete: see the [measured results and retained failure
 
 ## Preparation actually completed
 
-- Downloaded the FastFlowLM1.0.12 portable archive into `/home/alex/DevStorage/penumbra-system-one-npu-test-20261112`, verified SHA256 `626fbee5e5206a215a8c2c4d3d961055cbf7289d257d36599e9fef38f2f555a8`, and extracted its bundled XRT/libraries. No system package, kernel, driver, firmware, service configuration or reboot was needed.
+- Downloaded the FastFlowLM1.0.12 portable archive into `~/DevStorage/penumbra-system-one-npu-test-20261112`, verified SHA256 `626fbee5e5206a215a8c2c4d3d961055cbf7289d257d36599e9fef38f2f555a8`, and extracted its bundled XRT/libraries. No system package, kernel, driver, firmware, service configuration or reboot was needed.
 - Staged Lite package`51563157b724a1bf69c5c177e000dd7038acd63c` and Nano package`6cb318a5019e82b699ef7a1485ad5dd9d3c9c45e`. Verified all24 files against pinned repository size and LFS SHA256 or Git-blob hashes. Their vision files are present for the runtime's package check but no trial request uses vision.
 - Actual binary version is1.0.12. Its prerequisite validation returns `ready=true`, firmware1.1.2.65 and unlimited memlock. Both `flm check` commands explicitly report all files present/compatible. Exit0 alone is insufficient: a wrong initial cache root printed “Model not found” with exit0. The corrected `FLM_MODEL_PATH` is the task root; this release appends `/models` from its catalog.
 - A transient Python-only systemd probe verified actual memory.high4GiB, memory.max6GiB, memory.swap.max0 and CPU quota200%. It exited successfully and collected itself; it did not initialize a model.
