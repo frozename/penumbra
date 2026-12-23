@@ -89,6 +89,39 @@ serviceTest("dispatch-events retention never prunes isolation requirement stamps
   }
 });
 
+// #756: a follow-up turn's plan lives only in its dispatch.continuation event.
+// The worker reads it off the handoff, and an Idempotency-Key replay whose
+// stored response was lost rebuilds `continuation` from it for as long as the
+// key exists, so the plan survives regardless of age. Only the daemon writes
+// the kind, once per follow-up handoff, so the exemption cannot grow the table
+// faster than handoffs.
+serviceTest("dispatch-events retention never prunes a follow-up turn's continuation", async () => {
+  const d = makeTempDaemon();
+  d.services.supervisor.stopAll();
+  try {
+    const oldTs = new Date(d.services.clock().getTime() - 40 * 24 * 60 * 60 * 1000).toISOString();
+    d.services.db.run(
+      `INSERT INTO dispatch_events(handoff_id, worker_id, source, kind, ts, meta_json)
+       VALUES ('h-turn', NULL, 'daemon', 'dispatch.continuation', ?, '{"planned":"resume"}')`,
+      [oldTs],
+    );
+    insertDispatchEvent(d, "h-stale-telemetry", oldTs);
+
+    const worker = createDispatchEventsRetentionWorker({ services: d.services, retentionDays: 1 });
+    await worker.tick();
+
+    const remaining = d.services.db
+      .query<
+        { handoff_id: string; kind: string },
+        []
+      >(`SELECT handoff_id, kind FROM dispatch_events`)
+      .all();
+    expect(remaining).toEqual([{ handoff_id: "h-turn", kind: "dispatch.continuation" }]);
+  } finally {
+    d.stop();
+  }
+});
+
 // NOTE: the batched-loop behavior (multiple DELETE rounds when rows exceed
 // batchSize) is identical to and covered by t0-retention.test.ts. A
 // dispatch-events variant here is omitted because makeTempDaemon also registers

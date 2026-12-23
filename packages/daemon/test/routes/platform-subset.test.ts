@@ -1,5 +1,9 @@
 import { PLATFORM_SUBSET } from "@penumbra/api-contract";
 import { afterEach, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
   type AttributionDaemon,
@@ -36,6 +40,27 @@ function field(answer: Answer, name: string): string {
   return value;
 }
 
+async function request(
+  d: AttributionDaemon,
+  method: string,
+  path: string,
+  body?: unknown,
+  key?: string,
+): Promise<Answer> {
+  const res =
+    method === "GET" && path === "/health"
+      ? await d.fetch(path)
+      : await d.call(method, path, body, undefined, key ? { "Idempotency-Key": key } : {});
+  const text = await res.text();
+  let parsed: unknown = text;
+  try {
+    parsed = JSON.parse(text) as unknown;
+  } catch {
+    /* not JSON, e.g. the plain 404 of a route whose flag is off */
+  }
+  return { status: res.status, body: parsed };
+}
+
 /** Calls every PLATFORM_SUBSET route once, the way the platform adapter does. */
 async function driveSubset(d: AttributionDaemon): Promise<Map<string, Answer>> {
   const live = new Map<string, Answer>();
@@ -46,18 +71,7 @@ async function driveSubset(d: AttributionDaemon): Promise<Map<string, Answer>> {
     body?: unknown,
     key?: string,
   ): Promise<Answer> => {
-    const res =
-      method === "GET" && path === "/health"
-        ? await d.fetch(path)
-        : await d.call(method, path, body, undefined, key ? { "Idempotency-Key": key } : {});
-    const text = await res.text();
-    let parsed: unknown = text;
-    try {
-      parsed = JSON.parse(text) as unknown;
-    } catch {
-      /* not JSON, e.g. the plain 404 of a route whose flag is off */
-    }
-    const answer: Answer = { status: res.status, body: parsed };
+    const answer = await request(d, method, path, body, key);
     live.set(id, answer);
     return answer;
   };
@@ -155,5 +169,85 @@ test("routes that need no contract feature keep their subset shape with the star
       status: route.status,
       issues: [],
     });
+  }
+});
+
+function subsetRoute(id: string): (typeof PLATFORM_SUBSET)[number] {
+  const route = PLATFORM_SUBSET.find((r) => r.id === id);
+  if (route === undefined) throw new Error(`no platform subset route ${id}`);
+  return route;
+}
+
+test("start replays rebuilt from the row after a restart lost the stored response keep their subset shape", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "platform-subset-rebuild-"));
+  const store = { dbPath: join(dir, "db.sqlite"), uuid: randomUUID };
+  try {
+    const before = startAttributionDaemon({ flag: true, env: CONTRACT_FLAGS, ...store });
+    daemon = before;
+    const start = {
+      initial_agent: MAESTRO_AGENT,
+      message: "platform subset",
+      attribution: ROOT_ATTRIBUTION,
+    };
+    const started = await request(before, "POST", "/chains/start", start, CHAIN_KEY);
+    expect(started.status).toBe(200);
+    const priorId = field(started, "handoff_id");
+    // A finished prior turn whose agent session can be loaded, so the plan the
+    // replay has to rebuild is a resume, not the default replay.
+    before.services.db
+      .query("UPDATE handoffs SET status = 'completed', worker_id = 'w-1' WHERE handoff_id = ?")
+      .run(priorId);
+    before.services.dispatchEventLog.record({
+      handoff_id: priorId,
+      worker_id: "w-1",
+      source: "worker",
+      kind: "acp.session.start",
+      ts: "2026-12-01T12:00:00.000Z",
+      meta: { adapter: "stdio-acp", session_id: "sess-rebuild", load_session: true },
+    });
+    const turns = `/conversations/${encodeURIComponent(field(started, "conversation_id"))}/turns`;
+    const followUp = { message: "platform subset follow-up", attribution: ROOT_ATTRIBUTION };
+    const turned = await request(before, "POST", turns, followUp, TURN_KEY);
+    expect(turned.status).toBe(201);
+    const continuation = (turned.body as { continuation?: Record<string, unknown> }).continuation;
+    expect(continuation).toMatchObject({ planned: "resume", agent_session_id: "sess-rebuild" });
+    expect(typeof continuation?.branch_base).toBe("string");
+
+    // The daemon stopped after each chain start committed and before it
+    // stored the response.
+    before.services.db
+      .query(
+        "UPDATE handoffs SET idempotency_response_json = NULL WHERE idempotency_key IS NOT NULL",
+      )
+      .run();
+    before.stop();
+    const after = startAttributionDaemon({ flag: true, env: CONTRACT_FLAGS, ...store });
+    daemon = after;
+
+    const replays = {
+      "chains.start.replay": await request(after, "POST", "/chains/start", start, CHAIN_KEY),
+      "conversations.turns.replay": await request(after, "POST", turns, followUp, TURN_KEY),
+    };
+    for (const [id, answer] of Object.entries(replays)) {
+      const route = subsetRoute(id);
+      expect(shape(route, answer)).toEqual({ route: id, status: route.status, issues: [] });
+    }
+    const original = turned.body as Record<string, unknown>;
+    expect(replays["conversations.turns.replay"].body).toEqual({
+      conversation_id: original.conversation_id,
+      handoff_id: original.handoff_id,
+      branch_name: original.branch_name,
+      attribution: original.attribution,
+      continuation,
+      idempotent: true,
+    });
+    const handoffs = after.services.db
+      .query<{ n: number }, []>("SELECT COUNT(*) AS n FROM handoffs")
+      .get();
+    expect(handoffs?.n).toBe(2);
+  } finally {
+    daemon?.stop();
+    daemon = undefined;
+    rmSync(dir, { recursive: true, force: true });
   }
 });

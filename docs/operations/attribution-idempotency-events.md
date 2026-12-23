@@ -165,7 +165,9 @@ after a timeout or a dropped connection does not start the work twice.
   handoff, lane, task, routing decision or event is created.
   - `POST /chains/start` replays the stored response (capped at 8 KiB; past
     that, the optional advisory fields are dropped first, then everything
-    but the ids). A row with no stored response is rebuilt from the handoff.
+    but the ids). A row with no stored response is rebuilt from the handoff;
+    a follow-up turn's `continuation` is rebuilt from its
+    `dispatch.continuation` event (see `conversation-turns.md`).
   - `POST /tasks` replays `task_id` and the task's current `gh_create_status`
     and `gh_create_error`.
   - `POST /maestro/sessions/adhoc` replays the session's current state and

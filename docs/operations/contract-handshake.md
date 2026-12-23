@@ -74,7 +74,9 @@ CI keeps the three in step:
   `API_CONTRACT_VERSION`.
 - `packages/daemon/test/routes/platform-subset.test.ts`: the real route
   handlers answer every subset route with its status and shape, so removing or
-  retyping a subset field in the daemon fails CI.
+  retyping a subset field in the daemon fails CI. The two chain start replays
+  are checked again after a restart that lost the stored response, when the
+  daemon rebuilds them from the handoff.
 
 The subset is first published at `0.4.0`, the version that added
 `POST /conversations/:id/turns` and `chain_continue`; no daemon advertised a

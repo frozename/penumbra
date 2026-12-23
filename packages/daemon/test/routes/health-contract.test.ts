@@ -1,6 +1,7 @@
 import {
   API_CONTRACT_VERSION,
   CONTRACT_FEATURES,
+  type ContractFeature,
   type HealthResponse,
   HealthResponseSchema,
 } from "@penumbra/api-contract";
@@ -21,7 +22,16 @@ async function health(attribution: boolean, env: Record<string, string>): Promis
   // No bearer: /health stays unauthenticated with the handshake on.
   const res = await daemon.fetch("/health");
   expect(res.status).toBe(200);
-  return HealthResponseSchema.parse(await res.json());
+  // The body as sent, not as the loose schema re-keys it: the assertions on
+  // the features block are about the daemon's response.
+  const sent: unknown = await res.json();
+  HealthResponseSchema.parse(sent);
+  return sent as HealthResponse;
+}
+
+function featuresOf(body: HealthResponse): Record<string, unknown> {
+  if (body.features === undefined) throw new Error("/health sent no features block");
+  return body.features;
 }
 
 test("/health has no contract block while PENUMBRA_CONTRACT_HANDSHAKE is unset or 0", async () => {
@@ -69,6 +79,15 @@ test("/health lists every contract feature once every contract flag is fully on"
   });
 });
 
+test("the /health features block sends exactly the contract feature keys", async () => {
+  const body = await health(true, {
+    PENUMBRA_CONTRACT_HANDSHAKE: "1",
+    PENUMBRA_START_IDEMPOTENCY: "on",
+    PENUMBRA_CHAIN_CONTINUE_ENABLED: "1",
+  });
+  expect(Object.keys(featuresOf(body))).toEqual([...CONTRACT_FEATURES]);
+});
+
 test("start idempotency in shadow is not advertised: the daemon does not replay yet", async () => {
   const body = await health(false, {
     PENUMBRA_CONTRACT_HANDSHAKE: "1",
@@ -78,24 +97,37 @@ test("start idempotency in shadow is not advertised: the daemon does not replay 
   expect(body.contract?.features).toEqual([]);
 });
 
-test("contract features agree with the features block for every flag combination", async () => {
+test("every flag combination sends its own features block and the contract it implies", async () => {
   for (const attribution of [false, true]) {
-    for (const mode of ["off", "shadow", "on"]) {
-      for (const chainContinue of ["0", "1"]) {
+    for (const mode of ["off", "shadow", "on"] as const) {
+      for (const chainContinue of [false, true]) {
         const body = await health(attribution, {
           PENUMBRA_CONTRACT_HANDSHAKE: "1",
           PENUMBRA_START_IDEMPOTENCY: mode,
-          PENUMBRA_CHAIN_CONTINUE_ENABLED: chainContinue,
+          PENUMBRA_CHAIN_CONTINUE_ENABLED: chainContinue ? "1" : "0",
         });
-        const listed = body.contract?.features ?? [];
-        expect(
-          listed.every((name) => (CONTRACT_FEATURES as readonly string[]).includes(name)),
-        ).toBe(true);
-        expect(listed.includes("attribution")).toBe(body.features?.attribution === true);
-        expect(listed.includes("start_idempotency")).toBe(
-          body.features?.start_idempotency === "on",
-        );
-        expect(listed.includes("chain_continue")).toBe(body.features?.chain_continue === true);
+        const combination = { attribution, mode, chainContinue };
+        const features = featuresOf(body);
+        expect({ combination, keys: Object.keys(features) }).toEqual({
+          combination,
+          keys: [...CONTRACT_FEATURES],
+        });
+        expect({ combination, features }).toEqual({
+          combination,
+          features: { attribution, start_idempotency: mode, chain_continue: chainContinue },
+        });
+        const on: Record<ContractFeature, boolean> = {
+          attribution,
+          start_idempotency: mode === "on",
+          chain_continue: chainContinue,
+        };
+        expect({ combination, contract: body.contract }).toEqual({
+          combination,
+          contract: {
+            version: API_CONTRACT_VERSION,
+            features: CONTRACT_FEATURES.filter((name) => on[name]),
+          },
+        });
       }
     }
   }
