@@ -1,4 +1,5 @@
 import {
+  type AcpSessionContinueEventMeta,
   AcpSessionContinueEventMetaSchema,
   API_CONTRACT_VERSION,
   ConversationTurnRequestSchema,
@@ -154,6 +155,22 @@ describe("conversation turn response and events", () => {
         outcome: "fresh",
         continues_handoff_id: "h-prior",
       }).success,
+    ).toBe(false);
+  });
+
+  test("a replayed outcome reports what it replayed, left out and scanned out", () => {
+    const replayed: AcpSessionContinueEventMeta = {
+      adapter: "cli",
+      outcome: "replayed",
+      continues_handoff_id: "h-prior",
+      reason: "adapter_without_session_load",
+      replayed_turns: 4,
+      omitted_turns: 2,
+      scanned_out_turns: 1,
+    };
+    expect(AcpSessionContinueEventMetaSchema.parse(replayed)).toEqual(replayed);
+    expect(
+      AcpSessionContinueEventMetaSchema.safeParse({ ...replayed, scanned_out_turns: -1 }).success,
     ).toBe(false);
   });
 

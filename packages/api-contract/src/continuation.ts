@@ -50,5 +50,10 @@ export const AcpSessionContinueEventMetaSchema = z.object({
   continues_handoff_id: z.string().min(1),
   reason: ContinuationReasonSchema.optional(),
   session_id: z.string().optional(),
+  replayed_turns: z.number().int().nonnegative().optional(),
+  omitted_turns: z.number().int().nonnegative().optional(),
+  // Earlier turns left out of a replay because they tripped the recall
+  // prompt-injection scan.
+  scanned_out_turns: z.number().int().nonnegative().optional(),
 });
 export type AcpSessionContinueEventMeta = z.infer<typeof AcpSessionContinueEventMetaSchema>;

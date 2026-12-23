@@ -2,6 +2,8 @@ import type { HandoffContinuation } from "@penumbra/api-contract";
 
 import type { DispatchContinuation, ReplayContext, ReplayTurn } from "../sdk/continuation.js";
 
+import { injectionRuleHits } from "./injection-scan.js";
+
 /**
  * WP-016: the earlier turns a follow-up turn replays when the prior agent
  * session cannot be resumed — the user's messages as they were sent (the t0
@@ -46,16 +48,26 @@ function clip(text: string): string {
   return `${text.slice(0, REPLAY_TURN_TEXT_MAX)}\n[${String(dropped)} more characters left out]`;
 }
 
+// Fail-closed, like recall: a turn that trips a rule, or that the scan cannot
+// read, is left out whole.
+function passesInjectionScan(text: string): boolean {
+  try {
+    return injectionRuleHits(text).length === 0;
+  } catch {
+    return false;
+  }
+}
+
 function collectTurns(args: {
   prompts: readonly ReplayPromptEvent[];
   responses: readonly ReplayResponseEvent[];
   current: { handoff_id: string; triggered_by_event_id: string | null };
-}): TimedTurn[] {
-  const turns: TimedTurn[] = [];
+}): { turns: TimedTurn[]; scanned_out: number } {
+  const candidates: TimedTurn[] = [];
   for (const event of args.prompts) {
     const text =
       event.event_id === args.current.triggered_by_event_id ? null : promptText(event.payload);
-    if (text !== null) turns.push({ ts: event.ts, order: 0, speaker: "user", text });
+    if (text !== null) candidates.push({ ts: event.ts, order: 0, speaker: "user", text });
   }
   for (const response of args.responses) {
     const usable =
@@ -63,12 +75,14 @@ function collectTurns(args: {
       response.error === undefined &&
       response.text.trim().length > 0;
     if (usable)
-      turns.push({ ts: response.ts, order: 1, speaker: response.agent, text: response.text });
+      candidates.push({ ts: response.ts, order: 1, speaker: response.agent, text: response.text });
   }
-  return turns.sort((a, b) => {
+  const turns = candidates.filter((turn) => passesInjectionScan(turn.text));
+  turns.sort((a, b) => {
     if (a.ts === b.ts) return a.order - b.order;
     return a.ts < b.ts ? -1 : 1;
   });
+  return { turns, scanned_out: candidates.length - turns.length };
 }
 
 // The newest turns that fit the budget; the newest one always does, clipped.
@@ -91,9 +105,13 @@ export function buildReplay(args: {
   current: { handoff_id: string; triggered_by_event_id: string | null };
   maxTurns?: number;
 }): ReplayContext {
-  const turns = collectTurns(args);
+  const { turns, scanned_out } = collectTurns(args);
   const kept = keepNewest(turns, args.maxTurns ?? REPLAY_TURNS_MAX);
-  return { turns: kept, omitted_turns: turns.length - kept.length };
+  return {
+    turns: kept,
+    omitted_turns: turns.length - kept.length,
+    scanned_out_turns: scanned_out,
+  };
 }
 
 export interface ContinuationReplayClient {

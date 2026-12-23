@@ -91,6 +91,7 @@ function continuation(overrides: Partial<DispatchContinuation> = {}): DispatchCo
         { speaker: AGENT, text: "Added the index on (a, b)." },
       ],
       omitted_turns: 0,
+      scanned_out_turns: 0,
     },
     ...overrides,
   };
