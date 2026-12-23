@@ -82,3 +82,21 @@ test("the worker-held cool-down defaults to 15 minutes and accepts an env overri
   expect(settings.workerHeldCooldownMinutes).toBe(15);
   expect(warnings[0]).toMatch(/PENUMBRA_WORKER_HELD_COOLDOWN_MINUTES/);
 });
+
+test("start attribution is off by default and only PENUMBRA_START_ATTRIBUTION=1 turns it on", () => {
+  expect(SettingsDefaults.build({ env: {}, input: {} }).startAttribution).toBe(false);
+  expect(
+    SettingsDefaults.build({ env: { PENUMBRA_START_ATTRIBUTION: "1" }, input: {} })
+      .startAttribution,
+  ).toBe(true);
+  expect(
+    SettingsDefaults.build({ env: { PENUMBRA_START_ATTRIBUTION: "0" }, input: {} })
+      .startAttribution,
+  ).toBe(false);
+  const { settings, warnings } = SettingsDefaults.buildWithWarnings({
+    env: { PENUMBRA_START_ATTRIBUTION: "true" },
+    input: {},
+  });
+  expect(settings.startAttribution).toBe(false);
+  expect(warnings).toEqual(["invalid PENUMBRA_START_ATTRIBUTION=true, using default"]);
+});

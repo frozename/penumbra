@@ -1,6 +1,7 @@
-export const API_CONTRACT_VERSION = "0.2.0" as const;
+export const API_CONTRACT_VERSION = "0.3.0" as const;
 
 export * from "./agent-performance.js";
+export * from "./attribution.js";
 export * from "./chains.js";
 export * from "./dispatch-audit.js";
 export * from "./dispatch-events.js";

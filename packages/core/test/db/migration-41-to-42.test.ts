@@ -6,6 +6,16 @@ import { migrate } from "@src/db/migrations.js";
 import { SCHEMA_VERSION } from "@src/db/schema.js";
 import { loadSqliteVec } from "@src/db/sqlite-vec.js";
 
+// Re-migrating a downgraded store crosses the gated schema 50 bump.
+const BUILD_SHA = "d".repeat(40);
+const MIGRATE_OPTS = {
+  embeddingDim: 384,
+  migrationGate: {
+    env: { PENUMBRA_ALLOW_MIGRATE: BUILD_SHA },
+    resolveBuildCommit: (): string => BUILD_SHA,
+  },
+};
+
 try {
   if (process.platform === "darwin") {
     Database.setCustomSQLite("/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib");
@@ -38,7 +48,7 @@ CREATE TABLE registrar_events (
 function makeV41Db(): Database {
   const db = new Database(":memory:");
   loadSqliteVec(db);
-  migrate(db, { embeddingDim: 384 });
+  migrate(db, MIGRATE_OPTS);
   db.run("DROP TABLE IF EXISTS registrar_events");
   db.run(DEPLOYED_V41_REGISTRAR_EVENTS_DDL);
   db.run(
@@ -101,7 +111,7 @@ function extractRegistrarEventsMigrationFunction(source: string): string {
 test("migrate() rebuilds a deployed v41 registrar_events with the entry_transition kind and preserves rows", () => {
   const db = makeV41Db();
 
-  migrate(db, { embeddingDim: 384 });
+  migrate(db, MIGRATE_OPTS);
 
   const ddl = registrarEventsSql(db);
   expect(ddl).toContain("entry_transition");
@@ -156,13 +166,13 @@ test("migrate() rebuilds a deployed v41 registrar_events with the entry_transiti
 test("migrate() is idempotent for the registrar_events entry_transition rebuild", () => {
   const db = makeV41Db();
 
-  migrate(db, { embeddingDim: 384 });
+  migrate(db, MIGRATE_OPTS);
   const countAfterFirst = db
     .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM registrar_events")
     .get()?.count;
   expect(countAfterFirst).toBe(2);
 
-  migrate(db, { embeddingDim: 384 });
+  migrate(db, MIGRATE_OPTS);
 
   expect(
     db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM registrar_events").get()?.count,
@@ -180,7 +190,7 @@ test("migrate() aborts the v41 registrar_events rebuild when an existing body ex
   );
 
   expect(() => {
-    migrate(db, { embeddingDim: 384 });
+    migrate(db, MIGRATE_OPTS);
   }).toThrow(
     "registrar_events contains bodies over 4096 bytes for event_id(s): 3; shorten these bodies below 4096 bytes, then restart",
   );
@@ -215,7 +225,7 @@ test("migrate() preserves the registrar_events AUTOINCREMENT high-water mark aft
       .get()?.seq,
   ).toBe(3);
 
-  migrate(db, { embeddingDim: 384 });
+  migrate(db, MIGRATE_OPTS);
   db.run(
     `INSERT INTO registrar_events
        (registrar_id, phase_no, kind, state, ref_event_id, link_kind, link_value, actor, body, created_at)
@@ -257,7 +267,7 @@ test("migrate() rebuilds v41 registrar_events with foreign_keys ON and preserves
      VALUES (4, 'registrar-1', NULL, 'blocker', 'resolved', 3, NULL, NULL, 'maestro', 'resolved blocker', 103)`,
   );
 
-  migrate(db, { embeddingDim: 384 });
+  migrate(db, MIGRATE_OPTS);
 
   expect(
     db
@@ -273,6 +283,6 @@ test("migrate() rebuilds v41 registrar_events with foreign_keys ON and preserves
   expect(db.query<{ foreign_keys: number }, []>("PRAGMA foreign_keys").get()?.foreign_keys).toBe(1);
 });
 
-test("SCHEMA_VERSION remains 49 until the shadow pipeline is deployable", () => {
-  expect(SCHEMA_VERSION).toBe(49);
+test("SCHEMA_VERSION is 50: attribution columns and the shadow_pairs store", () => {
+  expect(SCHEMA_VERSION).toBe(50);
 });

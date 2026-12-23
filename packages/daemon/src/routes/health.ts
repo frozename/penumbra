@@ -144,6 +144,8 @@ type HealthRouteOpts = {
   t2Promotion?: T2PromotionStatus;
   build?: BuildInfoSnapshot;
   admissionDrain?: AdmissionDrainState;
+  /** Opt-in contract features this daemon serves (HealthFeaturesSchema). */
+  features?: { attribution: boolean };
 };
 
 export function healthRoute(opts: HealthRouteOpts = {}): Response {
@@ -189,6 +191,9 @@ export function healthRoute(opts: HealthRouteOpts = {}): Response {
   }
   if (opts.admissionDrain) {
     payload.admissionDrain = opts.admissionDrain;
+  }
+  if (opts.features) {
+    payload.features = opts.features;
   }
   return Response.json(payload);
 }

@@ -1,8 +1,11 @@
 import type { Database } from "bun:sqlite";
 
-import { ChainMessagesTailOptionsSchema } from "@penumbra/api-contract";
+import { type Attribution, ChainMessagesTailOptionsSchema } from "@penumbra/api-contract";
 
 import type { HandoffStatus } from "../schemas/handoff.js";
+
+import { parseStoredAttribution } from "../attribution/schema.js";
+import { attributionFilterClauses } from "../attribution/store.js";
 
 export interface ChainTerminatedEvent {
   ts: string;
@@ -22,6 +25,8 @@ export interface ChainSummary {
   root_handoff_id: string | null;
   to_agent: string | null;
   to_role: string | null;
+  /** #714: the root handoff's stored envelope; absent when it has none. */
+  attribution?: Attribution;
 }
 
 export interface AgentResponseEvent {
@@ -128,6 +133,8 @@ export class ChainReader {
   listChains(opts: {
     status?: HandoffStatus;
     project_id?: string;
+    attribution_session?: string;
+    attribution_run?: string;
     limit: number;
     offset: number;
   }): ChainSummary[] {
@@ -151,6 +158,19 @@ export class ChainReader {
       where.push(`(project_id = ? OR project_id IS NULL)`);
       params.push(opts.project_id);
     }
+    // #714: a chain matches when any of its handoffs carries the caller's
+    // session/run (the partial attribution_session / attribution_run indexes
+    // serve the lookup).
+    const attribution = attributionFilterClauses({
+      session: opts.attribution_session,
+      run: opts.attribution_run,
+    });
+    if (attribution.where.length > 0) {
+      where.push(
+        `conversation_id IN (SELECT conversation_id FROM handoffs WHERE ${attribution.where.join(" AND ")})`,
+      );
+      params.push(...attribution.params);
+    }
     const whereClause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
 
     const sql = `
@@ -172,6 +192,7 @@ export class ChainReader {
         SELECT
           conversation_id,
           handoff_id,
+          attribution_json,
           ROW_NUMBER() OVER (PARTITION BY conversation_id ORDER BY ts ASC) AS rn_root
         FROM handoffs
         WHERE parent_handoff_id IS NULL
@@ -185,7 +206,8 @@ export class ChainReader {
         handoff_count,
         root_handoff_id,
         to_agent,
-        to_role
+        to_role,
+        root_attribution_json
       FROM (
         SELECT
           r.conversation_id AS conversation_id,
@@ -196,7 +218,8 @@ export class ChainReader {
           r.handoff_count AS handoff_count,
           rt.handoff_id AS root_handoff_id,
           r.to_agent AS to_agent,
-          r.to_role AS to_role
+          r.to_role AS to_role,
+          rt.attribution_json AS root_attribution_json
         FROM ranked r
         LEFT JOIN roots rt
           ON rt.conversation_id = r.conversation_id AND rt.rn_root = 1
@@ -219,11 +242,15 @@ export class ChainReader {
           root_handoff_id: string | null;
           to_agent: string | null;
           to_role: string | null;
+          root_attribution_json: string | null;
         },
         (string | number)[]
       >(sql)
       .all(...params);
-    return rows;
+    return rows.map(({ root_attribution_json, ...row }) => {
+      const stored = parseStoredAttribution(root_attribution_json);
+      return stored === null ? row : { ...row, attribution: stored };
+    });
   }
 
   conversationExists(conversation_id: string): boolean {

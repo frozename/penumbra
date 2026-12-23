@@ -1,3 +1,4 @@
+import type { Attribution } from "@penumbra/api-contract";
 import type { DispatchEventInput, PermissionProfile } from "@penumbra/core";
 
 import type { WriteToolsExecutor } from "../worker/write-tools-executor.js";
@@ -62,6 +63,12 @@ export interface DispatchInput {
    */
   deny_sensitive_reads?: boolean;
   handoff_id?: string;
+  /**
+   * #714: the handoff's caller attribution envelope, as the daemon presents
+   * it. The stdio ACP adapter exports it as PENUMBRA_ATTRIBUTION (JSON) beside
+   * PENUMBRA_HANDOFF_ID; nothing reads it for authorization.
+   */
+  attribution?: Attribution | null;
   executor?: WriteToolsExecutor;
   eventContext?: { handoffId: string; workerId?: string };
   onEvent?: (event: DispatchEventInput) => void;

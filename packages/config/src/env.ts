@@ -348,6 +348,11 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
     schema: OptStr,
     description: "Current handoff ID (set by dispatch).",
   },
+  PENUMBRA_ATTRIBUTION: {
+    schema: OptStr,
+    description:
+      "The current handoff's caller attribution envelope as JSON (set by dispatch beside PENUMBRA_HANDOFF_ID when the handoff has one). Informational; never used for authorization.",
+  },
   PENUMBRA_OPENCODE_MODEL: {
     schema: OptStr,
     default: "gpt-5",
@@ -821,6 +826,12 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
     schema: OptStr,
     description:
       "Optional T2 transcript extractor role; defaults to PENUMBRA_JUDGE_ROLE. Does not reassign memory-efficacy classifiers or promotion ballots.",
+  },
+  PENUMBRA_START_ATTRIBUTION: {
+    schema: z.enum(["0", "1"]),
+    default: "0",
+    description:
+      "Store, inherit and export the caller attribution envelope on the start routes when set to 1. At 0 the field is accepted and ignored.",
   },
   PENUMBRA_T2_SOURCE_TRANSCRIPT: {
     schema: z.enum(["0", "1"]),

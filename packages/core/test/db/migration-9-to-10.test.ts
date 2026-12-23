@@ -5,6 +5,16 @@ import { migrate } from "@src/db/migrations.js";
 import { SCHEMA_VERSION } from "@src/db/schema.js";
 import { loadSqliteVec } from "@src/db/sqlite-vec.js";
 
+// Re-migrating a downgraded store crosses the gated schema 50 bump.
+const BUILD_SHA = "d".repeat(40);
+const MIGRATE_OPTS = {
+  embeddingDim: 384,
+  migrationGate: {
+    env: { PENUMBRA_ALLOW_MIGRATE: BUILD_SHA },
+    resolveBuildCommit: (): string => BUILD_SHA,
+  },
+};
+
 if (process.platform === "darwin") {
   try {
     Database.setCustomSQLite("/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib");
@@ -65,7 +75,7 @@ test("migration applies cleanly to a v14 db", () => {
   const db = new Database(":memory:");
   loadSqliteVec(db);
 
-  migrate(db, { embeddingDim: 384 });
+  migrate(db, MIGRATE_OPTS);
 
   expect(schemaVersion(db)).toBe(String(SCHEMA_VERSION));
   expect(tableNames(db)).toEqual(["maestro_sessions", "task_events", "task_leases", "tasks"]);
@@ -102,6 +112,9 @@ test("migration applies cleanly to a v14 db", () => {
     "gh_comments_synced_at",
     "gh_create_status",
     "gh_create_error",
+    "attribution_json",
+    "attribution_session",
+    "attribution_run",
   ]);
   expect(columnNames(db, "task_events")).toEqual([
     "id",
@@ -134,9 +147,9 @@ test("migration is idempotent on a v14 db", () => {
   const db = new Database(":memory:");
   loadSqliteVec(db);
 
-  migrate(db, { embeddingDim: 384 });
+  migrate(db, MIGRATE_OPTS);
   const firstIndexes = indexNames(db);
-  migrate(db, { embeddingDim: 384 });
+  migrate(db, MIGRATE_OPTS);
 
   expect(schemaVersion(db)).toBe(String(SCHEMA_VERSION));
   expect(tableNames(db)).toEqual(["maestro_sessions", "task_events", "task_leases", "tasks"]);
@@ -158,10 +171,10 @@ test("migration preserves existing rows on a repeated run", () => {
   const db = new Database(":memory:");
   loadSqliteVec(db);
 
-  migrate(db, { embeddingDim: 384 });
+  migrate(db, MIGRATE_OPTS);
   seedTask(db, "task-1");
 
-  migrate(db, { embeddingDim: 384 });
+  migrate(db, MIGRATE_OPTS);
 
   const task = db
     .query<
@@ -193,13 +206,13 @@ test("migration recreates maestro_sessions after downgrading schema_version to 9
   const db = new Database(":memory:");
   loadSqliteVec(db);
 
-  migrate(db, { embeddingDim: 384 });
+  migrate(db, MIGRATE_OPTS);
   db.run(`
     DROP TABLE maestro_sessions;
     UPDATE db_meta SET value = '9' WHERE key = 'schema_version';
   `);
 
-  migrate(db, { embeddingDim: 384 });
+  migrate(db, MIGRATE_OPTS);
 
   expect(schemaVersion(db)).toBe(String(SCHEMA_VERSION));
   expect(tableNames(db)).toEqual(["maestro_sessions", "task_events", "task_leases", "tasks"]);
