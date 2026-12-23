@@ -1,5 +1,5 @@
 import { ConversationTurnResponseSchema, type HandoffContinuation } from "@penumbra/api-contract";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 
 import { probeBranch } from "@src/routes/chains-branch-precheck.js";
@@ -327,6 +327,36 @@ describe("POST /conversations/:id/turns", () => {
     });
     const other = await turn(d, prior.conversation_id, { message: "other" }, { headers });
     expect(errorCode(other.body)).toBe("idempotency_key_reuse");
+    expect(handoffCount(d, prior.conversation_id)).toBe(2);
+  });
+
+  test("a rebuilt replay whose continuation event was pruned answers without one and logs it", async () => {
+    const d = open({ ...ON, PENUMBRA_START_IDEMPOTENCY: "on" });
+    const prior = await startPrior(d);
+    finish(d, prior.handoff_id);
+    const headers = { "Idempotency-Key": KEY };
+    const first = await turn(d, prior.conversation_id, { message: "m" }, { headers });
+    expect(first.status).toBe(201);
+    const handoffId = first.body.handoff_id as string;
+    d.services.db
+      .query("UPDATE handoffs SET idempotency_response_json = NULL WHERE handoff_id = ?")
+      .run(handoffId);
+    d.services.db
+      .query("DELETE FROM dispatch_events WHERE handoff_id = ? AND kind = 'dispatch.continuation'")
+      .run(handoffId);
+    const warn = spyOn(d.services.log, "warn");
+    try {
+      const again = await turn(d, prior.conversation_id, { message: "m" }, { headers });
+      expect(again.status).toBe(200);
+      expect(again.body).toMatchObject({ handoff_id: handoffId, idempotent: true });
+      expect(again.body.continuation).toBeUndefined();
+      expect(warn.mock.calls.map(([fields]) => fields)).toContainEqual({
+        event: "start_idempotency.replay_without_continuation",
+        handoff_id: handoffId,
+      });
+    } finally {
+      warn.mockRestore();
+    }
     expect(handoffCount(d, prior.conversation_id)).toBe(2);
   });
 

@@ -1,11 +1,7 @@
 import type { HandoffRow, HandoffStatus, Services } from "@penumbra/core";
 import type { StartIdempotencyClaim } from "@penumbra/core/idempotency";
 
-import {
-  ConversationTurnRequestSchema,
-  type HandoffContinuation,
-  TaskClassSchema,
-} from "@penumbra/api-contract";
+import { ConversationTurnRequestSchema, TaskClassSchema } from "@penumbra/api-contract";
 
 import { getPrincipal } from "../auth.js";
 import { json } from "./_helpers.js";
@@ -16,6 +12,7 @@ import {
   planContinuation,
   priorAgentSession,
   resumeUnsupportedResponse,
+  turnContinuation,
 } from "./conversation-continuation.js";
 import {
   isolationRequirementOf,
@@ -177,17 +174,6 @@ function chainStartBody(
   return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
 }
 
-function turnSummary(continuation: HandoffContinuation, branchBase: string | null): object {
-  return {
-    continues_handoff_id: continuation.continues_handoff_id,
-    resume: continuation.resume,
-    planned: continuation.planned,
-    agent_session_id: continuation.agent_session_id,
-    reason: continuation.reason,
-    branch_base: branchBase,
-  };
-}
-
 async function startTurn(
   req: Request,
   conversation_id: string,
@@ -231,7 +217,7 @@ async function startTurn(
   const started = (await response.json()) as Record<string, unknown>;
   const handoffId = typeof started.handoff_id === "string" ? started.handoff_id : "";
   const recorded = continuationsFor(services, [handoffId]).get(handoffId) ?? plan;
-  return json({ ...started, continuation: turnSummary(recorded, branchBase) }, 201);
+  return json({ ...started, continuation: turnContinuation(recorded, branchBase) }, 201);
 }
 
 // One turn at a time per conversation in this daemon, so two concurrent

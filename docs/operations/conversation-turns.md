@@ -79,7 +79,12 @@ Idempotency-Key: <optional, see PENUMBRA_START_IDEMPOTENCY>
   chain start key namespace. The request hash covers the conversation id as
   well as the body. A replay answers `200` with the original body and
   `"idempotent": true`. The same key on `POST /chains/start`, or on this route
-  for another conversation, answers `409 idempotency_key_reuse`.
+  for another conversation, answers `409 idempotency_key_reuse`. When the
+  daemon stopped before it stored the response, the replay is rebuilt from
+  the new handoff: its `continuation` from the turn's `dispatch.continuation`
+  event and the handoff's `branch_base`. Once dispatch-events retention has
+  pruned that event, the rebuilt replay has no `continuation` and the daemon
+  logs `start_idempotency.replay_without_continuation`.
 
 ### The plan
 
