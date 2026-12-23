@@ -1490,6 +1490,20 @@ interface PersistChainStartArgs {
   postImplementationReview?: PostImplementationReviewLink;
 }
 
+// A post-implementation review start links its reviewer to the lane inside
+// the start transaction; any other start has nothing to link.
+function linkReviewerIfRequested(
+  services: Services,
+  link: PostImplementationReviewLink | undefined,
+  routedAgent: string,
+  handoffId: string,
+  ts: string,
+): boolean {
+  return (
+    link === undefined || linkPostImplementationReviewer(services, link, routedAgent, handoffId, ts)
+  );
+}
+
 function persistChainStart(args: PersistChainStartArgs): boolean {
   const {
     services,
@@ -1517,16 +1531,7 @@ function persistChainStart(args: PersistChainStartArgs): boolean {
     postImplementationReview,
   } = args;
   return services.db.transaction(() => {
-    if (
-      postImplementationReview &&
-      !linkPostImplementationReviewer(
-        services,
-        postImplementationReview,
-        routedAgent,
-        handoff_id,
-        ts,
-      )
-    ) {
+    if (!linkReviewerIfRequested(services, postImplementationReview, routedAgent, handoff_id, ts)) {
       return false;
     }
     services.t0Writer.write({
