@@ -1422,6 +1422,34 @@ test("runChatTurn leaves permission_profile unset for unprofiled turns", async (
   expect(seenInput!.permission_profile).toBeUndefined();
 });
 
+test("runChatTurn threads attribution through to adapter.dispatch input", async () => {
+  let seenInput: DispatchInput | null = null;
+
+  registerAdapter("mock-attribution", () => ({
+    kind: "mock-attribution",
+    dispatch(input): Promise<{ text: string }> {
+      seenInput = input;
+      return Promise.resolve({ text: "ok" });
+    },
+  }));
+
+  const attribution = { v: 1 as const, workspace: "wsp_1", session: "ses_1" };
+  await runChatTurn({
+    config: {
+      agents: [{ name: "echo", adapter: "mock-attribution", options: {}, roles: ["planner"] }],
+      default_roles: { planner: "echo" },
+    },
+    initialAgent: "echo",
+    userMessage: "hello",
+    conversation: { id: "c-attribution", project_id: null },
+    observe: fakeObserve,
+    handoff_id: "h-attribution",
+    attribution,
+  });
+
+  expect(seenInput!.attribution).toEqual(attribution);
+});
+
 test("runChatTurn ends the recorded repeated successful-tool stream as no_progress_loop", async () => {
   registerAdapter("mock-recorded-tool-loop", (opts) => ({
     kind: "mock-recorded-tool-loop",

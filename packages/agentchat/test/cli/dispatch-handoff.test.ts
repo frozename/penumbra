@@ -1495,6 +1495,34 @@ test("handoff permission_profile is forwarded into the chat turn", async () => {
   expect(call.permission_profile).toBe("review_readonly");
 });
 
+test("handoff attribution is forwarded into the chat turn", async () => {
+  const runChatTurn = mock<ChatTurnMockFn>().mockResolvedValue({
+    text: "done",
+    prompt_event_id: "p",
+    response_event_id: "r",
+    next_mention: null,
+    mentions: [],
+  });
+  const attribution = { v: 1 as const, workspace: "wsp_1", session: "ses_1", attempt: null };
+
+  await dispatchHandoff({
+    handoff: { ...baseHandoff, attribution },
+    config: cfg,
+    conversation: mockConv,
+    transcript: [],
+    transcriptBudget: 1000,
+    hopsSoFar: 0,
+    maxHops: 5,
+    trustMode: "all",
+    observe: observeStub,
+    createHandoff: mock(),
+    approve: mock(),
+    runChatTurn,
+  });
+
+  expect(runChatTurn.mock.calls[0]![0].attribution).toEqual(attribution);
+});
+
 const STALL_MESSAGE =
   "stdio-acp: no wire activity (session/update or onRequest) for 900000ms — agent stalled mid-turn";
 type OnEventMockFn = NonNullable<Parameters<typeof dispatchHandoff>[0]["onEvent"]>;

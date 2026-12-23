@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { AttributionIdSchema, AttributionSchema } from "./attribution.js";
 import {
   DispatchRecommendedActionSchema,
   DispatchReliabilityStatusSchema,
@@ -67,6 +68,7 @@ export const HandoffRowSchema = z
     // creation-time dispatch.isolation_requirement event on GET /handoffs/:id,
     // which is how the claiming worker learns the handoff's isolation intent.
     isolation_requirement: IsolationRequirementSchema.nullable().optional(),
+    attribution: AttributionSchema.nullable().optional(),
   })
   .loose();
 export type HandoffRow = z.infer<typeof HandoffRowSchema>;
@@ -79,6 +81,8 @@ export const HandoffsListQuerySchema = z
     agent: z.string().min(1).optional(),
     project_id: z.string().min(1).optional(),
     project_scope: z.enum(["global"]).optional(),
+    "attribution.session": AttributionIdSchema.optional(),
+    "attribution.run": AttributionIdSchema.optional(),
   })
   .strict();
 

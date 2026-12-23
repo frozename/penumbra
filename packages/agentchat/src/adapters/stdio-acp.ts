@@ -255,6 +255,8 @@ export function shouldScrubHostEnvKey(key: string, policy: HostEnvPolicy): boole
 }
 const PENUMBRA_MCP_INJECTED_ENV_KEYS = new Set([
   "PENUMBRA_HANDOFF_ID",
+  // #714: per-dispatch like the handoff id, so a stale value never survives.
+  "PENUMBRA_ATTRIBUTION",
   // Per-worktree storage root. resolveDaemonStorageRoot returns
   // env.PENUMBRA_STORAGE_ROOT first, so a warm-reused process (whose process env
   // is frozen at the FIRST dispatch's worktree) must have the current dispatch's
@@ -801,9 +803,16 @@ function buildMcpServersWithEnv(
       input.handoff_id !== undefined
         ? [{ name: "PENUMBRA_HANDOFF_ID", value: input.handoff_id }]
         : [];
+    const attributionEnv: EnvEntry[] =
+      input.handoff_id !== undefined &&
+      input.attribution !== undefined &&
+      input.attribution !== null
+        ? [{ name: "PENUMBRA_ATTRIBUTION", value: JSON.stringify(input.attribution) }]
+        : [];
     const nextEnv: McpServerEnvEntry[] = [
       ...filtered,
       ...handoffEnv,
+      ...attributionEnv,
       { name: "PENUMBRA_MCP_ORIGIN", value: PENUMBRA_MCP_ORIGIN_FLEET_WORKER },
       ...storageRootEnv,
       ...(profileEnv.length > 0

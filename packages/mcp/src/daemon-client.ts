@@ -1,4 +1,5 @@
 import type {
+  Attribution,
   ChainStartResponse,
   RegistrarCreateRequest,
   RegistrarDetail,
@@ -776,6 +777,8 @@ export class DaemonClient {
     tool_free?: boolean;
     permission_profile?: ChainStartRequest["permission_profile"];
     caller_cwd?: string;
+    /** #714: passed through untouched; the daemon validates and may ignore it. */
+    attribution?: Attribution;
   }): Promise<ChainStartResponse> {
     return await this.post("/chains/start", body);
   }
@@ -1131,6 +1134,8 @@ export class DaemonClient {
     cost_budget_cents: number;
     sub_dispatch_budget: number;
     project_id?: string | null;
+    /** #714: passed through untouched; the daemon validates and may ignore it. */
+    attribution?: Attribution;
   }): Promise<{
     status: "dispatched";
     agent_name: string;

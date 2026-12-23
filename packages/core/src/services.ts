@@ -355,6 +355,7 @@ export interface BuildServicesOpts {
   workflowRegistry?: WorkflowRegistry;
   projectRegistry?: ProjectRegistry;
   workflowRuns?: WorkflowRunsRegistry;
+  log?: Logger;
 }
 
 // chain_start falls back to the manager's mapping when the registry cannot be
@@ -423,10 +424,16 @@ function createServicesWorktreeManager(
 }
 
 export function buildServices(opts: BuildServicesOpts): Services {
-  const settings = SettingsDefaults.build({ env: opts.env, input: opts.input });
+  const { settings, warnings: settingsWarnings } = SettingsDefaults.buildWithWarnings({
+    env: opts.env,
+    input: opts.input,
+  });
   const clock = opts.clock ?? systemClock;
   const uuid = opts.uuid ?? systemUuid;
-  const log = createLogger({ component: "penumbra" });
+  const log = opts.log ?? createLogger({ component: "penumbra" });
+  // An invalid value falls back to its default; say so, or a flag such as
+  // PENUMBRA_START_ATTRIBUTION=true reads as off with no trace.
+  for (const warning of settingsWarnings) log.warn(warning);
   const machineId = new MachineId({ storageRoot: opts.storageRoot, uuid });
   const handoffEvents = new HandoffEventBus();
   const handoffTransitions = new HandoffTransitionBus();

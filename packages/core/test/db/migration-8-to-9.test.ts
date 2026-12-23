@@ -5,6 +5,16 @@ import { migrate } from "@src/db/migrations.js";
 import { SCHEMA_VERSION } from "@src/db/schema.js";
 import { loadSqliteVec } from "@src/db/sqlite-vec.js";
 
+// Re-migrating a downgraded store crosses the gated schema 50 bump.
+const BUILD_SHA = "d".repeat(40);
+const MIGRATE_OPTS = {
+  embeddingDim: 384,
+  migrationGate: {
+    env: { PENUMBRA_ALLOW_MIGRATE: BUILD_SHA },
+    resolveBuildCommit: (): string => BUILD_SHA,
+  },
+};
+
 try {
   if (process.platform === "darwin") {
     Database.setCustomSQLite("/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib");
@@ -35,7 +45,7 @@ test("migration applies cleanly to a v14 db", () => {
   const db = new Database(":memory:");
   loadSqliteVec(db);
 
-  migrate(db, { embeddingDim: 384 });
+  migrate(db, MIGRATE_OPTS);
 
   const version = db
     .query<{ value: string }, [string]>("SELECT value FROM db_meta WHERE key = ?")
@@ -51,9 +61,9 @@ test("migration is idempotent on a v14 db", () => {
   const db = new Database(":memory:");
   loadSqliteVec(db);
 
-  migrate(db, { embeddingDim: 384 });
+  migrate(db, MIGRATE_OPTS);
   const firstIndexes = indexNames(db);
-  migrate(db, { embeddingDim: 384 });
+  migrate(db, MIGRATE_OPTS);
 
   const version = db
     .query<{ value: string }, [string]>("SELECT value FROM db_meta WHERE key = ?")
@@ -77,7 +87,7 @@ test("migration preserves existing rows in pre-existing tables", () => {
   const db = new Database(":memory:");
   loadSqliteVec(db);
 
-  migrate(db, { embeddingDim: 384 });
+  migrate(db, MIGRATE_OPTS);
 
   db.run(`
     INSERT INTO t0_events (
@@ -112,7 +122,7 @@ test("migration preserves existing rows in pre-existing tables", () => {
     );
   `);
 
-  migrate(db, { embeddingDim: 384 });
+  migrate(db, MIGRATE_OPTS);
 
   const t0 = db
     .query<
@@ -171,7 +181,7 @@ test("migration can recreate v9 tables after downgrading schema_version to 8", (
   const db = new Database(":memory:");
   loadSqliteVec(db);
 
-  migrate(db, { embeddingDim: 384 });
+  migrate(db, MIGRATE_OPTS);
   db.run(`
     DROP TABLE task_events;
     DROP TABLE task_leases;
@@ -179,7 +189,7 @@ test("migration can recreate v9 tables after downgrading schema_version to 8", (
     UPDATE db_meta SET value = '8' WHERE key = 'schema_version';
   `);
 
-  migrate(db, { embeddingDim: 384 });
+  migrate(db, MIGRATE_OPTS);
 
   const version = db
     .query<{ value: string }, [string]>("SELECT value FROM db_meta WHERE key = ?")
