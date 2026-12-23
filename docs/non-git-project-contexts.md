@@ -134,15 +134,21 @@ worker writes for itself ends up in the agent's files or in an artifact manifest
 At registration (section 7.1 describes how the checks run), with 400 or 409 and a specific
 `error.code`:
 
-- a `root_path` that does not resolve, is not a directory, or resolves (after symlinks) outside
-  every root in `PENUMBRA_PROJECT_REGISTRATION_ROOTS`;
-- `/`, the home directory itself, the storage root, the operator config directory and the
-  workspaces root, or any path inside them or containing them;
-- a root that overlaps another project's root or worktree base in either direction;
+- a `root_path` that does not resolve or is not a directory;
+- a root that, after symlinks are resolved, is not strictly inside one of the
+  `PENUMBRA_PROJECT_REGISTRATION_ROOTS` (a registration root itself cannot be registered);
+- a root that is `/`, is the home directory, or is an ancestor of the home directory. This rule
+  matches those paths exactly and does not refuse a path below the home directory; such a path is
+  accepted only when every other rule accepts it;
+- a root that is the storage root, the operator config directory or the workspaces root, is
+  inside one of them, or contains one of them;
+- a root that is another project's root or worktree base, is inside one, or contains one (a
+  retry of the same `project_id` ignores its own row, section 4.4);
 - a root that is inside a git work tree or has a `.git` entry (register the git project instead);
 - `kind: git`, and the git-only fields `gh_repo`, `remote`, `auto_rebase`, `package_manager`,
   `reconcile` and `verify` (v1 API boundary, decision D4);
-- a `project_id` already used by `projects.yaml` or by a registration with a different body.
+- a `project_id` already used by `projects.yaml`, or by a registration whose defining fields
+  differ (409 `project_id_conflict`, section 4.4).
 
 At dispatch, on `POST /chains/start` and `POST /handoffs` for a non-git project:
 
@@ -323,12 +329,21 @@ response and every handoff read add `workspace_context` for non-git handoffs.
 
 ### 4.4 Semantics
 
-- **Idempotent by id.** The daemon stores a SHA-256 of the canonical request body (keys sorted,
-  `attribution` included). Registering the same `project_id` with the same body answers 200 with
-  the stored view and `"idempotent": true`; with a different body, 409 `project_id_conflict`. No
-  `Idempotency-Key` header is needed.
-- **Validation order.** Schema, then flag, then caps (at most 256 registered projects), then path
-  checks (section 7.1), then the insert. A refused request writes nothing.
+- **Idempotent by id.** The row's `request_hash` is a SHA-256 over the fields that define the
+  project, as canonical JSON: `kind`, the canonical root path (null for `scratch`) and the sorted,
+  de-duplicated `eligible_agents`. `attribution` is not hashed, because it carries per-call ids
+  (session, run, task, attempt) that change when a client retries from a new attempt, and
+  `display_name` is not hashed because it is a label. Registering an existing `project_id` with
+  the same defining fields answers 200 with the stored view and `"idempotent": true`. The stored
+  `display_name` and the first caller's attribution are kept, and the retry's attribution is
+  logged. Different defining fields answer 409 `project_id_conflict`. A retry against a disabled
+  row answers 200 with the disabled view and does not enable it. No `Idempotency-Key` header is
+  needed (decision D14).
+- **Validation order.** Schema, flag, the `eligible_agents` roster check, path resolution and the
+  checks of section 3.4, the lookup by id (idempotent answer or conflict), the cap of 256
+  registered projects (new rows only), then the insert. The path checks run before the lookup, so
+  the hash compares canonical paths and a retry that spells the root differently still matches.
+  A refused request writes nothing.
 - **`eligible_agents`.** Every name must be a seat in the live roster (400
   `unknown_agent`). It narrows, never widens: a seat that has `allowed_project_ids` must still
   list the project to serve it.
@@ -594,10 +609,12 @@ rest and can be split into its own issue (decision D11).
 
 ### 7.1 Path confinement
 
-- **At registration.** The daemon resolves `root_path` with `realpath` and runs every check of
-  section 3.4 on the resolved path, then stores both forms. `/`, the home directory, the storage
-  root, the config directory and the workspaces root are refused even when a registration root
-  contains them.
+- **At registration.** The daemon resolves `root_path` with `realpath`, runs the registration
+  checks of section 3.4 on the resolved path, and stores both forms. Section 3.4 is the single
+  statement of those rules; this section does not restate them. In summary, `/`, the home
+  directory and its ancestors are refused as exact matches. The storage root, the config directory
+  and the workspaces root are refused together with any path inside them or containing them. These
+  refusals apply even when a registration root contains the path.
 - **At seed time.** The worker resolves the source again and fails if it no longer matches the
   stored path, which covers a root that was replaced with a symlink after registration. The walk
   never follows a link. A hard link inside the source is copied by content; its content was
@@ -725,8 +742,8 @@ Every test uses temp directories, port-0 fixture servers and the fixture ACP age
 | --- | --- |
 | Registry | `kind` parses; an unknown kind and `git-only` on a non-git entry fail the load; `root_path` pairing per kind. **Regression:** for entries without `kind`, `reconcileModeOf` returns `git-only` without `verify`, `full` with it, and the explicit value when set, exactly as before. |
 | Composition | YAML wins on an id clash and the row reads `shadowed`; disabled rows are excluded; the flag value controls which entries are dispatchable. |
-| Registration checks | Refused: outside the registration roots, through a symlink that escapes them, `/`, the home directory, the storage root, the config directory, the workspaces root, overlap with another root in either direction, inside a git work tree, a `.git` entry, not a directory, missing; `scratch` with a `root_path`. Accepted: a plain directory inside a registration root. |
-| Routes | 404 at `off`; writes 409 at `yaml`; 201, idempotent 200 and 409 conflict at `on`; worker token 403; unknown agent in `eligible_agents` 400; disable then start 409; YAML project disable 409. |
+| Registration checks | Refused: a missing path; a file; a path outside every registration root; a registration root itself; a symlink that resolves outside the registration roots; exactly `/`, exactly the home directory, and an ancestor of the home directory; the storage root, the config directory and the workspaces root, a path inside each and a path containing each; another project's root or worktree base, a path inside each and a path containing each; a path inside a git work tree; a directory with a `.git` entry; `scratch` with a `root_path`. Accepted: a plain directory strictly inside a registration root, including one below the home directory when a registration root is there. |
+| Routes | 404 at `off`; writes 409 at `yaml`; 201, idempotent 200 and 409 conflict at `on`; worker token 403; unknown agent in `eligible_agents` 400; disable then start 409; YAML project disable 409. **Retry:** the same defining fields with a changed `attribution` (new `attempt` or `session`) or `display_name` answer idempotent 200 and keep the first caller's values; the same root spelled through a symlink or with a trailing slash still matches; a different `kind`, canonical root or `eligible_agents` set answers 409; a retry against a disabled row answers 200 and leaves it disabled; a retry at the 256-row cap answers idempotently. |
 | Flag | Before slice 5 the environment value is ignored and the setting reads `off`. From slice 5 each value is honoured, and an invalid one reads `off` with the warning. |
 | Schema | A schema-50 store gains the table and column only through the migrate gate; applying twice is a no-op; a fresh store has both; the schema snapshot fixture is updated in the same PR. |
 | Start and hop | Each refused field returns 400 with its name; `expected_outputs` on a git project 400; seat outside `eligible_agents` 409; an internal hop naming a disabled non-git project is refused, not dropped to the default checkout; the start response and `GET /handoffs/:id` carry `workspace_context`. |
@@ -787,6 +804,7 @@ Each item states a proposal. None is decided.
 | D11 | Task types. | Add `research`, `analysis`, `document` and `ask` with the thresholds in section 6.6, as the last slice of this package; or move them to their own issue if the owner prefers. |
 | D12 | Seed limits. | 1 GiB and 10,000 files per attempt, with symlinks, special files and `.git` entries skipped and counted. |
 | D13 | Starts from inside a non-git attempt that name another project. | Refuse them in v1 (400 `workspace_lineage_project_mismatch`): an attempt's chains stay in its project. A prompt written inside an attempt can carry the private inputs to seats outside the project's `eligible_agents`, and a git child would leave work that is not traceable to the files workspace. Allowing named cross-project hops later does not break a client; refusing them after allowing them would. |
+| D14 | What a registration retry must match. | `kind`, the canonical root path and the set of `eligible_agents`. `attribution` and `display_name` are not compared, and the first caller's values are kept. The alternative is to compare `display_name` as well, which makes a relabelled retry a conflict. |
 
 ## 12. Out of scope
 

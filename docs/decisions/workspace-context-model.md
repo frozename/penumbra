@@ -114,12 +114,13 @@ such a project without editing an operator file.
 
 ## Open decisions
 
-Section 11 of the design note lists thirteen owner decisions as proposals: kind names, the flag
+Section 11 of the design note lists fourteen owner decisions as proposals: kind names, the flag
 shape, where the workspaces root lives, what the API may register, which host directories it may
 point at, seat exposure of registered projects, the default reconcile level, verdict statuses,
-entry points in v1, retention, task types, seed limits, and starts from inside an attempt that
-name another project. This ADR stands under any of the proposed answers; if the owner rejects
-one, the design note changes and this record is amended to say so.
+entry points in v1, retention, task types, seed limits, starts from inside an attempt that name
+another project, and what a registration retry must match. This ADR stands under any of the
+proposed answers; if the owner rejects one, the design note changes and this record is amended to
+say so.
 
 ## References
 
