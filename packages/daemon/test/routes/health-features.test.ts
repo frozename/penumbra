@@ -19,11 +19,19 @@ async function features(flag: boolean, env: Record<string, string> = {}): Promis
 }
 
 test("/health reports features.attribution false while PENUMBRA_START_ATTRIBUTION is unset", async () => {
-  expect(await features(false)).toEqual({ attribution: false, start_idempotency: "off" });
+  expect(await features(false)).toEqual({
+    attribution: false,
+    start_idempotency: "off",
+    chain_continue: false,
+  });
 });
 
 test("/health reports features.attribution true once PENUMBRA_START_ATTRIBUTION=1", async () => {
-  expect(await features(true)).toEqual({ attribution: true, start_idempotency: "off" });
+  expect(await features(true)).toEqual({
+    attribution: true,
+    start_idempotency: "off",
+    chain_continue: false,
+  });
 });
 
 test("/health reports features.start_idempotency as PENUMBRA_START_IDEMPOTENCY selects it", async () => {
@@ -32,6 +40,15 @@ test("/health reports features.start_idempotency as PENUMBRA_START_IDEMPOTENCY s
     expect(await features(false, { PENUMBRA_START_IDEMPOTENCY: mode })).toEqual({
       attribution: false,
       start_idempotency: mode,
+      chain_continue: false,
     });
   }
+});
+
+test("/health reports features.chain_continue once PENUMBRA_CHAIN_CONTINUE_ENABLED=1", async () => {
+  expect(await features(false, { PENUMBRA_CHAIN_CONTINUE_ENABLED: "1" })).toEqual({
+    attribution: false,
+    start_idempotency: "off",
+    chain_continue: true,
+  });
 });

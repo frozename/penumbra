@@ -116,3 +116,17 @@ test("start idempotency is off by default and PENUMBRA_START_IDEMPOTENCY selects
   expect(settings.startIdempotency).toBe("off");
   expect(warnings).toEqual(["invalid PENUMBRA_START_IDEMPOTENCY=1, using default"]);
 });
+
+test("follow-up turns are off by default and only PENUMBRA_CHAIN_CONTINUE_ENABLED=1 turns them on", () => {
+  expect(SettingsDefaults.build({ env: {}, input: {} }).chainContinue).toBe(false);
+  expect(
+    SettingsDefaults.build({ env: { PENUMBRA_CHAIN_CONTINUE_ENABLED: "1" }, input: {} })
+      .chainContinue,
+  ).toBe(true);
+  const { settings, warnings } = SettingsDefaults.buildWithWarnings({
+    env: { PENUMBRA_CHAIN_CONTINUE_ENABLED: "yes" },
+    input: {},
+  });
+  expect(settings.chainContinue).toBe(false);
+  expect(warnings).toEqual(["invalid PENUMBRA_CHAIN_CONTINUE_ENABLED=yes, using default"]);
+});

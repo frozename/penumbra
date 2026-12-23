@@ -146,7 +146,11 @@ type HealthRouteOpts = {
   build?: BuildInfoSnapshot;
   admissionDrain?: AdmissionDrainState;
   /** Opt-in contract features this daemon serves (HealthFeaturesSchema). */
-  features?: { attribution: boolean; start_idempotency: StartIdempotencyMode };
+  features?: {
+    attribution: boolean;
+    start_idempotency: StartIdempotencyMode;
+    chain_continue: boolean;
+  };
 };
 
 export function healthRoute(opts: HealthRouteOpts = {}): Response {

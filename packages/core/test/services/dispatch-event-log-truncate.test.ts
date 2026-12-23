@@ -116,6 +116,19 @@ describe("DispatchEventLog meta truncation", () => {
     }).toThrow(/strict kind dispatch\.end/);
   });
 
+  test("rejects an oversized dispatch.continuation instead of truncating it", () => {
+    const log = new DispatchEventLog(db);
+    expect(() => {
+      log.record({
+        ...baseEvent,
+        source: "daemon",
+        kind: "dispatch.continuation",
+        meta: { agent_session_id: "s".repeat(5000) },
+      });
+    }).toThrow(/strict kind dispatch\.continuation/);
+    expect(log.listByHandoff(baseEvent.handoff_id)).toHaveLength(0);
+  });
+
   test("recordBatch keeps normal events when one event is oversized", () => {
     const log = new DispatchEventLog(db);
     log.recordBatch([
