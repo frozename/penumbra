@@ -275,4 +275,21 @@ describe("resolveSingleRoute with prefer_expiring_credit", () => {
       false,
     );
   });
+
+  test("auto mode records no credit_status_unknown on a route no pool seat could take", () => {
+    seedHistory("implement_substantial");
+    writeStatus({}, "2026-12-20T11:00:00.000Z");
+    const svc = services({ policy: "capable_roles", roles: ["executor"] });
+    svc.taskRouterConfig = TaskRouterConfigSchema.parse({ mode: "auto" });
+    svc.modelAliasMap = {};
+    const sink: RouterDecisionSink = { decision: null };
+
+    resolveSingleRoute(svc, "executor", "implement this", "implement_substantial", {
+      decisionSink: sink,
+    });
+    expect(sink.decision).not.toBeNull();
+    expect(sink.decision?.factors.some((factor) => factor.name === "credit_status_unknown")).toBe(
+      false,
+    );
+  });
 });

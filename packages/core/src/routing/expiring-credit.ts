@@ -24,6 +24,7 @@ import { isTextOnlyAdapter } from "../services/agent-routing.js";
 // stays with the credit gateway.
 
 export const EXPIRING_CREDIT_REASON = "expiring_credit";
+export const EXPIRING_CREDIT_WITHHELD_REASON = "expiring_credit_withheld";
 export const CREDIT_STATUS_UNKNOWN_REASON = "credit_status_unknown";
 export const MAX_CREDIT_STATUS_BYTES = 64 * 1024;
 
@@ -97,6 +98,24 @@ export interface ExpiringCreditBoost {
   until: string;
 }
 
+/** A boost the pool's credit earned but the seat did not get, with the reason. */
+export interface ExpiringCreditWithheld {
+  agent: string;
+  pool_id: string;
+  reason: string;
+}
+
+export interface ExpiringCreditUnknownPool {
+  pool_id: string;
+  cause: Exclude<CreditStatusFreshness["state"], "fresh"> | "pool_not_reported";
+}
+
+export interface ExpiringCreditAnnotation {
+  boosts: readonly ExpiringCreditBoost[];
+  withheld: readonly ExpiringCreditWithheld[];
+  unknown: readonly ExpiringCreditUnknownPool[];
+}
+
 type PoolCredit = Omit<CreditPolicyPool, "eligible_roles" | "pool_id" | "seats">;
 
 const UNKNOWN_CREDIT: PoolCredit = {
@@ -153,23 +172,44 @@ export function expiringCreditBoosts(
   route: ExpiringCreditRoute,
 ): ExpiringCreditBoost[] {
   if (view.mode === "off") return [];
+  const admits = routeAdmits(seats, route);
+  return view.pools.flatMap((pool) => {
+    const until = pool.until;
+    if (pool.reason !== "expiring_credit" || until === null) return [];
+    return pool.seats
+      .filter(admits)
+      .map((seat) => ({ agent: seat.agent, pool_id: pool.pool_id, boost: pool.boost, until }));
+  });
+}
+
+/** Unknown-credit pools holding a seat this route would have boosted had the credit been known. */
+export function unknownCreditPools(
+  view: CreditPolicyResponse,
+  seats: readonly CreditSeatFacts[],
+  route: ExpiringCreditRoute,
+): ExpiringCreditUnknownPool[] {
+  if (view.mode === "off") return [];
+  const admits = routeAdmits(seats, route);
+  const state = view.status?.state ?? "missing";
+  const cause = state === "fresh" ? "pool_not_reported" : state;
+  return view.pools
+    .filter((pool) => pool.reason === "credit_status_unknown" && pool.seats.some(admits))
+    .map((pool) => ({ pool_id: pool.pool_id, cause }));
+}
+
+function routeAdmits(
+  seats: readonly CreditSeatFacts[],
+  route: ExpiringCreditRoute,
+): (seat: CreditPolicySeat) => boolean {
   const editsFiles =
     FILE_EDIT_ROLES.has(route.role) ||
     (route.taskType !== undefined && FILE_EDIT_TASK_TYPES.has(route.taskType));
   const candidates = new Set(route.candidates);
   const seatsByName = new Map(seats.map((seat) => [seat.name, seat]));
-  return view.pools.flatMap((pool) => {
-    const until = pool.until;
-    if (pool.reason !== "expiring_credit" || until === null) return [];
-    return pool.seats
-      .filter(
-        (seat) =>
-          candidates.has(seat.agent) &&
-          seat.eligible_roles.includes(route.role) &&
-          (!editsFiles || seatWritesFiles(seatsByName.get(seat.agent))),
-      )
-      .map((seat) => ({ agent: seat.agent, pool_id: pool.pool_id, boost: pool.boost, until }));
-  });
+  return (seat) =>
+    candidates.has(seat.agent) &&
+    seat.eligible_roles.includes(route.role) &&
+    (!editsFiles || seatWritesFiles(seatsByName.get(seat.agent)));
 }
 
 function handSetBoosts(
@@ -216,20 +256,20 @@ export function expiringCreditBiases(
 
 export function annotateExpiringCredit(
   decision: RoutingDecision,
-  view: CreditPolicyResponse,
-  boosts: readonly ExpiringCreditBoost[],
+  credit: ExpiringCreditAnnotation,
 ): RoutingDecision {
-  if (view.mode === "off") return decision;
-  const unknownPools = view.pools
-    .filter((pool) => pool.reason === "credit_status_unknown")
-    .map((pool) => pool.pool_id);
-  if (boosts.length === 0 && unknownPools.length === 0) return decision;
+  const { boosts, withheld, unknown } = credit;
+  if (boosts.length === 0 && withheld.length === 0 && unknown.length === 0) return decision;
 
   const factors: RoutingDecision["factors"] = [...decision.factors];
-  if (unknownPools.length > 0) {
+  const unknownByCause = new Map<string, string[]>();
+  for (const pool of unknown) {
+    unknownByCause.set(pool.cause, [...(unknownByCause.get(pool.cause) ?? []), pool.pool_id]);
+  }
+  for (const [cause, pools] of unknownByCause) {
     factors.push({
       name: CREDIT_STATUS_UNKNOWN_REASON,
-      rawValue: `${view.status?.state ?? "missing"}: ${unknownPools.join(",")}`,
+      rawValue: `${cause}: ${pools.join(",")}`,
       source: "harness",
     });
   }
@@ -241,11 +281,25 @@ export function annotateExpiringCredit(
       source: "harness",
     });
   }
+  for (const entry of withheld) {
+    factors.push({
+      name: `${entry.agent}.${EXPIRING_CREDIT_WITHHELD_REASON}`,
+      rawValue: withheldText(entry),
+      source: "harness",
+    });
+  }
+  const reasonByAgent = new Map<string, string>([
+    ...withheld.map(
+      (entry) =>
+        [entry.agent, `${EXPIRING_CREDIT_WITHHELD_REASON}: ${withheldText(entry)}`] as const,
+    ),
+    ...boosts.map((boost) => [boost.agent, boostText(boost)] as const),
+  ]);
   const byAgent = new Map(boosts.map((boost) => [boost.agent, boost]));
   const alternatives = decision.alternatives.map((alternative) => {
-    const boost = byAgent.get(routeAgent(alternative.routeId));
-    if (boost === undefined || alternative.excluded) return alternative;
-    return { ...alternative, reasons: [...alternative.reasons, boostText(boost)] };
+    const reason = reasonByAgent.get(routeAgent(alternative.routeId));
+    if (reason === undefined || alternative.excluded) return alternative;
+    return { ...alternative, reasons: [...alternative.reasons, reason] };
   });
   const selectedBoost =
     decision.selected === null ? undefined : byAgent.get(decision.selected.agent);
@@ -376,6 +430,10 @@ function seatWritesFiles(seat: CreditSeatFacts | undefined): boolean {
   return (
     seat !== undefined && !isTextOnlyAdapter(seat.adapter) && seat.options?.fsWriteTextFile === true
   );
+}
+
+function withheldText(entry: ExpiringCreditWithheld): string {
+  return `pool ${entry.pool_id}: ${entry.reason}`;
 }
 
 function boostText(boost: ExpiringCreditBoost): string {

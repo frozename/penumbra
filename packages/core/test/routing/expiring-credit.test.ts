@@ -11,6 +11,7 @@ import {
   evaluateExpiringCredit,
   expiringCreditBiases,
   expiringCreditBoosts,
+  unknownCreditPools,
 } from "@src/routing/expiring-credit.js";
 import { type RoutingDecision, RoutingDecisionSchema } from "@src/routing/schemas.js";
 import { profileTaskDeterministic } from "@src/routing/task-profile.js";
@@ -436,6 +437,48 @@ describe("expiringCreditBoosts", () => {
   });
 });
 
+describe("unknownCreditPools", () => {
+  test("names only unknown pools holding a seat this route could have boosted", () => {
+    const view = evaluate(status(undefined, "2026-12-20T10:00:00.000Z"));
+    expect(
+      unknownCreditPools(view, SEATS, { role: "reviewer", candidates: ALL_CANDIDATES }),
+    ).toEqual([{ pool_id: "review-a", cause: "stale" }]);
+    expect(
+      unknownCreditPools(view, SEATS, { role: "executor", candidates: ALL_CANDIDATES }),
+    ).toEqual([{ pool_id: "agent-a", cause: "stale" }]);
+    expect(unknownCreditPools(view, SEATS, { role: "reviewer", candidates: ["alpha"] })).toEqual(
+      [],
+    );
+    expect(
+      unknownCreditPools(view, SEATS, {
+        role: "planner",
+        taskType: "implement_small",
+        candidates: ALL_CANDIDATES,
+      }),
+    ).toEqual([]);
+  });
+
+  test("a pool missing from a fresh snapshot reads as pool_not_reported", () => {
+    const view = evaluate(status([pool({ pool_id: "agent-a" })]));
+    expect(
+      unknownCreditPools(view, SEATS, { role: "reviewer", candidates: ALL_CANDIDATES }),
+    ).toEqual([{ pool_id: "review-a", cause: "pool_not_reported" }]);
+  });
+
+  test("a missing snapshot reads as missing, and the policy off reports nothing", () => {
+    expect(
+      unknownCreditPools(evaluate(undefined), SEATS, {
+        role: "reviewer",
+        candidates: ALL_CANDIDATES,
+      }),
+    ).toEqual([{ pool_id: "review-a", cause: "missing" }]);
+    const off = evaluate(undefined, { config: PreferExpiringCreditConfigSchema.parse({}) });
+    expect(
+      unknownCreditPools(off, SEATS, { role: "reviewer", candidates: ALL_CANDIDATES }),
+    ).toEqual([]);
+  });
+});
+
 function decision(selected: string): RoutingDecision {
   return RoutingDecisionSchema.parse({
     selected: { agent: selected, provider: "llamactl", routeId: `llamactl:${selected}` },
@@ -463,7 +506,11 @@ describe("annotateExpiringCredit", () => {
       role: "reviewer",
       candidates: ALL_CANDIDATES,
     });
-    const annotated = annotateExpiringCredit(decision("included-review-a"), view, boosts);
+    const annotated = annotateExpiringCredit(decision("included-review-a"), {
+      boosts,
+      withheld: [],
+      unknown: [],
+    });
     expect(RoutingDecisionSchema.parse(annotated)).toEqual(annotated);
     expect(annotated.factors).toContainEqual({
       name: "included-review-a.expiring_credit",
@@ -478,12 +525,15 @@ describe("annotateExpiringCredit", () => {
   });
 
   test("annotates a boosted alternative and leaves excluded ones alone", () => {
-    const view = evaluate(status());
     const boosts = [
       { agent: "alpha", pool_id: "review-a", boost: 2, until: CUTOFF },
       { agent: "included-plan-a", pool_id: "review-a", boost: 2, until: CUTOFF },
     ];
-    const annotated = annotateExpiringCredit(decision("beta"), view, boosts);
+    const annotated = annotateExpiringCredit(decision("beta"), {
+      boosts,
+      withheld: [],
+      unknown: [],
+    });
     expect(annotated.alternatives[0]?.reasons).toEqual([
       "Scored.",
       `expiring_credit: pool review-a boost 2 until ${CUTOFF}`,
@@ -491,20 +541,56 @@ describe("annotateExpiringCredit", () => {
     expect(annotated.alternatives[1]?.reasons).toEqual(["denied_by_config"]);
   });
 
-  test("records credit_status_unknown when the status is stale", () => {
-    const view = evaluate(status(undefined, "2026-12-20T10:00:00.000Z"));
-    const annotated = annotateExpiringCredit(decision("alpha"), view, []);
+  test("records credit_status_unknown with its cause for the route's unknown pools", () => {
+    const annotated = annotateExpiringCredit(decision("alpha"), {
+      boosts: [],
+      withheld: [],
+      unknown: [
+        { pool_id: "review-a", cause: "stale" },
+        { pool_id: "agent-a", cause: "stale" },
+      ],
+    });
     expect(annotated.factors).toContainEqual({
       name: "credit_status_unknown",
       rawValue: "stale: review-a,agent-a",
       source: "harness",
     });
+    const notReported = annotateExpiringCredit(decision("alpha"), {
+      boosts: [],
+      withheld: [],
+      unknown: [{ pool_id: "review-a", cause: "pool_not_reported" }],
+    });
+    expect(notReported.factors).toContainEqual({
+      name: "credit_status_unknown",
+      rawValue: "pool_not_reported: review-a",
+      source: "harness",
+    });
   });
 
-  test("leaves the decision untouched when the policy is off", () => {
-    const view = evaluate(status(), { config: PreferExpiringCreditConfigSchema.parse({}) });
+  test("records a boost withheld for a seat with no free slot", () => {
+    const reason = "capacity_group included-a 1/1 in flight or queued";
+    const annotated = annotateExpiringCredit(decision("beta"), {
+      boosts: [],
+      withheld: [{ agent: "alpha", pool_id: "review-a", reason }],
+      unknown: [],
+    });
+    expect(RoutingDecisionSchema.parse(annotated)).toEqual(annotated);
+    expect(annotated.factors).toContainEqual({
+      name: "alpha.expiring_credit_withheld",
+      rawValue: `pool review-a: ${reason}`,
+      source: "harness",
+    });
+    expect(annotated.alternatives[0]?.reasons).toEqual([
+      "Scored.",
+      `expiring_credit_withheld: pool review-a: ${reason}`,
+    ]);
+  });
+
+  test("leaves the decision untouched when there is nothing to record", () => {
     const original = decision("alpha");
-    expect(annotateExpiringCredit(original, view, [])).toBe(original);
+    expect(annotateExpiringCredit(original, { boosts: [], withheld: [], unknown: [] })).toBe(
+      original,
+    );
   });
 });
 

@@ -4,6 +4,7 @@ import {
   annotateExpiringCredit,
   type CreditSeatFacts,
   evaluateExpiringCredit,
+  type ExpiringCreditAnnotation,
   expiringCreditBiases,
   type ExpiringCreditBoost,
   expiringCreditBoosts,
@@ -12,6 +13,7 @@ import {
   type RoutingBias,
   type RoutingDecision,
   type Services,
+  unknownCreditPools,
 } from "@penumbra/core";
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 
@@ -93,7 +95,7 @@ export function creditPolicyRoute(services: Services): Response {
   return json(currentCreditPolicy(services, activeRoutingBiases(services)).view);
 }
 
-export interface ExpiringCreditRouting {
+export interface ExpiringCreditRouting extends ExpiringCreditAnnotation {
   view: CreditPolicyResponse;
   boosts: ExpiringCreditBoost[];
   /** activeBiases plus one boost bias per boosted seat; activeBiases itself when nothing is boosted. */
@@ -111,11 +113,12 @@ export function expiringCreditForRoute(
   try {
     const { view, seats } = currentCreditPolicy(services, activeBiases);
     const boosts = expiringCreditBoosts(view, seats, route);
+    const unknown = unknownCreditPools(view, seats, route);
     const biases =
       boosts.length === 0
         ? activeBiases
         : [...(activeBiases ?? []), ...expiringCreditBiases(boosts, services.clock())];
-    return { view, boosts, biases };
+    return { view, boosts, withheld: [], unknown, biases };
   } catch (err) {
     services.log.warn(
       {
@@ -132,5 +135,5 @@ export function withExpiringCreditAnnotation(
   decision: RoutingDecision,
   credit: ExpiringCreditRouting | null,
 ): RoutingDecision {
-  return credit === null ? decision : annotateExpiringCredit(decision, credit.view, credit.boosts);
+  return credit === null ? decision : annotateExpiringCredit(decision, credit);
 }
