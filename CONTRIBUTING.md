@@ -14,11 +14,11 @@ Import and file-size conventions are documented in the [Conventions section of A
 
 penumbra is a [Bun](https://bun.sh) + TypeScript monorepo. **There is no `npm`/`node` build path** — every script, binary, and test runs under Bun.
 
-| Tool               | Version                        | Why                                                                                                                                                                         |
-| ------------------ | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Bun**            | `1.3.14` (the version CI pins) | Package manager + test runner + TS runtime.                                                                                                                                 |
-| **ripgrep** (`rg`) | any recent                     | The `fs_grep` feature (`packages/daemon/src/fs-search.ts`) shells out to `rg`, and an import-guard test greps the source tree. Suites that use it fail to spawn without it. |
-| **SQLite**         | system / Homebrew on macOS     | Memory storage uses `bun:sqlite` plus the `sqlite-vec` extension. On macOS the e2e harness loads Homebrew's `libsqlite3.dylib` to get an extension-capable build.           |
+| Tool               | Version                       | Why                                                                                                                                                                         |
+| ------------------ | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Bun**            | `1.4.3` (the version CI pins) | Package manager + test runner + TS runtime.                                                                                                                                 |
+| **ripgrep** (`rg`) | any recent                    | The `fs_grep` feature (`packages/daemon/src/fs-search.ts`) shells out to `rg`, and an import-guard test greps the source tree. Suites that use it fail to spawn without it. |
+| **SQLite**         | system / Homebrew on macOS    | Memory storage uses `bun:sqlite` plus the `sqlite-vec` extension. On macOS the e2e harness loads Homebrew's `libsqlite3.dylib` to get an extension-capable build.           |
 
 Install Bun via the official one-liner if you don't have it:
 
@@ -175,7 +175,7 @@ The repo uses Husky + lint-staged. On commit, [`.husky/pre-commit`](./.husky/pre
 
 The CI gate is [`.github/workflows/check.yml`](./.github/workflows/check.yml), the `check` job. It triggers on **every pull request** and on **pushes to `main`** (15-minute timeout, `ubuntu-latest`). In order, it:
 
-1. Checks out the repo and sets up Bun, **pinned to `1.3.14`** — `latest` has resolved to canary builds that surfaced the NAPI-teardown panic (exit 133) under load.
+1. Checks out the repo and sets up Bun, **pinned to `1.4.3`** — `latest` has resolved to canary builds that surfaced the NAPI-teardown panic (exit 133) under load.
 2. Installs `ripgrep` (the `fs_grep` feature and an import-guard test shell out to `rg`).
 3. `bun install --frozen-lockfile`.
 4. **`bun run typecheck`** — a hard gate. A failing typecheck reds the build.
