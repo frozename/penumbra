@@ -4,6 +4,7 @@ import {
   type ChainRoutingAdvisory,
   type ChainRoutingWarning,
   ChainStartResponseSchema,
+  type HandoffContinuation,
   type IsolationRequirement,
 } from "@penumbra/api-contract";
 import { WORKLOADS } from "@penumbra/config";
@@ -50,6 +51,7 @@ import { enforceMaestroBudget } from "../maestro/chain-budget-gate.js";
 import { json } from "./_helpers.js";
 import { chainStartAdmissionDrainGuard } from "./admission-drain.js";
 import { availableBranchNameBestEffort } from "./chains-branch-precheck.js";
+import { continuationForRoutedAgent, recordContinuation } from "./conversation-continuation.js";
 import { type CreditSlotReservation, reserveCreditSlot } from "./credit-slots.js";
 import {
   ambientStarterRequirement,
@@ -493,6 +495,8 @@ export async function chainStartFromInput(
     // must not let callers smuggle a cwd override into a dispatch.
     allowCwdOverride?: boolean;
     idempotency?: StartIdempotencyClaim | null;
+    // Set only by POST /conversations/:id/turns.
+    continuation?: HandoffContinuation | null;
   },
 ): Promise<Response> {
   const requireActiveWorker = opts?.requireActiveWorker ?? true;
@@ -566,6 +570,7 @@ export async function chainStartFromInput(
   return await chainStartInternal(normalizedInput, services, {
     applyMaestroBudgetGate: opts?.applyMaestroBudgetGate ?? true,
     idempotency: opts?.idempotency ?? null,
+    continuation: opts?.continuation ?? null,
   });
 }
 
@@ -1476,6 +1481,7 @@ interface PersistChainStartArgs {
   recalled_query: string | null;
   branchName: string | null;
   idempotency: StartIdempotencyClaim | null;
+  continuation: HandoffContinuation | null;
 }
 
 function persistChainStart(args: PersistChainStartArgs): void {
@@ -1501,6 +1507,7 @@ function persistChainStart(args: PersistChainStartArgs): void {
     recalled_query,
     branchName,
     idempotency,
+    continuation,
   } = args;
   services.db.transaction(() => {
     services.t0Writer.write({
@@ -1530,6 +1537,8 @@ function persistChainStart(args: PersistChainStartArgs): void {
     // and the worker dispatches from that SSE row, so the requirement event has
     // to be visible to the emit — record it first, inside this transaction.
     recordIsolationRequirement(services, handoff_id, isolationRequirement, ts);
+    // The worker reads the continuation plan off the same emitted row.
+    if (continuation !== null) recordContinuation(services, handoff_id, continuation, ts);
     // #713 r16: the user-prompt event above lands under the conversation id,
     // which the caller may choose, and the stumble extractor reads it. Stamp
     // the session's content provenance in the same transaction so a t1
@@ -1968,10 +1977,16 @@ function rejectRetiredAgent(agentId?: string | null): Response | null {
   );
 }
 
+interface ChainStartInternalOpts {
+  applyMaestroBudgetGate?: boolean;
+  idempotency?: StartIdempotencyClaim | null;
+  continuation?: HandoffContinuation | null;
+}
+
 export async function chainStartInternal(
   input: ChainStartRequestWithLongLived,
   services: Services,
-  opts?: { applyMaestroBudgetGate?: boolean; idempotency?: StartIdempotencyClaim | null },
+  opts?: ChainStartInternalOpts,
 ): Promise<Response> {
   const retirementResponse =
     rejectRetiredAgent(input.initial_agent) ?? rejectRetiredAgent(input.long_lived_agent_id);
@@ -2015,16 +2030,29 @@ function rejectCooledAnalyzer(
   return null;
 }
 
+// A follow-up turn's plan is re-planned for the seat routing picked.
+function persistStartOpts(
+  opts: ChainStartInternalOpts | undefined,
+  routedAgent: string,
+): { idempotency: StartIdempotencyClaim | null; continuation: HandoffContinuation | null } {
+  return {
+    idempotency: opts?.idempotency ?? null,
+    continuation: continuationForRoutedAgent(opts?.continuation ?? null, routedAgent).continuation,
+  };
+}
+
 function chainSeatGate(
   services: Services,
   routedAgent: string,
   input: ChainStartRequestWithLongLived,
+  continuation?: HandoffContinuation | null,
 ): Response | null {
   const seatResponse =
     scopedSeatGate(services, routedAgent, input.project_id) ??
     rejectRetiredAgent(routedAgent) ??
     enforcePermissionProfileSeatGate(services, routedAgent, input.permission_profile) ??
-    rejectCooledAnalyzer(services, input, routedAgent);
+    rejectCooledAnalyzer(services, input, routedAgent) ??
+    continuationForRoutedAgent(continuation ?? null, routedAgent).response;
   if (seatResponse) return seatResponse;
 
   // A profiled dispatch also requires at least one live worker that declared
@@ -2052,11 +2080,9 @@ function chainSeatGate(
   return null;
 }
 
-type StartActiveChainOpts = {
-  applyMaestroBudgetGate?: boolean;
-  idempotency?: StartIdempotencyClaim | null;
+interface StartActiveChainOpts extends ChainStartInternalOpts {
   creditSlot?: CreditSlotHold;
-};
+}
 
 /** Applies the permission-profile default and inheritance; a Response refuses the start. */
 function resolveStartPermissionProfile(
@@ -2152,7 +2178,7 @@ async function startActiveChain(
     (a) => a.name === routedAgent,
   )?.allowed_project_ids;
 
-  const gate = chainSeatGate(services, routedAgent, input);
+  const gate = chainSeatGate(services, routedAgent, input, opts?.continuation);
   if (gate) return gate;
   const depthResponse = enforceRecursionDepthGuard(input, services);
   if (depthResponse) return depthResponse;
@@ -2313,7 +2339,7 @@ async function startActiveChain(
     recalled_memory_ids,
     recalled_query,
     branchName,
-    idempotency: opts?.idempotency ?? null,
+    ...persistStartOpts(opts, routedAgent),
   });
 
   maybeScheduleCapsuleShadow(services, input, projectRegistryEntries, handoff_id, autoRecall);

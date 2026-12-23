@@ -15,6 +15,8 @@ export const HealthFeaturesSchema = z
   .object({
     attribution: z.boolean().optional(),
     start_idempotency: StartIdempotencyModeSchema.optional(),
+    // POST /conversations/:id/turns is served (PENUMBRA_CHAIN_CONTINUE_ENABLED).
+    chain_continue: z.boolean().optional(),
   })
   .loose();
 export type HealthFeatures = z.infer<typeof HealthFeaturesSchema>;
