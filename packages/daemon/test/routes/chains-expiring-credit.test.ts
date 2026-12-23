@@ -191,4 +191,11 @@ describe("POST /chains/start with prefer_expiring_credit", () => {
   test("a project outside the seat's allowlist still routes to the ordinary seat", async () => {
     expect(await startReview(services("capable_roles"), "elsewhere")).toBe("alpha");
   });
+
+  test("a burst does not pile onto the included seat: the next route sees the queued one", async () => {
+    const svc = services("capable_roles");
+    expect(await startReview(svc, "proj")).toBe(INCLUDED);
+    expect(await startReview(svc, "proj")).toBe("alpha");
+    expect(await startReview(svc, "proj")).toBe("alpha");
+  });
 });

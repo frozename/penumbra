@@ -5,6 +5,7 @@ import {
   type AgentRoutingConfig,
   type AgentTaskType,
   createLogger,
+  HandoffWriter,
   loadSqliteVec,
   migrate,
   type Services,
@@ -119,6 +120,35 @@ interface Opts {
   roles?: string[];
   includedProjects?: string[];
   now?: string;
+  /** Puts the included seat and a sibling outside the pool in one capacity group. */
+  capacityGroup?: number;
+}
+
+const SIBLING = "included-review-b";
+
+function seedHandoff(id: string, toAgent: string, status: "approved" | "dispatched"): void {
+  new HandoffWriter({ db }).createApproved({
+    handoff_id: id,
+    ts: "2026-12-20T11:58:00.000Z",
+    project_id: null,
+    conversation_id: `conv-${id}`,
+    from: "user",
+    to: toAgent,
+    to_role: "reviewer",
+    message: "review",
+    triggered_by_event_id: null,
+    resolved_by: "test",
+    resolved_at: "2026-12-20T11:58:00.000Z",
+    chain_max_hops: null,
+    chain_trust_mode: null,
+    chain_task_type: null,
+    use_worktree: null,
+    parent_handoff_id: null,
+    branch_base: null,
+  });
+  if (status === "dispatched") {
+    db.query("UPDATE handoffs SET status = 'dispatched' WHERE handoff_id = ?").run(id);
+  }
 }
 
 function services(opts: Opts = {}): Services {
@@ -153,7 +183,23 @@ function services(opts: Opts = {}): Services {
         {
           ...included,
           options: { fsReadTextFile: false, fsWriteTextFile: false, terminal: false },
+          ...(opts.capacityGroup === undefined
+            ? {}
+            : { capacity_group: { id: "included-a", max_in_flight: opts.capacityGroup } }),
         },
+        ...(opts.capacityGroup === undefined
+          ? []
+          : [
+              {
+                name: SIBLING,
+                roles: ["included-agent"],
+                adapter: "stdio-acp",
+                pricing_mode: "subscription" as const,
+                subscription_provider: "llamactl",
+                options: {},
+                capacity_group: { id: "included-a", max_in_flight: opts.capacityGroup },
+              },
+            ]),
       ],
       ...(opts.policy === undefined
         ? {}
@@ -234,6 +280,56 @@ describe("resolveSingleRoute with prefer_expiring_credit", () => {
     expect(
       resolveSingleRoute(svc, "executor", "implement this", "implement_substantial")?.agent,
     ).toBe("alpha");
+  });
+
+  test("work in flight on the pool's seat withholds the preference", () => {
+    seedHistory();
+    writeStatus();
+    seedHandoff("h-running", INCLUDED, "dispatched");
+    expect(review(services({ policy: "capable_roles" }))).toBe("alpha");
+  });
+
+  test("work already queued for the pool's seat withholds the preference", () => {
+    seedHistory();
+    writeStatus();
+    seedHandoff("h-queued", INCLUDED, "approved");
+    expect(review(services({ policy: "capable_roles" }))).toBe("alpha");
+  });
+
+  test("a full capacity group withholds the preference even when a seat outside the pool holds it", () => {
+    seedHistory();
+    writeStatus();
+    seedHandoff("h-sibling", SIBLING, "dispatched");
+    expect(review(services({ policy: "capable_roles", capacityGroup: 1 }))).toBe("alpha");
+    expect(review(services({ policy: "capable_roles", capacityGroup: 2 }))).toBe(INCLUDED);
+  });
+
+  test("finished work on the pool's seat does not withhold the preference", () => {
+    seedHistory();
+    writeStatus();
+    seedHandoff("h-done", INCLUDED, "approved");
+    db.query("UPDATE handoffs SET status = 'completed' WHERE handoff_id = 'h-done'").run();
+    expect(review(services({ policy: "capable_roles", capacityGroup: 1 }))).toBe(INCLUDED);
+  });
+
+  test("auto mode records a withheld preference on the routing decision", () => {
+    seedHistory();
+    writeStatus();
+    seedHandoff("h-queued", INCLUDED, "approved");
+    const svc = services({ policy: "capable_roles" });
+    svc.taskRouterConfig = TaskRouterConfigSchema.parse({ mode: "auto" });
+    svc.modelAliasMap = {};
+    const sink: RouterDecisionSink = { decision: null };
+
+    expect(review(svc, { decisionSink: sink })).toBe("alpha");
+    expect(sink.decision?.factors).toContainEqual({
+      name: `${INCLUDED}.expiring_credit_withheld`,
+      rawValue: "pool review-a: 1 handoff in flight or queued on the pool's seats",
+      source: "harness",
+    });
+    expect(sink.decision?.factors.some((factor) => factor.name.endsWith(".expiring_credit"))).toBe(
+      false,
+    );
   });
 
   test("auto mode records expiring_credit on the routing decision", () => {

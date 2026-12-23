@@ -8,6 +8,7 @@ import {
   expiringCreditBiases,
   type ExpiringCreditBoost,
   expiringCreditBoosts,
+  type ExpiringCreditWithheld,
   MAX_CREDIT_STATUS_BYTES,
   readRoutingBiases,
   type RoutingBias,
@@ -18,12 +19,15 @@ import {
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 
 import { json } from "./_helpers.js";
+import { fullSeatCap, poolWorkCount } from "./credit-slots.js";
 
 /**
  * Prefer expiring credit (routing.yaml#prefer_expiring_credit). The daemon
  * reads the operator-published credit status snapshot; @penumbra/core derives
  * the per-pool boosts. Boosts reach routing as agent boost biases on seats the
- * route already admits, so admission and every hard filter are unchanged.
+ * route already admits, so admission and every hard filter are unchanged. A
+ * boost is withheld while Penumbra's own work holds the pool or a concurrency
+ * cap over the seat is full, so new work never queues behind it.
  */
 
 /** undefined: absent or unreadable. null: present but oversized or not JSON. */
@@ -102,23 +106,49 @@ export interface ExpiringCreditRouting extends ExpiringCreditAnnotation {
   biases: RoutingBias[] | undefined;
 }
 
+function partitionBySlot(
+  services: Services,
+  eligible: readonly ExpiringCreditBoost[],
+  pools: Readonly<Record<string, readonly string[]>>,
+): { boosts: ExpiringCreditBoost[]; withheld: ExpiringCreditWithheld[] } {
+  const poolWork = new Map<string, number>();
+  const boosts: ExpiringCreditBoost[] = [];
+  const withheld: ExpiringCreditWithheld[] = [];
+  for (const boost of eligible) {
+    let work = poolWork.get(boost.pool_id);
+    if (work === undefined) {
+      work = poolWorkCount(services, pools[boost.pool_id] ?? [boost.agent]);
+      poolWork.set(boost.pool_id, work);
+    }
+    const reason =
+      work > 0
+        ? `${String(work)} ${work === 1 ? "handoff" : "handoffs"} in flight or queued on the pool's seats`
+        : fullSeatCap(services, boost.agent);
+    if (reason === undefined) boosts.push(boost);
+    else withheld.push({ agent: boost.agent, pool_id: boost.pool_id, reason });
+  }
+  return { boosts, withheld };
+}
+
 /** null when the policy is off, the route is local-only, or the evaluation failed. */
 export function expiringCreditForRoute(
   services: Services,
   route: { role: string; taskType: string; candidates: readonly string[]; localOnly?: boolean },
   activeBiases: RoutingBias[] | undefined,
 ): ExpiringCreditRouting | null {
-  if (services.agentchatConfig?.prefer_expiring_credit?.mode !== "capable_roles") return null;
+  const config = services.agentchatConfig?.prefer_expiring_credit;
+  if (config?.mode !== "capable_roles") return null;
   if (route.localOnly === true) return null;
   try {
     const { view, seats } = currentCreditPolicy(services, activeBiases);
-    const boosts = expiringCreditBoosts(view, seats, route);
+    const eligible = expiringCreditBoosts(view, seats, route);
+    const { boosts, withheld } = partitionBySlot(services, eligible, config.pools);
     const unknown = unknownCreditPools(view, seats, route);
     const biases =
       boosts.length === 0
         ? activeBiases
         : [...(activeBiases ?? []), ...expiringCreditBiases(boosts, services.clock())];
-    return { view, boosts, withheld: [], unknown, biases };
+    return { view, boosts, withheld, unknown, biases };
   } catch (err) {
     services.log.warn(
       {
