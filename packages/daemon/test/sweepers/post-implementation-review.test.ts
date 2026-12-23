@@ -165,16 +165,20 @@ async function claim(fixture: Fixture, id: string): Promise<number | undefined> 
   return ((await res.json()) as { dispatch_attempt?: number }).dispatch_attempt;
 }
 
-async function completeImplementation(fixture: Fixture, withEvidence = true): Promise<void> {
+async function completeImplementation(
+  fixture: Fixture,
+  withEvidence = true,
+  ids: { handoff: string; lane: string } = { handoff: IMPLEMENTER_HANDOFF, lane: LANE_ID },
+): Promise<void> {
   const { services, db, base, head } = fixture;
-  addHandoff(fixture, IMPLEMENTER_HANDOFF, "implement_small");
+  addHandoff(fixture, ids.handoff, "implement_small");
   insertLane(db, {
-    lane_id: LANE_ID,
+    lane_id: ids.lane,
     ts_opened: new Date().toISOString(),
     task_class: "STANDARD",
-    implementer_handoff: IMPLEMENTER_HANDOFF,
+    implementer_handoff: ids.handoff,
   });
-  const attempt = await claim(fixture, IMPLEMENTER_HANDOFF);
+  const attempt = await claim(fixture, ids.handoff);
   const evidence = withEvidence
     ? {
         attempt,
@@ -186,7 +190,7 @@ async function completeImplementation(fixture: Fixture, withEvidence = true): Pr
     (
       await handoffsCompleteRoute(
         jsonRequest({ worker_id: WORKER, evidence }, withEvidence ? "worker" : "shared"),
-        IMPLEMENTER_HANDOFF,
+        ids.handoff,
         services,
       )
     ).status,
@@ -471,6 +475,37 @@ test("a denied reviewer admission leaves the lane unlinked and can be retried", 
   ]);
   await runReviewTick(fixture);
   expect(getLane(db, LANE_ID)?.reviewer_handoff).not.toBeNull();
+});
+
+test("a refused admission does not hold back the project's next candidate", async () => {
+  const fixture = setup(REVIEWER);
+  const { db, services } = fixture;
+  await completeImplementation(fixture, true, { handoff: "impl-a", lane: "lane-a" });
+  await completeImplementation(fixture, true, { handoff: "impl-b", lane: "lane-b" });
+  const capable = JSON.stringify({
+    enforces_permission_profiles: ["review_readonly"],
+    supports_completion_evidence: true,
+  });
+  const cursor = { completed: "", pending: new Map<string, string>() };
+  const tick = (): Promise<void> =>
+    runPostImplementationReviewSweep(services, new AbortController().signal, cursor);
+
+  db.run("UPDATE worker_tokens SET metadata_json=?", [
+    JSON.stringify({ enforces_permission_profiles: ["review_readonly"] }),
+  ]);
+  await tick();
+  expect(getLane(db, "lane-a")?.reviewer_handoff).toBeNull();
+  expect(getLane(db, "lane-b")?.reviewer_handoff).toBeNull();
+
+  db.run("UPDATE worker_tokens SET metadata_json=?", [capable]);
+  await tick();
+  expect(getLane(db, "lane-a")?.reviewer_handoff).toBeNull();
+  const reviewB = getLane(db, "lane-b")?.reviewer_handoff;
+  expect(reviewB).toBeTruthy();
+
+  db.run("UPDATE handoffs SET status='failed' WHERE handoff_id=?", [reviewB!]);
+  for (let i = 0; i < 2 && !getLane(db, "lane-a")?.reviewer_handoff; i++) await tick();
+  expect(getLane(db, "lane-a")?.reviewer_handoff).toBeTruthy();
 });
 
 test("concurrent admission attempts create a single linked reviewer and one pinned target", async () => {

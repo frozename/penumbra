@@ -237,6 +237,7 @@ function reviewPrompt(target: ReviewTarget, diff: string): string {
   ].join("\n");
 }
 
+// False when the lane is not eligible, so the caller moves to the next candidate.
 async function dispatchReview(
   services: Services,
   project: ProjectEntry,
@@ -285,7 +286,9 @@ async function dispatchReview(
       "post-implementation review dispatch refused",
     );
   }
-  // A rejected admission is retried on the next tick, not against every candidate in this project.
+  // One admission attempt per project per tick, admitted or refused. The cursor
+  // is already past this lane, so a refused lane comes round again once the
+  // cursor wraps rather than holding back the project's other candidates.
   return true;
 }
 
