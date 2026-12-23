@@ -12,6 +12,7 @@ import {
   readTaskAttributions,
   withoutAttributionField,
 } from "@penumbra/core/attribution";
+import { withoutStartKeyColumns } from "@penumbra/core/idempotency";
 import { z } from "zod";
 
 import { getPrincipal } from "../auth.js";
@@ -122,12 +123,13 @@ function presentRow<T extends object>(
   row: T,
   attribution: Attribution | null | undefined,
 ): WithAttribution<T> {
+  // #715: the Idempotency-Key columns stay internal too.
   const {
     attribution_json: _json,
     attribution_session: _session,
     attribution_run: _run,
     ...rest
-  } = row as T & RawAttributionColumns;
+  } = withoutStartKeyColumns(row) as T & RawAttributionColumns;
   const presented =
     attribution === null || attribution === undefined ? rest : { ...rest, attribution };
   return presented as WithAttribution<T>;

@@ -1,3 +1,5 @@
+import type { StartIdempotencyClaim } from "@penumbra/core/idempotency";
+
 import { getAgentDescriptor } from "@penumbra/agentchat";
 import { FileTaskRequestSchema } from "@penumbra/api-contract";
 import {
@@ -33,6 +35,7 @@ import {
   resolveTaskAttribution,
   withAcceptedAttribution,
 } from "./start-attribution.js";
+import { startIdempotently } from "./start-idempotency.js";
 import { emitTaskDraftPromotedEvent } from "./tasks-draft-promoted.js";
 import { invalidInput, mapTaskError } from "./tasks-errors.js";
 const LeaseTaskRequestSchema = z
@@ -277,7 +280,19 @@ export async function tasksFileRoute(
 ): Promise<Response> {
   const raw = await bodyJson(req);
   if (raw === null) return invalidInput([{ message: "request body was not valid JSON" }]);
+  return await startIdempotently(req, services, "tasks.file", raw, (claim) =>
+    Promise.resolve(fileTaskFromRequest(req, raw, writer, services, ghSync, claim)),
+  );
+}
 
+function fileTaskFromRequest(
+  req: Request,
+  raw: unknown,
+  writer: TaskWriter,
+  services: TaskFileServices,
+  ghSync: GhTaskSyncService | undefined,
+  idempotency: StartIdempotencyClaim | null,
+): Response {
   // #714: the envelope is validated (flag on, shared principal) and kept only
   // when accepted, then the body is checked against the POST /tasks contract.
   const accepted = readStartAttribution(req, raw, services);
@@ -301,6 +316,7 @@ export async function tasksFileRoute(
   try {
     const result = writer.file(inputWithDefaults, {
       attribution: resolveTaskAttribution(services, inputWithDefaults.parent_task_id, attribution),
+      idempotency,
       // #713: record the ambient / source-draft requirement before the bus
       // surfaces the filed task, so the orchestrate reactor never sees an
       // unconstrained orchestrate task filed from inside a constrained one.

@@ -35,6 +35,9 @@ export const SettingsSchema = z.object({
   // #714: PENUMBRA_START_ATTRIBUTION. Off: the start routes accept and ignore
   // the attribution field and nothing new is stored or inherited.
   startAttribution: z.boolean().default(false),
+  // #715: PENUMBRA_START_IDEMPOTENCY. off ignores the Idempotency-Key header;
+  // shadow stores keys and records what on would have answered.
+  startIdempotency: z.enum(["off", "shadow", "on"]).default("off"),
 });
 
 export type Settings = z.infer<typeof SettingsSchema>;
@@ -59,6 +62,7 @@ const envKeyFor: Record<keyof Settings, string> = {
   reconcileTestTimeoutSec: "PENUMBRA_RECONCILE_TEST_TIMEOUT_S",
   workerHeldCooldownMinutes: "PENUMBRA_WORKER_HELD_COOLDOWN_MINUTES",
   startAttribution: "PENUMBRA_START_ATTRIBUTION",
+  startIdempotency: "PENUMBRA_START_IDEMPOTENCY",
 };
 
 const parsers: Record<keyof Settings, (raw: string) => unknown> = {
@@ -80,6 +84,7 @@ const parsers: Record<keyof Settings, (raw: string) => unknown> = {
   reconcileTestTimeoutSec: Number,
   workerHeldCooldownMinutes: Number,
   startAttribution: (s) => (s === "1" ? true : s === "0" ? false : s),
+  startIdempotency: (s) => s,
 };
 
 export const SettingsDefaults = {

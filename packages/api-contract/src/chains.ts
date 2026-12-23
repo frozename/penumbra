@@ -240,6 +240,8 @@ export const ChainStartResponseSchema = z
     routing_advisory: ChainRoutingAdvisorySchema.optional(),
     permission_profile: PermissionProfileSchema.nullable().optional(),
     attribution: AttributionSchema.nullable().optional(),
+    // #715: set on a replay of an earlier start that carried the same Idempotency-Key.
+    idempotent: z.boolean().optional(),
   })
   .loose();
 export type ChainStartResponse = z.infer<typeof ChainStartResponseSchema>;
