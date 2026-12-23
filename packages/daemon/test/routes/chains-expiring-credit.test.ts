@@ -1,3 +1,5 @@
+import type { HandoffContinuation } from "@penumbra/api-contract";
+
 import { PreferExpiringCreditConfigSchema } from "@penumbra/config";
 import {
   AgentPerformanceWriter,
@@ -14,7 +16,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { chainsStartRoute, chainStartInternal } from "@src/routes/chains.js";
+import { chainsStartRoute, chainStartFromInput, chainStartInternal } from "@src/routes/chains.js";
 
 try {
   if (process.platform === "darwin") {
@@ -275,6 +277,36 @@ describe("POST /chains/start with prefer_expiring_credit", () => {
     );
     const body = (await refused.json()) as { error?: { code?: string } };
     expect(body.error?.code).toBe("cwd_override_requires_workflow_dispatch");
+    expect(await startReview(svc, "proj")).toBe(INCLUDED);
+  });
+
+  test("a follow-up turn refused by its continuation plan after routing releases its slot", async () => {
+    const svc = services("capable_roles");
+    // The prior turn ran on alpha; the route picks the included seat, so a
+    // resume that is required cannot be honoured.
+    const continuation: HandoffContinuation = {
+      v: 1,
+      continues_handoff_id: "prior-turn",
+      resume: "require",
+      agent: "alpha",
+      agent_session_id: "sess-prior",
+      planned: "resume",
+      reason: null,
+    };
+    const refused = await chainStartFromInput(
+      {
+        initial_agent: "reviewer",
+        message: "review this change",
+        task_type: "review_adversarial",
+        task_class: "TRIVIAL",
+        project_id: "proj",
+      },
+      svc,
+      { applyMaestroBudgetGate: true, requireActiveWorker: true, continuation },
+    );
+    const body = (await refused.json()) as { error?: { code?: string } };
+    expect(refused.status).toBe(409);
+    expect(body.error?.code).toBe("resume_unsupported");
     expect(await startReview(svc, "proj")).toBe(INCLUDED);
   });
 });
