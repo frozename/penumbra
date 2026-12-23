@@ -1863,8 +1863,8 @@ test("implementation completion evidence uses only the verified committed snapsh
 });
 
 test.each([
-  ["a json-tagged fence", (body: string) => `\`\`\`json\n${body}\n\`\`\``],
-  ["an untagged fence", (body: string) => `\n\`\`\`\n${body}\n\`\`\`\n`],
+  ["a json-tagged fence", (body: string): string => `\`\`\`json\n${body}\n\`\`\``],
+  ["an untagged fence", (body: string): string => `\n\`\`\`\n${body}\n\`\`\`\n`],
 ])("a review verdict wrapped in %s is accepted", async (_label, wrap) => {
   const review = { head: "c".repeat(40), verdict: "passed" as const, notes: "Covered by tests." };
   const { d, reports } = reportTerminalDeps({

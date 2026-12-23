@@ -1220,14 +1220,24 @@ async function finalizeDispatch(
   }
 }
 
-// The durable reporter owns the terminal outcome: pending observations,
-// dispatch.end, and the complete/fail call travel as one persisted report so
-// a transient daemon outage cannot lose them. dispatch.end goes in the
-// report only, not the lossy in-memory queue.
+// A reviewer's final reply is its verdict when it is a bare JSON object or
+// exactly one fenced code block (untagged or tagged json) holding one. Any
+// surrounding prose leaves the review inconclusive.
+function unfencedReply(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("```") || !trimmed.endsWith("```")) return trimmed;
+  const infoEnd = trimmed.indexOf("\n");
+  if (infoEnd === -1) return trimmed;
+  const info = trimmed.slice(3, infoEnd).trim();
+  const body = trimmed.slice(infoEnd + 1, -3);
+  if ((info !== "" && info !== "json") || body.includes("```")) return trimmed;
+  return body;
+}
+
 function parseReviewVerdict(text: string | undefined): unknown {
   if (!text || text.length > 4096) return null;
   try {
-    return JSON.parse(text) as unknown;
+    return JSON.parse(unfencedReply(text)) as unknown;
   } catch {
     return null;
   }
@@ -1267,6 +1277,10 @@ function completionEvidenceFields(
   return { evidence };
 }
 
+// The durable reporter owns the terminal outcome: pending observations,
+// dispatch.end, and the complete/fail call travel as one persisted report so
+// a transient daemon outage cannot lose them. dispatch.end goes in the
+// report only, not the lossy in-memory queue.
 async function reportTerminal(
   deps: WorkerDispatcherDeps,
   handoff: DispatcherHandoff,
