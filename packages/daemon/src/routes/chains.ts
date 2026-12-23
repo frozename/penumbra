@@ -2056,8 +2056,11 @@ function chainSeatGate(
 async function startActiveChain(
   input: ChainStartRequestWithLongLived,
   services: Services,
-  opts?: { applyMaestroBudgetGate?: boolean; idempotency?: StartIdempotencyClaim | null },
-  opts?: { applyMaestroBudgetGate?: boolean; creditSlot?: CreditSlotHold },
+  opts?: {
+    applyMaestroBudgetGate?: boolean;
+    idempotency?: StartIdempotencyClaim | null;
+    creditSlot?: CreditSlotHold;
+  },
 ): Promise<Response> {
   const applyMaestroBudgetGate = opts?.applyMaestroBudgetGate ?? false;
   applyPermissionProfileDefault(input);
