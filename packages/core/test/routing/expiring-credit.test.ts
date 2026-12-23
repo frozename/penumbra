@@ -242,6 +242,14 @@ describe("evaluateExpiringCredit", () => {
     expect(reviewA(view)).toMatchObject({ reason: "pool_held", boost: 1, until: null });
   });
 
+  test("an attempt in flight reads as a hold, not as an outage or an empty pool", () => {
+    // The gateway reports a pool with an active attempt as unavailable with zero usable.
+    const view = evaluate(
+      status([pool({ available: false, usable_nanos: "0", held_nanos: "250000000" })]),
+    );
+    expect(reviewA(view)).toMatchObject({ reason: "pool_held", boost: 1, until: null });
+  });
+
   test("an unavailable pool gets no boost", () => {
     const view = evaluate(status([pool({ available: false })]));
     expect(reviewA(view)).toMatchObject({ reason: "pool_unavailable", boost: 1 });

@@ -288,8 +288,10 @@ function poolReason(
   amounts: PoolAmounts,
   boost: number,
 ): CreditPolicyPool["reason"] {
-  if (!reported.available) return "pool_unavailable";
+  // The gateway reports a pool with an attempt in flight as unavailable with
+  // zero usable; check the hold first so that state is not shown as an outage.
   if (amounts.held > 0n) return "pool_held";
+  if (!reported.available) return "pool_unavailable";
   if (amounts.usable === 0n) return "no_usable_balance";
   if (amounts.remainingMs <= 0) return "past_admission_cutoff";
   if (boost <= 1) return "no_projected_unspent";
