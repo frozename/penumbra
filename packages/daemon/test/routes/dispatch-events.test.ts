@@ -8,6 +8,7 @@ import { TestEmbedder } from "@penumbra/core/testing";
 import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
 
+import { setPrincipalForTest } from "@src/auth.js";
 import { dispatchEventsGetRoute, dispatchEventsPostRoute } from "@src/routes/dispatch-events.js";
 import { createDaemonFetchHandler } from "@src/serve.js";
 
@@ -157,17 +158,18 @@ describe("dispatch events routes", () => {
     // the credential of the worker holding the handoff (or a shared principal),
     // and the requirement kind is written only by the daemon's chain
     // start/hop/child paths, never through this route. The continuation plan
-    // is likewise written only by the follow-up turn route.
-    const guarded = new Set([
+    // is likewise written only by the follow-up turn route, and the
+    // post-implementation review evidence only by the daemon's completion and
+    // review admission paths.
+    const guarded = new Set<string>([
       "sandbox.refused",
       "sandbox.blocked",
       "dispatch.isolation_requirement",
       "dispatch.continuation",
+      COMPLETION_EVIDENCE_EVENT,
+      REVIEW_TARGET_EVENT,
     ]);
-    const kinds = DispatchEventKindSchema.options.filter(
-      (kind) =>
-        !guarded.has(kind) && kind !== COMPLETION_EVIDENCE_EVENT && kind !== REVIEW_TARGET_EVENT,
-    );
+    const kinds = DispatchEventKindSchema.options.filter((kind) => !guarded.has(kind));
     const events = kinds.map((kind, i) => ({
       handoff_id: "h-all",
       worker_id: "w",
@@ -207,30 +209,30 @@ describe("dispatch events routes", () => {
     }
   });
 
-  test.each([COMPLETION_EVIDENCE_EVENT, REVIEW_TARGET_EVENT])(
-    "POST refuses reserved daemon event %s",
-    async (kind) => {
-      const res = await dispatchEventsPostRoute(
-        new Request("http://x/dispatch/events", {
-          method: "POST",
-          body: JSON.stringify({
-            events: [
-              {
-                handoff_id: "claimed",
-                worker_id: "w",
-                source: "daemon",
-                kind,
-                ts: "2026-01-01T00:00:00.000Z",
-              },
-            ],
-          }),
-        }),
-        services,
-      );
-      expect(res.status).toBe(400);
-      expect(services.dispatchEventLog.listByHandoff("claimed")).toEqual([]);
-    },
-  );
+  test.each([
+    [COMPLETION_EVIDENCE_EVENT, "completion_evidence_forbidden"],
+    [REVIEW_TARGET_EVENT, "review_target_forbidden"],
+  ])("POST refuses daemon-owned event %s even from a shared principal", async (kind, code) => {
+    const req = new Request("http://x/dispatch/events", {
+      method: "POST",
+      body: JSON.stringify({
+        events: [
+          {
+            handoff_id: "claimed",
+            worker_id: "w",
+            source: "daemon",
+            kind,
+            ts: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+      }),
+    });
+    setPrincipalForTest(req, { kind: "shared", via: "config" });
+    const res = await dispatchEventsPostRoute(req, services);
+    expect(res.status).toBe(403);
+    expect(((await res.json()) as { error?: { code?: string } }).error?.code).toBe(code);
+    expect(services.dispatchEventLog.listByHandoff("claimed")).toEqual([]);
+  });
 
   test("POST accepts agent thought event kinds and GET returns them", async () => {
     const { fetch, services, token, url } = startTestDaemon();
