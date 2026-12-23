@@ -1,5 +1,5 @@
 import type { WorkerAdmission } from "@penumbra/api-contract";
-import type { ModelAliasMap, TaskRouterConfig } from "@penumbra/config";
+import type { ModelAliasMap, PreferExpiringCreditConfig, TaskRouterConfig } from "@penumbra/config";
 
 import { Database } from "bun:sqlite";
 import { resolve as pathResolve } from "node:path";
@@ -314,6 +314,8 @@ export interface Services {
       enforces_permission_profiles?: readonly string[];
       read_policy?: "deny_sensitive";
     }[];
+    // routing.yaml#prefer_expiring_credit; absent means off.
+    prefer_expiring_credit?: PreferExpiringCreditConfig;
   };
   providerQuotas: ProviderQuota[];
   subscriptionPressureCache: SubscriptionPressureCache;
@@ -355,6 +357,7 @@ export interface BuildServicesOpts {
   workflowRegistry?: WorkflowRegistry;
   projectRegistry?: ProjectRegistry;
   workflowRuns?: WorkflowRunsRegistry;
+  log?: Logger;
 }
 
 // chain_start falls back to the manager's mapping when the registry cannot be
@@ -423,10 +426,16 @@ function createServicesWorktreeManager(
 }
 
 export function buildServices(opts: BuildServicesOpts): Services {
-  const settings = SettingsDefaults.build({ env: opts.env, input: opts.input });
+  const { settings, warnings: settingsWarnings } = SettingsDefaults.buildWithWarnings({
+    env: opts.env,
+    input: opts.input,
+  });
   const clock = opts.clock ?? systemClock;
   const uuid = opts.uuid ?? systemUuid;
-  const log = createLogger({ component: "penumbra" });
+  const log = opts.log ?? createLogger({ component: "penumbra" });
+  // An invalid value falls back to its default; say so, or a flag such as
+  // PENUMBRA_START_ATTRIBUTION=true reads as off with no trace.
+  for (const warning of settingsWarnings) log.warn(warning);
   const machineId = new MachineId({ storageRoot: opts.storageRoot, uuid });
   const handoffEvents = new HandoffEventBus();
   const handoffTransitions = new HandoffTransitionBus();

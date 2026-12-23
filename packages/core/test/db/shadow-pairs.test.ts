@@ -89,14 +89,19 @@ function rawInsert(overrides: Record<string, string | number | null>): void {
   ).run(...Object.values(row));
 }
 
+function schema49Store(): Database {
+  const old = new Database(":memory:");
+  loadSqliteVec(old);
+  migrate(old, { embeddingDim: 384 });
+  old.run("DROP TABLE shadow_pairs");
+  old.run("UPDATE db_meta SET value='49' WHERE key='schema_version'");
+  return old;
+}
+
 beforeEach(() => {
   db = new Database(":memory:");
   loadSqliteVec(db);
   migrate(db, { embeddingDim: 384 });
-  migrateSchema49To50(db, {
-    env: { PENUMBRA_ALLOW_MIGRATE: BUILD_SHA },
-    resolveBuildCommit: () => BUILD_SHA,
-  });
 });
 
 test("migrated schema exposes the shadow_pairs columns and indexes", () => {
@@ -373,9 +378,7 @@ test("the reader uses pair_id as a stable timestamp tie-breaker", () => {
 });
 
 test("opens a schema-49 store without creating shadow_pairs and refuses reads and writes clearly", () => {
-  const old = new Database(":memory:");
-  loadSqliteVec(old);
-  migrate(old, { embeddingDim: 384 });
+  const old = schema49Store();
   expect(
     old.query("SELECT name FROM sqlite_master WHERE type='table' AND name='shadow_pairs'").get(),
   ).toBeNull();
@@ -386,9 +389,7 @@ test("opens a schema-49 store without creating shadow_pairs and refuses reads an
 });
 
 test("the explicit gated 49 to 50 migration creates the shadow_pairs table", () => {
-  const old = new Database(":memory:");
-  loadSqliteVec(old);
-  migrate(old, { embeddingDim: 384 });
+  const old = schema49Store();
   expect(
     old.query("SELECT name FROM sqlite_master WHERE type='table' AND name='shadow_pairs'").get(),
   ).toBeNull();
@@ -404,22 +405,31 @@ test("the explicit gated 49 to 50 migration creates the shadow_pairs table", () 
   ).toEqual({ name: "shadow_pairs" });
 });
 
-test("schema 49 re-application does not create shadow_pairs", () => {
-  const old = new Database(":memory:");
-  loadSqliteVec(old);
-  migrate(old, { embeddingDim: 384 });
-  old.run("DROP TABLE IF EXISTS shadow_pairs");
+test("booting a schema-49 store creates shadow_pairs only through the migration gate", () => {
+  const old = schema49Store();
 
-  migrate(old, { embeddingDim: 384 });
-
+  expect(() => {
+    migrate(old, { embeddingDim: 384 });
+  }).toThrow(/PENUMBRA_ALLOW_MIGRATE/);
   expect(
     old.query("SELECT name FROM sqlite_master WHERE type='table' AND name='shadow_pairs'").get(),
   ).toBeNull();
+
+  migrate(old, {
+    embeddingDim: 384,
+    migrationGate: {
+      env: { PENUMBRA_ALLOW_MIGRATE: BUILD_SHA },
+      resolveBuildCommit: () => BUILD_SHA,
+    },
+  });
+  expect(
+    old.query("SELECT name FROM sqlite_master WHERE type='table' AND name='shadow_pairs'").get(),
+  ).toEqual({ name: "shadow_pairs" });
   expect(
     old
       .query<{ value: string }, []>("SELECT value FROM db_meta WHERE key = 'schema_version'")
       .get(),
-  ).toEqual({ value: "49" });
+  ).toEqual({ value: "50" });
 });
 
 test("round-trips skipped and truncated evidence independently of a protocol defer", () => {

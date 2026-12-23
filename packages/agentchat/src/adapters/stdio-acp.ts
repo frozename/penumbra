@@ -24,6 +24,7 @@ import {
   TerminalNotFoundError,
 } from "../worker/write-tools-errors.js";
 import { assertAgentWritePathAllowed, executeReadTextFile, ReadTextFileError } from "./acp-fs.js";
+import { openContinuedSession } from "./acp-session-continue.js";
 import { resolveWarmPrewarmCap, totalAcpWarmPoolEntryCount } from "./acp-warm-pool-registry.js";
 import {
   acpSpecHash,
@@ -255,6 +256,8 @@ export function shouldScrubHostEnvKey(key: string, policy: HostEnvPolicy): boole
 }
 const PENUMBRA_MCP_INJECTED_ENV_KEYS = new Set([
   "PENUMBRA_HANDOFF_ID",
+  // #714: per-dispatch like the handoff id, so a stale value never survives.
+  "PENUMBRA_ATTRIBUTION",
   // Per-worktree storage root. resolveDaemonStorageRoot returns
   // env.PENUMBRA_STORAGE_ROOT first, so a warm-reused process (whose process env
   // is frozen at the FIRST dispatch's worktree) must have the current dispatch's
@@ -612,6 +615,11 @@ interface AcpAuthMethod {
 
 interface AcpInitializeResponse {
   authMethods?: AcpAuthMethod[];
+  agentCapabilities?: { loadSession?: unknown };
+}
+
+function advertisesLoadSession(response: AcpInitializeResponse): boolean {
+  return response.agentCapabilities?.loadSession === true;
 }
 
 interface AcpSessionNewResponse {
@@ -801,9 +809,16 @@ function buildMcpServersWithEnv(
       input.handoff_id !== undefined
         ? [{ name: "PENUMBRA_HANDOFF_ID", value: input.handoff_id }]
         : [];
+    const attributionEnv: EnvEntry[] =
+      input.handoff_id !== undefined &&
+      input.attribution !== undefined &&
+      input.attribution !== null
+        ? [{ name: "PENUMBRA_ATTRIBUTION", value: JSON.stringify(input.attribution) }]
+        : [];
     const nextEnv: McpServerEnvEntry[] = [
       ...filtered,
       ...handoffEnv,
+      ...attributionEnv,
       { name: "PENUMBRA_MCP_ORIGIN", value: PENUMBRA_MCP_ORIGIN_FLEET_WORKER },
       ...storageRootEnv,
       ...(profileEnv.length > 0
@@ -1119,6 +1134,11 @@ function registerFsHandlers(ctx: DispatchTurnContext, opts: StdioAcpOptions): vo
                     : 0,
               },
               dispatchId: ctx.input.handoff_id ?? "unknown",
+              // Agentic seats only. Legacy seats leave it unset, so a
+              // fs.write_text_file entry there still takes the daemon round-trip.
+              ...(ctx.input.deny_sensitive_reads === true
+                ? { canonicalDelegatedFs: true as const }
+                : {}),
             },
           );
           succeeded = true;
@@ -1610,6 +1630,7 @@ function emitPrewarmEvictedLifecycle(
 
 export class StdioAcpAdapter implements Adapter {
   readonly kind = "stdio-acp";
+  readonly continuesAcpSessions = true as const;
 
   constructor(
     private readonly opts: StdioAcpOptions,
@@ -1715,6 +1736,7 @@ export class StdioAcpAdapter implements Adapter {
     server: StdioAcpHandle;
     client: StdioAcpClient;
     authMethods: AcpAuthMethod[];
+    loadSession: boolean;
     input: DispatchInput;
     state: DispatchState;
     warmPoolEnabled: boolean;
@@ -1726,6 +1748,7 @@ export class StdioAcpAdapter implements Adapter {
       server: args.server,
       client: args.client,
       authMethods: args.authMethods,
+      loadSession: args.loadSession,
       warmPoolEnabled: args.warmPoolEnabled,
       poolKey: args.poolKey,
       specHash: args.specHash,
@@ -1777,6 +1800,7 @@ export class StdioAcpAdapter implements Adapter {
     server: StdioAcpHandle;
     client: StdioAcpClient;
     authMethods: AcpAuthMethod[];
+    loadSession: boolean;
     warmPoolEnabled: boolean;
     poolKey: string;
     specHash: string;
@@ -1790,6 +1814,7 @@ export class StdioAcpAdapter implements Adapter {
           handle: args.server,
           client: args.client,
           authMethods: args.authMethods,
+          loadSession: args.loadSession,
           specHash: args.specHash,
         },
         {
@@ -1854,6 +1879,7 @@ export class StdioAcpAdapter implements Adapter {
           handle: server,
           client,
           authMethods,
+          loadSession: advertisesLoadSession(initResponse),
           specHash: args.specHash,
           pinned: args.pinned,
           prewarm: args.prewarm,
@@ -1922,23 +1948,9 @@ export class StdioAcpAdapter implements Adapter {
     input: DispatchInput,
     mergedEnv: Record<string, string>,
     authMethods: AcpAuthMethod[],
+    onCreated?: (sessionId: string) => void,
   ): Promise<string> {
-    const mcpServers = this.opts.mcpServers ?? [];
-    // Scope dispatch identity env injection to the penumbra-mcp server only —
-    // never leak handoff/tick identifiers to third-party stdio MCPs.
-    const mcpServersWithEnv = buildMcpServersWithEnv(mcpServers, input, mergedEnv);
-    const sessionParams: SessionNewParams = {
-      cwd,
-      mcpServers: mcpServersWithEnv,
-    };
-    if (this.opts.model !== undefined) sessionParams.model = this.opts.model;
-    const meta: SessionParamsMeta = buildClaudeCodeMeta(this.opts) ?? {};
-    const mode = resolvePermissionMode(this.opts, input);
-    if (mode !== undefined) {
-      meta.permissionMode = mode;
-      meta.permission = { mode };
-    }
-    if (Object.keys(meta).length > 0) sessionParams._meta = meta;
+    const sessionParams = this.sessionParamsFor(cwd, input, mergedEnv);
     let session: AcpSessionNewResponse;
     try {
       session = await this.requestWithBootDeadline<AcpSessionNewResponse>(
@@ -1965,7 +1977,118 @@ export class StdioAcpAdapter implements Adapter {
     if (this.opts.model !== undefined && this.opts.model.length > 0) {
       await this.applySessionModel(server, client, bootDeadline, session, input);
     }
+    onCreated?.(session.sessionId);
     return session.sessionId;
+  }
+
+  private sessionParamsFor(
+    cwd: string,
+    input: DispatchInput,
+    mergedEnv: Record<string, string>,
+  ): SessionNewParams {
+    const mcpServers = this.opts.mcpServers ?? [];
+    // Scope dispatch identity env injection to the penumbra-mcp server only —
+    // never leak handoff/tick identifiers to third-party stdio MCPs.
+    const mcpServersWithEnv = buildMcpServersWithEnv(mcpServers, input, mergedEnv);
+    const sessionParams: SessionNewParams = {
+      cwd,
+      mcpServers: mcpServersWithEnv,
+    };
+    if (this.opts.model !== undefined) sessionParams.model = this.opts.model;
+    const meta: SessionParamsMeta = buildClaudeCodeMeta(this.opts) ?? {};
+    const mode = resolvePermissionMode(this.opts, input);
+    if (mode !== undefined) {
+      meta.permissionMode = mode;
+      meta.permission = { mode };
+    }
+    if (Object.keys(meta).length > 0) sessionParams._meta = meta;
+    return sessionParams;
+  }
+
+  // The agent replays the session history as session/update notifications
+  // while the load is in flight; this dispatch does not want them, and a
+  // warm-reused client still holds the previous dispatch's handler, so a no-op
+  // takes them.
+  private async loadAgentSession(args: {
+    server: StdioAcpHandle;
+    client: StdioAcpClient;
+    bootDeadline: StdioAcpBootDeadline;
+    cwd: string;
+    sessionId: string;
+    input: DispatchInput;
+    mergedEnv: Record<string, string>;
+  }): Promise<void> {
+    args.client.on("session/update", () => undefined);
+    const loaded = await this.requestWithBootDeadline<Omit<AcpSessionNewResponse, "sessionId">>(
+      args.server,
+      args.client,
+      args.bootDeadline,
+      "session/load",
+      { ...this.sessionParamsFor(args.cwd, args.input, args.mergedEnv), sessionId: args.sessionId },
+    );
+    if (this.opts.model !== undefined && this.opts.model.length > 0) {
+      await this.applySessionModel(
+        args.server,
+        args.client,
+        args.bootDeadline,
+        { ...loaded, sessionId: args.sessionId },
+        args.input,
+      );
+    }
+  }
+
+  // An ordinary dispatch returns createSession's own promise, so its microtask
+  // order is unchanged.
+  private openDispatchSession(
+    state: DispatchState,
+    dispatchStartTs: number,
+    turn: { input: DispatchInput },
+    args: {
+      server: StdioAcpHandle;
+      client: StdioAcpClient;
+      bootDeadline: StdioAcpBootDeadline;
+      cwd: string;
+      mergedEnv: Record<string, string>;
+      authMethods: AcpAuthMethod[];
+      loadSession: boolean;
+    },
+  ): Promise<string> {
+    const input = turn.input;
+    const created = (sessionId: string): void => {
+      handleSessionCreated({
+        session: { sessionId },
+        adapterKind: this.kind,
+        input,
+        client: args.client,
+        state,
+        dispatchStartTs,
+        loadSession: args.loadSession,
+      });
+    };
+    const createSession = (onCreated?: (sessionId: string) => void): Promise<string> =>
+      this.createSession(
+        args.server,
+        args.client,
+        args.bootDeadline,
+        args.cwd,
+        input,
+        args.mergedEnv,
+        args.authMethods,
+        onCreated,
+      );
+    if (input.continuation === undefined) return createSession(created);
+    return openContinuedSession({
+      input,
+      adapterKind: this.kind,
+      agentName: this.opts.agentName,
+      loadSession: args.loadSession,
+      createSession: () => createSession(),
+      loadAgentSession: (sessionId) => this.loadAgentSession({ ...args, input, sessionId }),
+    }).then((opened) => {
+      turn.input = opened.promptInput;
+      created(opened.sessionId);
+      return opened.sessionId;
+    });
   }
 
   // #328: select options.model through ACP session/set_model when the agent
@@ -2341,6 +2464,7 @@ export class StdioAcpAdapter implements Adapter {
       detachAbort = this.bindPooledDispatchAbort(input.signal, state, poolKey, warmPoolEnabled);
       input.signal.throwIfAborted();
       let authMethods = acquired.pooledEntry?.authMethods ?? [];
+      let loadSession = acquired.pooledEntry?.loadSession === true;
 
       const wireActivity = createWireActivityTracker((activityAt) => {
         armPromptTimeoutImpl(state, server, requestTimeoutMs, activityAt);
@@ -2365,10 +2489,12 @@ export class StdioAcpAdapter implements Adapter {
           input,
         );
         authMethods = initResponse.authMethods ?? [];
+        loadSession = advertisesLoadSession(initResponse);
         this.depositFreshDispatchServer({
           server,
           client,
           authMethods,
+          loadSession,
           input,
           state,
           warmPoolEnabled,
@@ -2378,22 +2504,15 @@ export class StdioAcpAdapter implements Adapter {
         });
       }
 
-      const createdSessionId = await this.createSession(
+      const turn = { input };
+      const sessionId = await this.openDispatchSession(state, dispatchStartTs, turn, {
         server,
         client,
         bootDeadline,
         cwd,
-        input,
         mergedEnv,
         authMethods,
-      );
-      const sessionId = handleSessionCreated({
-        session: { sessionId: createdSessionId },
-        adapterKind: this.kind,
-        input,
-        client,
-        state,
-        dispatchStartTs,
+        loadSession,
       });
       const lifecycleHandles = setupServerLifecycleHandles(server, state, turnCtx, sessionId);
       const sessionUpdateHandler = typedNotify<AcpSessionUpdateParams>(
@@ -2414,7 +2533,7 @@ export class StdioAcpAdapter implements Adapter {
       const promptResponse = await this.runPromptInteraction({
         client,
         sessionId,
-        input,
+        input: turn.input,
         state,
         armPromptTimeout,
         lifecycleHandles,
@@ -2951,12 +3070,16 @@ function handleSessionCreated(args: {
   client: StdioAcpClient;
   state: DispatchState;
   dispatchStartTs: number;
+  loadSession: boolean;
 }): string {
   args.state.frameworkOverheadMs = Date.now() - args.dispatchStartTs;
+  // load_session tells a later follow-up turn whether this session can be
+  // resumed with session/load.
   emitLifecycle(args.input, "acp.session.start", {
     adapter: args.adapterKind,
     session_id: args.session.sessionId,
     framework_overhead_ms: args.state.frameworkOverheadMs,
+    load_session: args.loadSession,
   });
   registerHandoffInjector(args.input, args.client, args.session.sessionId);
   return args.session.sessionId;

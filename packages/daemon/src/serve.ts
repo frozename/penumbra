@@ -107,8 +107,15 @@ import {
   chainsStartRoute,
   chainStartInternal,
 } from "./routes/chains.js";
+import { contractHandshake } from "./routes/contract-handshake.js";
+import {
+  conversationEventsRoute,
+  conversationEventsStreamRoute,
+} from "./routes/conversation-events.js";
 import { conversationStreamRoute } from "./routes/conversation-stream.js";
+import { conversationTurnsRoute } from "./routes/conversation-turns.js";
 import { conversationsCancelRoute } from "./routes/conversations.js";
+import { creditPolicyRoute } from "./routes/credit-policy.js";
 import {
   curatorPatternsAddRoute,
   curatorPatternsApproveRoute,
@@ -828,6 +835,7 @@ const ROUTES: Route[] = [
     usageSubscriptionPressureRoute(req, ctx.services),
   ),
   staticRoute("GET", "/routing/bias", (req, ctx) => routingBiasListRoute(req, ctx.services)),
+  staticRoute("GET", "/routing/credit-policy", (_req, ctx) => creditPolicyRoute(ctx.services)),
   staticRoute("POST", "/routing/bias", (req, ctx) => routingBiasSetRoute(req, ctx.services)),
   staticRoute("POST", "/routing/bias/clear", (req, ctx) =>
     routingBiasClearRoute(req, ctx.services),
@@ -958,13 +966,20 @@ const ROUTES: Route[] = [
   staticRoute("GET", "/tasks/events", (req, ctx) =>
     tasksEventsRoute(req, ctx.services, ctx.taskEvents),
   ),
-  staticRoute("GET", "/tasks", (req, ctx) => tasksListRoute(req, ctx.taskWriter)),
+  staticRoute("GET", "/tasks", (req, ctx) => tasksListRoute(req, ctx.taskWriter, ctx.services)),
   staticRoute("POST", "/tasks/lease", (req, ctx) =>
     tasksLeaseRoute(req, ctx.taskWriter, ctx.ghTaskSyncService),
   ),
   // conversation stream
   regexRoute("GET", /^\/conversations\/([^/]+)\/stream$/, (req, ctx, id) =>
     conversationStreamRoute(req, id, ctx.services),
+  ),
+  // durable conversation events (PENUMBRA_CONVERSATION_EVENTS; 404 when off)
+  regexRoute("GET", /^\/conversations\/([^/]+)\/events$/, (req, ctx, id) =>
+    conversationEventsRoute(req, id, ctx.services),
+  ),
+  regexRoute("GET", /^\/conversations\/([^/]+)\/events\/stream$/, (req, ctx, id) =>
+    conversationEventsStreamRoute(req, id, ctx.services),
   ),
   // handoff events + worker control
   staticRoute("GET", "/handoffs/events", (req, ctx) => handoffsEventsRoute(req, ctx.services)),
@@ -1109,7 +1124,9 @@ const ROUTES: Route[] = [
   regexRoute("POST", /^\/tasks\/([^/]+)\/fail$/, (req, ctx, id) =>
     tasksFailRoute(req, id, ctx.taskWriter, ctx.ghTaskSyncService),
   ),
-  regexRoute("GET", /^\/tasks\/([^/]+)$/, (req, ctx, id) => tasksGetRoute(req, id, ctx.taskWriter)),
+  regexRoute("GET", /^\/tasks\/([^/]+)$/, (req, ctx, id) =>
+    tasksGetRoute(req, id, ctx.taskWriter, ctx.services),
+  ),
   // permissions + mcp-events
   staticRoute("POST", "/permissions", (req, ctx) => permissionsCreateRoute(req, ctx.services)),
   staticRoute("POST", "/mcp-events/publish", (req, ctx) =>
@@ -1152,6 +1169,9 @@ const ROUTES: Route[] = [
   staticRoute("GET", "/chains/agents", (req, ctx) => chainsListAgentsRoute(req, ctx.services)),
   regexRoute("POST", /^\/conversations\/([^/]+)\/cancel$/, (req, ctx, id) =>
     conversationsCancelRoute(req, id, ctx.services),
+  ),
+  regexRoute("POST", /^\/conversations\/([^/]+)\/turns$/, (req, ctx, id) =>
+    conversationTurnsRoute(req, decodeURIComponent(id), ctx.services),
   ),
   // plans
   staticRoute("POST", "/plans", (req, ctx) => plansRegisterRoute(req, ctx.services)),
@@ -1277,6 +1297,7 @@ export function createDaemonFetchHandler(opts: {
       now: (): number => opts.services.clock().getTime(),
       cooldowns: opts.services.taskCooldowns?.get(),
       bus: taskEvents,
+      attributionEnabled: (): boolean => opts.services.settings.startAttribution,
       resolveAgent: (name: string): AgentDescriptor | undefined => {
         const cfg = opts.services.agentchatConfig;
         return cfg
@@ -1375,6 +1396,12 @@ export function createDaemonFetchHandler(opts: {
           t2Promotion: daemonServices.t2PromotionStatus,
           build: readBuildInfo(),
           admissionDrain: readAdmissionDrain(opts.services.storageRoot, opts.services.clock()),
+          features: {
+            attribution: opts.services.settings.startAttribution,
+            start_idempotency: opts.services.settings.startIdempotency,
+            chain_continue: opts.services.settings.chainContinue,
+          },
+          contract: contractHandshake(opts.services.settings),
         });
       }
       // OTLP routes skip bearer auth only while the daemon is loopback-bound, so
@@ -1692,6 +1719,7 @@ function setupTaskCollaborators(opts: ServeOpts): TaskCollaborators {
     bus: taskEvents,
     resolveAgent,
     maestroSessions,
+    attributionEnabled: (): boolean => opts.services.settings.startAttribution,
     onOrchestrateCancel: (chain_handoff_id: string): void => {
       void cancelChainByHandoffId(opts.services, chain_handoff_id).catch((err: unknown) => {
         console.warn("[task.cancel] chainCancel failed", err);

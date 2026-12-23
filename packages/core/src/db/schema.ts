@@ -1,8 +1,16 @@
 import { Database } from "bun:sqlite";
 
+import { ATTRIBUTION_ADDITIVE_COLUMNS, ensureAttributionIndexes } from "./attribution-columns.js";
 import { ensureControlPlaneIndexes } from "./control-plane-indexes.js";
+import {
+  ensureIdempotencyIndexes,
+  HANDOFFS_IDEMPOTENCY_COLUMNS,
+  TASKS_IDEMPOTENCY_COLUMNS,
+} from "./idempotency-columns.js";
 
-// 50 (deferred) = shadow_pairs store for testhost-versus-sandbox reconciler shadow comparisons.
+// 50 = caller attribution columns on handoffs and tasks, the start Idempotency-Key columns and
+//      their unique partial indexes, plus the shadow_pairs store for testhost-versus-sandbox
+//      reconciler shadow comparisons (applySchema49To50).
 // 49 = policy-versioned public-search rewrite cache.
 // 48 = covering indexes for control-plane promotion scans and queue counts (the activity index is
 //      deferred to an operator maintenance window, see DEFERRED_ACTIVITY_INDEX_SQL).
@@ -12,7 +20,7 @@ import { ensureControlPlaneIndexes } from "./control-plane-indexes.js";
 // 43 = session_note_drafts approval state table.
 // 42 = registrar entry_transition event kind.
 // 41 = registrar entries, phases, and event journal.
-export const SCHEMA_VERSION = 49;
+export const SCHEMA_VERSION = 50;
 const LANE_LEDGER_OPEN_DEDUPE_SCHEMA_META_KEY = "lane_ledger_open_dedupe_schema_version";
 const T0_FTS_EXTERNAL_CONTENT_SCHEMA_META_KEY = "t0_fts_external_content_v1";
 
@@ -1141,6 +1149,8 @@ const HANDOFFS_ADDITIVE_COLUMNS: [string, string][] = [
   ["permission_profile", "TEXT"],
   ["caller_cwd", "TEXT"],
   ["cwd_override", "TEXT"],
+  ...ATTRIBUTION_ADDITIVE_COLUMNS,
+  ...HANDOFFS_IDEMPOTENCY_COLUMNS,
 ];
 
 const TASKS_ADDITIVE_COLUMNS: [string, string][] = [
@@ -1151,6 +1161,8 @@ const TASKS_ADDITIVE_COLUMNS: [string, string][] = [
   ["gh_comments_synced_at", "INTEGER"],
   ["gh_create_status", "TEXT"],
   ["gh_create_error", "TEXT"],
+  ...ATTRIBUTION_ADDITIVE_COLUMNS,
+  ...TASKS_IDEMPOTENCY_COLUMNS,
 ];
 
 const AGENT_PERFORMANCE_ADDITIVE_COLUMNS: [string, string][] = [
@@ -1457,6 +1469,8 @@ export function applySchema(db: Database, opts: { embeddingDim?: number } = {}):
     db.run(`CREATE VIRTUAL TABLE IF NOT EXISTS t2_vec USING vec0(embedding FLOAT[${String(dim)}])`);
     applyHandoffsMigration(db);
     applyTasksMigration(db);
+    ensureAttributionIndexes(db);
+    ensureIdempotencyIndexes(db);
     addColumnsIfMissing(db, "agent_performance", AGENT_PERFORMANCE_ADDITIVE_COLUMNS);
     addColumnIfMissing(db, "subsystem_health", "last_skip_ts", "TEXT");
     applyWorkflowsMigration(db);

@@ -538,23 +538,91 @@ preference:
 
 ## Schema 49 to 50 cutover
 
-Schema 50 is deferred until the testhost-versus-sandbox shadow pipeline has its
-production writer, reader, and executor in the same deployable unit. The
-current build remains at schema 49; it must not stamp a live store as schema
-50. Do not set `PENUMBRA_ALLOW_MIGRATE` to authorize this cutover before that
-pipeline is available and the schema-50 release is approved.
+A schema-50 build refuses to open a schema-49 store until
+`PENUMBRA_ALLOW_MIGRATE` names its exact commit. Once the attribution change
+(#714) is on `main`, every later build of `main` is a schema-50 build: the next
+restart of a service that runs from `main` (`penumbra update --apply`, a
+service restart) refuses the schema-49 production store until this cutover
+runs. Hold such restarts until the approved window, or keep the services on a
+schema-49 build until then.
 
-When that release is ready, use this section for the one-way 49 to 50 cutover:
+What the first gated boot does:
 
-1. Verify that the exact schema-50 build includes and enables the production
-   shadow writer, reader, and executor, and record its full commit as
-   `NEW_SHA`. A schema-only build is not eligible for this migration.
+| Step | Where | Cost on a large store |
+| --- | --- | --- |
+| `handoffs` and `tasks` gain `attribution_json`, `attribution_session`, `attribution_run` (nullable `TEXT`) | `applySchema`, additive column lists | Metadata-only `ALTER TABLE`; existing rows read NULL, nothing is backfilled |
+| `handoffs_by_attr_session`, `tasks_by_attr_session` (partial, `WHERE attribution_session IS NOT NULL`) and `handoffs_by_attr_run`, `tasks_by_attr_run` (partial, `WHERE attribution_run IS NOT NULL`) | `ensureAttributionIndexes`, inside the boot transaction | One scan of `handoffs` and of `tasks` per index; the indexes start empty |
+| `handoffs` gains `idempotency_key`, `idempotency_request_hash`, `idempotency_response_json`; `tasks` gains `idempotency_key`, `idempotency_request_hash` (nullable `TEXT`) | `applySchema`, additive column lists | Metadata-only `ALTER TABLE`; existing rows read NULL, nothing is backfilled |
+| `handoffs_idempotency_key`, `tasks_idempotency_key` (unique, partial, `WHERE idempotency_key IS NOT NULL`) | `ensureIdempotencyIndexes`, inside the boot transaction | One scan of `handoffs` and of `tasks` per index; the indexes start empty, so no existing row can conflict |
+| `shadow_pairs` table and its indexes | `applySchema49To50` | `CREATE TABLE IF NOT EXISTS`; no data is copied |
+| `db_meta.schema_version = 50` | `migrate` | One-way (step 4) |
+
+What changes once the store is at 50:
+
+- The attribution columns stay unused until `PENUMBRA_START_ATTRIBUTION=1`,
+  and the idempotency columns until `PENUMBRA_START_IDEMPOTENCY` is `shadow`
+  or `on` (see `docs/operations/attribution-idempotency-events.md`).
+- `shadow_pairs` exists, so shadow-pair ingestion turns on. The worker shadow
+  probe (`POST /worker/heartbeat` with `shadow_probe`) answers
+  `available: true`, and pair writes are stored instead of refused with 503.
+  Workers recheck the probe by themselves (on healthy heartbeats, on a config
+  reload, and before a pilot pair is written), so they act on it without a
+  restart, according to their `heavy_jobs.remote` config
+  (`docs/operations/remote-heavy-jobs.md`):
+  - `backend: shadow`: the worker starts running the sandbox comparison next
+    to the sampled share (`shadow_rate`) of eligible remote heavy checks and
+    records a pair for each. Before the
+    cutover it skips the comparison and logs `shadow comparisons disabled:
+    daemon storage unavailable`. The testhost `command` stays authoritative
+    either way.
+  - `shard_pilot` enabled: the pilot's pairs are stored. Before the cutover
+    they are dropped with `shard pilot pair dropped: daemon storage
+    unavailable`.
+  - A worker with neither setting is unaffected. Stored pairs are pruned after
+    `PENUMBRA_SHADOW_PAIRS_RETENTION_DAYS` (default 30).
+
+Do not set `PENUMBRA_ALLOW_MIGRATE` to authorize this cutover before the
+schema-50 release is approved.
+
+Use this section for the one-way 49 to 50 cutover:
+
+1. Record the full commit of the schema-50 build as `NEW_SHA`. Decide, as part
+   of the approval, whether shadow-pair ingestion starts with this cutover.
+   Read every worker's `heavy_jobs.remote` block. If ingestion should not
+   start yet, change `backend: shadow` to `backend: testhost` and disable
+   `shard_pilot` before the window, and apply the worker config change.
 2. Schedule an approved idle window. Stop all Penumbra writers and confirm no
    process has the database open, following steps 1 and 2 above. Take and
    verify a consistent backup before starting the new build.
 3. Set `PENUMBRA_ALLOW_MIGRATE` to the exact `NEW_SHA` in the daemon
-   environment. Start the schema-50 build once and verify that it reports
-   `schema_version = 50` and the production shadow pipeline is healthy.
+   environment. Start the schema-50 build once and verify the store:
+
+   ```bash
+   sqlite3 "file:$DB?mode=ro" "
+   SELECT value FROM db_meta WHERE key = 'schema_version';
+   SELECT 'handoffs', name FROM pragma_table_info('handoffs') WHERE name LIKE 'attribution_%'
+   UNION ALL
+   SELECT 'tasks', name FROM pragma_table_info('tasks') WHERE name LIKE 'attribution_%';
+   SELECT 'handoffs', name FROM pragma_table_info('handoffs') WHERE name LIKE 'idempotency_%'
+   UNION ALL
+   SELECT 'tasks', name FROM pragma_table_info('tasks') WHERE name LIKE 'idempotency_%';
+   SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE '%_by_attr_%';
+   SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE '%_idempotency_key';
+   SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'shadow_pairs';"
+   PORT=$(cat "$ROOT/port")
+   curl -fsS "http://127.0.0.1:$PORT/health" | jq .features
+   ```
+
+   Expect `schema_version` `50`, the three `attribution_*` columns on both
+   tables, the three `idempotency_*` columns on `handoffs` and two on `tasks`,
+   the four `*_by_attr_*` indexes, the two `*_idempotency_key` indexes, the
+   `shadow_pairs` table, `features.attribution` `false` and
+   `features.start_idempotency` `"off"` (each flag stays off until its own
+   activation). If step 1 left shadow ingestion on, also check that the
+   workers stop logging `daemon storage unavailable` after their next
+   heartbeat and that `SELECT COUNT(*), MAX(created_at) FROM shadow_pairs`
+   grows as remote heavy checks run. If step 1 turned it off, the count stays
+   0.
 4. Remove `PENUMBRA_ALLOW_MIGRATE` after verification. Do not start a schema-49
    build against the migrated store and do not edit the version stamp back to
    49. Rollback requires a schema-50-compatible build or restoring the backup

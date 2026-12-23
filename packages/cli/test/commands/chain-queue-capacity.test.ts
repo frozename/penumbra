@@ -465,9 +465,19 @@ const releaseGate = async (path: string): Promise<void> => {
 
 // Answers every start-INDEX-SEQ signal with one end on that run's own hold
 // FIFO. Each hold FIFO has exactly one writer and one reader, so overlapping
-// runs never steal each other's release.
-const serveStarts = async (dir: string, signalPath: string): Promise<void> => {
-  const fh = await openFifo(signalPath, "r");
+// runs never steal each other's release. The signal FIFO is shared, and a
+// child that claims nothing opens it and closes it at once: if that were the
+// last writer, the reader would see end-of-file before a slower child had
+// connected, and that child would then block opening it for good. So the
+// parent holds a writer of its own until every child has exited, and the
+// reader stops only at the end-of-file that follows.
+const serveStarts = async (
+  dir: string,
+  signalPath: string,
+  exited: Promise<unknown>,
+): Promise<void> => {
+  const [fh, own] = await Promise.all([openFifo(signalPath, "r"), openFifo(signalPath, "w")]);
+  void exited.finally(() => own.close());
   try {
     const buf = Buffer.alloc(64);
     let text = "";
@@ -555,8 +565,9 @@ const race = async (cap: number, outside: number, procs: number, probe: boolean)
   let check: ReturnType<typeof openWorkQueue> | null = null;
   try {
     await Promise.all(gates.map(releaseGate));
-    await serveStarts(dir, signal);
-    const codes = await Promise.all(children.map((p) => p.exited));
+    const exited = Promise.all(children.map((p) => p.exited));
+    await serveStarts(dir, signal, exited);
+    const codes = await exited;
     for (const [index, code] of codes.entries()) {
       if (code !== 0) throw new Error("drain child " + String(index) + " exited " + String(code));
     }

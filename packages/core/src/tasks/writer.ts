@@ -1,8 +1,12 @@
-import type { Database } from "bun:sqlite";
+import type { Attribution } from "@penumbra/api-contract";
+import type { Changes, Database } from "bun:sqlite";
 
 import type { MaestroSessionWriter } from "../maestro/writer.js";
 import type { RouteAgentFn } from "./rank-bridge.js";
 
+import { inheritTaskAttribution } from "../attribution/inherit.js";
+import { attributionFilterClauses, writeTaskAttribution } from "../attribution/store.js";
+import { type StartIdempotencyClaim, writeTaskStartKey } from "../idempotency/start-keys.js";
 import { safeParseJSON } from "../utils/json.js";
 import { type AgentRankRow, pickPreferred } from "./auction.js";
 import { type AgentDescriptor, isEligible, TIER_ORDER } from "./eligibility.js";
@@ -159,6 +163,8 @@ export interface ListFilters {
   kind?: TaskKind;
   parent_task_id?: string;
   origin?: string;
+  attribution_session?: string;
+  attribution_run?: string;
   eligible_for?: string;
   cooldowns?: Map<string, Map<string, number>>;
   limit?: number;
@@ -252,8 +258,14 @@ function publishEvents(bus: TaskEventBus | undefined, events: TaskEvent[]): void
   }
 }
 
-function recordEvent(events: TaskEvent[] | undefined, event: TaskEvent): void {
-  events?.push(event);
+// Every recorded event is backed by the task_events row just inserted, so a
+// live /tasks/events frame carries the same id a replay of that row would.
+function recordEvent(
+  events: TaskEvent[] | undefined,
+  inserted: Changes,
+  event: Omit<TaskEvent, "id">,
+): void {
+  events?.push({ id: Number(inserted.lastInsertRowid), ...event });
 }
 
 /**
@@ -300,6 +312,7 @@ export class TaskWriter {
   private readonly bus?: TaskEventBus;
   private readonly onOrchestrateCancel?: (chain_handoff_id: string) => void;
   private readonly maestroSessions?: MaestroSessionWriter;
+  private readonly attributionEnabled: () => boolean;
 
   constructor(
     private readonly db: Database,
@@ -313,6 +326,8 @@ export class TaskWriter {
           bus?: TaskEventBus;
           onOrchestrateCancel?: (chain_handoff_id: string) => void;
           maestroSessions?: MaestroSessionWriter;
+          /** #714 PENUMBRA_START_ATTRIBUTION: review tasks filed here copy the parent's envelope. */
+          attributionEnabled?: () => boolean;
         } = {},
   ) {
     if (typeof deps === "function") {
@@ -326,6 +341,7 @@ export class TaskWriter {
       this.bus = undefined;
       this.onOrchestrateCancel = undefined;
       this.maestroSessions = undefined;
+      this.attributionEnabled = (): boolean => false;
       return;
     }
     this.now = deps.now ?? Date.now;
@@ -340,16 +356,34 @@ export class TaskWriter {
     this.bus = deps.bus;
     this.onOrchestrateCancel = deps.onOrchestrateCancel;
     this.maestroSessions = deps.maestroSessions;
+    this.attributionEnabled = deps.attributionEnabled ?? ((): boolean => false);
+  }
+
+  private inheritReviewAttribution(reviewTaskId: string, parentTaskId: string): void {
+    if (!this.attributionEnabled()) return;
+    writeTaskAttribution(
+      this.db,
+      reviewTaskId,
+      inheritTaskAttribution(this.db, parentTaskId, null),
+    );
   }
 
   file(
     input: FileTaskInput,
-    opts: { beforePublish?: (task_id: string) => void } = {},
+    opts: {
+      beforePublish?: (task_id: string) => void;
+      attribution?: Attribution | null;
+      /** #715: a duplicate key fails the filing transaction, so nothing is published. */
+      idempotency?: StartIdempotencyClaim | null;
+    } = {},
   ): { task_id: string } {
     const events: TaskEvent[] = [];
-    const filed = this.db.transaction(() =>
-      this._fileInTransaction(input, { emittedEvents: events }),
-    )();
+    const filed = this.db.transaction(() => {
+      const created = this._fileInTransaction(input, { emittedEvents: events });
+      writeTaskAttribution(this.db, created.task_id, opts.attribution ?? null);
+      writeTaskStartKey(this.db, created.task_id, opts.idempotency ?? null);
+      return created;
+    })();
     // #713: subscribers may read state the filer owes the new row (its
     // isolation requirement rides the dispatch event stream), so the hook
     // runs before the bus can surface the filed event.
@@ -430,12 +464,12 @@ export class TaskWriter {
         origin,
       ],
     );
-    this.db.run(
+    const insertedFiled = this.db.run(
       `INSERT INTO task_events (task_id, at, kind, actor, payload_json)
        VALUES (?, ?, 'filed', ?, NULL)`,
       [task_id, now, validated.created_by_id],
     );
-    recordEvent(opts.emittedEvents, {
+    recordEvent(opts.emittedEvents, insertedFiled, {
       task_id,
       at: now,
       kind: "filed",
@@ -612,7 +646,7 @@ export class TaskWriter {
       [args.candidate.id, args.now, JSON.stringify(auctionPayload), args.candidate.id],
     );
     if (insertedAuctioned.changes > 0) {
-      recordEvent(args.emittedEvents, {
+      recordEvent(args.emittedEvents, insertedAuctioned, {
         task_id: args.candidate.id,
         at: args.now,
         kind: "auctioned",
@@ -662,12 +696,12 @@ export class TaskWriter {
           candidate.id,
         ]);
         this.enqueueGhStatusSync(candidate.id, "pending", "leased");
-        this.db.run(
+        const insertedLeased = this.db.run(
           `INSERT INTO task_events (task_id, at, kind, actor, payload_json)
            VALUES (?, ?, 'leased', ?, ?)`,
           [candidate.id, now, input.agent_id, JSON.stringify({ lease_id, ttl_ms })],
         );
-        recordEvent(emittedEvents, {
+        recordEvent(emittedEvents, insertedLeased, {
           task_id: candidate.id,
           at: now,
           kind: "leased",
@@ -719,12 +753,12 @@ export class TaskWriter {
           validated.task_id,
         ]);
         this.enqueueGhStatusSync(validated.task_id, "pending", "leased");
-        this.db.run(
+        const insertedLeased = this.db.run(
           `INSERT INTO task_events (task_id, at, kind, actor, payload_json)
          VALUES (?, ?, 'leased', ?, ?)`,
           [validated.task_id, now, validated.agent_id, JSON.stringify({ lease_id, ttl_ms })],
         );
-        recordEvent(emittedEvents, {
+        recordEvent(emittedEvents, insertedLeased, {
           task_id: validated.task_id,
           at: now,
           kind: "leased",
@@ -770,12 +804,12 @@ export class TaskWriter {
       const expires_at = now + ttl_ms;
 
       this.db.run(`UPDATE task_leases SET expires_at = ? WHERE id = ?`, [expires_at, leaseRow.id]);
-      this.db.run(
+      const insertedHeartbeat = this.db.run(
         `INSERT INTO task_events (task_id, at, kind, actor, payload_json)
          VALUES (?, ?, 'heartbeat', ?, ?)`,
         [validated.task_id, now, leaseRow.agent_id, JSON.stringify({ expires_at })],
       );
-      recordEvent(emittedEvents, {
+      recordEvent(emittedEvents, insertedHeartbeat, {
         task_id: validated.task_id,
         at: now,
         kind: "heartbeat",
@@ -945,12 +979,12 @@ export class TaskWriter {
         parentTaskId,
       ]);
       this.enqueueGhStatusSync(parentTaskId, "done_pending_review", "done");
-      this.db.run(
+      const insertedReviewPassed = this.db.run(
         `INSERT INTO task_events (task_id, at, kind, actor, payload_json)
          VALUES (?, ?, 'review_passed', ?, ?)`,
         [parentTaskId, now, actor, JSON.stringify({ notes: verdict.notes })],
       );
-      recordEvent(emittedEvents, {
+      recordEvent(emittedEvents, insertedReviewPassed, {
         task_id: parentTaskId,
         at: now,
         kind: "review_passed",
@@ -966,12 +1000,12 @@ export class TaskWriter {
       [`review rejected: ${verdict.notes}`, now, parentTaskId],
     );
     this.enqueueGhStatusSync(parentTaskId, "done_pending_review", "failed");
-    this.db.run(
+    const insertedReviewFailed = this.db.run(
       `INSERT INTO task_events (task_id, at, kind, actor, payload_json)
          VALUES (?, ?, 'review_failed', ?, ?)`,
       [parentTaskId, now, actor, JSON.stringify({ notes: verdict.notes })],
     );
-    recordEvent(emittedEvents, {
+    recordEvent(emittedEvents, insertedReviewFailed, {
       task_id: parentTaskId,
       at: now,
       kind: "review_failed",
@@ -1019,12 +1053,12 @@ export class TaskWriter {
     actor: string,
     emittedEvents: TaskEvent[],
   ): void {
-    this.db.run(
+    const insertedCompleted = this.db.run(
       `INSERT INTO task_events (task_id, at, kind, actor, payload_json)
          VALUES (?, ?, 'completed', ?, ?)`,
       [validated.task_id, now, actor, JSON.stringify({ result_summary: validated.result_summary })],
     );
-    recordEvent(emittedEvents, {
+    recordEvent(emittedEvents, insertedCompleted, {
       task_id: validated.task_id,
       at: now,
       kind: "completed",
@@ -1055,13 +1089,14 @@ export class TaskWriter {
 
     const reviewInput = synthesizeReviewTask(hydrateTask(parentAfterUpdateRow), actor);
     const filed = this._fileInTransaction(reviewInput, { skipEmitCaps: true, emittedEvents });
+    this.inheritReviewAttribution(filed.task_id, taskId);
 
-    this.db.run(
+    const insertedReviewFiled = this.db.run(
       `INSERT INTO task_events (task_id, at, kind, actor, payload_json)
          VALUES (?, ?, 'review_filed', 'system', ?)`,
       [taskId, now, JSON.stringify({ review_task_id: filed.task_id })],
     );
-    recordEvent(emittedEvents, {
+    recordEvent(emittedEvents, insertedReviewFiled, {
       task_id: taskId,
       at: now,
       kind: "review_filed",
@@ -1147,7 +1182,7 @@ export class TaskWriter {
       [validated.reason, now, validated.task_id],
     );
     this.enqueueGhStatusSync(validated.task_id, taskRow.status, "failed");
-    this.db.run(
+    const insertedCompleted = this.db.run(
       `INSERT INTO task_events (task_id, at, kind, actor, payload_json)
          VALUES (?, ?, 'completed', ?, ?)`,
       [
@@ -1157,7 +1192,7 @@ export class TaskWriter {
         JSON.stringify({ success: false, reason: validated.reason }),
       ],
     );
-    recordEvent(emittedEvents, {
+    recordEvent(emittedEvents, insertedCompleted, {
       task_id: validated.task_id,
       at: now,
       kind: "completed",
@@ -1246,13 +1281,14 @@ export class TaskWriter {
       leaseRow.agent_id,
     ]);
     const filed = this._fileInTransaction(reviewInput, { skipEmitCaps: true, emittedEvents });
+    this.inheritReviewAttribution(filed.task_id, parentTaskRow.id);
 
-    this.db.run(
+    const insertedReviewFiled = this.db.run(
       `INSERT INTO task_events (task_id, at, kind, actor, payload_json)
          VALUES (?, ?, 'review_filed', 'system', ?)`,
       [parentTaskRow.id, now, JSON.stringify({ review_task_id: filed.task_id })],
     );
-    recordEvent(emittedEvents, {
+    recordEvent(emittedEvents, insertedReviewFiled, {
       task_id: parentTaskRow.id,
       at: now,
       kind: "review_filed",
@@ -1274,12 +1310,12 @@ export class TaskWriter {
       last_reviewer: leaseRow.agent_id,
       last_notes: validated.reason,
     };
-    this.db.run(
+    const insertedReviewFailed = this.db.run(
       `INSERT INTO task_events (task_id, at, kind, actor, payload_json)
          VALUES (?, ?, 'review_failed', ?, ?)`,
       [parentTaskId, now, leaseRow.agent_id, JSON.stringify(payload)],
     );
-    recordEvent(emittedEvents, {
+    recordEvent(emittedEvents, insertedReviewFailed, {
       task_id: parentTaskId,
       at: now,
       kind: "review_failed",
@@ -1343,12 +1379,12 @@ export class TaskWriter {
         }
 
         this.enqueueGhStatusSync(validated.task_id, taskRow.status, "cancelled");
-        this.db.run(
+        const insertedCancelled = this.db.run(
           `INSERT INTO task_events (task_id, at, kind, actor, payload_json)
          VALUES (?, ?, 'cancelled', NULL, ?)`,
           [validated.task_id, now, JSON.stringify({ reason: validated.reason })],
         );
-        recordEvent(emittedEvents, {
+        recordEvent(emittedEvents, insertedCancelled, {
           task_id: validated.task_id,
           at: now,
           kind: "cancelled",
@@ -1362,12 +1398,12 @@ export class TaskWriter {
             cancelState.terminatedChainHandoffId = session.chain_handoff_id;
             this.maestroSessions.terminate(validated.task_id, "cancelled");
             cancelState.sessionTerminatedHere = true;
-            this.db.run(
+            const insertedOrchestrateTerminated = this.db.run(
               `INSERT INTO task_events (task_id, maestro_session_task_id, at, kind, actor, payload_json)
              VALUES (?, ?, ?, 'orchestrate_terminated', NULL, ?)`,
               [validated.task_id, validated.task_id, now, JSON.stringify({ reason: "cancelled" })],
             );
-            recordEvent(emittedEvents, {
+            recordEvent(emittedEvents, insertedOrchestrateTerminated, {
               task_id: validated.task_id,
               at: now,
               kind: "orchestrate_terminated",
@@ -1810,6 +1846,12 @@ function buildListWhereClause(
     where.push("origin = ?");
     params.push(filters.origin);
   }
+  const attribution = attributionFilterClauses({
+    session: filters.attribution_session,
+    run: filters.attribution_run,
+  });
+  where.push(...attribution.where);
+  params.push(...attribution.params);
   if (filters.eligible_for && filters.status === undefined) {
     where.push("status = ?");
     params.push("pending");

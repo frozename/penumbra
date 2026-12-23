@@ -14,11 +14,11 @@ Import and file-size conventions are documented in the [Conventions section of A
 
 penumbra is a [Bun](https://bun.sh) + TypeScript monorepo. **There is no `npm`/`node` build path** — every script, binary, and test runs under Bun.
 
-| Tool               | Version                        | Why                                                                                                                                                                         |
-| ------------------ | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Bun**            | `1.3.14` (the version CI pins) | Package manager + test runner + TS runtime.                                                                                                                                 |
-| **ripgrep** (`rg`) | any recent                     | The `fs_grep` feature (`packages/daemon/src/fs-search.ts`) shells out to `rg`, and an import-guard test greps the source tree. Suites that use it fail to spawn without it. |
-| **SQLite**         | system / Homebrew on macOS     | Memory storage uses `bun:sqlite` plus the `sqlite-vec` extension. On macOS the e2e harness loads Homebrew's `libsqlite3.dylib` to get an extension-capable build.           |
+| Tool               | Version                       | Why                                                                                                                                                                         |
+| ------------------ | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Bun**            | `1.4.3` (the version CI pins) | Package manager + test runner + TS runtime.                                                                                                                                 |
+| **ripgrep** (`rg`) | any recent                    | The `fs_grep` feature (`packages/daemon/src/fs-search.ts`) shells out to `rg`, and an import-guard test greps the source tree. Suites that use it fail to spawn without it. |
+| **SQLite**         | system / Homebrew on macOS    | Memory storage uses `bun:sqlite` plus the `sqlite-vec` extension. On macOS the e2e harness loads Homebrew's `libsqlite3.dylib` to get an extension-capable build.           |
 
 Install Bun via the official one-liner if you don't have it:
 
@@ -173,16 +173,20 @@ The repo uses Husky + lint-staged. On commit, [`.husky/pre-commit`](./.husky/pre
 
 ## Continuous integration
 
-The CI gate is [`.github/workflows/check.yml`](./.github/workflows/check.yml), the `check` job. It triggers on **every pull request** and on **pushes to `main`** (15-minute timeout, `ubuntu-latest`). In order, it:
+The CI gate is [`.github/workflows/check.yml`](./.github/workflows/check.yml), the `check` job. It triggers on **every pull request** and on **pushes to `main`** (40-minute timeout, `ubuntu-24.04`: `ubuntu-latest` moved to an image where the grader sandbox tests find no OS sandbox). In order, it:
 
-1. Checks out the repo and sets up Bun, **pinned to `1.3.14`** — `latest` has resolved to canary builds that surfaced the NAPI-teardown panic (exit 133) under load.
+1. Checks out the repo and sets up Bun, **pinned to `1.4.3`** — `latest` has resolved to canary builds that surfaced the NAPI-teardown panic (exit 133) under load.
 2. Installs `ripgrep` (the `fs_grep` feature and an import-guard test shell out to `rg`).
 3. `bun install --frozen-lockfile`.
-4. **`bun run typecheck`** — a hard gate. A failing typecheck reds the build.
-5. **Tests** — sharded per package (each package's tests run in their own Bun process via `scripts/bun-test-gate.ts`, plus a final shard for root `test/` and `scripts/`), Playwright/e2e/`dist` paths excluded. _Currently advisory_ (`continue-on-error`) while a handful of Linux-specific test-tail failures are tracked; **install and typecheck remain hard gates.**
-6. **`bun run lint`** — _currently advisory_ while the strict rule set is ratcheted down.
+4. Fetches the pinned embedder model (`scripts/fetch-embedder-model.ts`, a sha256-verified release asset), so stored embeddings keep matching.
+5. **`bun run typecheck`** — a hard gate. A failing typecheck reds the build.
+6. **Typecheck coverage ratchet** (`scripts/check-typecheck-coverage.ts`) — blocking. `tsc --build` is silent on part of the repo's TypeScript, most test files included; the ratchet measures that gap, and its floors only fall. Never fix a failure by raising a floor or relaxing a strictness flag.
+7. **Console** — its unit tests (through `scripts/bun-test-gate.ts`) and `bun run --cwd packages/console build`. Blocking.
+8. **Tests** — sharded per package (each package's tests run in their own Bun process via `scripts/bun-test-gate.ts`, plus a final shard for root `test/` and `scripts/`). The console Playwright specs (`console/e2e/`, `visual/`), `dist/` copies and `scripts/bench*.test.ts` are excluded; `packages/e2e` runs. **Blocking:** a red shard fails the run.
+9. **`bun run lint`** — _advisory_ (`continue-on-error`), a whole-repo burn-down tracker.
+10. **`bun run lint:strict`** — blocking. The ratcheted packages must stay at `--max-warnings=0`.
 
-When opening a PR, treat **typecheck as the blocking gate**, and run the [merge-gate slices](#the-merge-gate) and a full `bun run lint` locally before pushing. Don't introduce new lint violations even though the lint step is advisory — the goal is to ratchet the count _down_.
+Every step except the whole-repo `bun run lint` blocks the merge. Before pushing, run `bun run typecheck`, `bun run lint:strict` and the [merge-gate slices](#the-merge-gate) locally. Don't introduce new `bun run lint` violations even though that step is advisory — the goal is to ratchet the count _down_.
 
 ---
 
@@ -190,7 +194,7 @@ When opening a PR, treat **typecheck as the blocking gate**, and run the [merge-
 
 1. **Branch off `main`.** Don't commit directly to `main`.
 2. **Work test-first** (see below). Commit per logical chunk.
-3. **Run the gates locally** before pushing: `bun run typecheck`, the merge-gate slices, `bun run lint`.
+3. **Run the gates locally** before pushing: `bun run typecheck`, `bun run lint:strict`, the merge-gate slices.
 4. **Open a PR against `main`.** CI runs `check.yml` automatically. Keep the PR scoped to one concern; stage only the files your change touched.
 5. Address review feedback, keep the branch rebased on `main`, and ensure typecheck is green.
 

@@ -1,0 +1,15 @@
+shadow soak baseline comparison
+before: before-cutover
+during: soak-week-1
+thresholds: latency p50 +10.00%, latency p90 +15.00%, throughput -10.00%, error rate +0.50 pp
+workload check-standard/lint:
+  latency p50: 800 ms -> 840 ms (+5.00%, limit +10.00%) PASS
+  latency p90: 1500 ms -> 1600 ms (+6.67%, limit +15.00%) PASS
+  throughput: 120.00/h -> 114.00/h (-5.00%, limit -10.00%) PASS
+  error rate: 0.00% -> 0.00% (+0.00 pp, limit +0.50 pp) PASS
+workload check-standard/test:
+  latency p50: 1200 ms -> 1320 ms (+10.00%, limit +10.00%) PASS
+  latency p90: 2100 ms -> 2415 ms (+15.00%, limit +15.00%) PASS
+  throughput: 400.00/h -> 360.00/h (-10.00%, limit -10.00%) PASS
+  error rate: 0.50% -> 0.69% (+0.20 pp, limit +0.50 pp) PASS
+verdict: PASS

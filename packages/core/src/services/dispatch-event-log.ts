@@ -25,7 +25,10 @@ export interface DispatchEventRow {
 }
 
 const MAX_META_JSON_LENGTH = 4096;
-const STRICT_META_JSON_EVENT_KINDS: ReadonlySet<DispatchEventKind> = new Set(["dispatch.end"]);
+const STRICT_META_JSON_EVENT_KINDS: ReadonlySet<DispatchEventKind> = new Set([
+  "dispatch.end",
+  "dispatch.continuation",
+]);
 
 function normalizeEventMeta(
   kind: DispatchEventKind,
@@ -65,7 +68,7 @@ export class DispatchEventLog {
 
   private insert(event: DispatchEventInput): DispatchEvent {
     const meta = normalizeEventMeta(event.kind, event.meta);
-    this.db.run(
+    const inserted = this.db.run(
       `INSERT INTO dispatch_events (handoff_id, worker_id, source, kind, ts, meta_json)
        VALUES (?, ?, ?, ?, ?, ?)`,
       [
@@ -78,6 +81,7 @@ export class DispatchEventLog {
       ],
     );
     return {
+      id: Number(inserted.lastInsertRowid),
       handoff_id: event.handoff_id,
       worker_id: event.worker_id ?? null,
       source: event.source,

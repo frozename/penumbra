@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { matchAllowlist } from "@src/worker/allowlist-matcher.js";
+import { matchAllowlist, matchCanonicalDelegatedFs } from "@src/worker/allowlist-matcher.js";
 
 describe("matchAllowlist", () => {
   test("exact match (no glob chars) succeeds", () => {
@@ -76,5 +76,46 @@ describe("matchAllowlist", () => {
     expect(
       matchAllowlist(yamlList, new Set(), "mcp__ha__ha_get_state", precomputedSdkPatterns),
     ).toBe(true);
+  });
+});
+
+describe("matchAllowlist leaves dotted entries in SDK form only", () => {
+  test("dotted entries do not literally match adapter-produced dotted names", () => {
+    // The executor gate sends these names on every seat; a literal arm here
+    // would silently auto-approve legacy-seat writes and shell spawns.
+    expect(matchAllowlist(["fs.write_text_file"], new Set(), "fs.write_text_file")).toBe(false);
+    expect(matchAllowlist(["terminal.create"], new Set(), "terminal.create")).toBe(false);
+    expect(matchAllowlist(["fs.read_text_file"], new Set(), "fs.read_text_file")).toBe(false);
+  });
+});
+
+describe("matchCanonicalDelegatedFs", () => {
+  test("approves an exact canonical fs entry only when the adapter flagged the call", () => {
+    expect(matchCanonicalDelegatedFs(["fs.read_text_file"], "fs.read_text_file", true)).toBe(true);
+    expect(matchCanonicalDelegatedFs(["fs.write_text_file"], "fs.write_text_file", true)).toBe(
+      true,
+    );
+    expect(matchCanonicalDelegatedFs(["fs.read_text_file"], "fs.read_text_file", false)).toBe(
+      false,
+    );
+    expect(matchCanonicalDelegatedFs(["fs.write_text_file"], "fs.write_text_file", false)).toBe(
+      false,
+    );
+  });
+
+  test("never applies to terminal.create or other dotted names, even when flagged", () => {
+    expect(matchCanonicalDelegatedFs(["terminal.create"], "terminal.create", true)).toBe(false);
+    expect(matchCanonicalDelegatedFs(["penumbra.chain_start"], "penumbra.chain_start", true)).toBe(
+      false,
+    );
+  });
+
+  test("requires the exact entry: no cross-approval and no globs", () => {
+    expect(matchCanonicalDelegatedFs(["fs.read_text_file"], "fs.write_text_file", true)).toBe(
+      false,
+    );
+    expect(matchCanonicalDelegatedFs(["fs.*"], "fs.write_text_file", true)).toBe(false);
+    expect(matchCanonicalDelegatedFs(["fs:*"], "fs.read_text_file", true)).toBe(false);
+    expect(matchCanonicalDelegatedFs([], "fs.read_text_file", true)).toBe(false);
   });
 });

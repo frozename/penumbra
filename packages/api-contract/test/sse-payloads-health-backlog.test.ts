@@ -81,6 +81,12 @@ describe("TasksEventsPayloadSchema", () => {
     const parsed = TasksEventsPayloadSchema.parse({ ...taskEventBase, extra: 7 });
     expect(Reflect.get(parsed, "extra")).toBe(7);
   });
+
+  test("id is optional and carries the task_events row id when present (#717)", () => {
+    expect(TasksEventsPayloadSchema.parse(taskEventBase).id).toBeUndefined();
+    expect(TasksEventsPayloadSchema.parse({ ...taskEventBase, id: 9 }).id).toBe(9);
+    expect(TasksEventsPayloadSchema.safeParse({ ...taskEventBase, id: 0 }).success).toBe(false);
+  });
 });
 
 describe("HandoffsEventsPayloadSchema", () => {

@@ -82,3 +82,69 @@ test("the worker-held cool-down defaults to 15 minutes and accepts an env overri
   expect(settings.workerHeldCooldownMinutes).toBe(15);
   expect(warnings[0]).toMatch(/PENUMBRA_WORKER_HELD_COOLDOWN_MINUTES/);
 });
+
+test("start attribution is off by default and only PENUMBRA_START_ATTRIBUTION=1 turns it on", () => {
+  expect(SettingsDefaults.build({ env: {}, input: {} }).startAttribution).toBe(false);
+  expect(
+    SettingsDefaults.build({ env: { PENUMBRA_START_ATTRIBUTION: "1" }, input: {} })
+      .startAttribution,
+  ).toBe(true);
+  expect(
+    SettingsDefaults.build({ env: { PENUMBRA_START_ATTRIBUTION: "0" }, input: {} })
+      .startAttribution,
+  ).toBe(false);
+  const { settings, warnings } = SettingsDefaults.buildWithWarnings({
+    env: { PENUMBRA_START_ATTRIBUTION: "true" },
+    input: {},
+  });
+  expect(settings.startAttribution).toBe(false);
+  expect(warnings).toEqual(["invalid PENUMBRA_START_ATTRIBUTION=true, using default"]);
+});
+
+test("start idempotency is off by default and PENUMBRA_START_IDEMPOTENCY selects shadow or on", () => {
+  expect(SettingsDefaults.build({ env: {}, input: {} }).startIdempotency).toBe("off");
+  for (const mode of ["off", "shadow", "on"] as const) {
+    expect(
+      SettingsDefaults.build({ env: { PENUMBRA_START_IDEMPOTENCY: mode }, input: {} })
+        .startIdempotency,
+    ).toBe(mode);
+  }
+  const { settings, warnings } = SettingsDefaults.buildWithWarnings({
+    env: { PENUMBRA_START_IDEMPOTENCY: "1" },
+    input: {},
+  });
+  expect(settings.startIdempotency).toBe("off");
+  expect(warnings).toEqual(["invalid PENUMBRA_START_IDEMPOTENCY=1, using default"]);
+});
+
+test("follow-up turns are off by default and only PENUMBRA_CHAIN_CONTINUE_ENABLED=1 turns them on", () => {
+  expect(SettingsDefaults.build({ env: {}, input: {} }).chainContinue).toBe(false);
+  expect(
+    SettingsDefaults.build({ env: { PENUMBRA_CHAIN_CONTINUE_ENABLED: "1" }, input: {} })
+      .chainContinue,
+  ).toBe(true);
+  const { settings, warnings } = SettingsDefaults.buildWithWarnings({
+    env: { PENUMBRA_CHAIN_CONTINUE_ENABLED: "yes" },
+    input: {},
+  });
+  expect(settings.chainContinue).toBe(false);
+  expect(warnings).toEqual(["invalid PENUMBRA_CHAIN_CONTINUE_ENABLED=yes, using default"]);
+});
+
+test("the contract handshake is off by default and only PENUMBRA_CONTRACT_HANDSHAKE=1 turns it on", () => {
+  expect(SettingsDefaults.build({ env: {}, input: {} }).contractHandshake).toBe(false);
+  expect(
+    SettingsDefaults.build({ env: { PENUMBRA_CONTRACT_HANDSHAKE: "1" }, input: {} })
+      .contractHandshake,
+  ).toBe(true);
+  expect(
+    SettingsDefaults.build({ env: { PENUMBRA_CONTRACT_HANDSHAKE: "0" }, input: {} })
+      .contractHandshake,
+  ).toBe(false);
+  const { settings, warnings } = SettingsDefaults.buildWithWarnings({
+    env: { PENUMBRA_CONTRACT_HANDSHAKE: "on" },
+    input: {},
+  });
+  expect(settings.contractHandshake).toBe(false);
+  expect(warnings).toEqual(["invalid PENUMBRA_CONTRACT_HANDSHAKE=on, using default"]);
+});

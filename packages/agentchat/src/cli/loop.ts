@@ -10,6 +10,7 @@ import { buildAdapter } from "../adapters/registry.js";
 import { classifierDeclineMetaFromUnknown } from "../classifier-decline.js";
 import { parseMentions } from "../mention/parser.js";
 import { resolveMention } from "../mention/resolver.js";
+import { withGenericContinuation } from "../sdk/continuation.js";
 import { ensureDispatchStream } from "../sdk/stream-wrapper.js";
 import { CapturePort } from "../worker/capture-port.js";
 import {
@@ -65,6 +66,9 @@ export interface ChatTurnInput {
   permission_profile?: DispatchInput["permission_profile"];
   /** Worker-computed Layer B deny roots accompanying permission_profile. */
   sandbox_deny_roots?: DispatchInput["sandbox_deny_roots"];
+  /** Plumbed from the handoff row's caller attribution envelope (#714). */
+  attribution?: DispatchInput["attribution"];
+  continuation?: DispatchInput["continuation"];
   /** The read policy the daemon's claim response requires for this seat.
    *  Enforcement is daemon-driven: a seat that does not declare it is
    *  refused before any prompt, and the required fence is forced onto the
@@ -166,6 +170,8 @@ function buildDispatchInput(
         ? true
         : undefined,
     handoff_id: input.handoff_id,
+    attribution: input.attribution,
+    continuation: input.continuation,
     executor: input.executor,
     eventContext: input.eventContext,
     onEvent: input.onEvent,
@@ -512,7 +518,10 @@ export async function runChatTurn(input: ChatTurnInput): Promise<ChatTurnResult>
     capturePort,
   });
 
-  const dispatchInput = buildDispatchInput(input, cfg, promptText, dispatchGuard.signal);
+  const dispatchInput = withGenericContinuation(
+    adapter,
+    buildDispatchInput(input, cfg, promptText, dispatchGuard.signal),
+  );
   const outcome = await runAdapterDispatch(
     adapter,
     dispatchInput,

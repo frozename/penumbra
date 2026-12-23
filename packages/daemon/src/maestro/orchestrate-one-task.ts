@@ -20,6 +20,7 @@ import {
 } from "@penumbra/core";
 
 import { withAmbientIsolationRequirement } from "../routes/isolation-requirement.js";
+import { taskAttributionField } from "../routes/start-attribution.js";
 
 interface OrchestrateDefaults {
   wall_clock_ms: number;
@@ -392,6 +393,8 @@ export async function orchestrateOneTask(
           // it the task-board resolution tools (task.get/complete/fail) it needs to
           // self-complete this task. See agentchat withOrchestrateTools.
           dispatch_kind: "orchestrate",
+          // #714: the chain inherits the board task's caller attribution.
+          ...taskAttributionField(opts.db, taskId),
         },
         ambientRequirement,
       ),

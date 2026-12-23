@@ -158,6 +158,14 @@ Inspect the `coding_seat_preference` and `coding_seat_unavailable` factors
 in the routing decision ledger. Remove both preference keys and reload
 the configuration to return to history-based selection.
 
+## Prefer expiring credit
+
+`routing.yaml#prefer_expiring_credit` boosts included seats whose credit
+pool would otherwise expire unspent. It is off by default, applies in every
+router mode, and only reorders seats a route already admits. See
+[prefer-expiring-credit.md](prefer-expiring-credit.md) for the status
+snapshot, the boost and rollback.
+
 ## Extension points
 
 - **New provider.** Add it to the canonical provider list

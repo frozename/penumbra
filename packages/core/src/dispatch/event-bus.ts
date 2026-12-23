@@ -1,6 +1,8 @@
 import type { DispatchEventInput } from "../services/dispatch-event-log.js";
 
 export type DispatchEvent = Omit<DispatchEventInput, "worker_id" | "meta"> & {
+  /** dispatch_events row id. */
+  id?: number;
   worker_id: string | null;
   meta: Record<string, unknown> | null;
 };

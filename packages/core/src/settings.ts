@@ -32,6 +32,18 @@ export const SettingsSchema = z.object({
   // hops to a t1 handoff's requirement after that handoff resolves. Dispatched
   // rows always hold; this only bounds the post-resolution window.
   workerHeldCooldownMinutes: z.number().int().nonnegative().default(15),
+  // #714: PENUMBRA_START_ATTRIBUTION. Off: the start routes accept and ignore
+  // the attribution field and nothing new is stored or inherited.
+  startAttribution: z.boolean().default(false),
+  // #715: PENUMBRA_START_IDEMPOTENCY. off ignores the Idempotency-Key header;
+  // shadow stores keys and records what on would have answered.
+  startIdempotency: z.enum(["off", "shadow", "on"]).default("off"),
+  // PENUMBRA_CHAIN_CONTINUE_ENABLED. Off: POST /conversations/:id/turns
+  // answers 404 and no follow-up turn is created.
+  chainContinue: z.boolean().default(false),
+  // PENUMBRA_CONTRACT_HANDSHAKE. On: /health adds the contract block (API
+  // contract version and enabled features). Off: /health is unchanged.
+  contractHandshake: z.boolean().default(false),
 });
 
 export type Settings = z.infer<typeof SettingsSchema>;
@@ -55,6 +67,10 @@ const envKeyFor: Record<keyof Settings, string> = {
   reconcileTypecheckTimeoutSec: "PENUMBRA_RECONCILE_TYPECHECK_TIMEOUT_S",
   reconcileTestTimeoutSec: "PENUMBRA_RECONCILE_TEST_TIMEOUT_S",
   workerHeldCooldownMinutes: "PENUMBRA_WORKER_HELD_COOLDOWN_MINUTES",
+  startAttribution: "PENUMBRA_START_ATTRIBUTION",
+  startIdempotency: "PENUMBRA_START_IDEMPOTENCY",
+  chainContinue: "PENUMBRA_CHAIN_CONTINUE_ENABLED",
+  contractHandshake: "PENUMBRA_CONTRACT_HANDSHAKE",
 };
 
 const parsers: Record<keyof Settings, (raw: string) => unknown> = {
@@ -75,6 +91,10 @@ const parsers: Record<keyof Settings, (raw: string) => unknown> = {
   reconcileTypecheckTimeoutSec: Number,
   reconcileTestTimeoutSec: Number,
   workerHeldCooldownMinutes: Number,
+  startAttribution: (s) => (s === "1" ? true : s === "0" ? false : s),
+  startIdempotency: (s) => s,
+  chainContinue: (s) => (s === "1" ? true : s === "0" ? false : s),
+  contractHandshake: (s) => (s === "1" ? true : s === "0" ? false : s),
 };
 
 export const SettingsDefaults = {

@@ -3,7 +3,7 @@ import { evaluateProfileToolCall, type Logger, type PermissionProfile } from "@p
 import type { PermissionDecision, ToolCallContext } from "../sdk/adapter.js";
 import type { PermissionDaemonClient } from "./permission-daemon-client.js";
 
-import { matchAllowlist } from "./allowlist-matcher.js";
+import { matchAllowlist, matchCanonicalDelegatedFs } from "./allowlist-matcher.js";
 
 export interface PermissionCallbackV2Opts {
   trustMode: "all" | "config";
@@ -53,6 +53,14 @@ export function createPermissionCallback(
     }
     if (opts.trustMode === "all") return "approve";
     if (matchAllowlist(opts.allowedTools, opts.perDispatchAllowlist, toolCall.toolName))
+      return "approve";
+    if (
+      matchCanonicalDelegatedFs(
+        opts.allowedTools,
+        toolCall.toolName,
+        toolCall.canonicalDelegatedFs === true,
+      )
+    )
       return "approve";
     try {
       const result = await opts.daemonClient.requestPermission({

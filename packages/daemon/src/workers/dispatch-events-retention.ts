@@ -1,7 +1,21 @@
 import type { Services } from "@penumbra/core";
 
+import { CONTINUATION_EVENT_KIND } from "../routes/conversation-continuation.js";
 import { ISOLATION_REQUIREMENT_NON_PRUNED_KINDS } from "../routes/isolation-requirement.js";
 import { runShadowPairsRetention } from "../routes/worker-shadow-pairs.js";
+
+/**
+ * The kinds retention never prunes: durable state the daemon resolves long
+ * after the ts, not telemetry. #713 r12: the isolation requirement stamps.
+ * #756: a follow-up turn's dispatch.continuation plan, which the worker reads
+ * off the handoff and an Idempotency-Key replay rebuilds `continuation` from
+ * for as long as the key exists. Only the daemon writes that kind, once per
+ * follow-up handoff, and handoffs are never pruned, so it grows with them.
+ */
+export const DISPATCH_EVENTS_NON_PRUNED_KINDS: readonly string[] = [
+  ...ISOLATION_REQUIREMENT_NON_PRUNED_KINDS,
+  CONTINUATION_EVENT_KIND,
+];
 
 export interface DispatchEventsRetentionOpts {
   services: Services;
@@ -43,10 +57,11 @@ export function createDispatchEventsRetentionWorker(
         // t1-stamped draft, task or handoff silently become unconstrained, so
         // retention excludes them fail-closed and everything else prunes as
         // before. No schema change and no backfill: the existing rows stay
-        // protected. The NOT IN list and the LIMIT bind slot are derived from
-        // the array length, so adding an exempt kind can never shift the
-        // batchSize parameter into the kind list.
-        const exemptKinds = ISOLATION_REQUIREMENT_NON_PRUNED_KINDS;
+        // protected. #756 exempts the continuation plan the same way. The NOT
+        // IN list and the LIMIT bind slot are derived from the array length,
+        // so adding an exempt kind can never shift the batchSize parameter
+        // into the kind list.
+        const exemptKinds = DISPATCH_EVENTS_NON_PRUNED_KINDS;
         const kindPlaceholders = exemptKinds.map((_kind, i) => `?${String(i + 2)}`).join(", ");
         const limitPlaceholder = `?${String(exemptKinds.length + 2)}`;
         const stmt = opts.services.db.query(`
@@ -65,7 +80,7 @@ export function createDispatchEventsRetentionWorker(
 
         let totalPruned = 0;
         for (;;) {
-          const changes = deleteBatch(threshold, ...ISOLATION_REQUIREMENT_NON_PRUNED_KINDS);
+          const changes = deleteBatch(threshold, ...exemptKinds);
           if (changes === 0) break;
           totalPruned += changes;
           if (changes < batchSize) break;

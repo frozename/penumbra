@@ -348,6 +348,11 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
     schema: OptStr,
     description: "Current handoff ID (set by dispatch).",
   },
+  PENUMBRA_ATTRIBUTION: {
+    schema: OptStr,
+    description:
+      "The current handoff's caller attribution envelope as JSON (set by dispatch beside PENUMBRA_HANDOFF_ID when the handoff has one). Informational; never used for authorization.",
+  },
   PENUMBRA_OPENCODE_MODEL: {
     schema: OptStr,
     default: "gpt-5",
@@ -822,6 +827,30 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
     description:
       "Optional T2 transcript extractor role; defaults to PENUMBRA_JUDGE_ROLE. Does not reassign memory-efficacy classifiers or promotion ballots.",
   },
+  PENUMBRA_START_ATTRIBUTION: {
+    schema: z.enum(["0", "1"]),
+    default: "0",
+    description:
+      "Store, inherit and export the caller attribution envelope on the start routes when set to 1. At 0 the field is accepted and ignored.",
+  },
+  PENUMBRA_START_IDEMPOTENCY: {
+    schema: z.enum(["off", "shadow", "on"]),
+    default: "off",
+    description:
+      "Idempotency-Key handling on the start routes. off ignores the header; shadow stores first-use keys and records a start.idempotency_shadow dispatch event where on would have replayed or refused, but runs every request; on replays the original response for the same body and answers 409 idempotency_key_reuse for a different one.",
+  },
+  PENUMBRA_CHAIN_CONTINUE_ENABLED: {
+    schema: z.enum(["0", "1"]),
+    default: "0",
+    description:
+      "Serve POST /conversations/:id/turns when set to 1: a follow-up turn on a conversation whose handoffs are all terminal, resuming the prior ACP agent session where the agent supports session/load and otherwise replaying the earlier turns into a fresh session. At 0 the route answers 404.",
+  },
+  PENUMBRA_CONTRACT_HANDSHAKE: {
+    schema: z.enum(["0", "1"]),
+    default: "0",
+    description:
+      "Add the contract block to /health when set to 1: the API contract version and the names of the contract features the daemon has fully enabled. At 0 /health is unchanged.",
+  },
   PENUMBRA_T2_SOURCE_TRANSCRIPT: {
     schema: z.enum(["0", "1"]),
     default: "0",
@@ -1143,6 +1172,12 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
     schema: PosInt,
     default: 30,
     description: "Days to retain t0 observations.",
+  },
+  PENUMBRA_CONVERSATION_EVENTS: {
+    schema: Bool,
+    default: false,
+    description:
+      "Resumable conversation event read: 0 (default) | 1. With 1 the daemon serves GET /conversations/:id/events (paged) and GET /conversations/:id/events/stream (SSE, Last-Event-ID) over the conversation's t0_events rows, keyed by a zero-padded rowid cursor. With 0 both routes answer 404. Read from the daemon's environment on each request; that environment is fixed at launch, so a change takes effect on restart. A malformed value fails the daemon's boot-time env check.",
   },
   PENUMBRA_DISPATCH_EVENTS_RETENTION_DAYS: {
     schema: PosInt,
@@ -1827,6 +1862,23 @@ export function getDispatchCapsuleMode(env: NodeJS.ProcessEnv = process.env): Di
     >,
   ).parse(subset);
   return parsed.PENUMBRA_DISPATCH_CAPSULE_MODE as DispatchCapsuleMode;
+}
+
+const CONVERSATION_EVENTS_KEYS = ["PENUMBRA_CONVERSATION_EVENTS"] as const;
+
+/** Conversation event read flag, parsed from only its own key (see getJobResourceEnv). */
+export function isConversationEventsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const subset: Record<string, string | undefined> = {};
+  for (const key of CONVERSATION_EVENTS_KEYS) {
+    if (key in env) subset[key] = env[key];
+  }
+  const parsed: Record<string, unknown> = EnvSchema.pick(
+    Object.fromEntries(CONVERSATION_EVENTS_KEYS.map((key) => [key, true])) as Record<
+      (typeof CONVERSATION_EVENTS_KEYS)[number],
+      true
+    >,
+  ).parse(subset);
+  return parsed.PENUMBRA_CONVERSATION_EVENTS === true;
 }
 
 export const DEFAULT_AGENTIC_CANCEL_GRACE_MS = 110_000;

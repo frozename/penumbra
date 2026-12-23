@@ -62,6 +62,11 @@ test("maestro schema migrates to version 14 and stays idempotent", () => {
     "gh_comments_synced_at",
     "gh_create_status",
     "gh_create_error",
+    "attribution_json",
+    "attribution_session",
+    "attribution_run",
+    "idempotency_key",
+    "idempotency_request_hash",
   ]);
 
   const taskEventCols = db

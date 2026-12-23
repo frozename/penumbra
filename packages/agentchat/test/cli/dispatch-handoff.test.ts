@@ -120,6 +120,48 @@ test("continuation handoff wraps transcript via buildNextPrompt", async () => {
   expect(call.prompt).toContain("[user]: hi");
 });
 
+test("a follow-up turn's continuation reaches the chat turn", async () => {
+  const runChatTurn = mock<ChatTurnMockFn>().mockResolvedValue({
+    text: "ok",
+    prompt_event_id: "p",
+    response_event_id: "r",
+    next_mention: null,
+    mentions: [],
+  });
+  const continuation = {
+    v: 1 as const,
+    continues_handoff_id: "h-prior",
+    resume: "prefer" as const,
+    agent: "planner",
+    agent_session_id: "sess-prior",
+    planned: "resume" as const,
+    reason: null,
+    replay: {
+      turns: [{ speaker: "user", text: "Add the index." }],
+      omitted_turns: 0,
+      scanned_out_turns: 0,
+    },
+  };
+  await dispatchHandoff({
+    handoff: baseHandoff,
+    continuation,
+    config: cfg,
+    conversation: mockConv,
+    transcript: [],
+    transcriptBudget: 1000,
+    hopsSoFar: 0,
+    maxHops: 5,
+    trustMode: "all",
+    observe: observeStub,
+    createHandoff: mock(),
+    approve: mock(),
+    runChatTurn,
+  });
+  const call = runChatTurn.mock.calls[0]![0];
+  expect(call.continuation).toEqual(continuation);
+  expect(call.userMessage).toBe("hi");
+});
+
 test("mention triggers handoff create + approve when trustMode=all", async () => {
   const runChatTurn = mock<ChatTurnMockFn>().mockResolvedValue({
     text: "ping @executor",
@@ -1493,6 +1535,34 @@ test("handoff permission_profile is forwarded into the chat turn", async () => {
 
   const call = runChatTurn.mock.calls[0]![0];
   expect(call.permission_profile).toBe("review_readonly");
+});
+
+test("handoff attribution is forwarded into the chat turn", async () => {
+  const runChatTurn = mock<ChatTurnMockFn>().mockResolvedValue({
+    text: "done",
+    prompt_event_id: "p",
+    response_event_id: "r",
+    next_mention: null,
+    mentions: [],
+  });
+  const attribution = { v: 1 as const, workspace: "wsp_1", session: "ses_1", attempt: null };
+
+  await dispatchHandoff({
+    handoff: { ...baseHandoff, attribution },
+    config: cfg,
+    conversation: mockConv,
+    transcript: [],
+    transcriptBudget: 1000,
+    hopsSoFar: 0,
+    maxHops: 5,
+    trustMode: "all",
+    observe: observeStub,
+    createHandoff: mock(),
+    approve: mock(),
+    runChatTurn,
+  });
+
+  expect(runChatTurn.mock.calls[0]![0].attribution).toEqual(attribution);
 });
 
 const STALL_MESSAGE =

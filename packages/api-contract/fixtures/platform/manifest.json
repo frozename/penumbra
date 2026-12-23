@@ -1,0 +1,722 @@
+{
+  "contract_version": "0.4.0",
+  "routes": [
+    {
+      "id": "health",
+      "method": "GET",
+      "path": "/health",
+      "status": 200,
+      "features": [],
+      "fixture": "health.json",
+      "schema": {
+        "$ref": "#/$defs/health"
+      }
+    },
+    {
+      "id": "chains.start",
+      "method": "POST",
+      "path": "/chains/start",
+      "status": 200,
+      "features": ["attribution"],
+      "fixture": "chains-start.json",
+      "schema": {
+        "$ref": "#/$defs/chains.start"
+      }
+    },
+    {
+      "id": "chains.start.replay",
+      "method": "POST",
+      "path": "/chains/start",
+      "status": 200,
+      "features": ["attribution", "start_idempotency"],
+      "fixture": "chains-start-replay.json",
+      "schema": {
+        "$ref": "#/$defs/chains.start.replay"
+      }
+    },
+    {
+      "id": "chains.list",
+      "method": "GET",
+      "path": "/chains?attribution.session=:session",
+      "status": 200,
+      "features": ["attribution"],
+      "fixture": "chains-list.json",
+      "schema": {
+        "$ref": "#/$defs/chains.list"
+      }
+    },
+    {
+      "id": "handoffs.get",
+      "method": "GET",
+      "path": "/handoffs/:id",
+      "status": 200,
+      "features": ["attribution"],
+      "fixture": "handoffs-get.json",
+      "schema": {
+        "$ref": "#/$defs/handoffs.get"
+      }
+    },
+    {
+      "id": "conversations.turns",
+      "method": "POST",
+      "path": "/conversations/:id/turns",
+      "status": 201,
+      "features": ["attribution", "chain_continue"],
+      "fixture": "conversations-turns.json",
+      "schema": {
+        "$ref": "#/$defs/conversations.turns"
+      }
+    },
+    {
+      "id": "conversations.turns.replay",
+      "method": "POST",
+      "path": "/conversations/:id/turns",
+      "status": 200,
+      "features": ["attribution", "start_idempotency", "chain_continue"],
+      "fixture": "conversations-turns-replay.json",
+      "schema": {
+        "$ref": "#/$defs/conversations.turns.replay"
+      }
+    },
+    {
+      "id": "tasks.create",
+      "method": "POST",
+      "path": "/tasks",
+      "status": 201,
+      "features": [],
+      "fixture": "tasks-create.json",
+      "schema": {
+        "$ref": "#/$defs/tasks.create"
+      }
+    },
+    {
+      "id": "tasks.create.replay",
+      "method": "POST",
+      "path": "/tasks",
+      "status": 200,
+      "features": ["start_idempotency"],
+      "fixture": "tasks-create-replay.json",
+      "schema": {
+        "$ref": "#/$defs/tasks.create.replay"
+      }
+    },
+    {
+      "id": "tasks.get",
+      "method": "GET",
+      "path": "/tasks/:id",
+      "status": 200,
+      "features": ["attribution"],
+      "fixture": "tasks-get.json",
+      "schema": {
+        "$ref": "#/$defs/tasks.get"
+      }
+    },
+    {
+      "id": "maestro.sessions.adhoc",
+      "method": "POST",
+      "path": "/maestro/sessions/adhoc",
+      "status": 201,
+      "features": [],
+      "fixture": "maestro-sessions-adhoc.json",
+      "schema": {
+        "$ref": "#/$defs/maestro.sessions.adhoc"
+      }
+    },
+    {
+      "id": "maestro.sessions.adhoc.replay",
+      "method": "POST",
+      "path": "/maestro/sessions/adhoc",
+      "status": 200,
+      "features": ["start_idempotency"],
+      "fixture": "maestro-sessions-adhoc-replay.json",
+      "schema": {
+        "$ref": "#/$defs/maestro.sessions.adhoc.replay"
+      }
+    }
+  ],
+  "$defs": {
+    "Attribution": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "type": "number",
+          "const": 1
+        },
+        "workspace": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,64}$"
+        },
+        "project": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.:-]{1,64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,64}$"
+        },
+        "run": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.:-]{1,64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "task": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.:-]{1,64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "attempt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.:-]{1,64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": ["v", "workspace", "session"],
+      "additionalProperties": false
+    },
+    "health": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "const": "ok"
+        },
+        "build": {
+          "type": "object",
+          "properties": {
+            "source": {
+              "type": "string",
+              "enum": ["manifest", "git", "unknown", "pending"]
+            },
+            "commit": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "schemaVersion": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": ["source", "commit", "schemaVersion"],
+          "additionalProperties": {}
+        },
+        "features": {
+          "type": "object",
+          "properties": {
+            "attribution": {
+              "type": "boolean"
+            },
+            "start_idempotency": {
+              "type": "string",
+              "enum": ["off", "shadow", "on"]
+            },
+            "chain_continue": {
+              "type": "boolean"
+            }
+          },
+          "required": ["attribution", "start_idempotency", "chain_continue"],
+          "additionalProperties": {}
+        },
+        "contract": {
+          "type": "object",
+          "properties": {
+            "version": {
+              "type": "string",
+              "pattern": "^\\d+\\.\\d+\\.\\d+$"
+            },
+            "features": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "required": ["version", "features"],
+          "additionalProperties": {}
+        }
+      },
+      "required": ["status", "build", "features", "contract"],
+      "additionalProperties": {}
+    },
+    "chains.start": {
+      "type": "object",
+      "properties": {
+        "conversation_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "handoff_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "attribution": {
+          "$ref": "#/$defs/Attribution"
+        }
+      },
+      "required": ["conversation_id", "handoff_id", "attribution"],
+      "additionalProperties": {}
+    },
+    "chains.start.replay": {
+      "type": "object",
+      "properties": {
+        "conversation_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "handoff_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "attribution": {
+          "$ref": "#/$defs/Attribution"
+        },
+        "idempotent": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": ["conversation_id", "handoff_id", "attribution", "idempotent"],
+      "additionalProperties": {}
+    },
+    "chains.list": {
+      "type": "object",
+      "properties": {
+        "chains": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "conversation_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "root_handoff_id": {
+                "type": ["string", "null"]
+              },
+              "latest_status": {
+                "type": "string",
+                "enum": [
+                  "pending",
+                  "approved",
+                  "redirected",
+                  "rejected",
+                  "dispatched",
+                  "completed",
+                  "failed",
+                  "expired"
+                ]
+              },
+              "latest_ts": {
+                "type": "string"
+              },
+              "earliest_ts": {
+                "type": "string"
+              },
+              "handoff_count": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "attribution": {
+                "$ref": "#/$defs/Attribution"
+              }
+            },
+            "required": [
+              "conversation_id",
+              "root_handoff_id",
+              "latest_status",
+              "latest_ts",
+              "earliest_ts",
+              "handoff_count",
+              "attribution"
+            ],
+            "additionalProperties": {}
+          }
+        },
+        "limit": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": ["chains", "limit", "offset"],
+      "additionalProperties": {}
+    },
+    "handoffs.get": {
+      "type": "object",
+      "properties": {
+        "handoff": {
+          "type": "object",
+          "properties": {
+            "handoff_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "conversation_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "parent_handoff_id": {
+              "type": ["string", "null"]
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "pending",
+                "approved",
+                "redirected",
+                "rejected",
+                "dispatched",
+                "completed",
+                "failed",
+                "expired"
+              ]
+            },
+            "to_agent": {
+              "type": "string"
+            },
+            "ts": {
+              "type": "string"
+            },
+            "resolved_at": {
+              "type": ["string", "null"]
+            },
+            "error_message": {
+              "type": ["string", "null"]
+            },
+            "attribution": {
+              "$ref": "#/$defs/Attribution"
+            }
+          },
+          "required": [
+            "handoff_id",
+            "conversation_id",
+            "parent_handoff_id",
+            "status",
+            "to_agent",
+            "ts",
+            "resolved_at",
+            "error_message",
+            "attribution"
+          ],
+          "additionalProperties": {}
+        }
+      },
+      "required": ["handoff"],
+      "additionalProperties": {}
+    },
+    "conversations.turns": {
+      "type": "object",
+      "properties": {
+        "conversation_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "handoff_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "attribution": {
+          "$ref": "#/$defs/Attribution"
+        },
+        "continuation": {
+          "type": "object",
+          "properties": {
+            "continues_handoff_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "resume": {
+              "type": "string",
+              "enum": ["require", "prefer", "never"]
+            },
+            "planned": {
+              "type": "string",
+              "enum": ["resume", "replay"]
+            },
+            "agent_session_id": {
+              "type": ["string", "null"]
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "resume_not_requested",
+                    "no_agent_session",
+                    "agent_without_session_load",
+                    "agent_changed",
+                    "session_load_failed",
+                    "adapter_without_session_load"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "branch_base": {
+              "type": ["string", "null"]
+            }
+          },
+          "required": [
+            "continues_handoff_id",
+            "resume",
+            "planned",
+            "agent_session_id",
+            "reason",
+            "branch_base"
+          ],
+          "additionalProperties": {}
+        }
+      },
+      "required": ["conversation_id", "handoff_id", "attribution", "continuation"],
+      "additionalProperties": {}
+    },
+    "conversations.turns.replay": {
+      "type": "object",
+      "properties": {
+        "conversation_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "handoff_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "attribution": {
+          "$ref": "#/$defs/Attribution"
+        },
+        "continuation": {
+          "type": "object",
+          "properties": {
+            "continues_handoff_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "resume": {
+              "type": "string",
+              "enum": ["require", "prefer", "never"]
+            },
+            "planned": {
+              "type": "string",
+              "enum": ["resume", "replay"]
+            },
+            "agent_session_id": {
+              "type": ["string", "null"]
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "resume_not_requested",
+                    "no_agent_session",
+                    "agent_without_session_load",
+                    "agent_changed",
+                    "session_load_failed",
+                    "adapter_without_session_load"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "branch_base": {
+              "type": ["string", "null"]
+            }
+          },
+          "required": [
+            "continues_handoff_id",
+            "resume",
+            "planned",
+            "agent_session_id",
+            "reason",
+            "branch_base"
+          ],
+          "additionalProperties": {}
+        },
+        "idempotent": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": ["conversation_id", "handoff_id", "attribution", "continuation", "idempotent"],
+      "additionalProperties": {}
+    },
+    "tasks.create": {
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": ["task_id"],
+      "additionalProperties": {}
+    },
+    "tasks.create.replay": {
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "idempotent": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": ["task_id", "idempotent"],
+      "additionalProperties": {}
+    },
+    "tasks.get": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["work", "review", "orchestrate"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "leased", "done_pending_review", "done", "failed", "cancelled"]
+        },
+        "chain_id": {
+          "type": ["string", "null"]
+        },
+        "created_at": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "attribution": {
+          "$ref": "#/$defs/Attribution"
+        }
+      },
+      "required": ["id", "kind", "status", "chain_id", "created_at", "attribution"],
+      "additionalProperties": {}
+    },
+    "maestro.sessions.adhoc": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "const": "dispatched"
+        },
+        "conversation_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "chain_handoff_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "session": {
+          "type": "object",
+          "properties": {
+            "task_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "chain_handoff_id": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": ["task_id", "chain_handoff_id"],
+          "additionalProperties": {}
+        }
+      },
+      "required": ["status", "conversation_id", "chain_handoff_id", "session"],
+      "additionalProperties": {}
+    },
+    "maestro.sessions.adhoc.replay": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "const": "dispatched"
+        },
+        "conversation_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "chain_handoff_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "session": {
+          "type": "object",
+          "properties": {
+            "task_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "chain_handoff_id": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": ["task_id", "chain_handoff_id"],
+          "additionalProperties": {}
+        },
+        "idempotent": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": ["status", "conversation_id", "chain_handoff_id", "session", "idempotent"],
+      "additionalProperties": {}
+    }
+  }
+}

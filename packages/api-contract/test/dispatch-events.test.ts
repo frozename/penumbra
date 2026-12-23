@@ -3,7 +3,18 @@ import { describe, expect, it } from "bun:test";
 import {
   DispatchEventKindSchema,
   DispatchEventsListResponseSchema,
+  DispatchEventsStreamQuerySchema,
 } from "../src/dispatch-events.js";
+
+const rowWithId = {
+  id: 42,
+  handoff_id: "h-1",
+  worker_id: "w-1",
+  source: "worker",
+  kind: "claim",
+  ts: "2026-06-12T12:00:00.000Z",
+  meta: null,
+};
 
 describe("dispatch event contract", () => {
   it("accepts legacy worktree_setup events from old workers and rows", () => {
@@ -88,5 +99,24 @@ describe("dispatch event contract", () => {
 
   it("DispatchEventKindSchema accepts dispatch.capsule_shadow (#392)", () => {
     expect(DispatchEventKindSchema.safeParse("dispatch.capsule_shadow").success).toBe(true);
+  });
+
+  it("accepts rows that carry the dispatch_events id (#717)", () => {
+    const parsed = DispatchEventsListResponseSchema.parse({ events: [rowWithId] });
+    expect(parsed.events[0]?.id).toBe(42);
+  });
+
+  it("rejects a non-positive or fractional id (#717)", () => {
+    for (const id of [0, -1, 1.5]) {
+      expect(
+        DispatchEventsListResponseSchema.safeParse({ events: [{ ...rowWithId, id }] }).success,
+      ).toBe(false);
+    }
+  });
+
+  it("stream query accepts after_id and coerces it from the query string (#717)", () => {
+    expect(DispatchEventsStreamQuerySchema.parse({ after_id: "7" }).after_id).toBe(7);
+    expect(DispatchEventsStreamQuerySchema.parse({ after_id: "0" }).after_id).toBe(0);
+    expect(DispatchEventsStreamQuerySchema.safeParse({ after_id: "-1" }).success).toBe(false);
   });
 });

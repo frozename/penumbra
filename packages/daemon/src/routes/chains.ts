@@ -1,7 +1,10 @@
+import type { StartIdempotencyClaim } from "@penumbra/core/idempotency";
+
 import {
   type ChainRoutingAdvisory,
   type ChainRoutingWarning,
   ChainStartResponseSchema,
+  type HandoffContinuation,
   type IsolationRequirement,
 } from "@penumbra/api-contract";
 import { WORKLOADS } from "@penumbra/config";
@@ -15,7 +18,6 @@ import {
   ChainStartRequestSchema,
   checkPressureCap,
   deriveBranchNameFromMessage,
-  HandoffStatusSchema,
   inferAgentTaskType,
   inferAgentTaskTypeForRole,
   insertLane,
@@ -39,7 +41,6 @@ import {
 } from "@penumbra/core";
 import { isRetiredLongLivedAgent } from "@penumbra/core/long-lived/retired-agents";
 import { join } from "node:path";
-import { z } from "zod";
 
 import { autoRecallForDispatch } from "../dispatch/auto-recall.js";
 import { readCapsuleShadowMode, scheduleCapsuleShadow } from "../dispatch/capsule-shadow.js";
@@ -50,6 +51,8 @@ import { enforceMaestroBudget } from "../maestro/chain-budget-gate.js";
 import { json } from "./_helpers.js";
 import { chainStartAdmissionDrainGuard } from "./admission-drain.js";
 import { availableBranchNameBestEffort } from "./chains-branch-precheck.js";
+import { continuationForRoutedAgent, recordContinuation } from "./conversation-continuation.js";
+import { type CreditSlotReservation, reserveCreditSlot } from "./credit-slots.js";
 import {
   ambientStarterRequirement,
   conversationJoinIsolationRefusal,
@@ -68,6 +71,14 @@ import {
   RouterHardConstraintExhaustedError,
   RoutingBiasExhaustedError,
 } from "./role-routing.js";
+import {
+  chainHop,
+  readStartAttribution,
+  resolveHandoffAttribution,
+  startResponseAttribution,
+  withAcceptedAttribution,
+} from "./start-attribution.js";
+import { startIdempotently } from "./start-idempotency.js";
 import {
   agenticSeatLiveWorkerGateResponse,
   profiledLiveWorkerGateResponse,
@@ -92,7 +103,13 @@ interface RouterHarnessHints {
   dispatchKind?: string;
   tool_free?: boolean;
   permission_profile?: PermissionProfile;
+  expiringCreditWithheld?: string;
 }
+
+// A retry under a classifier-declined parent routes as with
+// prefer_expiring_credit off: a boost onto a project-scoped seat would make
+// the decline fallback move it and chain start refuse scoped_fallback_denied.
+const DECLINED_PARENT_CREDIT_REASON = "parent handoff was declined by the provider classifier";
 
 type AgentChatConfigLike = {
   agents?: {
@@ -477,6 +494,9 @@ export async function chainStartFromInput(
     // In-process workflow dispatch only (D8): the HTTP chain-start surface
     // must not let callers smuggle a cwd override into a dispatch.
     allowCwdOverride?: boolean;
+    idempotency?: StartIdempotencyClaim | null;
+    // Set only by POST /conversations/:id/turns.
+    continuation?: HandoffContinuation | null;
   },
 ): Promise<Response> {
   const requireActiveWorker = opts?.requireActiveWorker ?? true;
@@ -549,6 +569,8 @@ export async function chainStartFromInput(
 
   return await chainStartInternal(normalizedInput, services, {
     applyMaestroBudgetGate: opts?.applyMaestroBudgetGate ?? true,
+    idempotency: opts?.idempotency ?? null,
+    continuation: opts?.continuation ?? null,
   });
 }
 
@@ -559,10 +581,25 @@ export async function chainsStartRoute(req: Request, services: Services): Promis
       { error: { code: "invalid_json", message: "request body was not valid JSON" } },
       400,
     );
-  const raw = raiseChainStartRequirementForStarter(parsedRaw, req, services);
+  return await startIdempotently(req, services, "chains.start", parsedRaw, (claim) =>
+    startChainFromRequest(req, parsedRaw, services, claim),
+  );
+}
+
+async function startChainFromRequest(
+  req: Request,
+  parsedRaw: unknown,
+  services: Services,
+  idempotency: StartIdempotencyClaim | null,
+): Promise<Response> {
+  const attribution = readStartAttribution(req, parsedRaw, services);
+  if (!attribution.ok) return attribution.response;
+  const accepted = withAcceptedAttribution(parsedRaw, attribution.attribution);
+  const raw = raiseChainStartRequirementForStarter(accepted, req, services);
   return await chainStartFromInput(raw, services, {
     applyMaestroBudgetGate: true,
     requireActiveWorker: true,
+    idempotency,
   });
 }
 
@@ -842,18 +879,26 @@ function rejectUnknownAgent(
   );
 }
 
+/** The parent handoff id when this start is a classifier-decline retry, else null. */
+function classifierDeclinedParentId(
+  input: ChainStartRequestWithLongLived,
+  services: Services,
+): string | null {
+  if (!input.parent_handoff_id || !input.task_type) return null;
+  return parentClassifierDeclined(services, input.parent_handoff_id)
+    ? input.parent_handoff_id
+    : null;
+}
+
 function applyClassifierDeclineFallback(
   input: ChainStartRequestWithLongLived,
   services: Services,
+  declinedParentId: string | null,
 ): { fallbackAgent: string | undefined; response: Response | null } {
-  if (
-    !input.parent_handoff_id ||
-    !input.task_type ||
-    !parentClassifierDeclined(services, input.parent_handoff_id)
-  ) {
+  if (declinedParentId === null) {
     return { fallbackAgent: undefined, response: null };
   }
-  if (hasClassifierDeclinedAncestor(services, input.parent_handoff_id)) {
+  if (hasClassifierDeclinedAncestor(services, declinedParentId)) {
     return {
       fallbackAgent: undefined,
       response: json(
@@ -1435,6 +1480,8 @@ interface PersistChainStartArgs {
   recalled_memory_ids: string[];
   recalled_query: string | null;
   branchName: string | null;
+  idempotency: StartIdempotencyClaim | null;
+  continuation: HandoffContinuation | null;
 }
 
 function persistChainStart(args: PersistChainStartArgs): void {
@@ -1459,6 +1506,8 @@ function persistChainStart(args: PersistChainStartArgs): void {
     recalled_memory_ids,
     recalled_query,
     branchName,
+    idempotency,
+    continuation,
   } = args;
   services.db.transaction(() => {
     services.t0Writer.write({
@@ -1488,6 +1537,8 @@ function persistChainStart(args: PersistChainStartArgs): void {
     // and the worker dispatches from that SSE row, so the requirement event has
     // to be visible to the emit — record it first, inside this transaction.
     recordIsolationRequirement(services, handoff_id, isolationRequirement, ts);
+    // The worker reads the continuation plan off the same emitted row.
+    if (continuation !== null) recordContinuation(services, handoff_id, continuation, ts);
     // #713 r16: the user-prompt event above lands under the conversation id,
     // which the caller may choose, and the stumble extractor reads it. Stamp
     // the session's content provenance in the same transaction so a t1
@@ -1525,6 +1576,12 @@ function persistChainStart(args: PersistChainStartArgs): void {
       permission_profile: input.permission_profile ?? null,
       caller_cwd: input.caller_cwd ?? null,
       cwd_override: input.cwd_override ?? null,
+      attribution: resolveHandoffAttribution(
+        services,
+        chainHop(input, conversation_id),
+        input.attribution,
+      ),
+      idempotency,
     });
     if (openPrOnReviewBool !== undefined) {
       services.db
@@ -1614,6 +1671,7 @@ function buildChainStartResponse(args: BuildChainStartResponseArgs): Response {
       : {}),
     ...(args.routingWarning !== undefined ? { routing_warning: args.routingWarning } : {}),
     ...(args.routingAdvisory !== undefined ? { routing_advisory: args.routingAdvisory } : {}),
+    ...startResponseAttribution(args.services, args.handoff_id),
   };
   const parsed = ChainStartResponseSchema.safeParse(body);
   if (parsed.success) return json(parsed.data);
@@ -1685,6 +1743,7 @@ function resolveRoutingWithFallbacks(
   const { forceExactAgent } = stripped;
   const requestedAgent = initialAgent;
   let routingResolutionReason: string | null = null;
+  const declinedParentId = classifierDeclinedParentId(input, services);
 
   const {
     route: initialRoute,
@@ -1702,6 +1761,9 @@ function resolveRoutingWithFallbacks(
       dispatchKind: input.dispatch_kind,
       tool_free: input.tool_free,
       permission_profile: input.permission_profile,
+      ...(declinedParentId === null
+        ? {}
+        : { expiringCreditWithheld: DECLINED_PARENT_CREDIT_REASON }),
     },
   });
   let route = initialRoute;
@@ -1752,7 +1814,7 @@ function resolveRoutingWithFallbacks(
     routingResolutionReason = "role_route";
   }
 
-  const classifierFallback = applyClassifierDeclineFallback(input, services);
+  const classifierFallback = applyClassifierDeclineFallback(input, services, declinedParentId);
   if (classifierFallback.response) {
     return {
       response: classifierFallback.response,
@@ -1915,17 +1977,34 @@ function rejectRetiredAgent(agentId?: string | null): Response | null {
   );
 }
 
+interface ChainStartInternalOpts {
+  applyMaestroBudgetGate?: boolean;
+  idempotency?: StartIdempotencyClaim | null;
+  continuation?: HandoffContinuation | null;
+}
+
 export async function chainStartInternal(
   input: ChainStartRequestWithLongLived,
   services: Services,
-  opts?: { applyMaestroBudgetGate?: boolean },
+  opts?: ChainStartInternalOpts,
 ): Promise<Response> {
   const retirementResponse =
     rejectRetiredAgent(input.initial_agent) ?? rejectRetiredAgent(input.long_lived_agent_id);
   if (retirementResponse) return retirementResponse;
   const drainResponse = chainStartAdmissionDrainGuard(services, input);
   if (drainResponse) return drainResponse;
-  return await startActiveChain(input, services, opts);
+  // prefer_expiring_credit: from routing until its handoff row is written, a
+  // start counts against its routed seat so parallel starts see it.
+  const creditSlot: CreditSlotHold = { reservation: null };
+  try {
+    return await startActiveChain(input, services, { ...opts, creditSlot });
+  } finally {
+    creditSlot.reservation?.release();
+  }
+}
+
+interface CreditSlotHold {
+  reservation: CreditSlotReservation | null;
 }
 
 function rejectCooledAnalyzer(
@@ -1951,16 +2030,29 @@ function rejectCooledAnalyzer(
   return null;
 }
 
+// A follow-up turn's plan is re-planned for the seat routing picked.
+function persistStartOpts(
+  opts: ChainStartInternalOpts | undefined,
+  routedAgent: string,
+): { idempotency: StartIdempotencyClaim | null; continuation: HandoffContinuation | null } {
+  return {
+    idempotency: opts?.idempotency ?? null,
+    continuation: continuationForRoutedAgent(opts?.continuation ?? null, routedAgent).continuation,
+  };
+}
+
 function chainSeatGate(
   services: Services,
   routedAgent: string,
   input: ChainStartRequestWithLongLived,
+  continuation?: HandoffContinuation | null,
 ): Response | null {
   const seatResponse =
     scopedSeatGate(services, routedAgent, input.project_id) ??
     rejectRetiredAgent(routedAgent) ??
     enforcePermissionProfileSeatGate(services, routedAgent, input.permission_profile) ??
-    rejectCooledAnalyzer(services, input, routedAgent);
+    rejectCooledAnalyzer(services, input, routedAgent) ??
+    continuationForRoutedAgent(continuation ?? null, routedAgent).response;
   if (seatResponse) return seatResponse;
 
   // A profiled dispatch also requires at least one live worker that declared
@@ -1988,18 +2080,30 @@ function chainSeatGate(
   return null;
 }
 
+interface StartActiveChainOpts extends ChainStartInternalOpts {
+  creditSlot?: CreditSlotHold;
+}
+
+/** Applies the permission-profile default and inheritance; a Response refuses the start. */
+function resolveStartPermissionProfile(
+  input: ChainStartRequestWithLongLived,
+  services: Services,
+): Response | null {
+  applyPermissionProfileDefault(input);
+  return (
+    applyParentProfileInheritance(input, services) ?? rejectUnsupportedPermissionProfile(input)
+  );
+}
+
 // eslint-disable-next-line sonarjs/cognitive-complexity -- Preserve chain-start orchestration while grandfathering its pre-existing complexity.
 async function startActiveChain(
   input: ChainStartRequestWithLongLived,
   services: Services,
-  opts?: { applyMaestroBudgetGate?: boolean },
+  opts?: StartActiveChainOpts,
 ): Promise<Response> {
   const applyMaestroBudgetGate = opts?.applyMaestroBudgetGate ?? false;
-  applyPermissionProfileDefault(input);
-  const parentInheritanceResponse = applyParentProfileInheritance(input, services);
-  if (parentInheritanceResponse) return parentInheritanceResponse;
-  const unsupportedProfileResponse = rejectUnsupportedPermissionProfile(input);
-  if (unsupportedProfileResponse) return unsupportedProfileResponse;
+  const profileResponse = resolveStartPermissionProfile(input, services);
+  if (profileResponse) return profileResponse;
 
   const explicitProjectIdResponse = enforceExplicitProjectIdGate(input, services);
   if (explicitProjectIdResponse) return explicitProjectIdResponse;
@@ -2068,12 +2172,13 @@ async function startActiveChain(
     routingResolutionReason,
     routingDecision,
   } = routing;
+  if (opts?.creditSlot) opts.creditSlot.reservation = reserveCreditSlot(services, routedAgent);
 
   const scope = services.agentchatConfig?.agents?.find(
     (a) => a.name === routedAgent,
   )?.allowed_project_ids;
 
-  const gate = chainSeatGate(services, routedAgent, input);
+  const gate = chainSeatGate(services, routedAgent, input, opts?.continuation);
   if (gate) return gate;
   const depthResponse = enforceRecursionDepthGuard(input, services);
   if (depthResponse) return depthResponse;
@@ -2234,6 +2339,7 @@ async function startActiveChain(
     recalled_memory_ids,
     recalled_query,
     branchName,
+    ...persistStartOpts(opts, routedAgent),
   });
 
   maybeScheduleCapsuleShadow(services, input, projectRegistryEntries, handoff_id, autoRecall);
@@ -2684,6 +2790,7 @@ export function chainsResponsesRoute(req: Request, services: Services): Response
   return json({ responses });
 }
 
+export { chainsListRoute } from "./chains-list.js";
 export { chainsMessagesRoute } from "./chains-messages.js";
 
 export async function chainSendMessageRoute(
@@ -2842,45 +2949,6 @@ export function chainsListAgentsRoute(_req: Request, services: Services): Respon
     return health === undefined ? { name } : { name, health };
   });
   return json({ agents });
-}
-
-const ChainsListQuerySchema = z
-  .object({
-    status: HandoffStatusSchema.optional(),
-    project_id: z.string().min(1).optional(),
-    limit: z.coerce.number().int().positive().max(500).optional(),
-    offset: z.coerce.number().int().nonnegative().optional(),
-  })
-  .strict();
-
-export function chainsListRoute(req: Request, services: Services): Response {
-  const url = new URL(req.url);
-  const parsed = ChainsListQuerySchema.safeParse({
-    status: url.searchParams.get("status") ?? undefined,
-    project_id: url.searchParams.get("project_id") ?? undefined,
-    limit: url.searchParams.get("limit") ?? undefined,
-    offset: url.searchParams.get("offset") ?? undefined,
-  });
-  if (!parsed.success) {
-    return json(
-      {
-        error: {
-          code: "invalid_input",
-          details: parsed.error.issues,
-        },
-      },
-      400,
-    );
-  }
-  const limit = parsed.data.limit ?? 100;
-  const offset = parsed.data.offset ?? 0;
-  const chains = services.chainReader.listChains({
-    status: parsed.data.status,
-    project_id: parsed.data.project_id,
-    limit,
-    offset,
-  });
-  return json({ chains, limit, offset });
 }
 
 async function safeJson(req: Request): Promise<unknown> {
