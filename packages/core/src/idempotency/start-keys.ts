@@ -13,7 +13,11 @@ import { parseStoredAttribution } from "../attribution/schema.js";
 export type StartKeyNamespace = "chain_start" | "task_file";
 
 /** The start routes; the request hash covers the route, so a key cannot cross them. */
-export type StartRoute = "chains.start" | "maestro.sessions.adhoc" | "tasks.file";
+export type StartRoute =
+  | "chains.start"
+  | "conversations.turns"
+  | "maestro.sessions.adhoc"
+  | "tasks.file";
 
 export interface StartIdempotencyClaim {
   key: string;

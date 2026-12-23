@@ -15,9 +15,43 @@ export const HealthFeaturesSchema = z
   .object({
     attribution: z.boolean().optional(),
     start_idempotency: StartIdempotencyModeSchema.optional(),
+    // POST /conversations/:id/turns is served (PENUMBRA_CHAIN_CONTINUE_ENABLED).
+    chain_continue: z.boolean().optional(),
   })
   .loose();
 export type HealthFeatures = z.infer<typeof HealthFeaturesSchema>;
+
+// The revision the daemon runs: a deploy manifest, the checkout's HEAD, nothing
+// found, or the startup probe still running. Manifest builds add more fields.
+export const HealthBuildSchema = z
+  .object({
+    source: z.enum(["manifest", "git", "unknown", "pending"]),
+    commit: z
+      .string()
+      .regex(/^[0-9a-f]{40}$/)
+      .nullable(),
+    schemaVersion: z.number().int().nullable(),
+  })
+  .loose();
+export type HealthBuild = z.infer<typeof HealthBuildSchema>;
+
+export const ContractVersionSchema = z.string().regex(/^\d+\.\d+\.\d+$/);
+
+// Contract features a client can gate on. The names are the keys of the
+// /health features block; the daemon lists one only while it is fully on.
+export const CONTRACT_FEATURES = ["attribution", "start_idempotency", "chain_continue"] as const;
+export const ContractFeatureSchema = z.enum(CONTRACT_FEATURES);
+export type ContractFeature = z.infer<typeof ContractFeatureSchema>;
+
+// The contract handshake (PENUMBRA_CONTRACT_HANDSHAKE). `features` is an open
+// list: a client ignores names it does not know.
+export const HealthContractSchema = z
+  .object({
+    version: ContractVersionSchema,
+    features: z.array(z.string().min(1)),
+  })
+  .loose();
+export type HealthContract = z.infer<typeof HealthContractSchema>;
 
 export const HealthResponseSchema = z
   .object({
@@ -25,7 +59,9 @@ export const HealthResponseSchema = z
     version: z.string().optional(),
     reviewBacklog: HealthReviewBacklogSchema.optional(),
     lagMs: z.number().optional(),
+    build: HealthBuildSchema.optional(),
     features: HealthFeaturesSchema.optional(),
+    contract: HealthContractSchema.optional(),
   })
   .loose();
 export type HealthResponse = z.infer<typeof HealthResponseSchema>;

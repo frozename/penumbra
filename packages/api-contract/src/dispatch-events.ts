@@ -106,6 +106,10 @@ export const DispatchEventKindSchema = z.enum([
   // #715: PENUMBRA_START_IDEMPOTENCY=shadow saw a reused Idempotency-Key and
   // records what `on` would have answered; the request still ran.
   "start.idempotency_shadow",
+  // The follow-up turn a handoff continues, recorded by the daemon at
+  // creation (daemon-only), and what the adapter did with it.
+  "dispatch.continuation",
+  "acp.session.continue",
 ]);
 export type DispatchEventKind = z.infer<typeof DispatchEventKindSchema>;
 

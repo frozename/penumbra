@@ -107,12 +107,15 @@ import {
   chainsStartRoute,
   chainStartInternal,
 } from "./routes/chains.js";
+import { contractHandshake } from "./routes/contract-handshake.js";
 import {
   conversationEventsRoute,
   conversationEventsStreamRoute,
 } from "./routes/conversation-events.js";
 import { conversationStreamRoute } from "./routes/conversation-stream.js";
+import { conversationTurnsRoute } from "./routes/conversation-turns.js";
 import { conversationsCancelRoute } from "./routes/conversations.js";
+import { creditPolicyRoute } from "./routes/credit-policy.js";
 import {
   curatorPatternsAddRoute,
   curatorPatternsApproveRoute,
@@ -832,6 +835,7 @@ const ROUTES: Route[] = [
     usageSubscriptionPressureRoute(req, ctx.services),
   ),
   staticRoute("GET", "/routing/bias", (req, ctx) => routingBiasListRoute(req, ctx.services)),
+  staticRoute("GET", "/routing/credit-policy", (_req, ctx) => creditPolicyRoute(ctx.services)),
   staticRoute("POST", "/routing/bias", (req, ctx) => routingBiasSetRoute(req, ctx.services)),
   staticRoute("POST", "/routing/bias/clear", (req, ctx) =>
     routingBiasClearRoute(req, ctx.services),
@@ -1166,6 +1170,9 @@ const ROUTES: Route[] = [
   regexRoute("POST", /^\/conversations\/([^/]+)\/cancel$/, (req, ctx, id) =>
     conversationsCancelRoute(req, id, ctx.services),
   ),
+  regexRoute("POST", /^\/conversations\/([^/]+)\/turns$/, (req, ctx, id) =>
+    conversationTurnsRoute(req, decodeURIComponent(id), ctx.services),
+  ),
   // plans
   staticRoute("POST", "/plans", (req, ctx) => plansRegisterRoute(req, ctx.services)),
   staticRoute("GET", "/plans", (req, ctx) => plansListRoute(req, ctx.services)),
@@ -1392,7 +1399,9 @@ export function createDaemonFetchHandler(opts: {
           features: {
             attribution: opts.services.settings.startAttribution,
             start_idempotency: opts.services.settings.startIdempotency,
+            chain_continue: opts.services.settings.chainContinue,
           },
+          contract: contractHandshake(opts.services.settings),
         });
       }
       // OTLP routes skip bearer auth only while the daemon is loopback-bound, so
