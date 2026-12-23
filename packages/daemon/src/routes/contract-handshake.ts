@@ -9,6 +9,7 @@ export interface ContractHandshakeSettings {
   readonly contractHandshake: boolean;
   readonly startAttribution: boolean;
   readonly startIdempotency: StartIdempotencyMode;
+  readonly chainContinue: boolean;
 }
 
 /**
@@ -22,5 +23,6 @@ export function contractHandshake(settings: ContractHandshakeSettings): HealthCo
   const features: ContractFeature[] = [];
   if (settings.startAttribution) features.push("attribution");
   if (settings.startIdempotency === "on") features.push("start_idempotency");
+  if (settings.chainContinue) features.push("chain_continue");
   return { version: API_CONTRACT_VERSION, features };
 }

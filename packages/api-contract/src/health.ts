@@ -39,7 +39,7 @@ export const ContractVersionSchema = z.string().regex(/^\d+\.\d+\.\d+$/);
 
 // Contract features a client can gate on. The names are the keys of the
 // /health features block; the daemon lists one only while it is fully on.
-export const CONTRACT_FEATURES = ["attribution", "start_idempotency"] as const;
+export const CONTRACT_FEATURES = ["attribution", "start_idempotency", "chain_continue"] as const;
 export const ContractFeatureSchema = z.enum(CONTRACT_FEATURES);
 export type ContractFeature = z.infer<typeof ContractFeatureSchema>;
 

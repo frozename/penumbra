@@ -5,6 +5,7 @@ import {
   ContractVersionSchema,
   HealthBuildSchema,
   HealthContractSchema,
+  HealthFeaturesSchema,
   HealthResponseSchema,
 } from "@penumbra/api-contract";
 import { describe, expect, test } from "bun:test";
@@ -26,9 +27,13 @@ describe("ContractVersionSchema", () => {
 });
 
 describe("ContractFeatureSchema", () => {
-  test("names the WP-007 start features with the /health features block keys", () => {
-    expect(CONTRACT_FEATURES).toEqual(["attribution", "start_idempotency"]);
+  test("names the start features and follow-up turns with the /health features block keys", () => {
+    expect(CONTRACT_FEATURES).toEqual(["attribution", "start_idempotency", "chain_continue"]);
     expect(ContractFeatureSchema.options).toEqual([...CONTRACT_FEATURES]);
+  });
+
+  test("has one name for every key of the /health features block, in its order", () => {
+    expect([...CONTRACT_FEATURES]).toEqual(Object.keys(HealthFeaturesSchema.shape));
   });
 });
 
