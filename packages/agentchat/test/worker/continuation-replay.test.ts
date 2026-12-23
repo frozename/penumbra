@@ -6,6 +6,7 @@ import type { ReplayContext } from "@src/sdk/continuation.js";
 import {
   buildReplay,
   type ContinuationReplayClient,
+  dispatchTurnContext,
   loadDispatchContinuation,
   REPLAY_TEXT_BUDGET,
   REPLAY_TURN_TEXT_MAX,
@@ -99,35 +100,35 @@ describe("buildReplay", () => {
   });
 });
 
-describe("loadDispatchContinuation", () => {
-  const PLAN: HandoffContinuation = {
-    v: 1,
-    continues_handoff_id: "h-2",
-    resume: "prefer",
-    agent: "seat-a",
-    agent_session_id: "sess-2",
-    planned: "resume",
-    reason: null,
+const PLAN: HandoffContinuation = {
+  v: 1,
+  continues_handoff_id: "h-2",
+  resume: "prefer",
+  agent: "seat-a",
+  agent_session_id: "sess-2",
+  planned: "resume",
+  reason: null,
+};
+
+function client(calls: string[]): ContinuationReplayClient {
+  return {
+    getChainMessages: (
+      conversation_id,
+      opts,
+    ): ReturnType<ContinuationReplayClient["getChainMessages"]> => {
+      calls.push(`messages:${conversation_id}:${opts.types.join(",")}`);
+      return Promise.resolve({ events: PROMPTS });
+    },
+    getChainResponses: (
+      conversation_id,
+    ): ReturnType<ContinuationReplayClient["getChainResponses"]> => {
+      calls.push(`responses:${conversation_id}`);
+      return Promise.resolve({ responses: RESPONSES });
+    },
   };
+}
 
-  function client(calls: string[]): ContinuationReplayClient {
-    return {
-      getChainMessages: (
-        conversation_id,
-        opts,
-      ): ReturnType<ContinuationReplayClient["getChainMessages"]> => {
-        calls.push(`messages:${conversation_id}:${opts.types.join(",")}`);
-        return Promise.resolve({ events: PROMPTS });
-      },
-      getChainResponses: (
-        conversation_id,
-      ): ReturnType<ContinuationReplayClient["getChainResponses"]> => {
-        calls.push(`responses:${conversation_id}`);
-        return Promise.resolve({ responses: RESPONSES });
-      },
-    };
-  }
-
+describe("loadDispatchContinuation", () => {
   test("reads nothing for an ordinary handoff", async () => {
     const calls: string[] = [];
     const row = { ...CURRENT, conversation_id: "c1", continuation: null };
@@ -197,5 +198,42 @@ describe("loadDispatchContinuation", () => {
       message = err instanceof Error ? err.message : String(err);
     }
     expect(message).toContain("HTTP 503");
+  });
+});
+
+describe("dispatchTurnContext", () => {
+  const TRANSCRIPT = [
+    { handoff_id: "h-1", agent: "user", text: "Add the index." },
+    { handoff_id: "h-1b", agent: "seat-a", text: "Added." },
+    { handoff_id: "h-turn", agent: "user", text: "Now the tests." },
+  ];
+
+  test("an ordinary handoff takes the transcript without its own row, and no continuation", async () => {
+    const calls: string[] = [];
+    const row = { ...CURRENT, conversation_id: "c1", continuation: null };
+    expect(await dispatchTurnContext(client(calls), row, "ambient", TRANSCRIPT)).toEqual({
+      transcript: [
+        { agent: "user", text: "Add the index." },
+        { agent: "seat-a", text: "Added." },
+      ],
+      continuation: undefined,
+    });
+    expect(calls).toEqual([]);
+  });
+
+  test("a follow-up turn takes the replay and no transcript", async () => {
+    const row = { ...CURRENT, conversation_id: "c1", continuation: PLAN };
+    const out = await dispatchTurnContext(client([]), row, "ambient", TRANSCRIPT);
+    expect(out.transcript).toEqual([]);
+    expect(out.continuation).toMatchObject({ ...PLAN, replay: { omitted_turns: 0 } });
+    expect(out.continuation?.replay.turns).toHaveLength(4);
+  });
+
+  test("a scoped seat takes no transcript", async () => {
+    const row = { ...CURRENT, conversation_id: "c1", continuation: null };
+    expect(await dispatchTurnContext(client([]), row, "explicit-only", TRANSCRIPT)).toEqual({
+      transcript: [],
+      continuation: undefined,
+    });
   });
 });

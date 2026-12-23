@@ -70,7 +70,7 @@ import {
   WORKER_CODE_STALENESS_CHECK_INTERVAL_MS,
 } from "../src/worker/code-staleness.js";
 import { handleAgentchatReload } from "../src/worker/config-reload.js";
-import { loadDispatchContinuation } from "../src/worker/continuation-replay.js";
+import { dispatchTurnContext } from "../src/worker/continuation-replay.js";
 import { runWorkerControlListener } from "../src/worker/control-listener.js";
 import {
   type DiscordNotificationEvent,
@@ -1476,15 +1476,6 @@ async function runDispatch(
   });
   const scopedConfig = applyAgentCwdOverride(config, handoff.to_agent, dispatchCwd);
   const transcript = await loadConversationTranscript(handoff.conversation_id);
-  // Drop the current handoff's row by handoff_id — dispatchHandoff re-adds it via the wrapper.
-  // WP-016: a follow-up turn either resumes the agent session, which already
-  // holds the earlier turns, or replays them itself, so it takes no transcript.
-  const transcriptForBuild =
-    contextMode === "explicit-only" || (handoff.continuation ?? null) !== null
-      ? []
-      : transcript
-          .filter((t) => t.handoff_id !== handoff.handoff_id)
-          .map((t) => ({ agent: t.agent, text: t.text }));
   // Count prior hops: non-user entries in the full transcript (each represents one completed
   // hop's output; the current handoff's row counts because it carries the previous hop's reply).
   const hopsSoFar = transcript.filter((t) => t.agent !== "user").length;
@@ -1547,13 +1538,12 @@ async function runDispatch(
       : await maybeApplyRecallEnrichment(agentCfg, handoff, setup.dispatchedHandoff);
 
   try {
-    const continuation = await loadDispatchContinuation(client, handoff, contextMode);
+    const turnContext = await dispatchTurnContext(client, handoff, contextMode, transcript);
     return await dispatchHandoff({
       handoff: buildDispatchHandoffInput(handoff, dispatchedHandoff),
-      continuation,
+      ...turnContext,
       config: setup.overrideConfig,
       conversation: { id: handoff.conversation_id, project_id: handoff.project_id ?? null },
-      transcript: transcriptForBuild,
       transcriptBudget,
       hopsSoFar,
       maxHops,

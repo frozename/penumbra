@@ -176,3 +176,30 @@ export async function loadDispatchContinuation(
   });
   return { ...continuation, replay };
 }
+
+/**
+ * The transcript and continuation a claimed handoff dispatches with. A
+ * follow-up turn takes no transcript: a resumed session already holds the
+ * earlier turns, and a replay carries them.
+ */
+export async function dispatchTurnContext(
+  client: ContinuationReplayClient,
+  handoff: Parameters<typeof loadDispatchContinuation>[1],
+  contextMode: "explicit-only" | "ambient",
+  transcript: readonly { handoff_id: string; agent: string; text: string }[],
+): Promise<{
+  transcript: { agent: string; text: string }[];
+  continuation: DispatchContinuation | undefined;
+}> {
+  const continuation = await loadDispatchContinuation(client, handoff, contextMode);
+  if (contextMode === "explicit-only" || continuation !== undefined) {
+    return { transcript: [], continuation };
+  }
+  return {
+    // dispatchHandoff re-adds the current handoff's own row.
+    transcript: transcript
+      .filter((entry) => entry.handoff_id !== handoff.handoff_id)
+      .map((entry) => ({ agent: entry.agent, text: entry.text })),
+    continuation,
+  };
+}
