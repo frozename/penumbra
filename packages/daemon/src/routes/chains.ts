@@ -6,6 +6,7 @@ import {
   ChainStartResponseSchema,
   type HandoffContinuation,
   type IsolationRequirement,
+  POST_IMPLEMENTATION_REVIEW_RESOLVER,
 } from "@penumbra/api-contract";
 import { WORKLOADS } from "@penumbra/config";
 import {
@@ -63,6 +64,10 @@ import {
   resolveIsolationRequirementForServices,
   strongestIsolationRequirement,
 } from "./isolation-requirement.js";
+import {
+  linkPostImplementationReviewer,
+  type PostImplementationReviewLink,
+} from "./post-implementation-review-link.js";
 import {
   firstAgentOutsideCooldown,
   readActiveRoutingBiases,
@@ -1482,9 +1487,24 @@ interface PersistChainStartArgs {
   branchName: string | null;
   idempotency: StartIdempotencyClaim | null;
   continuation: HandoffContinuation | null;
+  postImplementationReview?: PostImplementationReviewLink;
 }
 
-function persistChainStart(args: PersistChainStartArgs): void {
+// A post-implementation review start links its reviewer to the lane inside
+// the start transaction; any other start has nothing to link.
+function linkReviewerIfRequested(
+  services: Services,
+  link: PostImplementationReviewLink | undefined,
+  routedAgent: string,
+  handoffId: string,
+  ts: string,
+): boolean {
+  return (
+    link === undefined || linkPostImplementationReviewer(services, link, routedAgent, handoffId, ts)
+  );
+}
+
+function persistChainStart(args: PersistChainStartArgs): boolean {
   const {
     services,
     input,
@@ -1508,8 +1528,12 @@ function persistChainStart(args: PersistChainStartArgs): void {
     branchName,
     idempotency,
     continuation,
+    postImplementationReview,
   } = args;
-  services.db.transaction(() => {
+  return services.db.transaction(() => {
+    if (!linkReviewerIfRequested(services, postImplementationReview, routedAgent, handoff_id, ts)) {
+      return false;
+    }
     services.t0Writer.write({
       event_id: user_prompt_event_id,
       ts,
@@ -1558,7 +1582,7 @@ function persistChainStart(args: PersistChainStartArgs): void {
       routing_resolution_reason: routingResolutionReason,
       message: handoffMessage,
       triggered_by_event_id: user_prompt_event_id,
-      resolved_by: "chain-start",
+      resolved_by: postImplementationReview ? POST_IMPLEMENTATION_REVIEW_RESOLVER : "chain-start",
       resolved_at: null,
       chain_max_hops: input.max_hops ?? null,
       chain_trust_mode: input.trust_mode ?? null,
@@ -1619,6 +1643,7 @@ function persistChainStart(args: PersistChainStartArgs): void {
         recalled_query,
       });
     }
+    return true;
   })();
 }
 
@@ -1977,10 +2002,15 @@ function rejectRetiredAgent(agentId?: string | null): Response | null {
   );
 }
 
+function postImplementationReviewUnavailable(): Response {
+  return json({ error: { code: "post_implementation_review_no_longer_eligible" } }, 409);
+}
+
 interface ChainStartInternalOpts {
   applyMaestroBudgetGate?: boolean;
   idempotency?: StartIdempotencyClaim | null;
   continuation?: HandoffContinuation | null;
+  postImplementationReview?: PostImplementationReviewLink;
 }
 
 export async function chainStartInternal(
@@ -2045,24 +2075,27 @@ function chainSeatGate(
   services: Services,
   routedAgent: string,
   input: ChainStartRequestWithLongLived,
-  continuation?: HandoffContinuation | null,
+  opts?: Pick<ChainStartInternalOpts, "continuation" | "postImplementationReview">,
 ): Response | null {
   const seatResponse =
     scopedSeatGate(services, routedAgent, input.project_id) ??
     rejectRetiredAgent(routedAgent) ??
     enforcePermissionProfileSeatGate(services, routedAgent, input.permission_profile) ??
     rejectCooledAnalyzer(services, input, routedAgent) ??
-    continuationForRoutedAgent(continuation ?? null, routedAgent).response;
+    continuationForRoutedAgent(opts?.continuation ?? null, routedAgent).response;
   if (seatResponse) return seatResponse;
 
   // A profiled dispatch also requires at least one live worker that declared
   // enforcement at registration — otherwise the approved handoff is
   // unclaimable-by-design and starves in the queue instead of failing here.
+  // A post-implementation reviewer is only claimable by a worker that reports
+  // completion evidence, so admission counts only those workers.
   if (input.permission_profile !== undefined) {
     const profileWorkerResponse = profiledLiveWorkerGateResponse(
       services,
       input.permission_profile,
       input.project_id ?? null,
+      opts?.postImplementationReview !== undefined,
     );
     if (profileWorkerResponse) return profileWorkerResponse;
   }
@@ -2178,7 +2211,7 @@ async function startActiveChain(
     (a) => a.name === routedAgent,
   )?.allowed_project_ids;
 
-  const gate = chainSeatGate(services, routedAgent, input, opts?.continuation);
+  const gate = chainSeatGate(services, routedAgent, input, opts);
   if (gate) return gate;
   const depthResponse = enforceRecursionDepthGuard(input, services);
   if (depthResponse) return depthResponse;
@@ -2318,7 +2351,7 @@ async function startActiveChain(
   const handoffMessage = autoRecall.handoffMessage;
   const { recalled_memory_ids, recalled_memories, recalled_query } = autoRecall;
 
-  persistChainStart({
+  const persisted = persistChainStart({
     services,
     input,
     user_prompt_event_id,
@@ -2340,7 +2373,9 @@ async function startActiveChain(
     recalled_query,
     branchName,
     ...persistStartOpts(opts, routedAgent),
+    postImplementationReview: opts?.postImplementationReview,
   });
+  if (!persisted) return postImplementationReviewUnavailable();
 
   maybeScheduleCapsuleShadow(services, input, projectRegistryEntries, handoff_id, autoRecall);
 
