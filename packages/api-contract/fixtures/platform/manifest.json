@@ -1,5 +1,5 @@
 {
-  "contract_version": "0.3.0",
+  "contract_version": "0.4.0",
   "routes": [
     {
       "id": "health",
@@ -54,6 +54,28 @@
       "fixture": "handoffs-get.json",
       "schema": {
         "$ref": "#/$defs/handoffs.get"
+      }
+    },
+    {
+      "id": "conversations.turns",
+      "method": "POST",
+      "path": "/conversations/:id/turns",
+      "status": 201,
+      "features": ["attribution", "chain_continue"],
+      "fixture": "conversations-turns.json",
+      "schema": {
+        "$ref": "#/$defs/conversations.turns"
+      }
+    },
+    {
+      "id": "conversations.turns.replay",
+      "method": "POST",
+      "path": "/conversations/:id/turns",
+      "status": 200,
+      "features": ["attribution", "start_idempotency", "chain_continue"],
+      "fixture": "conversations-turns-replay.json",
+      "schema": {
+        "$ref": "#/$defs/conversations.turns.replay"
       }
     },
     {
@@ -226,9 +248,12 @@
             "start_idempotency": {
               "type": "string",
               "enum": ["off", "shadow", "on"]
+            },
+            "chain_continue": {
+              "type": "boolean"
             }
           },
-          "required": ["attribution", "start_idempotency"],
+          "required": ["attribution", "start_idempotency", "chain_continue"],
           "additionalProperties": {}
         },
         "contract": {
@@ -423,6 +448,146 @@
         }
       },
       "required": ["handoff"],
+      "additionalProperties": {}
+    },
+    "conversations.turns": {
+      "type": "object",
+      "properties": {
+        "conversation_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "handoff_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "attribution": {
+          "$ref": "#/$defs/Attribution"
+        },
+        "continuation": {
+          "type": "object",
+          "properties": {
+            "continues_handoff_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "resume": {
+              "type": "string",
+              "enum": ["require", "prefer", "never"]
+            },
+            "planned": {
+              "type": "string",
+              "enum": ["resume", "replay"]
+            },
+            "agent_session_id": {
+              "type": ["string", "null"]
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "resume_not_requested",
+                    "no_agent_session",
+                    "agent_without_session_load",
+                    "agent_changed",
+                    "session_load_failed",
+                    "adapter_without_session_load"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "branch_base": {
+              "type": ["string", "null"]
+            }
+          },
+          "required": [
+            "continues_handoff_id",
+            "resume",
+            "planned",
+            "agent_session_id",
+            "reason",
+            "branch_base"
+          ],
+          "additionalProperties": {}
+        }
+      },
+      "required": ["conversation_id", "handoff_id", "attribution", "continuation"],
+      "additionalProperties": {}
+    },
+    "conversations.turns.replay": {
+      "type": "object",
+      "properties": {
+        "conversation_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "handoff_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "attribution": {
+          "$ref": "#/$defs/Attribution"
+        },
+        "continuation": {
+          "type": "object",
+          "properties": {
+            "continues_handoff_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "resume": {
+              "type": "string",
+              "enum": ["require", "prefer", "never"]
+            },
+            "planned": {
+              "type": "string",
+              "enum": ["resume", "replay"]
+            },
+            "agent_session_id": {
+              "type": ["string", "null"]
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "resume_not_requested",
+                    "no_agent_session",
+                    "agent_without_session_load",
+                    "agent_changed",
+                    "session_load_failed",
+                    "adapter_without_session_load"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "branch_base": {
+              "type": ["string", "null"]
+            }
+          },
+          "required": [
+            "continues_handoff_id",
+            "resume",
+            "planned",
+            "agent_session_id",
+            "reason",
+            "branch_base"
+          ],
+          "additionalProperties": {}
+        },
+        "idempotent": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": ["conversation_id", "handoff_id", "attribution", "continuation", "idempotent"],
       "additionalProperties": {}
     },
     "tasks.create": {

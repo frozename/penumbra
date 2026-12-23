@@ -7,10 +7,11 @@
   },
   "features": {
     "attribution": true,
-    "start_idempotency": "on"
+    "start_idempotency": "on",
+    "chain_continue": true
   },
   "contract": {
-    "version": "0.3.0",
-    "features": ["attribution", "start_idempotency"]
+    "version": "0.4.0",
+    "features": ["attribution", "start_idempotency", "chain_continue"]
   }
 }

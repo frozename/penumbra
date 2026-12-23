@@ -13,8 +13,13 @@ interface Answer {
   body: unknown;
 }
 
-const CONTRACT_FLAGS = { PENUMBRA_CONTRACT_HANDSHAKE: "1", PENUMBRA_START_IDEMPOTENCY: "on" };
+const CONTRACT_FLAGS = {
+  PENUMBRA_CONTRACT_HANDSHAKE: "1",
+  PENUMBRA_START_IDEMPOTENCY: "on",
+  PENUMBRA_CHAIN_CONTINUE_ENABLED: "1",
+};
 const CHAIN_KEY = "subset-chain-7b1f0c2e94a3";
+const TURN_KEY = "subset-turn-7b1f0c2e94a3";
 const TASK_KEY = "subset-task-7b1f0c2e94a34";
 const ADHOC_KEY = "subset-adhoc-7b1f0c2e94a3";
 
@@ -45,7 +50,14 @@ async function driveSubset(d: AttributionDaemon): Promise<Map<string, Answer>> {
       method === "GET" && path === "/health"
         ? await d.fetch(path)
         : await d.call(method, path, body, undefined, key ? { "Idempotency-Key": key } : {});
-    const answer: Answer = { status: res.status, body: await res.json() };
+    const text = await res.text();
+    let parsed: unknown = text;
+    try {
+      parsed = JSON.parse(text) as unknown;
+    } catch {
+      /* not JSON, e.g. the plain 404 of a route whose flag is off */
+    }
+    const answer: Answer = { status: res.status, body: parsed };
     live.set(id, answer);
     return answer;
   };
@@ -61,6 +73,15 @@ async function driveSubset(d: AttributionDaemon): Promise<Map<string, Answer>> {
   await call("chains.start.replay", "POST", "/chains/start", start, CHAIN_KEY);
   await call("chains.list", "GET", `/chains?attribution.session=${ROOT_ATTRIBUTION.session}`);
   await call("handoffs.get", "GET", `/handoffs/${field(started, "handoff_id")}`);
+
+  // A follow-up turn needs every handoff in the conversation to be terminal.
+  d.services.db
+    .query("UPDATE handoffs SET status = 'completed' WHERE handoff_id = ?")
+    .run(field(started, "handoff_id"));
+  const turns = `/conversations/${encodeURIComponent(field(started, "conversation_id"))}/turns`;
+  const followUp = { message: "platform subset follow-up", attribution: ROOT_ATTRIBUTION };
+  await call("conversations.turns", "POST", turns, followUp, TURN_KEY);
+  await call("conversations.turns.replay", "POST", turns, followUp, TURN_KEY);
 
   const filing = {
     prompt: "platform subset",

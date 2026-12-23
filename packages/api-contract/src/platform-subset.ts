@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { AttributionSchema, StartIdempotencyModeSchema } from "./attribution.js";
+import { ConversationTurnContinuationSchema } from "./conversation-turns.js";
 import { HandoffStatusSchema } from "./handoffs.js";
 import { type ContractFeature, HealthBuildSchema, HealthContractSchema } from "./health.js";
 import { TaskKindSchema, TaskStatusSchema } from "./tasks.js";
@@ -16,7 +17,11 @@ const PlatformHealthSchema = z
     status: z.literal("ok"),
     build: HealthBuildSchema,
     features: z
-      .object({ attribution: z.boolean(), start_idempotency: StartIdempotencyModeSchema })
+      .object({
+        attribution: z.boolean(),
+        start_idempotency: StartIdempotencyModeSchema,
+        chain_continue: z.boolean(),
+      })
       .loose(),
     contract: HealthContractSchema,
   })
@@ -29,6 +34,11 @@ const PlatformChainStartSchema = z
     attribution: AttributionSchema,
   })
   .loose();
+
+// POST /conversations/:id/turns answers the chain start body plus the plan.
+const PlatformConversationTurnSchema = PlatformChainStartSchema.extend({
+  continuation: ConversationTurnContinuationSchema.loose(),
+});
 
 const PlatformChainsListSchema = z
   .object({
@@ -151,6 +161,24 @@ export const PLATFORM_SUBSET: readonly PlatformRoute[] = [
     features: ["attribution"],
     fixture: "handoffs-get.json",
     schema: PlatformHandoffGetSchema,
+  },
+  {
+    id: "conversations.turns",
+    method: "POST",
+    path: "/conversations/:id/turns",
+    status: 201,
+    features: ["attribution", "chain_continue"],
+    fixture: "conversations-turns.json",
+    schema: PlatformConversationTurnSchema,
+  },
+  {
+    id: "conversations.turns.replay",
+    method: "POST",
+    path: "/conversations/:id/turns",
+    status: 200,
+    features: ["attribution", "start_idempotency", "chain_continue"],
+    fixture: "conversations-turns-replay.json",
+    schema: PlatformConversationTurnSchema.extend(Replay),
   },
   {
     id: "tasks.create",

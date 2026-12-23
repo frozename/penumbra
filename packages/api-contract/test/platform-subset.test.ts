@@ -89,7 +89,12 @@ describe("PLATFORM_SUBSET", () => {
     }
   });
 
-  test("covers the handshake, the three start routes and their reads", () => {
+  test("every contract feature gates at least one subset route", () => {
+    const gated = new Set(PLATFORM_SUBSET.flatMap((r) => r.features));
+    expect(CONTRACT_FEATURES.filter((feature) => !gated.has(feature))).toEqual([]);
+  });
+
+  test("covers the handshake, the start routes, the follow-up turn and their reads", () => {
     expect(PLATFORM_SUBSET.map((r) => `${r.id} ${r.method} ${r.path} ${String(r.status)}`)).toEqual(
       [
         "health GET /health 200",
@@ -97,6 +102,8 @@ describe("PLATFORM_SUBSET", () => {
         "chains.start.replay POST /chains/start 200",
         "chains.list GET /chains?attribution.session=:session 200",
         "handoffs.get GET /handoffs/:id 200",
+        "conversations.turns POST /conversations/:id/turns 201",
+        "conversations.turns.replay POST /conversations/:id/turns 200",
         "tasks.create POST /tasks 201",
         "tasks.create.replay POST /tasks 200",
         "tasks.get GET /tasks/:id 200",
