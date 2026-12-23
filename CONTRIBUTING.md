@@ -173,7 +173,7 @@ The repo uses Husky + lint-staged. On commit, [`.husky/pre-commit`](./.husky/pre
 
 ## Continuous integration
 
-The CI gate is [`.github/workflows/check.yml`](./.github/workflows/check.yml), the `check` job. It triggers on **every pull request** and on **pushes to `main`** (25-minute timeout, `ubuntu-24.04`: `ubuntu-latest` moved to an image where the grader sandbox tests find no OS sandbox). In order, it:
+The CI gate is [`.github/workflows/check.yml`](./.github/workflows/check.yml), the `check` job. It triggers on **every pull request** and on **pushes to `main`** (40-minute timeout, `ubuntu-24.04`: `ubuntu-latest` moved to an image where the grader sandbox tests find no OS sandbox). In order, it:
 
 1. Checks out the repo and sets up Bun, **pinned to `1.4.3`** — `latest` has resolved to canary builds that surfaced the NAPI-teardown panic (exit 133) under load.
 2. Installs `ripgrep` (the `fs_grep` feature and an import-guard test shell out to `rg`).
