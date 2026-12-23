@@ -11,7 +11,7 @@ heavy_jobs:
   remote:
     enabled: true
     backend: testhost
-    command: ["/usr/bin/python3", "-I", "/Volumes/AI-DATA/maestro/scripts/testhost/testhost-run"]
+    command: ["/usr/bin/python3", "-I", "<operator scripts dir>/testhost/testhost-run"]
     terminals: true
     reconciler: true
     deadline_slack_s: 420
@@ -112,7 +112,7 @@ Pair rows distinguish local skip reasons from protocol deferrals and flag trunca
 
 Instant kill switches:
 
-- create `~/.penumbra/remote-heavy.disabled` or `/Volumes/AI-DATA/maestro/scripts/testhost/DISABLED`;
+- create `~/.penumbra/remote-heavy.disabled` or `<operator scripts dir>/testhost/DISABLED`;
 - set `PENUMBRA_REMOTE_HEAVY=0` or `TESTHOST_DISABLE=1` in the worker environment.
 
 All cause testhost-run to defer and Penumbra to fall back locally. For a configuration rollback, set `heavy_jobs.remote.enabled: false` and reload the daemon config so the worker receives `agentchat_reload`.
