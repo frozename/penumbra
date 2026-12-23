@@ -65,6 +65,8 @@ export interface ChatTurnInput {
   permission_profile?: DispatchInput["permission_profile"];
   /** Worker-computed Layer B deny roots accompanying permission_profile. */
   sandbox_deny_roots?: DispatchInput["sandbox_deny_roots"];
+  /** Plumbed from the handoff row's caller attribution envelope (#714). */
+  attribution?: DispatchInput["attribution"];
   /** The read policy the daemon's claim response requires for this seat.
    *  Enforcement is daemon-driven: a seat that does not declare it is
    *  refused before any prompt, and the required fence is forced onto the
@@ -166,6 +168,7 @@ function buildDispatchInput(
         ? true
         : undefined,
     handoff_id: input.handoff_id,
+    attribution: input.attribution,
     executor: input.executor,
     eventContext: input.eventContext,
     onEvent: input.onEvent,

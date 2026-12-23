@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import pino from "pino";
 
 import type { LeftDispatchedEvent } from "../src/events/handoff-transitions.js";
 
@@ -50,6 +51,32 @@ test("buildServices wires all core dependencies with injected clock/uuid", () =>
     expect(svc.projectCache).toBeDefined();
     expect(svc.pidRegistry).toBeDefined();
     expect(svc.workflowRegistry).toBeUndefined();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("buildServices logs each settings value it ignores", () => {
+  const dir = mkdtempSync(join(tmpdir(), "penumbra-svc-settings-"));
+  try {
+    const db = new Database(":memory:");
+    loadSqliteVec(db);
+    migrate(db, { embeddingDim: 384 });
+    const lines: string[] = [];
+    const svc = buildServices({
+      env: { PENUMBRA_START_ATTRIBUTION: "true" },
+      input: {},
+      storageRoot: dir,
+      db,
+      embedder: new TestEmbedder({ dim: 384 }),
+      log: pino({ level: "info" }, { write: (line: string): void => void lines.push(line) }),
+    });
+    expect(svc.settings.startAttribution).toBe(false);
+    const warnings = lines
+      .map((line) => JSON.parse(line) as { level: number; msg: string })
+      .filter((entry) => entry.level === 40)
+      .map((entry) => entry.msg);
+    expect(warnings).toEqual(["invalid PENUMBRA_START_ATTRIBUTION=true, using default"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

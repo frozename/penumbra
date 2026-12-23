@@ -18,6 +18,7 @@
     "./worktree/git-hooks": "./src/worktree/git-hooks.ts",
     "./db/schema": "./src/db/schema.ts",
     "./db/shadow-pairs": "./src/db/shadow-pairs.ts",
+    "./attribution": "./src/attribution/index.ts",
     "./dispatch/capsule": "./src/dispatch/capsule/index.ts",
     "./permissions/shell-wait-detector": "./src/permissions/shell-wait-detector.ts",
     "./tasks/ledger-bridge.js": "./src/tasks/ledger-bridge.ts",
@@ -28,6 +29,7 @@
     "./testing": "./src/testing/index.ts",
     "./writers/t2-settle": "./src/writers/t2-settle.ts",
     "./readers/handoff-token-usage": "./src/readers/handoff-token-usage.ts",
+    "./readers/conversation-events": "./src/readers/conversation-events.ts",
     "./normalize/shadow-check-output": "./src/normalize/shadow-check-output.ts",
     "./schemas/task-draft": "./src/schemas/task-draft.ts",
     "./evals/*": "./src/evals/*.ts"
