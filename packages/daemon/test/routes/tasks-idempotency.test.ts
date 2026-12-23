@@ -175,3 +175,21 @@ test("flag off ignores the header and shadow records start.idempotency_shadow", 
     },
   ]);
 });
+
+test("task reads do not expose the key columns", async () => {
+  const d = open("on");
+  const filed = await fileTask(d);
+  const one = (await (
+    await d.call("GET", `/tasks/${filed.body.task_id as string}`)
+  ).json()) as Record<string, unknown>;
+  expect(one.id).toBe(filed.body.task_id as string);
+  const listed = (await (await d.call("GET", "/tasks")).json()) as {
+    tasks: Record<string, unknown>[];
+  };
+  expect(listed.tasks.length).toBe(1);
+  expect(
+    [one, ...listed.tasks].flatMap((row) =>
+      Object.keys(row).filter((k) => k.startsWith("idempotency_")),
+    ),
+  ).toEqual([]);
+});
