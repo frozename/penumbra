@@ -94,7 +94,8 @@ interface MetricSpec {
   worse: "down" | "up";
   /** Relative change in percent, or absolute change in percentage points. */
   change: "points" | "relative";
-  unit: string;
+  /** Latency is shown in whole milliseconds; the others with two decimals. */
+  unit: "%" | "/h" | "ms";
   value: (row: WorkloadResult) => Ratio;
 }
 
@@ -105,7 +106,7 @@ const METRICS: readonly MetricSpec[] = [
     threshold: "latencyP50MaxIncreasePct",
     worse: "up",
     change: "relative",
-    unit: " ms",
+    unit: "ms",
     value: (row) => ratio(row.latencyP50Ms),
   },
   {
@@ -114,7 +115,7 @@ const METRICS: readonly MetricSpec[] = [
     threshold: "latencyP90MaxIncreasePct",
     worse: "up",
     change: "relative",
-    unit: " ms",
+    unit: "ms",
     value: (row) => ratio(row.latencyP90Ms),
   },
   {
@@ -165,7 +166,7 @@ export interface BaselineReport {
 }
 
 function displayValue(spec: MetricSpec, value: Ratio): number {
-  return spec.unit === " ms"
+  return spec.unit === "ms"
     ? Number(value.num / value.den)
     : Number(toHundredths(value, "half-up")) / 100;
 }
@@ -268,7 +269,7 @@ function specFor(metric: MetricName): MetricSpec {
 function formatMetricLine(metric: MetricComparison): string {
   const spec = specFor(metric.metric);
   const absolute = (value: number): string =>
-    spec.unit === " ms" ? `${String(value)} ms` : `${fixed(value, false)}${spec.unit}`;
+    spec.unit === "ms" ? `${String(value)} ms` : `${fixed(value, false)}${spec.unit}`;
   const changeUnit = spec.change === "relative" ? "%" : " pp";
   return (
     `  ${spec.label}: ${absolute(metric.before)} -> ${absolute(metric.during)} ` +
