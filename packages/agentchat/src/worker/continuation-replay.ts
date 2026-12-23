@@ -5,7 +5,7 @@ import type { DispatchContinuation, ReplayContext, ReplayTurn } from "../sdk/con
 import { injectionRuleHits } from "./injection-scan.js";
 
 /**
- * WP-016: the earlier turns a follow-up turn replays when the prior agent
+ * The earlier turns a follow-up turn replays when the prior agent
  * session cannot be resumed — the user's messages as they were sent (the t0
  * user-prompt events, not the handoff messages, which can carry injected
  * recall) and every agent response, verbatim and oldest first. Built by the

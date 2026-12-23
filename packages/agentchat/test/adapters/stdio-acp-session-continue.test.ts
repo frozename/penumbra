@@ -11,7 +11,7 @@ import type { DispatchInput } from "@src/sdk/adapter.js";
 import type { DispatchContinuation } from "@src/sdk/continuation.js";
 
 /**
- * WP-016: a follow-up turn resumes the prior agent session with session/load
+ * A follow-up turn resumes the prior agent session with session/load
  * when the agent advertised agentCapabilities.loadSession, and otherwise opens
  * a fresh session with the earlier turns replayed into the prompt. All ACP
  * requests are stubbed.
@@ -142,7 +142,7 @@ function metaOf(events: DispatchEventInput[], kind: string): Record<string, unkn
   return events.filter((e) => e.kind === kind).map((e) => e.meta ?? {});
 }
 
-describe("StdioAcpAdapter follow-up turns (WP-016)", () => {
+describe("StdioAcpAdapter follow-up turns", () => {
   it("advertises that it continues ACP sessions itself", () => {
     expect(adapterFor(makeHarness()).continuesAcpSessions).toBe(true);
   });

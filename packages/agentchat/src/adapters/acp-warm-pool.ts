@@ -5,7 +5,7 @@ export interface AcpWarmPoolEntry {
   handle: StdioAcpHandle;
   client: StdioAcpClient;
   authMethods?: AcpAuthMethod[];
-  /** WP-016: the agent advertised agentCapabilities.loadSession at initialize. */
+  /** The agent advertised agentCapabilities.loadSession at initialize. */
   loadSession?: boolean;
   /**
    * Vestigial. Under the connection-pool model (Option B) the pool holds a warm

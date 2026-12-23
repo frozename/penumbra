@@ -68,7 +68,6 @@ export interface ChatTurnInput {
   sandbox_deny_roots?: DispatchInput["sandbox_deny_roots"];
   /** Plumbed from the handoff row's caller attribution envelope (#714). */
   attribution?: DispatchInput["attribution"];
-  /** WP-016: the follow-up turn's continuation, with the worker-built replay. */
   continuation?: DispatchInput["continuation"];
   /** The read policy the daemon's claim response requires for this seat.
    *  Enforcement is daemon-driven: a seat that does not declare it is

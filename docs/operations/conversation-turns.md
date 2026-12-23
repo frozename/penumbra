@@ -1,6 +1,6 @@
 # Follow-up turns (`PENUMBRA_CHAIN_CONTINUE_ENABLED`)
 
-Runbook for `POST /conversations/:id/turns` (WP-016): a follow-up turn on a
+Runbook for `POST /conversations/:id/turns`: a follow-up turn on a
 conversation whose handoffs have all finished. The turn resumes the prior ACP
 agent session when the agent supports `session/load`, and otherwise starts a
 fresh session with the earlier turns replayed into its prompt. It ships behind

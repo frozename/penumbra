@@ -65,10 +65,7 @@ export interface DispatchHandoffOpts {
     permission_profile?: ChatTurnInput["permission_profile"];
     attribution?: ChatTurnInput["attribution"];
   };
-  /**
-   * WP-016: the follow-up turn's continuation with the worker-built replay.
-   * Not read off `handoff`: the row only carries the plan.
-   */
+  /** Not read off `handoff`: the row carries the plan but not the worker-built replay. */
   continuation?: ChatTurnInput["continuation"];
   config: AgentChatConfig;
   conversation: { id: string; project_id: string | null };

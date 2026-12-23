@@ -299,7 +299,7 @@ type PresentedRow<T extends IsolationRow> = WithAttribution<
 
 /**
  * Every handoff read surface (list, :id, latest, SSE) presents rows through
- * these: the #713 isolation fields, the WP-016 continuation plan, then the
+ * these: the #713 isolation fields, the follow-up turn's continuation plan, then the
  * #714 attribution, then the list's attribution filter.
  */
 export function presentHandoffs<T extends IsolationRow>(

@@ -70,7 +70,7 @@ export const HandoffRowSchema = z
     // which is how the claiming worker learns the handoff's isolation intent.
     isolation_requirement: IsolationRequirementSchema.nullable().optional(),
     attribution: AttributionSchema.nullable().optional(),
-    // WP-016: not a handoffs column; attached from the creation-time
+    // Not a handoffs column; attached from the creation-time
     // dispatch.continuation event on a follow-up turn's row.
     continuation: HandoffContinuationSchema.nullable().optional(),
   })

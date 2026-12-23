@@ -38,7 +38,7 @@ export const SettingsSchema = z.object({
   // #715: PENUMBRA_START_IDEMPOTENCY. off ignores the Idempotency-Key header;
   // shadow stores keys and records what on would have answered.
   startIdempotency: z.enum(["off", "shadow", "on"]).default("off"),
-  // WP-016: PENUMBRA_CHAIN_CONTINUE_ENABLED. Off: POST /conversations/:id/turns
+  // PENUMBRA_CHAIN_CONTINUE_ENABLED. Off: POST /conversations/:id/turns
   // answers 404 and no follow-up turn is created.
   chainContinue: z.boolean().default(false),
 });

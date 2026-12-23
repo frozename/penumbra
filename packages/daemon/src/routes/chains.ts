@@ -488,7 +488,7 @@ export async function chainStartFromInput(
     // must not let callers smuggle a cwd override into a dispatch.
     allowCwdOverride?: boolean;
     idempotency?: StartIdempotencyClaim | null;
-    // WP-016: set only by POST /conversations/:id/turns.
+    // Set only by POST /conversations/:id/turns.
     continuation?: HandoffContinuation | null;
   },
 ): Promise<Response> {
@@ -1522,7 +1522,7 @@ function persistChainStart(args: PersistChainStartArgs): void {
     // and the worker dispatches from that SSE row, so the requirement event has
     // to be visible to the emit — record it first, inside this transaction.
     recordIsolationRequirement(services, handoff_id, isolationRequirement, ts);
-    // WP-016: the continuation plan is on the same emitted row.
+    // The worker reads the continuation plan off the same emitted row.
     if (continuation !== null) recordContinuation(services, handoff_id, continuation, ts);
     // #713 r16: the user-prompt event above lands under the conversation id,
     // which the caller may choose, and the stumble extractor reads it. Stamp
@@ -2000,7 +2000,7 @@ function rejectCooledAnalyzer(
   return null;
 }
 
-// WP-016: the follow-up turn's plan, re-planned for the seat routing picked.
+// A follow-up turn's plan is re-planned for the seat routing picked.
 function persistStartOpts(
   opts: ChainStartInternalOpts | undefined,
   routedAgent: string,

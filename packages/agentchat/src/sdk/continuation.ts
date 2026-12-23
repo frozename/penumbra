@@ -6,10 +6,8 @@ import type {
 import type { DispatchEventInput } from "@penumbra/core";
 
 /**
- * WP-016: a follow-up turn's continuation as the adapter receives it — the
- * plan the daemon presented on the handoff row, plus the earlier turns the
- * worker gathered for the case where the prior agent session cannot be
- * resumed and a fresh session has to be told what was said.
+ * The plan the daemon presented on the handoff row, plus the earlier turns the
+ * worker gathered in case the prior agent session cannot be resumed.
  */
 export interface ReplayTurn {
   speaker: string;

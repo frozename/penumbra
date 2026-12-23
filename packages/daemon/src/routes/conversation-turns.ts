@@ -25,7 +25,7 @@ import { readStartAttribution, withAcceptedAttribution } from "./start-attributi
 import { startIdempotently } from "./start-idempotency.js";
 
 /**
- * WP-016 POST /conversations/:id/turns (PENUMBRA_CHAIN_CONTINUE_ENABLED): a
+ * POST /conversations/:id/turns (PENUMBRA_CHAIN_CONTINUE_ENABLED): a
  * follow-up turn on a conversation whose handoffs are all terminal. The turn
  * is a chain start built from the conversation's latest handoff (same agent,
  * project, trust, task type and worktree lineage), plus a continuation plan

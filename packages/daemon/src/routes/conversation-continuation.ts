@@ -10,7 +10,7 @@ import { z } from "zod";
 import { json } from "./_helpers.js";
 
 /**
- * WP-016: the follow-up turn's continuation plan, carried entirely by the
+ * The follow-up turn's continuation plan, carried entirely by the
  * dispatch event stream (no handoffs column, no migration), the same way #713
  * carries the isolation requirement. The daemon writes one
  * `dispatch.continuation` event beside the row it creates, inside the chain

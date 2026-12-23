@@ -71,7 +71,7 @@ export interface DispatchInput {
    */
   attribution?: Attribution | null;
   /**
-   * WP-016: set on the first handoff of a follow-up turn. An adapter that
+   * Set on the first handoff of a follow-up turn. An adapter that
    * declares continuesAcpSessions resumes or replays it itself; every other
    * adapter gets the replay composed into the prompt before dispatch.
    */
@@ -111,7 +111,7 @@ export type DispatchEvent =
 
 export interface Adapter {
   readonly kind: string;
-  /** WP-016: the adapter opens follow-up turns itself (session/load or replay). */
+  /** The adapter opens follow-up turns itself (session/load or replay). */
   readonly continuesAcpSessions?: true;
   dispatch(input: DispatchInput): Promise<DispatchOutput>;
   dispatchStream?(input: DispatchInput): AsyncIterable<DispatchEvent>;

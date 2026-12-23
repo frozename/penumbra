@@ -2005,10 +2005,10 @@ export class StdioAcpAdapter implements Adapter {
     return sessionParams;
   }
 
-  // WP-016: resume the prior agent session for a follow-up turn. The agent
-  // replays the session history as session/update notifications while the
-  // load is in flight; this dispatch does not want them, and a warm-reused
-  // client still holds the previous dispatch's handler, so a no-op takes them.
+  // The agent replays the session history as session/update notifications
+  // while the load is in flight; this dispatch does not want them, and a
+  // warm-reused client still holds the previous dispatch's handler, so a no-op
+  // takes them.
   private async loadAgentSession(args: {
     server: StdioAcpHandle;
     client: StdioAcpClient;
@@ -2037,8 +2037,6 @@ export class StdioAcpAdapter implements Adapter {
     }
   }
 
-  // WP-016: session/load for a follow-up turn that can resume, else session/new
-  // (with the earlier turns replayed into turn.input when it is a follow-up).
   // An ordinary dispatch returns createSession's own promise, so its microtask
   // order is unchanged.
   private openDispatchSession(
@@ -3076,7 +3074,7 @@ function handleSessionCreated(args: {
 }): string {
   args.state.frameworkOverheadMs = Date.now() - args.dispatchStartTs;
   // load_session tells a later follow-up turn whether this session can be
-  // resumed with session/load (WP-016).
+  // resumed with session/load.
   emitLifecycle(args.input, "acp.session.start", {
     adapter: args.adapterKind,
     session_id: args.session.sessionId,

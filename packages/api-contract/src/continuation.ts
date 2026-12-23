@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-// WP-016: a follow-up turn on a conversation whose handoffs are all terminal.
+// A follow-up turn on a conversation whose handoffs are all terminal.
 // `require` refuses the turn unless the prior agent session can be resumed;
 // `prefer` resumes when it can and otherwise replays the earlier turns into a
 // fresh session; `never` always replays.

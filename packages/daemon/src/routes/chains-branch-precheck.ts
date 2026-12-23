@@ -47,7 +47,7 @@ export async function availableBranchNameBestEffort(
 export type BranchPresence = "present" | "absent" | "unknown";
 
 /**
- * WP-016: whether a branch exists in the daemon's checkout. Only git's own
+ * Whether a branch exists in the daemon's checkout. Only git's own
  * "no such ref" exit (1) counts as absent; any other failure is unknown,
  * because the worker that builds the worktree may see a different checkout.
  */

@@ -8,12 +8,6 @@ import {
   replayContinuation,
 } from "../sdk/continuation.js";
 
-/**
- * WP-016: how a stdio ACP dispatch opens its session for a follow-up turn.
- * `load` issues session/load for the prior agent session; `replay` opens a
- * fresh session and replays the earlier turns into the prompt; `none` is an
- * ordinary dispatch.
- */
 export type SessionContinueDecision =
   | { kind: "none" }
   | { kind: "load"; sessionId: string }

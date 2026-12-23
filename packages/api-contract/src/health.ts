@@ -15,7 +15,7 @@ export const HealthFeaturesSchema = z
   .object({
     attribution: z.boolean().optional(),
     start_idempotency: StartIdempotencyModeSchema.optional(),
-    // WP-016: POST /conversations/:id/turns is served (PENUMBRA_CHAIN_CONTINUE_ENABLED).
+    // POST /conversations/:id/turns is served (PENUMBRA_CHAIN_CONTINUE_ENABLED).
     chain_continue: z.boolean().optional(),
   })
   .loose();
