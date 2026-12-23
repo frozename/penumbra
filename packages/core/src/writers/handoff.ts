@@ -3,6 +3,7 @@ import type { Database } from "bun:sqlite";
 
 import type { HandoffEventBus } from "../events/handoff-events.js";
 import type { HandoffTransitionBus, LeftDispatchedEvent } from "../events/handoff-transitions.js";
+import type { StartIdempotencyClaim } from "../idempotency/start-keys.js";
 import type { CreateHandoffRequest, HandoffRow, HandoffStatus } from "../schemas/handoff.js";
 
 import { attributionColumns } from "../attribution/schema.js";
@@ -60,6 +61,8 @@ export interface CreateApprovedParams {
   caller_cwd?: string | null;
   cwd_override?: string | null;
   attribution?: Attribution | null;
+  /** #715: the start's Idempotency-Key; a duplicate fails the insert before the row is emitted. */
+  idempotency?: StartIdempotencyClaim | null;
 }
 export interface ApproveOpts {
   resolved_by: string;
@@ -195,14 +198,16 @@ export class HandoffWriter {
           string | null,
           string | null,
           string | null,
+          string | null,
+          string | null,
         ]
       >(
         `INSERT INTO handoffs (
           handoff_id, ts, project_id, conversation_id,
           from_agent, to_agent, to_role, requested_agent, routing_resolution_reason, message, status,
           resolved_by, resolved_at, dispatch_kind, long_lived_agent_id, long_lived_tick_id, chain_max_hops, chain_trust_mode, triggered_by_event_id, use_worktree, isolated_install, open_pr_on_review, parent_handoff_id, chain_task_type, branch_base, branch_name, root_handoff_id, workflow_run_id, max_dispatch_attempts, permission_profile, caller_cwd, cwd_override,
-          attribution_json, attribution_session, attribution_run
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          attribution_json, attribution_session, attribution_run, idempotency_key, idempotency_request_hash
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         params.handoff_id,
@@ -237,6 +242,8 @@ export class HandoffWriter {
         params.caller_cwd ?? null,
         params.cwd_override ?? null,
         ...attributionValues(params.attribution),
+        params.idempotency?.key ?? null,
+        params.idempotency?.request_hash ?? null,
       );
     if (this.events) {
       const row = this.db

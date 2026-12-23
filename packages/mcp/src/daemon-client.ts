@@ -30,6 +30,7 @@ import type {
 } from "@penumbra/core";
 import type { z } from "zod";
 
+import { IDEMPOTENCY_KEY_HEADER } from "@penumbra/api-contract";
 import { RecallRequestSchema } from "@penumbra/core";
 
 import { ambientHandoffHeaders } from "./ambient-handoff.js";
@@ -69,6 +70,11 @@ export class DaemonHttpError extends Error {
  * no deadline and keep owning their own budget.
  */
 export const DEFAULT_DAEMON_REQUEST_TIMEOUT_MS = 60_000;
+
+/** #715: sent as the Idempotency-Key header; the daemon honours it per PENUMBRA_START_IDEMPOTENCY. */
+export interface StartIdempotencyOptions {
+  idempotencyKey?: string;
+}
 
 export interface DaemonRequestOptions {
   /**
@@ -758,29 +764,32 @@ export class DaemonClient {
     return await this.post(`/handoffs/${handoff_id}/approve`, body);
   }
 
-  async startChain(body: {
-    initial_agent: string;
-    message: string;
-    conversation_id?: string;
-    project_id?: string | null;
-    max_hops?: number;
-    trust_mode?: "all" | "config";
-    use_worktree?: boolean;
-    task_type?: string;
-    parent_handoff_id?: string;
-    dispatch_kind?: ChainStartRequest["dispatch_kind"];
-    long_lived_agent_id?: string;
-    long_lived_tick_id?: string;
-    branch_base?: string;
-    open_pr_on_review?: boolean;
-    isolated_install?: boolean;
-    tool_free?: boolean;
-    permission_profile?: ChainStartRequest["permission_profile"];
-    caller_cwd?: string;
-    /** #714: passed through untouched; the daemon validates and may ignore it. */
-    attribution?: Attribution;
-  }): Promise<ChainStartResponse> {
-    return await this.post("/chains/start", body);
+  async startChain(
+    body: {
+      initial_agent: string;
+      message: string;
+      conversation_id?: string;
+      project_id?: string | null;
+      max_hops?: number;
+      trust_mode?: "all" | "config";
+      use_worktree?: boolean;
+      task_type?: string;
+      parent_handoff_id?: string;
+      dispatch_kind?: ChainStartRequest["dispatch_kind"];
+      long_lived_agent_id?: string;
+      long_lived_tick_id?: string;
+      branch_base?: string;
+      open_pr_on_review?: boolean;
+      isolated_install?: boolean;
+      tool_free?: boolean;
+      permission_profile?: ChainStartRequest["permission_profile"];
+      caller_cwd?: string;
+      /** #714: passed through untouched; the daemon validates and may ignore it. */
+      attribution?: Attribution;
+    },
+    opts: StartIdempotencyOptions = {},
+  ): Promise<ChainStartResponse> {
+    return await this.post("/chains/start", body, this.idempotencyHeader(opts.idempotencyKey));
   }
 
   async sendChainMessage(body: { handoff_id: string; content: string }): Promise<{ ok: true }> {
@@ -1065,16 +1074,20 @@ export class DaemonClient {
 
   async taskFile(
     input: unknown,
-    opts: { origin?: string } = {},
+    opts: { origin?: string } & StartIdempotencyOptions = {},
   ): Promise<{
     task_id: string;
+    idempotent?: boolean;
     gh_create_status?: "queued" | "pending" | "created" | "failed";
     gh_create_error?: string | null;
     gh_issue_url?: string;
     gh_issue_number?: number;
     gh_issue_repo?: string;
   }> {
-    return await this.post("/tasks", input, this.originHeader(opts.origin));
+    return await this.post("/tasks", input, {
+      ...this.originHeader(opts.origin),
+      ...this.idempotencyHeader(opts.idempotencyKey),
+    });
   }
 
   async taskList(filters: {
@@ -1127,23 +1140,31 @@ export class DaemonClient {
     return await this.post("/maestro/sessions", input);
   }
 
-  async maestroSessionStartAdhoc(input: {
-    message: string;
-    agent_id: string;
-    wall_clock_budget_ms: number;
-    cost_budget_cents: number;
-    sub_dispatch_budget: number;
-    project_id?: string | null;
-    /** #714: passed through untouched; the daemon validates and may ignore it. */
-    attribution?: Attribution;
-  }): Promise<{
+  async maestroSessionStartAdhoc(
+    input: {
+      message: string;
+      agent_id: string;
+      wall_clock_budget_ms: number;
+      cost_budget_cents: number;
+      sub_dispatch_budget: number;
+      project_id?: string | null;
+      /** #714: passed through untouched; the daemon validates and may ignore it. */
+      attribution?: Attribution;
+    },
+    opts: StartIdempotencyOptions = {},
+  ): Promise<{
     status: "dispatched";
     agent_name: string;
     chain_handoff_id: string;
     conversation_id: string;
     session: MaestroSessionRecord;
+    idempotent?: boolean;
   }> {
-    return await this.post("/maestro/sessions/adhoc", input);
+    return await this.post(
+      "/maestro/sessions/adhoc",
+      input,
+      this.idempotencyHeader(opts.idempotencyKey),
+    );
   }
 
   async maestroCapabilities(): Promise<{
@@ -1331,6 +1352,11 @@ export class DaemonClient {
   private originHeader(origin?: string): Record<string, string> {
     if (!origin) return {};
     return { "x-penumbra-origin": origin };
+  }
+
+  private idempotencyHeader(key?: string): Record<string, string> {
+    if (key === undefined) return {};
+    return { [IDEMPOTENCY_KEY_HEADER]: key };
   }
 
   private authHeaders(token: string): Record<string, string> {

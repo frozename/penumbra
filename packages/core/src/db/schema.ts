@@ -2,9 +2,15 @@ import { Database } from "bun:sqlite";
 
 import { ATTRIBUTION_ADDITIVE_COLUMNS, ensureAttributionIndexes } from "./attribution-columns.js";
 import { ensureControlPlaneIndexes } from "./control-plane-indexes.js";
+import {
+  ensureIdempotencyIndexes,
+  HANDOFFS_IDEMPOTENCY_COLUMNS,
+  TASKS_IDEMPOTENCY_COLUMNS,
+} from "./idempotency-columns.js";
 
-// 50 = caller attribution columns on handoffs and tasks, plus the shadow_pairs store for
-//      testhost-versus-sandbox reconciler shadow comparisons (applySchema49To50).
+// 50 = caller attribution columns on handoffs and tasks, the start Idempotency-Key columns and
+//      their unique partial indexes, plus the shadow_pairs store for testhost-versus-sandbox
+//      reconciler shadow comparisons (applySchema49To50).
 // 49 = policy-versioned public-search rewrite cache.
 // 48 = covering indexes for control-plane promotion scans and queue counts (the activity index is
 //      deferred to an operator maintenance window, see DEFERRED_ACTIVITY_INDEX_SQL).
@@ -1144,6 +1150,7 @@ const HANDOFFS_ADDITIVE_COLUMNS: [string, string][] = [
   ["caller_cwd", "TEXT"],
   ["cwd_override", "TEXT"],
   ...ATTRIBUTION_ADDITIVE_COLUMNS,
+  ...HANDOFFS_IDEMPOTENCY_COLUMNS,
 ];
 
 const TASKS_ADDITIVE_COLUMNS: [string, string][] = [
@@ -1155,6 +1162,7 @@ const TASKS_ADDITIVE_COLUMNS: [string, string][] = [
   ["gh_create_status", "TEXT"],
   ["gh_create_error", "TEXT"],
   ...ATTRIBUTION_ADDITIVE_COLUMNS,
+  ...TASKS_IDEMPOTENCY_COLUMNS,
 ];
 
 const AGENT_PERFORMANCE_ADDITIVE_COLUMNS: [string, string][] = [
@@ -1462,6 +1470,7 @@ export function applySchema(db: Database, opts: { embeddingDim?: number } = {}):
     applyHandoffsMigration(db);
     applyTasksMigration(db);
     ensureAttributionIndexes(db);
+    ensureIdempotencyIndexes(db);
     addColumnsIfMissing(db, "agent_performance", AGENT_PERFORMANCE_ADDITIVE_COLUMNS);
     addColumnIfMissing(db, "subsystem_health", "last_skip_ts", "TEXT");
     applyWorkflowsMigration(db);

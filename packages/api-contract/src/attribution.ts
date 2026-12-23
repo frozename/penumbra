@@ -22,3 +22,13 @@ export const AttributionSchema = z
     `attribution exceeds ${String(ATTRIBUTION_MAX_BYTES)} bytes`,
   );
 export type Attribution = z.infer<typeof AttributionSchema>;
+
+// #715: the optional start-route header. A key names one start request; the
+// daemon replays the original response for the same body and refuses a reuse
+// with a different one (PENUMBRA_START_IDEMPOTENCY).
+export const IDEMPOTENCY_KEY_HEADER = "Idempotency-Key";
+
+export const IdempotencyKeySchema = z.string().regex(/^[A-Za-z0-9_-]{16,128}$/);
+
+export const StartIdempotencyModeSchema = z.enum(["off", "shadow", "on"]);
+export type StartIdempotencyMode = z.infer<typeof StartIdempotencyModeSchema>;

@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { StartIdempotencyModeSchema } from "./attribution.js";
+
 export const HealthReviewBacklogSchema = z
   .object({
     open_lanes_count: z.number().int().nonnegative(),
@@ -12,6 +14,7 @@ export type HealthReviewBacklog = z.infer<typeof HealthReviewBacklogSchema>;
 export const HealthFeaturesSchema = z
   .object({
     attribution: z.boolean().optional(),
+    start_idempotency: StartIdempotencyModeSchema.optional(),
   })
   .loose();
 export type HealthFeatures = z.infer<typeof HealthFeaturesSchema>;

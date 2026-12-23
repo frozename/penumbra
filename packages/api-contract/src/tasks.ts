@@ -177,7 +177,13 @@ export const CancelTaskInputSchema = z
   .strict();
 export type CancelTaskInput = z.infer<typeof CancelTaskInputSchema>;
 
-export const TaskCreateResponseSchema = z.object({ task_id: z.string() }).loose();
+export const TaskCreateResponseSchema = z
+  .object({
+    task_id: z.string(),
+    // #715: set on a replay of an earlier filing that carried the same Idempotency-Key.
+    idempotent: z.boolean().optional(),
+  })
+  .loose();
 export type TaskCreateResponse = z.infer<typeof TaskCreateResponseSchema>;
 
 export const TaskCancelResponseSchema = z.object({ status: z.literal("cancelled") }).loose();

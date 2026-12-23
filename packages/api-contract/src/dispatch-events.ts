@@ -103,6 +103,9 @@ export const DispatchEventKindSchema = z.enum([
   // Agentic (deny_sensitive_reads) cancel/timeout grace: the worker holds the
   // provider slot this long after an abandoned upstream call before ending.
   "acp.cancel_grace_held",
+  // #715: PENUMBRA_START_IDEMPOTENCY=shadow saw a reused Idempotency-Key and
+  // records what `on` would have answered; the request still ran.
+  "start.idempotency_shadow",
 ]);
 export type DispatchEventKind = z.infer<typeof DispatchEventKindSchema>;
 
