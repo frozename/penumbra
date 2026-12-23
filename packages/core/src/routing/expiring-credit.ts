@@ -33,6 +33,7 @@ const FILE_EDIT_ROLES: ReadonlySet<string> = new Set(["executor", "implementer"]
 const FILE_EDIT_TASK_TYPES: ReadonlySet<string> = new Set([
   "implement_small",
   "implement_substantial",
+  "docs_mechanical",
   "debug_diagnose",
   "smoke_test",
 ]);

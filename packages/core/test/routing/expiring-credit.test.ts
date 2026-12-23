@@ -343,6 +343,23 @@ describe("expiringCreditBoosts", () => {
     ).toEqual([]);
   });
 
+  test("docs_mechanical counts as editing work, so a tool-free seat is not boosted for it", () => {
+    expect(
+      expiringCreditBoosts(view, SEATS, {
+        role: "planner",
+        taskType: "docs_mechanical",
+        candidates: ALL_CANDIDATES,
+      }),
+    ).toEqual([]);
+    expect(
+      expiringCreditBoosts(view, SEATS, {
+        role: "executor",
+        taskType: "docs_mechanical",
+        candidates: ALL_CANDIDATES,
+      }),
+    ).toEqual([{ agent: "included-agent-a", pool_id: "agent-a", boost: 2, until: CUTOFF }]);
+  });
+
   test("never boosts a seat outside the route's candidates", () => {
     expect(
       expiringCreditBoosts(view, SEATS, { role: "reviewer", candidates: ["paid-review"] }),
