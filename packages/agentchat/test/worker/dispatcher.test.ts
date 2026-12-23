@@ -1861,3 +1861,44 @@ test("implementation completion evidence uses only the verified committed snapsh
     result: { kind: "implementation", target: { base, head } },
   });
 });
+
+test.each([
+  ["a json-tagged fence", (body: string) => `\`\`\`json\n${body}\n\`\`\``],
+  ["an untagged fence", (body: string) => `\n\`\`\`\n${body}\n\`\`\`\n`],
+])("a review verdict wrapped in %s is accepted", async (_label, wrap) => {
+  const review = { head: "c".repeat(40), verdict: "passed" as const, notes: "Covered by tests." };
+  const { d, reports } = reportTerminalDeps({
+    claim: mock().mockResolvedValue({ status: "dispatched", dispatch_attempt: 1 }),
+    dispatch: mock().mockResolvedValue({
+      next: null,
+      text: wrap(JSON.stringify(review, null, 2)),
+      agent: "reviewer",
+    }),
+  });
+  const dispatcher = createWorkerDispatcher(d);
+  await dispatcher.handle({
+    ...baseHandoff("review-fenced"),
+    resolved_by: "post-implementation-review",
+  });
+  await dispatcher.idle();
+  expect(reports[0]?.evidence).toEqual({ attempt: 1, result: { kind: "review", review } });
+});
+
+test("a review verdict surrounded by prose stays inconclusive", async () => {
+  const review = { head: "c".repeat(40), verdict: "passed", notes: "Covered by tests." };
+  const { d, reports } = reportTerminalDeps({
+    claim: mock().mockResolvedValue({ status: "dispatched", dispatch_attempt: 1 }),
+    dispatch: mock().mockResolvedValue({
+      next: null,
+      text: `Here is my verdict:\n\`\`\`json\n${JSON.stringify(review)}\n\`\`\``,
+      agent: "reviewer",
+    }),
+  });
+  const dispatcher = createWorkerDispatcher(d);
+  await dispatcher.handle({
+    ...baseHandoff("review-prose"),
+    resolved_by: "post-implementation-review",
+  });
+  await dispatcher.idle();
+  expect(reports[0]?.evidence).toEqual({ attempt: 1, result: null });
+});
