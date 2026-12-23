@@ -47,7 +47,7 @@ export interface AttributionDaemon {
 }
 
 /**
- * A daemon fetch handler over an in-memory schema-50 store, with the
+ * A daemon fetch handler over a schema-50 store (in memory unless dbPath), with the
  * PENUMBRA_START_ATTRIBUTION flag set through the same Settings env path the
  * real daemon reads. One maestro-capable agent, a live-worker stub.
  */
@@ -55,8 +55,12 @@ export function startAttributionDaemon(opts: {
   flag: boolean;
   /** Further daemon env (e.g. PENUMBRA_START_IDEMPOTENCY), read through the same Settings path. */
   env?: Record<string, string>;
+  /** A store file that outlives this daemon, for restart tests (default: in memory). */
+  dbPath?: string;
+  /** Id source; restart tests over one store need ids that do not repeat. */
+  uuid?: () => string;
 }): AttributionDaemon {
-  const db = new Database(":memory:");
+  const db = new Database(opts.dbPath ?? ":memory:");
   loadSqliteVec(db);
   migrate(db, { embeddingDim: 384 });
   const root = mkdtempSync(join(tmpdir(), "attribution-daemon-"));
@@ -70,10 +74,12 @@ export function startAttributionDaemon(opts: {
     db,
     embedder: new TestEmbedder({ dim: 384 }),
     clock: () => new Date("2026-12-01T12:00:00.000Z"),
-    uuid: () => {
-      n += 1;
-      return `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
-    },
+    uuid:
+      opts.uuid ??
+      ((): string => {
+        n += 1;
+        return `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+      }),
     agentRegistry: [MAESTRO_AGENT],
     worktreeRootDir: join(root, "worktrees"),
     mainRepoDir,

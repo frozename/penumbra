@@ -1,6 +1,10 @@
 import { TaskRouterConfigSchema } from "@penumbra/config";
 import { findStartKey } from "@penumbra/core/idempotency";
 import { afterEach, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
   type AttributionDaemon,
@@ -26,10 +30,15 @@ afterEach(() => {
   daemon = undefined;
 });
 
-function open(mode: Mode | null, attribution = false): AttributionDaemon {
+function open(
+  mode: Mode | null,
+  attribution = false,
+  store: { dbPath?: string; uuid?: () => string } = {},
+): AttributionDaemon {
   daemon = startAttributionDaemon({
     flag: attribution,
     env: mode === null ? {} : { PENUMBRA_START_IDEMPOTENCY: mode },
+    ...store,
   });
   // Role routing with the model task router in shadow, so every start writes
   // one routing_decisions row the replay must not repeat.
@@ -274,4 +283,40 @@ test("handoff reads do not expose the key columns", async () => {
   expect(
     rows.flatMap((row) => Object.keys(row).filter((k) => k.startsWith("idempotency_"))),
   ).toEqual([]);
+});
+
+async function healthMode(d: AttributionDaemon): Promise<unknown> {
+  const res = await d.fetch("/health");
+  return ((await res.json()) as { features?: { start_idempotency?: unknown } }).features
+    ?.start_idempotency;
+}
+
+test("rollback rehearsal: a restart with the flag off ignores stored keys, and on replays them", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "start-idempotency-rollback-"));
+  const store = { dbPath: join(dir, "db.sqlite"), uuid: randomUUID };
+  try {
+    const on = open("on", false, store);
+    const first = await start(on);
+    expect(first.status).toBe(200);
+    on.stop();
+
+    const off = open("off", false, store);
+    expect(await healthMode(off)).toBe("off");
+    const ignored = await start(off);
+    expect(ignored.status).toBe(200);
+    expect(ignored.body.idempotent).toBeUndefined();
+    expect(ignored.body.handoff_id).not.toBe(first.body.handoff_id);
+    expect(findStartKey(off.services.db, "chain_start", KEY)?.id).toBe(first.body.handoff_id);
+    off.stop();
+
+    const again = open("on", false, store);
+    expect(await healthMode(again)).toBe("on");
+    const replay = await start(again);
+    expect(replay.body).toEqual({ ...first.body, idempotent: true });
+    expect(count(again, "SELECT COUNT(*) AS n FROM handoffs")).toBe(2);
+  } finally {
+    daemon?.stop();
+    daemon = undefined;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
