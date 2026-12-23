@@ -172,6 +172,12 @@ describe("conversation turn response and events", () => {
     expect(
       AcpSessionContinueEventMetaSchema.safeParse({ ...replayed, scanned_out_turns: -1 }).success,
     ).toBe(false);
+    const unread: AcpSessionContinueEventMeta = {
+      ...replayed,
+      replayed_turns: 0,
+      replay_unavailable: true,
+    };
+    expect(AcpSessionContinueEventMetaSchema.parse(unread)).toEqual(unread);
   });
 
   test("health features report whether follow-up turns are served", () => {

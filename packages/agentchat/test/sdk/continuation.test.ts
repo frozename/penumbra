@@ -59,6 +59,18 @@ describe("composeReplayPrompt", () => {
     expect(text).toContain("1 turn was withheld by a prompt-injection scan.");
     expect(text.endsWith("\nNow add the tests.")).toBe(true);
   });
+
+  test("says so when the earlier turns could not be read", () => {
+    const text = composeReplayPrompt("Now add the tests.", {
+      turns: [],
+      omitted_turns: 0,
+      scanned_out_turns: 0,
+      unavailable: true,
+    });
+    expect(text).toContain("its earlier turns could not be read");
+    expect(text).not.toContain("BEGIN_EARLIER_TURNS");
+    expect(text.endsWith("\nNow add the tests.")).toBe(true);
+  });
 });
 
 describe("withGenericContinuation", () => {
@@ -93,6 +105,22 @@ describe("withGenericContinuation", () => {
         },
       ],
     ]);
+  });
+
+  test("reports a replay whose earlier turns could not be read", () => {
+    const events: DispatchEventInput[] = [];
+    withGenericContinuation(
+      { kind: "cli" },
+      eventsInput(events, {
+        ...CONTINUATION,
+        replay: { turns: [], omitted_turns: 0, scanned_out_turns: 0, unavailable: true },
+      }),
+    );
+    expect(events[0]?.meta).toMatchObject({
+      outcome: "replayed",
+      replayed_turns: 0,
+      replay_unavailable: true,
+    });
   });
 
   test("keeps the daemon's reason for a planned replay", () => {

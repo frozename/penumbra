@@ -2,6 +2,7 @@ import type { HandoffContinuation } from "@penumbra/api-contract";
 
 import { describe, expect, test } from "bun:test";
 
+import type { ReplayContext } from "@src/sdk/continuation.js";
 import {
   buildReplay,
   type ContinuationReplayClient,
@@ -147,5 +148,54 @@ describe("loadDispatchContinuation", () => {
     const row = { ...CURRENT, conversation_id: "c1", continuation: PLAN };
     const out = await loadDispatchContinuation(client([]), row, "explicit-only");
     expect(out?.replay).toEqual({ turns: [], omitted_turns: 4, scanned_out_turns: 0 });
+  });
+
+  const unreadable: ContinuationReplayClient = {
+    getChainMessages: () => Promise.reject(new Error("penumbra /chains/messages: HTTP 503")),
+    getChainResponses: () => Promise.resolve({ responses: RESPONSES }),
+  };
+  const UNAVAILABLE: ReplayContext = {
+    turns: [],
+    omitted_turns: 0,
+    scanned_out_turns: 0,
+    unavailable: true,
+  };
+
+  test("a turn that only needs the replay as a fallback runs on when it cannot be read", async () => {
+    const row = { ...CURRENT, conversation_id: "c1", continuation: PLAN };
+    expect(await loadDispatchContinuation(unreadable, row, "ambient")).toEqual({
+      ...PLAN,
+      replay: UNAVAILABLE,
+    });
+    const replayPlan: HandoffContinuation = {
+      ...PLAN,
+      planned: "replay",
+      agent_session_id: null,
+      reason: "no_agent_session",
+    };
+    const scoped = { ...row, continuation: replayPlan };
+    expect((await loadDispatchContinuation(unreadable, scoped, "explicit-only"))?.replay).toEqual(
+      UNAVAILABLE,
+    );
+  });
+
+  test("a planned replay still fails when the earlier turns cannot be read", async () => {
+    const row = {
+      ...CURRENT,
+      conversation_id: "c1",
+      continuation: {
+        ...PLAN,
+        planned: "replay" as const,
+        agent_session_id: null,
+        reason: "no_agent_session" as const,
+      },
+    };
+    let message = "";
+    try {
+      await loadDispatchContinuation(unreadable, row, "ambient");
+    } catch (err) {
+      message = err instanceof Error ? err.message : String(err);
+    }
+    expect(message).toContain("HTTP 503");
   });
 });

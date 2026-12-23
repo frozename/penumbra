@@ -23,6 +23,8 @@ export interface ReplayContext {
   omitted_turns: number;
   /** Earlier turns left out because they tripped the recall injection scan. */
   scanned_out_turns: number;
+  /** The earlier turns could not be read, so none are replayed. */
+  unavailable?: true;
 }
 
 export type DispatchContinuation = HandoffContinuation & { replay: ReplayContext };
@@ -44,6 +46,13 @@ const END = "END_EARLIER_TURNS";
  * escaped inside it), then the new message unchanged.
  */
 export function composeReplayPrompt(prompt: string, replay: ReplayContext): string {
+  if (replay.unavailable === true) {
+    return [
+      "This message continues an earlier conversation, but its earlier turns could not be read.",
+      "",
+      prompt,
+    ].join("\n");
+  }
   const payload = JSON.stringify(replay.turns)
     .replaceAll(BEGIN, "BEGIN_EARLIER\\u005fTURNS")
     .replaceAll(END, "END_EARLIER\\u005fTURNS");
@@ -107,6 +116,7 @@ export function replayContinuation<
     replayed_turns: continuation.replay.turns.length,
     omitted_turns: continuation.replay.omitted_turns,
     scanned_out_turns: continuation.replay.scanned_out_turns,
+    ...(continuation.replay.unavailable === true ? { replay_unavailable: true } : {}),
   });
   return {
     ...input,

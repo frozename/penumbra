@@ -129,6 +129,11 @@ export interface ContinuationReplayClient {
  * The dispatch-side continuation for a claimed handoff, or undefined when the
  * row is not a follow-up turn. A scoped seat (explicit-only context) gets no
  * earlier turns, only their count, because it never receives ambient context.
+ *
+ * A turn planned to resume needs the replay only if session/load fails, and a
+ * scoped seat only counts the turns, so a failed read does not fail those
+ * dispatches: they run on with the replay marked unavailable. A planned replay
+ * fails instead of running cold.
  */
 export async function loadDispatchContinuation(
   client: ContinuationReplayClient,
@@ -142,14 +147,27 @@ export async function loadDispatchContinuation(
 ): Promise<DispatchContinuation | undefined> {
   const continuation = handoff.continuation;
   if (continuation === undefined || continuation === null) return undefined;
-  const [messages, responses] = await Promise.all([
-    client.getChainMessages(handoff.conversation_id, {
-      types: ["user-prompt"],
-      tail: true,
-      limit: 500,
-    }),
-    client.getChainResponses(handoff.conversation_id, "all"),
-  ]);
+  let messages: Awaited<ReturnType<ContinuationReplayClient["getChainMessages"]>>;
+  let responses: Awaited<ReturnType<ContinuationReplayClient["getChainResponses"]>>;
+  try {
+    [messages, responses] = await Promise.all([
+      client.getChainMessages(handoff.conversation_id, {
+        types: ["user-prompt"],
+        tail: true,
+        limit: 500,
+      }),
+      client.getChainResponses(handoff.conversation_id, "all"),
+    ]);
+  } catch (err) {
+    if (continuation.planned === "replay" && contextMode === "ambient") throw err;
+    const unavailable: ReplayContext = {
+      turns: [],
+      omitted_turns: 0,
+      scanned_out_turns: 0,
+      unavailable: true,
+    };
+    return { ...continuation, replay: unavailable };
+  }
   const replay = buildReplay({
     prompts: messages.events,
     responses: responses.responses,

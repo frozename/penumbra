@@ -55,5 +55,7 @@ export const AcpSessionContinueEventMetaSchema = z.object({
   // Earlier turns left out of a replay because they tripped the recall
   // prompt-injection scan.
   scanned_out_turns: z.number().int().nonnegative().optional(),
+  // The earlier turns could not be read, so the fresh session got none.
+  replay_unavailable: z.literal(true).optional(),
 });
 export type AcpSessionContinueEventMeta = z.infer<typeof AcpSessionContinueEventMetaSchema>;
