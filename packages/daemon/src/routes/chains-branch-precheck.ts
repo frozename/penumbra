@@ -1,3 +1,4 @@
+import { hooklessGitEnv } from "@penumbra/core/worktree/git-hooks";
 import { execFile as execFileCb } from "node:child_process";
 import { promisify } from "node:util";
 
@@ -10,7 +11,7 @@ export type BranchProbeRunner = (
 ) => Promise<unknown>;
 
 const defaultRunGit: BranchProbeRunner = async (args, opts) =>
-  await execFile("git", [...args], opts);
+  await execFile("git", [...args], { ...opts, env: hooklessGitEnv() });
 
 async function gitBranchExists(
   runGit: BranchProbeRunner,
@@ -41,4 +42,27 @@ export async function availableBranchNameBestEffort(
     if (!(await gitBranchExists(runGit, repoRoot, candidate))) return candidate;
   }
   throw new Error(`branch_name_collision_exhausted: ${requestedName}`);
+}
+
+export type BranchPresence = "present" | "absent" | "unknown";
+
+/**
+ * Whether a branch exists in the daemon's checkout. Only git's own
+ * "no such ref" exit (1) counts as absent; any other failure is unknown,
+ * because the worker that builds the worktree may see a different checkout.
+ */
+export async function probeBranch(
+  repoRoot: string | undefined,
+  branchName: string,
+  runGit: BranchProbeRunner = defaultRunGit,
+): Promise<BranchPresence> {
+  if (repoRoot === undefined) return "unknown";
+  try {
+    await runGit(["-C", repoRoot, "show-ref", "--verify", "--quiet", `refs/heads/${branchName}`], {
+      timeout: BRANCH_PROBE_TIMEOUT_MS,
+    });
+    return "present";
+  } catch (err) {
+    return (err as { code?: unknown } | null)?.code === 1 ? "absent" : "unknown";
+  }
 }

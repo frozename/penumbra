@@ -1,5 +1,6 @@
 import type { Services } from "@penumbra/core";
 
+import { WorkerAdmissionSchema } from "@penumbra/api-contract";
 import { WorkerTokenStore } from "@penumbra/core";
 import { z } from "zod";
 
@@ -7,13 +8,17 @@ import type { Principal } from "../auth.js";
 
 import { getPrincipal, requireWorkerPrincipalMatch } from "../auth.js";
 import { json } from "./_helpers.js";
+import { readWorkerTelemetryJson, workerShadowPairsRoute } from "./worker-shadow-pairs.js";
 
 /**
  * POST /worker/heartbeat
  * Invoked by workers every ~15s to maintain liveness.
  */
 export async function workerHeartbeatRoute(req: Request, services: Services): Promise<Response> {
-  const raw = await safeJson(req);
+  const raw = await readWorkerTelemetryJson(req);
+  if (raw !== null && typeof raw === "object" && ("shadow_probe" in raw || "shadow_pair" in raw)) {
+    return workerShadowPairsRoute(req, services, raw);
+  }
   if (raw === null) {
     return json(
       { error: { code: "invalid_json", message: "request body was not valid JSON" } },
@@ -21,7 +26,9 @@ export async function workerHeartbeatRoute(req: Request, services: Services): Pr
     );
   }
 
-  const body = z.object({ worker_id: z.string().min(1) }).safeParse(raw);
+  const body = z
+    .object({ worker_id: z.string().min(1), admission: WorkerAdmissionSchema.optional() })
+    .safeParse(raw);
   if (!body.success) {
     return json(
       {
@@ -51,7 +58,7 @@ export async function workerHeartbeatRoute(req: Request, services: Services): Pr
   new WorkerTokenStore(services.db).touch(workerPrincipal.token_hash, Date.now());
 
   // Update liveness timestamp for this worker
-  services.watchdog.recordHeartbeat(body.data.worker_id);
+  services.watchdog.recordHeartbeat(body.data.worker_id, body.data.admission);
   services.dispatchEventLog.record({
     handoff_id: "",
     worker_id: body.data.worker_id,
@@ -62,18 +69,13 @@ export async function workerHeartbeatRoute(req: Request, services: Services): Pr
 
   // The live cancel event is fire-and-forget; re-send it while this worker
   // still holds a cancel-requested dispatch so a missed event cannot strand it.
-  const cancels = services.handoffReader.listDispatchedCancellationsForWorker(body.data.worker_id);
+  const cancels = services.handoffReader.listDispatchedCancellationsForWorker(body.data.worker_id, {
+    tokenHash: workerPrincipal.token_hash,
+    now: services.clock(),
+  });
   for (const { conversation_id, handoff_id } of cancels) {
     services.workerControl.emit({ type: "cancel", conversation_id, handoff_id });
   }
 
   return json({ ok: true });
-}
-
-async function safeJson(req: Request): Promise<unknown> {
-  try {
-    return await req.json();
-  } catch {
-    return null;
-  }
 }

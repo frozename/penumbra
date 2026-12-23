@@ -79,13 +79,22 @@ function invokeGeneratedHookAsync(
     child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
     child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
     child.once("error", rejectHook);
-    child.once("close", (exitCode) =>
+    let writeError: NodeJS.ErrnoException | undefined;
+    child.stdin.once("error", (error: NodeJS.ErrnoException) => {
+      writeError = error;
+    });
+    child.once("close", (exitCode) => {
+      // The 25th handler rejects its reservation before reading the payload.
+      if (writeError && !(exitCode === 2 && writeError.code === "EPIPE")) {
+        rejectHook(writeError);
+        return;
+      }
       resolveHook({
         exitCode,
         stdout: Buffer.concat(stdout).toString(),
         stderr: Buffer.concat(stderr).toString(),
-      }),
-    );
+      });
+    });
     child.stdin.end(JSON.stringify(input));
   });
 }
@@ -322,6 +331,13 @@ test("the generated handler round-trips quoted paths through the hook consumer",
     expect(observation).toBeDefined();
     expect(() => parseCapabilityFixture(observation?.fixture)).not.toThrow();
   }
+});
+
+test("a full capture directory can refuse delivery before consuming stdin", async () => {
+  const root = createRoot();
+  const input = { data: "x".repeat(1024 * 1024) };
+  const refused = await invokeGeneratedHookAsync("exit 2", input, root, {});
+  expect(refused.exitCode).toBe(2);
 });
 
 test("the generated handler reserves exactly 24 capture slots under concurrent delivery", async () => {

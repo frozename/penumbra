@@ -1,3 +1,4 @@
+import { getAgenticCancelGraceMs, mergeSpawnEnvLayers, stdioAcpUnsetEnv } from "@penumbra/config";
 import {
   type DispatchEventInput,
   evaluateProfileToolCall,
@@ -22,7 +23,8 @@ import {
   TerminalCapExceededError,
   TerminalNotFoundError,
 } from "../worker/write-tools-errors.js";
-import { executeReadTextFile, ReadTextFileError } from "./acp-fs.js";
+import { assertAgentWritePathAllowed, executeReadTextFile, ReadTextFileError } from "./acp-fs.js";
+import { openContinuedSession } from "./acp-session-continue.js";
 import { resolveWarmPrewarmCap, totalAcpWarmPoolEntryCount } from "./acp-warm-pool-registry.js";
 import {
   acpSpecHash,
@@ -31,7 +33,12 @@ import {
   type AcpWarmPoolPrewarmEviction,
   poolKeyFor,
 } from "./acp-warm-pool.js";
+import { agenticPromptText } from "./agentic-handoff-nonce.js";
 import { StdioAcpClient } from "./stdio-acp-client.js";
+import {
+  bindStdioAcpFleetReceiptBroker,
+  type StdioAcpFleetReceiptBroker,
+} from "./stdio-acp-fleet-receipts.js";
 import {
   type AcpPermissionRequest,
   handleStdioAcpPermissionRequest,
@@ -42,6 +49,7 @@ import {
   type StartStdioAcpServerOptions,
   type StdioAcpHandle,
 } from "./stdio-acp-server.js";
+import { cumulativeUsageTokens, usageTokenCounts } from "./stdio-acp-usage.js";
 
 export function detectStdioAcpClassifierDecline(input: {
   finalText: string | null | undefined;
@@ -79,9 +87,11 @@ const ERROR_CODE_MAP: Record<string, number> = {
   operation_rejected: -32004,
   terminal_not_found: -32005,
   terminal_cap_exceeded: -32006,
+  worktree_missing: -32007,
   edit_miss: -32010,
   edit_ambiguous: -32011,
   sandbox_unavailable: -32012,
+  git_metadata_denied: -32013,
 };
 
 interface ErrorWithCode extends Error {
@@ -96,6 +106,17 @@ class InternalTerminalHandlerError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "InternalTerminalHandlerError";
+  }
+}
+
+// Trust posture for sensitive-read seats: trust_mode=all skips the permission
+// round-trip the delegated read/write gates depend on, so a sensitive seat
+// must never run under it.
+function assertSensitiveSeatTrustPosture(input: DispatchInput): void {
+  if (input.deny_sensitive_reads === true && input.trust_mode === "all") {
+    throw new OperationRejectedError(
+      "deny_sensitive_reads seat cannot dispatch under trust_mode=all",
+    );
   }
 }
 
@@ -128,7 +149,19 @@ function mapWriteToolsError(err: unknown): Error {
   return new Error(String(err));
 }
 
+function isWorktreeMissingError(err: unknown): boolean {
+  return (
+    err instanceof Error && "code" in err && (err as { code?: unknown }).code === "worktree_missing"
+  );
+}
+
+function endDispatchOnWorktreeMissing(ctx: DispatchTurnContext, err: unknown): void {
+  if (!isWorktreeMissingError(err)) return;
+  ctx.toolUseRejectorRef.current?.(err instanceof Error ? err : new Error(String(err)));
+}
+
 function safeInternalTerminalMessage(err: unknown): string | null {
+  if (isWorktreeMissingError(err) && err instanceof Error) return err.message;
   if (err instanceof TerminalNotFoundError) return "terminal not found";
   if (err instanceof TerminalCapExceededError) {
     return `terminal cap exceeded (max=${String(err.max)})`;
@@ -223,6 +256,8 @@ export function shouldScrubHostEnvKey(key: string, policy: HostEnvPolicy): boole
 }
 const PENUMBRA_MCP_INJECTED_ENV_KEYS = new Set([
   "PENUMBRA_HANDOFF_ID",
+  // #714: per-dispatch like the handoff id, so a stale value never survives.
+  "PENUMBRA_ATTRIBUTION",
   // Per-worktree storage root. resolveDaemonStorageRoot returns
   // env.PENUMBRA_STORAGE_ROOT first, so a warm-reused process (whose process env
   // is frozen at the FIRST dispatch's worktree) must have the current dispatch's
@@ -529,6 +564,7 @@ interface StdioAcpAdapterDeps {
   pool?: AcpWarmPool;
   totalPoolEntryCount?: () => number;
   thoughtCapture?: StdioAcpThoughtCapture;
+  fleetReceiptBroker?: StdioAcpFleetReceiptBroker;
 }
 
 interface StdioAcpBootDeadline {
@@ -579,6 +615,11 @@ interface AcpAuthMethod {
 
 interface AcpInitializeResponse {
   authMethods?: AcpAuthMethod[];
+  agentCapabilities?: { loadSession?: unknown };
+}
+
+function advertisesLoadSession(response: AcpInitializeResponse): boolean {
+  return response.agentCapabilities?.loadSession === true;
 }
 
 interface AcpSessionNewResponse {
@@ -768,9 +809,16 @@ function buildMcpServersWithEnv(
       input.handoff_id !== undefined
         ? [{ name: "PENUMBRA_HANDOFF_ID", value: input.handoff_id }]
         : [];
+    const attributionEnv: EnvEntry[] =
+      input.handoff_id !== undefined &&
+      input.attribution !== undefined &&
+      input.attribution !== null
+        ? [{ name: "PENUMBRA_ATTRIBUTION", value: JSON.stringify(input.attribution) }]
+        : [];
     const nextEnv: McpServerEnvEntry[] = [
       ...filtered,
       ...handoffEnv,
+      ...attributionEnv,
       { name: "PENUMBRA_MCP_ORIGIN", value: PENUMBRA_MCP_ORIGIN_FLEET_WORKER },
       ...storageRootEnv,
       ...(profileEnv.length > 0
@@ -945,11 +993,16 @@ interface DispatchTurnContext {
   capturePort?: CapturePort;
   modelLabel: string;
   arm: () => void;
+  beginToolActivity: () => {
+    commit: () => void;
+    revoke: (options?: { preserveActivityFloor?: boolean }) => void;
+  };
   markUpdate: () => void;
   accumulate: (text: string, phase?: string) => void;
   markSegmentBreak: () => void;
   permissionContext: StdioAcpPermissionContext;
   toolNames: Map<string, string>;
+  toolKinds: Map<string, string>;
 }
 
 // Profile gate for the executor-backed write surface. ACP agents address
@@ -1002,18 +1055,6 @@ export function resolveProjectEnvOverlay(
   return entry as Record<string, string>;
 }
 
-function mergeEnvLayer(
-  mergedEnv: Record<string, string>,
-  layer: Record<string, string> | undefined,
-  unsetEnv: ReadonlySet<string>,
-): void {
-  if (layer === undefined) return;
-  for (const [key, value] of Object.entries(layer)) {
-    if (unsetEnv.has(key)) continue;
-    mergedEnv[key] = value;
-  }
-}
-
 function resolveDispatchSandboxProfile(input: DispatchInput, cwd: string): string | undefined {
   const profile = input.permission_profile;
   if (profile === undefined || profile === null) return undefined;
@@ -1025,14 +1066,20 @@ function registerFsHandlers(ctx: DispatchTurnContext, opts: StdioAcpOptions): vo
     ctx.client.onRequest(
       "fs/read_text_file",
       typedRequest<AcpReadTextFileParams>(async (params) => {
-        ctx.arm();
-        if (typeof params.path !== "string") throw new Error("fs/read_text_file: missing path");
+        const toolActivity = ctx.beginToolActivity();
+        let succeeded = false;
         try {
-          return await executeReadTextFile(
+          if (typeof params.path !== "string") throw new Error("fs/read_text_file: missing path");
+          const result = await executeReadTextFile(
             { path: params.path, line: params.line, limit: params.limit },
             ctx.cwd,
+            { denySensitiveReads: ctx.input.deny_sensitive_reads === true },
           );
+          succeeded = true;
+          return result;
         } catch (err) {
+          endDispatchOnWorktreeMissing(ctx, err);
+          if (isWorktreeMissingError(err)) throw mapWriteToolsError(err);
           if (err instanceof ReadTextFileError) {
             // Format the error message so client-side string-matchers
             // recognise file-not-found correctly. Gemini-cli's
@@ -1045,7 +1092,8 @@ function registerFsHandlers(ctx: DispatchTurnContext, opts: StdioAcpOptions): vo
           }
           throw err;
         } finally {
-          ctx.arm();
+          if (succeeded) toolActivity.commit();
+          else toolActivity.revoke();
         }
       }),
     );
@@ -1054,11 +1102,21 @@ function registerFsHandlers(ctx: DispatchTurnContext, opts: StdioAcpOptions): vo
     ctx.client.onRequest(
       "fs/write_text_file",
       typedRequest<AcpWriteTextFileParams>(async (params) => {
-        ctx.arm();
-        if (!ctx.input.executor)
-          throw new Error("fs/write_text_file: no executor in dispatch input");
-        if (typeof params.path !== "string") throw new Error("fs/write_text_file: missing path");
+        const toolActivity = ctx.beginToolActivity();
+        let succeeded = false;
         try {
+          if (!ctx.input.executor)
+            throw new Error("fs/write_text_file: no executor in dispatch input");
+          if (typeof params.path !== "string") throw new Error("fs/write_text_file: missing path");
+          // Agentic seats fence git metadata / hook automation away from agent
+          // writes: edits there change what trusted automation does with the
+          // agent's other edits. Fenced on the resolved path, so a symlinked
+          // write into .git is caught too.
+          if (ctx.input.deny_sensitive_reads === true)
+            await assertAgentWritePathAllowed({
+              path: params.path,
+              worktreeRoot: ctx.input.executor.worktreeRoot,
+            });
           assertProfileAllowsWriteTool(ctx.input, "fs.write_text_file", {
             path: params.path,
             content_bytes:
@@ -1076,13 +1134,21 @@ function registerFsHandlers(ctx: DispatchTurnContext, opts: StdioAcpOptions): vo
                     : 0,
               },
               dispatchId: ctx.input.handoff_id ?? "unknown",
+              // Agentic seats only. Legacy seats leave it unset, so a
+              // fs.write_text_file entry there still takes the daemon round-trip.
+              ...(ctx.input.deny_sensitive_reads === true
+                ? { canonicalDelegatedFs: true as const }
+                : {}),
             },
           );
+          succeeded = true;
           return {};
         } catch (err) {
+          endDispatchOnWorktreeMissing(ctx, err);
           throw mapWriteToolsError(err);
         } finally {
-          ctx.arm();
+          if (succeeded) toolActivity.commit();
+          else toolActivity.revoke();
         }
       }),
     );
@@ -1156,11 +1222,12 @@ const withTerminalAliases = (result: unknown): unknown => {
 };
 
 function registerTerminalCreateHandler(ctx: DispatchTurnContext): void {
-  const { client, input, arm } = ctx;
+  const { client, input } = ctx;
   client.onRequest(
     "terminal/create",
     typedRequest<AcpTerminalCreateParams>(async (params) => {
-      arm();
+      const toolActivity = ctx.beginToolActivity();
+      let succeeded = false;
       try {
         if (!input.executor) throw new Error("terminal/create: no executor");
         // Malformed command/argv vectors are JSON-RPC input errors (-32602),
@@ -1208,11 +1275,15 @@ function registerTerminalCreateHandler(ctx: DispatchTurnContext): void {
             dispatchId: input.handoff_id ?? "unknown",
           },
         );
-        return withTerminalAliases(result);
+        const response = withTerminalAliases(result);
+        succeeded = true;
+        return response;
       } catch (err) {
+        endDispatchOnWorktreeMissing(ctx, err);
         throw await emitTerminalFailure(input, "terminal/create", err);
       } finally {
-        arm();
+        if (succeeded) toolActivity.commit();
+        else toolActivity.revoke();
       }
     }),
   );
@@ -1225,19 +1296,26 @@ function registerTerminalCommandHandler(
   method: string,
   fn: (executor: TerminalExecutor, terminalId: string) => Promise<unknown>,
 ): void {
-  const { client, input, arm } = ctx;
+  const { client, input } = ctx;
   client.onRequest(
     method,
     typedRequest<AcpTerminalIdParams>(async (params) => {
-      arm();
+      const toolActivity = ctx.beginToolActivity();
+      let succeeded = false;
       try {
         const executor = input.executor;
         if (!executor) throw new Error(`${method}: no executor`);
-        return withTerminalAliases(await fn(executor, terminalIdFromParams(method, params)));
+        const result = withTerminalAliases(
+          await fn(executor, terminalIdFromParams(method, params)),
+        );
+        succeeded = true;
+        return result;
       } catch (err) {
+        endDispatchOnWorktreeMissing(ctx, err);
         throw await emitTerminalFailure(input, method, err);
       } finally {
-        arm();
+        if (succeeded) toolActivity.commit();
+        else toolActivity.revoke();
       }
     }),
   );
@@ -1284,12 +1362,40 @@ function registerPermissionHandler(ctx: DispatchTurnContext, opts: StdioAcpOptio
 }
 
 function resolveToolName(update: AcpSessionUpdate, toolNames: Map<string, string>): string | null {
+  if (typeof update.toolCallId === "string") {
+    const cached = toolNames.get(update.toolCallId);
+    if (cached !== undefined) return cached;
+  }
   if (typeof update.title === "string" && update.title.length > 0) return update.title;
   if (typeof update.kind === "string" && update.kind.length > 0) return update.kind;
-  if (typeof update.toolCallId === "string") {
-    return toolNames.get(update.toolCallId) ?? null;
-  }
   return null;
+}
+
+function resolveToolKind(update: AcpSessionUpdate, toolKinds: Map<string, string>): string | null {
+  if (typeof update.toolCallId === "string") {
+    const cached = toolKinds.get(update.toolCallId);
+    if (cached !== undefined) return cached;
+  }
+  if (typeof update.kind === "string" && update.kind.length > 0) return update.kind;
+  return null;
+}
+
+function rememberToolMetadata(ctx: DispatchTurnContext, update: AcpSessionUpdate): void {
+  if (typeof update.toolCallId !== "string" || update.toolCallId.length === 0) return;
+  const toolName =
+    (typeof update.title === "string" && update.title) ||
+    (typeof update.kind === "string" && update.kind) ||
+    null;
+  if (toolName !== null && !ctx.toolNames.has(update.toolCallId)) {
+    ctx.toolNames.set(update.toolCallId, toolName);
+  }
+  if (
+    typeof update.kind === "string" &&
+    update.kind.length > 0 &&
+    !ctx.toolKinds.has(update.toolCallId)
+  ) {
+    ctx.toolKinds.set(update.toolCallId, update.kind);
+  }
 }
 
 const CODEX_FINAL_ANSWER_PHASE = "final_answer";
@@ -1399,17 +1505,13 @@ export function acpToolCallOutput(update: AcpToolCallFields): unknown {
 }
 
 function handleToolCall(ctx: DispatchTurnContext, update: AcpSessionUpdate): void {
-  if (typeof update.toolCallId === "string" && update.toolCallId.length > 0) {
-    const toolName =
-      (typeof update.title === "string" && update.title) ||
-      (typeof update.kind === "string" && update.kind) ||
-      null;
-    if (toolName !== null) ctx.toolNames.set(update.toolCallId, toolName);
-  }
+  rememberToolMetadata(ctx, update);
+  const toolKind = resolveToolKind(update, ctx.toolKinds);
   ctx.capturePort?.emit({
     kind: "tool_call",
     toolCallId: update.toolCallId,
     toolName: resolveToolName(update, ctx.toolNames),
+    ...(toolKind === null ? {} : { toolKind }),
     status: narrowToolCallStatus(update.status),
     input: acpToolCallInput(update),
   });
@@ -1428,12 +1530,15 @@ function toolOutputChars(output: unknown): number | null {
 }
 
 function handleToolCallUpdate(ctx: DispatchTurnContext, update: AcpSessionUpdate): void {
+  rememberToolMetadata(ctx, update);
   const output = acpToolCallOutput(update);
   const toolName = resolveToolName(update, ctx.toolNames);
+  const toolKind = resolveToolKind(update, ctx.toolKinds);
   ctx.capturePort?.emit({
     kind: "tool_call_update",
     toolCallId: update.toolCallId,
     toolName,
+    ...(toolKind === null ? {} : { toolKind }),
     status: narrowToolCallStatus(update.status),
     input: acpToolCallInput(update),
     output,
@@ -1461,11 +1566,17 @@ function handleUsageUpdate(ctx: DispatchTurnContext, update: AcpSessionUpdate): 
   const used = typeof update.used === "number" ? update.used : Number.NaN;
   const size = typeof update.size === "number" ? update.size : Number.NaN;
   if (!Number.isFinite(used) || !Number.isFinite(size)) return;
+  const cumulativeUsed = cumulativeUsageTokens(update);
   ctx.capturePort?.emit({
     kind: "usage_update",
     used,
     size,
     cost: narrowUsageCost(update.cost),
+    ...(cumulativeUsed === undefined ? {} : { cumulative_used: cumulativeUsed }),
+    // Per-call counts are summed per handoff by the readers; only agentic
+    // dispatches forward them, so a seat whose CLI a usage poller also reads
+    // cannot have the same calls counted twice.
+    ...(ctx.input.deny_sensitive_reads === true ? usageTokenCounts(update) : {}),
   });
 }
 
@@ -1519,6 +1630,7 @@ function emitPrewarmEvictedLifecycle(
 
 export class StdioAcpAdapter implements Adapter {
   readonly kind = "stdio-acp";
+  readonly continuesAcpSessions = true as const;
 
   constructor(
     private readonly opts: StdioAcpOptions,
@@ -1527,7 +1639,14 @@ export class StdioAcpAdapter implements Adapter {
       createClient: (h: StdioAcpHandle): StdioAcpClient =>
         new StdioAcpClient({ stdin: h.stdin, stdout: h.stdout, framing: opts.framing }),
     },
-  ) {}
+  ) {
+    if (
+      deps.fleetReceiptBroker &&
+      (opts.warmPool === true || opts.modelWarmupPrompt !== undefined)
+    ) {
+      throw new Error("fleet receipts require a fresh ACP process without model warmup");
+    }
+  }
 
   async dispatch(input: DispatchInput): Promise<DispatchOutput> {
     let result: DispatchOutput | null = null;
@@ -1546,6 +1665,7 @@ export class StdioAcpAdapter implements Adapter {
    * minus unsetEnv.
    */
   private buildMergedEnv(projectId?: string | null): Record<string, string> {
+    if (this.deps.fleetReceiptBroker) return { ...this.deps.fleetReceiptBroker.launchEnv };
     const hostEnvPolicy = resolveHostEnvPolicy(this.opts);
     const hasScrubPolicy = Object.values(hostEnvPolicy).some(Boolean);
     const inheritedEnv: Record<string, string> = {};
@@ -1554,12 +1674,12 @@ export class StdioAcpAdapter implements Adapter {
       if (hasScrubPolicy && shouldScrubHostEnvKey(key, hostEnvPolicy)) continue;
       inheritedEnv[key] = value;
     }
-    const unsetEnv = new Set(this.opts.unsetEnv ?? []);
-    const mergedEnv: Record<string, string> = {};
-    mergeEnvLayer(mergedEnv, inheritedEnv, unsetEnv);
-    mergeEnvLayer(mergedEnv, this.opts.env, unsetEnv);
-    mergeEnvLayer(mergedEnv, resolveProjectEnvOverlay(this.opts.envByProject, projectId), unsetEnv);
-    return mergedEnv;
+    // Shared with the agentic settle-before-kill rule (@penumbra/config
+    // spawn-env.ts) so the rule models exactly this merge.
+    return mergeSpawnEnvLayers(
+      [inheritedEnv, this.opts.env, resolveProjectEnvOverlay(this.opts.envByProject, projectId)],
+      stdioAcpUnsetEnv(this.opts),
+    );
   }
 
   private async spawnAcpServer(
@@ -1591,6 +1711,50 @@ export class StdioAcpAdapter implements Adapter {
       expiresAt: Date.now() + timeoutMs,
       timeoutMs,
     };
+  }
+
+  private requestFreshDispatchInitialize(
+    server: StdioAcpHandle,
+    client: StdioAcpClient,
+    bootDeadline: StdioAcpBootDeadline,
+    input: DispatchInput,
+  ): Promise<AcpInitializeResponse> {
+    return this.requestWithBootDeadline<AcpInitializeResponse>(
+      server,
+      client,
+      bootDeadline,
+      "initialize",
+      {
+        protocolVersion: 1,
+        clientCapabilities: this.buildClientCapabilities(input),
+        clientInfo: { name: "penumbra", version: "1.0.0" },
+      },
+    );
+  }
+
+  private depositFreshDispatchServer(args: {
+    server: StdioAcpHandle;
+    client: StdioAcpClient;
+    authMethods: AcpAuthMethod[];
+    loadSession: boolean;
+    input: DispatchInput;
+    state: DispatchState;
+    warmPoolEnabled: boolean;
+    poolKey: string;
+    specHash: string;
+    holderId: string;
+  }): void {
+    args.state.pooledEntry = this.maybeDepositWarm({
+      server: args.server,
+      client: args.client,
+      authMethods: args.authMethods,
+      loadSession: args.loadSession,
+      warmPoolEnabled: args.warmPoolEnabled,
+      poolKey: args.poolKey,
+      specHash: args.specHash,
+      input: args.input,
+    });
+    args.state.pooledEntry?.refs.add(args.holderId);
   }
 
   private async requestWithBootDeadline<T>(
@@ -1636,6 +1800,7 @@ export class StdioAcpAdapter implements Adapter {
     server: StdioAcpHandle;
     client: StdioAcpClient;
     authMethods: AcpAuthMethod[];
+    loadSession: boolean;
     warmPoolEnabled: boolean;
     poolKey: string;
     specHash: string;
@@ -1649,6 +1814,7 @@ export class StdioAcpAdapter implements Adapter {
           handle: args.server,
           client: args.client,
           authMethods: args.authMethods,
+          loadSession: args.loadSession,
           specHash: args.specHash,
         },
         {
@@ -1713,6 +1879,7 @@ export class StdioAcpAdapter implements Adapter {
           handle: server,
           client,
           authMethods,
+          loadSession: advertisesLoadSession(initResponse),
           specHash: args.specHash,
           pinned: args.pinned,
           prewarm: args.prewarm,
@@ -1781,23 +1948,9 @@ export class StdioAcpAdapter implements Adapter {
     input: DispatchInput,
     mergedEnv: Record<string, string>,
     authMethods: AcpAuthMethod[],
+    onCreated?: (sessionId: string) => void,
   ): Promise<string> {
-    const mcpServers = this.opts.mcpServers ?? [];
-    // Scope dispatch identity env injection to the penumbra-mcp server only —
-    // never leak handoff/tick identifiers to third-party stdio MCPs.
-    const mcpServersWithEnv = buildMcpServersWithEnv(mcpServers, input, mergedEnv);
-    const sessionParams: SessionNewParams = {
-      cwd,
-      mcpServers: mcpServersWithEnv,
-    };
-    if (this.opts.model !== undefined) sessionParams.model = this.opts.model;
-    const meta: SessionParamsMeta = buildClaudeCodeMeta(this.opts) ?? {};
-    const mode = resolvePermissionMode(this.opts, input);
-    if (mode !== undefined) {
-      meta.permissionMode = mode;
-      meta.permission = { mode };
-    }
-    if (Object.keys(meta).length > 0) sessionParams._meta = meta;
+    const sessionParams = this.sessionParamsFor(cwd, input, mergedEnv);
     let session: AcpSessionNewResponse;
     try {
       session = await this.requestWithBootDeadline<AcpSessionNewResponse>(
@@ -1824,7 +1977,118 @@ export class StdioAcpAdapter implements Adapter {
     if (this.opts.model !== undefined && this.opts.model.length > 0) {
       await this.applySessionModel(server, client, bootDeadline, session, input);
     }
+    onCreated?.(session.sessionId);
     return session.sessionId;
+  }
+
+  private sessionParamsFor(
+    cwd: string,
+    input: DispatchInput,
+    mergedEnv: Record<string, string>,
+  ): SessionNewParams {
+    const mcpServers = this.opts.mcpServers ?? [];
+    // Scope dispatch identity env injection to the penumbra-mcp server only —
+    // never leak handoff/tick identifiers to third-party stdio MCPs.
+    const mcpServersWithEnv = buildMcpServersWithEnv(mcpServers, input, mergedEnv);
+    const sessionParams: SessionNewParams = {
+      cwd,
+      mcpServers: mcpServersWithEnv,
+    };
+    if (this.opts.model !== undefined) sessionParams.model = this.opts.model;
+    const meta: SessionParamsMeta = buildClaudeCodeMeta(this.opts) ?? {};
+    const mode = resolvePermissionMode(this.opts, input);
+    if (mode !== undefined) {
+      meta.permissionMode = mode;
+      meta.permission = { mode };
+    }
+    if (Object.keys(meta).length > 0) sessionParams._meta = meta;
+    return sessionParams;
+  }
+
+  // The agent replays the session history as session/update notifications
+  // while the load is in flight; this dispatch does not want them, and a
+  // warm-reused client still holds the previous dispatch's handler, so a no-op
+  // takes them.
+  private async loadAgentSession(args: {
+    server: StdioAcpHandle;
+    client: StdioAcpClient;
+    bootDeadline: StdioAcpBootDeadline;
+    cwd: string;
+    sessionId: string;
+    input: DispatchInput;
+    mergedEnv: Record<string, string>;
+  }): Promise<void> {
+    args.client.on("session/update", () => undefined);
+    const loaded = await this.requestWithBootDeadline<Omit<AcpSessionNewResponse, "sessionId">>(
+      args.server,
+      args.client,
+      args.bootDeadline,
+      "session/load",
+      { ...this.sessionParamsFor(args.cwd, args.input, args.mergedEnv), sessionId: args.sessionId },
+    );
+    if (this.opts.model !== undefined && this.opts.model.length > 0) {
+      await this.applySessionModel(
+        args.server,
+        args.client,
+        args.bootDeadline,
+        { ...loaded, sessionId: args.sessionId },
+        args.input,
+      );
+    }
+  }
+
+  // An ordinary dispatch returns createSession's own promise, so its microtask
+  // order is unchanged.
+  private openDispatchSession(
+    state: DispatchState,
+    dispatchStartTs: number,
+    turn: { input: DispatchInput },
+    args: {
+      server: StdioAcpHandle;
+      client: StdioAcpClient;
+      bootDeadline: StdioAcpBootDeadline;
+      cwd: string;
+      mergedEnv: Record<string, string>;
+      authMethods: AcpAuthMethod[];
+      loadSession: boolean;
+    },
+  ): Promise<string> {
+    const input = turn.input;
+    const created = (sessionId: string): void => {
+      handleSessionCreated({
+        session: { sessionId },
+        adapterKind: this.kind,
+        input,
+        client: args.client,
+        state,
+        dispatchStartTs,
+        loadSession: args.loadSession,
+      });
+    };
+    const createSession = (onCreated?: (sessionId: string) => void): Promise<string> =>
+      this.createSession(
+        args.server,
+        args.client,
+        args.bootDeadline,
+        args.cwd,
+        input,
+        args.mergedEnv,
+        args.authMethods,
+        onCreated,
+      );
+    if (input.continuation === undefined) return createSession(created);
+    return openContinuedSession({
+      input,
+      adapterKind: this.kind,
+      agentName: this.opts.agentName,
+      loadSession: args.loadSession,
+      createSession: () => createSession(),
+      loadAgentSession: (sessionId) => this.loadAgentSession({ ...args, input, sessionId }),
+    }).then((opened) => {
+      turn.input = opened.promptInput;
+      created(opened.sessionId);
+      return opened.sessionId;
+    });
   }
 
   // #328: select options.model through ACP session/set_model when the agent
@@ -1956,7 +2220,7 @@ export class StdioAcpAdapter implements Adapter {
   private buildPromptParams(sessionId: string, input: DispatchInput): SessionPromptParams {
     const params: SessionPromptParams = {
       sessionId,
-      prompt: [{ type: "text", text: input.prompt }],
+      prompt: [{ type: "text", text: agenticPromptText(input) }],
     };
     if (input.handoff_id !== undefined) {
       params._meta = {
@@ -1995,6 +2259,49 @@ export class StdioAcpAdapter implements Adapter {
     }
   }
 
+  // A cancelled or wire-stall-timed-out agentic dispatch can leave the gateway
+  // still finishing the abandoned upstream call (relay cutoff ~100 s). Await
+  // the child's real exit, then hold the stream open for the cancel grace so
+  // the worker posts dispatch.end — and frees the provider slot — only after
+  // the cutoff. Normal completions and non-agentic seats are never delayed.
+  private async holdAgenticCancelGrace(state: DispatchState, input: DispatchInput): Promise<void> {
+    if (input.deny_sensitive_reads !== true) return;
+    if (!state.errorThrown || state.server === null) return;
+    let reason: "aborted" | "prompt_timeout" | null = null;
+    if (input.signal.aborted) {
+      reason = "aborted";
+    } else if (state.promptTimedOut) {
+      reason = "prompt_timeout";
+    }
+    if (reason === null) return;
+    let graceMs: number;
+    try {
+      graceMs = getAgenticCancelGraceMs();
+    } catch (err) {
+      // A malformed grace must not mask the dispatch's own error; release the
+      // slot without the hold and surface the misconfiguration in the log.
+      console.error(
+        `stdio-acp: invalid PENUMBRA_AGENTIC_CANCEL_GRACE_MS, releasing the slot without the cancel grace: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return;
+    }
+    emitLifecycle(input, "acp.cancel_grace_held", {
+      adapter: this.kind,
+      handoff_id: input.handoff_id ?? null,
+      grace_ms: graceMs,
+      reason,
+    });
+    // cleanupConnection already killed the child (or it was torn down); the
+    // exit await is bounded by the server's SIGTERM/SIGKILL backstop.
+    await state.server.exited;
+    await new Promise<void>((resolve) => {
+      // Unref'd: a worker shutdown must not wait the grace out — the sweeper
+      // recovers the slot via heartbeat staleness if the process exits first.
+      const timer = setTimeout(resolve, graceMs);
+      timer.unref();
+    });
+  }
+
   private prepareColdRetry(
     err: unknown,
     state: DispatchState,
@@ -2029,6 +2336,18 @@ export class StdioAcpAdapter implements Adapter {
   }): Promise<AcpPromptResponse | null> {
     // #297: write thought text left over from an earlier turn (the model warmup) as its own row.
     flushThoughtCapture(this.deps.thoughtCapture, args.input.handoff_id);
+    const broker = this.deps.fleetReceiptBroker;
+    const handoff = args.input.handoff_id;
+    const closeReceiptScope =
+      broker && handoff
+        ? bindStdioAcpFleetReceiptBroker({
+            broker,
+            client: args.client,
+            sessionId: args.sessionId,
+            handoff,
+            signal: args.input.signal,
+          })
+        : undefined;
     const promptPromise = args.client.request(
       "session/prompt",
       this.buildPromptParams(args.sessionId, args.input),
@@ -2043,6 +2362,7 @@ export class StdioAcpAdapter implements Adapter {
       args.lifecycleHandles.serverAliveRef,
       args.sessionId,
       args.adapterKind,
+      this.opts.capturePort,
     );
     try {
       const response = (await Promise.race([
@@ -2058,6 +2378,7 @@ export class StdioAcpAdapter implements Adapter {
       });
       return response;
     } finally {
+      closeReceiptScope?.();
       flushThoughtCapture(this.deps.thoughtCapture, args.input.handoff_id);
       args.state.promptTimeoutRejector = null;
       clearPromptTimer(args.state);
@@ -2117,6 +2438,7 @@ export class StdioAcpAdapter implements Adapter {
     let detachAbort: (() => void) | undefined;
     try {
       input.signal.throwIfAborted();
+      assertSensitiveSeatTrustPosture(input);
       const mergedEnv = this.buildMergedEnv(input.conversation.project_id);
       const bootDeadline = this.createBootDeadline();
 
@@ -2142,10 +2464,12 @@ export class StdioAcpAdapter implements Adapter {
       detachAbort = this.bindPooledDispatchAbort(input.signal, state, poolKey, warmPoolEnabled);
       input.signal.throwIfAborted();
       let authMethods = acquired.pooledEntry?.authMethods ?? [];
+      let loadSession = acquired.pooledEntry?.loadSession === true;
 
-      const armPromptTimeout = (): void => {
-        armPromptTimeoutImpl(state, server, requestTimeoutMs);
-      };
+      const wireActivity = createWireActivityTracker((activityAt) => {
+        armPromptTimeoutImpl(state, server, requestTimeoutMs, activityAt);
+      });
+      const armPromptTimeout = wireActivity.activity;
       const turnCtx: DispatchTurnContext = buildInlineTurnContext({
         cwd,
         client,
@@ -2154,49 +2478,41 @@ export class StdioAcpAdapter implements Adapter {
         opts: this.opts,
         thoughtCapture: this.deps.thoughtCapture,
         armPromptTimeout,
+        beginToolActivity: wireActivity.beginToolActivity,
       });
 
       if (!acquired.reusedSession) {
-        const initResponse = await this.requestWithBootDeadline<AcpInitializeResponse>(
+        const initResponse = await this.requestFreshDispatchInitialize(
           server,
           client,
           bootDeadline,
-          "initialize",
-          {
-            protocolVersion: 1,
-            clientCapabilities: this.buildClientCapabilities(input),
-            clientInfo: { name: "penumbra", version: "1.0.0" },
-          },
+          input,
         );
         authMethods = initResponse.authMethods ?? [];
-        state.pooledEntry = this.maybeDepositWarm({
+        loadSession = advertisesLoadSession(initResponse);
+        this.depositFreshDispatchServer({
           server,
           client,
           authMethods,
+          loadSession,
+          input,
+          state,
           warmPoolEnabled,
           poolKey,
           specHash,
-          input,
+          holderId,
         });
-        state.pooledEntry?.refs.add(holderId);
       }
 
-      const createdSessionId = await this.createSession(
+      const turn = { input };
+      const sessionId = await this.openDispatchSession(state, dispatchStartTs, turn, {
         server,
         client,
         bootDeadline,
         cwd,
-        input,
         mergedEnv,
         authMethods,
-      );
-      const sessionId = handleSessionCreated({
-        session: { sessionId: createdSessionId },
-        adapterKind: this.kind,
-        input,
-        client,
-        state,
-        dispatchStartTs,
+        loadSession,
       });
       const lifecycleHandles = setupServerLifecycleHandles(server, state, turnCtx, sessionId);
       const sessionUpdateHandler = typedNotify<AcpSessionUpdateParams>(
@@ -2217,7 +2533,7 @@ export class StdioAcpAdapter implements Adapter {
       const promptResponse = await this.runPromptInteraction({
         client,
         sessionId,
-        input,
+        input: turn.input,
         state,
         armPromptTimeout,
         lifecycleHandles,
@@ -2235,6 +2551,7 @@ export class StdioAcpAdapter implements Adapter {
         holderId,
         warmPoolEnabled,
       });
+      await this.holdAgenticCancelGrace(state, input);
     }
   }
 }
@@ -2254,10 +2571,81 @@ interface DispatchState {
   frameworkOverheadMs: number | undefined;
   errorThrown: boolean;
   warmupTimedOut: boolean;
+  promptTimedOut: boolean;
   promptTimer: ReturnType<typeof setTimeout> | null;
   promptTimeoutRejector: ((err: Error) => void) | null;
   permissionContext: StdioAcpPermissionContext | null;
   lastSessionUpdateTs: number;
+}
+
+interface WireToolActivity {
+  commit: () => void;
+  revoke: (options?: { preserveActivityFloor?: boolean }) => void;
+}
+
+function createWireActivityTracker(armAt: (activityAt: number) => void): {
+  activity: () => void;
+  beginToolActivity: () => WireToolActivity;
+} {
+  let lastCommittedActivityAt: number | null = null;
+  let revokedFailureFloorAt: number | null = null;
+  let failureChainActive = false;
+  let nextToken = 0;
+  const pendingToolActivities = new Map<number, number>();
+  const rearm = (): void => {
+    let latest = lastCommittedActivityAt;
+    if (revokedFailureFloorAt !== null) {
+      latest = latest === null ? revokedFailureFloorAt : Math.max(latest, revokedFailureFloorAt);
+    }
+    for (const activityAt of pendingToolActivities.values()) {
+      latest = latest === null ? activityAt : Math.max(latest, activityAt);
+    }
+    if (latest !== null) armAt(latest);
+  };
+  return {
+    activity(): void {
+      lastCommittedActivityAt = Date.now();
+      failureChainActive = false;
+      rearm();
+    },
+    beginToolActivity(): WireToolActivity {
+      nextToken += 1;
+      const token = nextToken;
+      pendingToolActivities.set(token, Date.now());
+      rearm();
+      let settled = false;
+      return {
+        commit(): void {
+          if (settled) return;
+          settled = true;
+          pendingToolActivities.delete(token);
+          lastCommittedActivityAt = Date.now();
+          failureChainActive = false;
+          rearm();
+        },
+        revoke(options?: { preserveActivityFloor?: boolean }): void {
+          if (settled) return;
+          settled = true;
+          const activityAt = pendingToolActivities.get(token);
+          pendingToolActivities.delete(token);
+          // A failed update is not fresh activity, but the pending arrival was;
+          // keep only the first arrival in an unbroken failure chain as the floor.
+          if (
+            options?.preserveActivityFloor === true &&
+            activityAt !== undefined &&
+            !failureChainActive
+          ) {
+            revokedFailureFloorAt =
+              revokedFailureFloorAt === null
+                ? activityAt
+                : Math.max(revokedFailureFloorAt, activityAt);
+            failureChainActive = true;
+          }
+          rearm();
+        },
+      };
+    },
+  };
 }
 
 interface InlineTurnContextArgs {
@@ -2268,10 +2656,12 @@ interface InlineTurnContextArgs {
   opts: StdioAcpOptions;
   thoughtCapture?: StdioAcpThoughtCapture;
   armPromptTimeout: () => void;
+  beginToolActivity: () => WireToolActivity;
 }
 
 function buildInlineTurnContext(args: InlineTurnContextArgs): DispatchTurnContext {
-  const { cwd, client, input, state, opts, thoughtCapture, armPromptTimeout } = args;
+  const { cwd, client, input, state, opts, thoughtCapture, armPromptTimeout, beginToolActivity } =
+    args;
   const permissionContext = new StdioAcpPermissionContext();
   state.permissionContext = permissionContext;
   const context: DispatchTurnContext = {
@@ -2285,6 +2675,7 @@ function buildInlineTurnContext(args: InlineTurnContextArgs): DispatchTurnContex
     capturePort: opts.capturePort,
     modelLabel: opts.model ?? opts.binary,
     arm: armPromptTimeout,
+    beginToolActivity,
     markUpdate: (): void => {
       state.lastSessionUpdateTs = Date.now();
     },
@@ -2319,6 +2710,7 @@ function buildInlineTurnContext(args: InlineTurnContextArgs): DispatchTurnContex
     },
     permissionContext,
     toolNames: new Map<string, string>(),
+    toolKinds: new Map<string, string>(),
   };
   registerFsHandlers(context, args.opts);
   registerTerminalHandlers(context, args.opts);
@@ -2337,10 +2729,13 @@ function armPromptTimeoutImpl(
   state: DispatchState,
   server: StdioAcpHandle,
   requestTimeoutMs: number,
+  activityAt: number = Date.now(),
 ): void {
   if (!state.promptTimeoutRejector) return;
   clearPromptTimer(state);
+  const remainingMs = Math.max(0, requestTimeoutMs - (Date.now() - activityAt));
   state.promptTimer = setTimeout(() => {
+    state.promptTimedOut = true;
     const tail = server.getStderrTail();
     const tailHint = tail.length > 0 ? `\n[child stderr tail]\n${tail}` : "";
     state.promptTimeoutRejector?.(
@@ -2348,7 +2743,7 @@ function armPromptTimeoutImpl(
         `stdio-acp: no wire activity (session/update or onRequest) for ${String(requestTimeoutMs)}ms — agent stalled mid-turn${tailHint}`,
       ),
     );
-  }, requestTimeoutMs);
+  }, remainingMs);
 }
 
 function createRejectablePromise<T>(): {
@@ -2386,12 +2781,15 @@ function registerHandoffInjector(
   });
 }
 
+class IncompleteTurnError extends Error {}
+
 function shouldRetryColdDispatch(
   err: unknown,
   warmPoolEnabled: boolean,
   pooledEntry: AcpWarmPoolEntry | null,
 ): boolean {
   return (
+    !(err instanceof IncompleteTurnError) &&
     warmPoolEnabled &&
     pooledEntry !== null &&
     (err instanceof AcpSessionEvictedError || isTransportClosedError(err, pooledEntry))
@@ -2484,6 +2882,7 @@ function createDispatchState(): DispatchState {
     frameworkOverheadMs: undefined,
     errorThrown: false,
     warmupTimedOut: false,
+    promptTimedOut: false,
     promptTimer: null,
     promptTimeoutRejector: null,
     permissionContext: null,
@@ -2611,10 +3010,33 @@ function buildSessionUpdateHandler(
   state: DispatchState,
   armPromptTimeout: () => void,
 ): (params: AcpSessionUpdateParams) => void {
+  const provisionalToolActivities = new Map<string, WireToolActivity>();
+  const commitProvisionalActivities = (): void => {
+    for (const activity of provisionalToolActivities.values()) activity.commit();
+    provisionalToolActivities.clear();
+  };
   return (params) => {
     const update = params.update;
     if (!update || typeof update !== "object") return;
-    armPromptTimeout();
+    const toolCallId = typeof update.toolCallId === "string" ? update.toolCallId : "";
+    if (update.sessionUpdate === "tool_call" && update.status === "pending") {
+      provisionalToolActivities.get(toolCallId)?.revoke();
+      provisionalToolActivities.set(toolCallId, turnCtx.beginToolActivity());
+    } else if (update.sessionUpdate === "tool_call_update" && update.status === "failed") {
+      provisionalToolActivities.get(toolCallId)?.revoke({ preserveActivityFloor: true });
+      provisionalToolActivities.delete(toolCallId);
+    } else if (update.sessionUpdate === "tool_call_update") {
+      const provisional = provisionalToolActivities.get(toolCallId);
+      if (provisional === undefined) {
+        armPromptTimeout();
+      } else {
+        provisional.commit();
+        provisionalToolActivities.delete(toolCallId);
+      }
+    } else {
+      commitProvisionalActivities();
+      armPromptTimeout();
+    }
     state.lastSessionUpdateTs = Date.now();
     turnCtx.permissionContext.observe(params.sessionId, update);
     dispatchSessionUpdate(turnCtx, update);
@@ -2627,10 +3049,12 @@ function createHeartbeatTimer(
   serverAliveRef: { current: boolean },
   sessionId: string,
   adapterKind: string,
+  capturePort: CapturePort | undefined,
 ): ReturnType<typeof setInterval> {
   return setInterval(() => {
     if (!serverAliveRef.current) return;
     if (Date.now() - state.lastSessionUpdateTs < 45_000) return;
+    capturePort?.emit({ kind: "agent_heartbeat" });
     emitLifecycle(input, "agent.heartbeat", {
       adapter: adapterKind,
       idle_ms: Date.now() - state.lastSessionUpdateTs,
@@ -2646,12 +3070,16 @@ function handleSessionCreated(args: {
   client: StdioAcpClient;
   state: DispatchState;
   dispatchStartTs: number;
+  loadSession: boolean;
 }): string {
   args.state.frameworkOverheadMs = Date.now() - args.dispatchStartTs;
+  // load_session tells a later follow-up turn whether this session can be
+  // resumed with session/load.
   emitLifecycle(args.input, "acp.session.start", {
     adapter: args.adapterKind,
     session_id: args.session.sessionId,
     framework_overhead_ms: args.state.frameworkOverheadMs,
+    load_session: args.loadSession,
   });
   registerHandoffInjector(args.input, args.client, args.session.sessionId);
   return args.session.sessionId;
@@ -2670,6 +3098,15 @@ function buildDispatchDoneEvent(
   promptResponse: AcpPromptResponse | null,
   input: DispatchInput,
 ): DispatchEvent {
+  const stop = promptResponse?.stopReason;
+  if (
+    stop === "max_tokens" ||
+    ((stop === "cancelled" || input.signal.aborted) && state.accumulatedText.length > 0)
+  ) {
+    throw new IncompleteTurnError(
+      `ACP turn incomplete (${stop === "max_tokens" ? stop : "cancelled"})`,
+    );
+  }
   const resolved = resolveFinalResponseText(state);
   if (resolved.drift) {
     const handoffId = input.handoff_id ?? input.eventContext?.handoffId ?? "unknown";

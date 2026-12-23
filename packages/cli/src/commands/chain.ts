@@ -13,7 +13,7 @@ function defaultPrint(line: string): void {
   process.stdout.write(`${line}\n`);
 }
 
-function resolveDaemon(storageRoot: string): { baseUrl: string; token: string } {
+export function resolveDaemon(storageRoot: string): { baseUrl: string; token: string } {
   const port = Number(readFileSync(join(storageRoot, "port"), "utf8").trim());
   const token = readFileSync(join(storageRoot, "token"), "utf8").trim();
   if (!Number.isInteger(port) || port < 1 || port > 65535) {

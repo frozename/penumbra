@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { buildSummaryLine, parseCliArgs } from "./t2-crash-repro.ts";
+import { buildSummaryLine, parseCliArgs } from "./t2-crash-repro.js";
 
 test("parseCliArgs accepts parent runtimes and stub flag", () => {
   const parsed = parseCliArgs([
@@ -11,10 +11,12 @@ test("parseCliArgs accepts parent runtimes and stub flag", () => {
     "--stub-embed",
   ]);
 
-  expect(parsed.mode).toBe("parent");
-  expect(parsed.runtimes).toEqual(["/tmp/bun-a", "/tmp/bun-b"]);
-  expect(parsed.runsPerRuntime).toBe(2);
-  expect(parsed.stubEmbed).toBe(true);
+  expect(parsed).toEqual({
+    mode: "parent",
+    runtimes: ["/tmp/bun-a", "/tmp/bun-b"],
+    runsPerRuntime: 2,
+    stubEmbed: true,
+  });
 });
 
 test("buildSummaryLine emits one JSON object with run rows", () => {

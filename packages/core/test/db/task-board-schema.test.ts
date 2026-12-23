@@ -75,6 +75,11 @@ test("applySchema creates task board tables and indexes", () => {
     "gh_comments_synced_at",
     "gh_create_status",
     "gh_create_error",
+    "attribution_json",
+    "attribution_session",
+    "attribution_run",
+    "idempotency_key",
+    "idempotency_request_hash",
   ]);
   expect(tasksCols.map((col) => col.type)).toEqual([
     "TEXT",
@@ -107,6 +112,11 @@ test("applySchema creates task board tables and indexes", () => {
     "TEXT",
     "TEXT",
     "INTEGER",
+    "TEXT",
+    "TEXT",
+    "TEXT",
+    "TEXT",
+    "TEXT",
     "TEXT",
     "TEXT",
   ]);

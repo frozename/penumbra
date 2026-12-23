@@ -38,7 +38,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  process.env.AGENTCHAT_CONFIG = oldAgentchatConfig;
+  if (oldAgentchatConfig === undefined) delete process.env.AGENTCHAT_CONFIG;
+  else process.env.AGENTCHAT_CONFIG = oldAgentchatConfig;
   rmSync(storageRoot, { recursive: true, force: true });
   rmSync(agentchatDir, { recursive: true, force: true });
   rmSync(claudeUserDir, { recursive: true, force: true });

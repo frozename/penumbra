@@ -30,6 +30,7 @@ function makeMocks(): { daemon: DaemonClient; mocks: Mocks } {
       diff_against_main: "",
       branch_log: "",
       base_ref: "origin/main",
+      base_scope: "task",
       base_fallback: false,
       base_attempted_ref: "origin/main",
       base_fallback_reason: null,
@@ -67,6 +68,8 @@ test("worktree_inspect description names base_ref and every base fallback reason
   const description = TOOL_REGISTRY.worktree_inspect?.descriptor.description ?? "";
   for (const term of [
     "base_ref",
+    "base_scope",
+    "stage/",
     "base_attempted_ref",
     "base_fallback_reason",
     "unresolvable",
@@ -194,9 +197,16 @@ test("worktree.inspect drops a malformed partial and keeps code and message", as
 
 test("worktree.inspect passes the base fallback fields in the partial through", async () => {
   for (const partial of [
-    { ...PARTIAL, base_fallback: false, base_attempted_ref: "main", base_fallback_reason: null },
     {
       ...PARTIAL,
+      base_scope: "task",
+      base_fallback: false,
+      base_attempted_ref: "main",
+      base_fallback_reason: null,
+    },
+    {
+      ...PARTIAL,
+      base_scope: "fallback",
       base_fallback: true,
       base_attempted_ref: "feature/base",
       base_fallback_reason: "unresolvable",

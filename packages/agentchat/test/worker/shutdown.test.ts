@@ -191,3 +191,36 @@ describe("createWorkerShutdown", () => {
     expect(source).toContain("process.exit(1)");
   });
 });
+
+test("kills mutation removing the reconcile shutdown abort or failing to await its cleanup", async () => {
+  const controller = new AbortController();
+  let cleaned = false;
+  const pending = new Promise<void>((resolve) => {
+    controller.signal.addEventListener("abort", () => {
+      setTimeout(() => {
+        cleaned = true;
+        resolve();
+      }, 20);
+    });
+  });
+  const shutdown = createWorkerShutdown({
+    log: { info: noop },
+    controlAbort: { abort: noop },
+    prewarmAbort: { abort: noop },
+    reconcileAbort: controller,
+    reconcileIdle: () => pending,
+    heartbeatLoop: { stop: noop },
+    shutdownAllAcpWarmPools: noop,
+    eventSource: { stop: noopAsync },
+    permissionDaemonClient: { stop: noop },
+    dispatcher: { stop: noop, idle: noopAsync },
+    eventQueue: { stop: noopAsync },
+    exit: () => {
+      expect(cleaned).toBe(true);
+    },
+    shutdownTimeoutMs: 100,
+  });
+  await shutdown("SIGTERM");
+  expect(controller.signal.aborted).toBe(true);
+  expect(cleaned).toBe(true);
+});

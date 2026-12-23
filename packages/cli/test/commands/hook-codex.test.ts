@@ -549,3 +549,32 @@ test("the real CLI emits one event-valid JSON advisory for malformed, oversized,
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// #713 r16: a hook firing inside a dispatch posts that agent's session
+// content; it must declare the ambient handoff so the daemon can stamp the
+// session's provenance when the dispatch requires t1 isolation.
+test("a codex hook inside a dispatch declares the ambient handoff on its observation", async () => {
+  const daemon = daemonFiles();
+  try {
+    const seen: { path: string; ambient: string | null }[] = [];
+    const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      seen.push({
+        path: new URL(url).pathname,
+        ambient: new Headers(init?.headers).get("x-penumbra-handoff-id"),
+      });
+      return await Promise.resolve(Response.json({ ok: true, event_id: "event-1" }));
+    }) as typeof fetch;
+    await runCodexHook({
+      storageRoot: daemon.root,
+      rawEvent: JSON.stringify(event("SubagentStop", eventFields("SubagentStop"))),
+      sessionId: "opaque-root-session",
+      env: { PENUMBRA_HANDOFF_ID: "h-dispatch" },
+      fetchFn,
+      write: (): void => undefined,
+    });
+    expect(seen).toEqual([{ path: "/observations", ambient: "h-dispatch" }]);
+  } finally {
+    daemon.cleanup();
+  }
+});

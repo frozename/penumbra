@@ -25,10 +25,13 @@ export function defaultHeavyJobLockPath(home: string = homedir()): string {
 }
 
 export interface HeavyJobLease {
+  crossProcessHeld?: () => boolean;
   release(): Promise<void>;
 }
 
 export interface AcquireOptions {
+  /** Refuse the usual local-only fallback when no host lease was obtained. */
+  requireCrossProcess?: boolean;
   timeoutMs: number;
   signal?: AbortSignal;
 }
@@ -222,8 +225,16 @@ export class HeavyJobLock {
       }
       leaseDb = res;
     }
+    if (opts.requireCrossProcess && !helper && !leaseDb) {
+      this.mutex.release();
+      return null;
+    }
     let released = false;
     return {
+      crossProcessHeld: () =>
+        !released &&
+        (leaseDb !== null ||
+          (helper !== null && helper.exitCode === null && helper.signalCode === null)),
       release: async (): Promise<void> => {
         if (released) return;
         released = true;
@@ -272,7 +283,7 @@ export class HeavyJobLock {
         if (!isSqliteBusy(err)) {
           this.log.warn(
             { path: dbPath, err: String(err) },
-            "heavy-job sqlite lock failed; serializing in-process only for this job",
+            "heavy-job sqlite lock failed; host lease unavailable",
           );
           db.close();
           return null;
@@ -357,10 +368,7 @@ export class HeavyJobLock {
     if (outcome === "locked") return helper;
     helper.kill("SIGKILL");
     if (outcome === "timeout") return "timeout";
-    this.log.warn(
-      { path: this.path },
-      "heavy-job flock helper failed; serializing in-process only for this job",
-    );
+    this.log.warn({ path: this.path }, "heavy-job flock helper failed; host lease unavailable");
     return null;
   }
 }

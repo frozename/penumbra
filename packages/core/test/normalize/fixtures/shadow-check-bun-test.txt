@@ -1,0 +1,13 @@
+packages/core/test/db/shadow-pairs.test.ts:
+✓ writes and reads a shadow pair [3ms]
+✓ enforces the class CHECK constraint [1ms]
+✓ round-trips a deferred sandbox side [1ms]
+✓ keeps overhead null when a side has no duration [1ms]
+(fail) computes sandbox overhead from both durations [2ms]
+(fail) rejects a negative sandbox duration [1.52s]
+ 4 pass
+ 2 fail
+ 1 skip
+ 0 todo
+ 41 expect() calls
+Ran 7 tests across 1 file. [120.00ms]

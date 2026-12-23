@@ -1,11 +1,15 @@
-import { describe, expect, test } from "bun:test";
+import { FsPathError } from "@penumbra/core";
+import { describe, expect, test, vi } from "bun:test";
 import { createHash } from "node:crypto";
+import * as fs from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import { mkdir, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import { DEFAULT_SANDBOX_CONFIG, type SandboxConfig } from "@src/worker/sandbox-config.js";
 import { SandboxUnavailableError } from "@src/worker/sandbox-spawn.js";
+import type { ResolvedRemoteHeavyConfig } from "@src/worker/testhost-executor.js";
 import {
   EditAmbiguousError,
   EditMissError,
@@ -56,6 +60,18 @@ interface TerminalSpawnedPayload {
   handoff_id: string;
 }
 
+interface TerminalExitedPayload {
+  terminal_id: string;
+  exit_code: number;
+  signal: string | null;
+  output_bytes: number;
+  output_truncated: boolean;
+  duration_ms: number;
+  handoff_id: string;
+  executor?: string;
+  executor_fallback_reason?: string;
+}
+
 function asSpawnedPayload(p: unknown): TerminalSpawnedPayload {
   return p as TerminalSpawnedPayload;
 }
@@ -70,6 +86,10 @@ function asEditPayload(p: unknown): FsEditAppliedPayload {
 
 function asKilledPayload(p: unknown): TerminalKilledPayload {
   return p as TerminalKilledPayload;
+}
+
+function asExitedPayload(p: unknown): TerminalExitedPayload {
+  return p as TerminalExitedPayload;
 }
 
 const noop = (): void => {
@@ -128,6 +148,39 @@ async function withCustomSandboxedExecutor(
     logger: { warn: noop, info: noop, debug: noop, error: noop },
     handoffId: "h-test",
     dispatchId: "d-test",
+  });
+
+  try {
+    await fn({ executor, events });
+  } finally {
+    await executor.dispose();
+    await rm(worktreeRoot, { recursive: true, force: true });
+  }
+}
+
+async function withRemoteHeavyExecutor(
+  opts: {
+    remoteHeavy: () => ResolvedRemoteHeavyConfig | null;
+    sandboxPath: string;
+  },
+  fn: (ctx: { executor: WriteToolsExecutor; events: CapturedEvent[] }) => Promise<void>,
+): Promise<void> {
+  const worktreeRoot = await mkdtemp(join(tmpdir(), "phase1d-remote-term-"));
+  const events: CapturedEvent[] = [];
+  const executor = new WriteToolsExecutor({
+    worktreeRoot,
+    permissionCallback: (): Promise<"approve"> => Promise.resolve("approve"),
+    auditEmitter: {
+      emit: (type, payload): Promise<void> => {
+        events.push({ type, payload });
+        return Promise.resolve();
+      },
+    },
+    sandboxConfig: { ...DEFAULT_SANDBOX_CONFIG, path: opts.sandboxPath },
+    logger: { warn: noop, info: noop, debug: noop, error: noop },
+    handoffId: "h-test",
+    dispatchId: "d-test",
+    remoteHeavy: opts.remoteHeavy,
   });
 
   try {
@@ -203,6 +256,115 @@ describe("WriteToolsExecutor.writeTextFile", () => {
         OutsideWorktreeError,
       );
       expect(events.some((e) => e.type === "fs.write_applied")).toBe(false);
+    });
+  });
+
+  test("a garbage-collected worktree surfaces FsPathError worktree_missing", async () => {
+    await withSandboxedExecutor(async ({ executor, worktreeRoot }) => {
+      await rm(worktreeRoot, { recursive: true, force: true });
+      const err = await captureRejection(
+        executor.writeTextFile(
+          { path: "file.txt", content: "x" },
+          {
+            toolName: "fs.write_text_file",
+            rawInput: {},
+            dispatchId: "d-test",
+          },
+        ),
+      );
+
+      expect(err).toBeInstanceOf(FsPathError);
+      expect((err as FsPathError).code).toBe("worktree_missing");
+    });
+  });
+
+  test("resolveMissingPath maps a racing worktree realpath failure to worktree_missing", async () => {
+    await withSandboxedExecutor(async ({ executor, worktreeRoot }) => {
+      const originalRealpath = fsPromises.realpath;
+      let worktreeRealpaths = 0;
+      function racingRealpath(input: fs.PathLike): Promise<string>;
+      function racingRealpath(
+        input: fs.PathLike,
+        options: fs.BufferEncodingOption,
+      ): Promise<Buffer<ArrayBuffer>>;
+      function racingRealpath(
+        input: fs.PathLike,
+        options?: fs.ObjectEncodingOptions | BufferEncoding | null,
+      ): Promise<string | Buffer>;
+      function racingRealpath(input: fs.PathLike): Promise<string | Buffer<ArrayBuffer>> {
+        if (String(input) === resolve(worktreeRoot)) {
+          worktreeRealpaths += 1;
+          if (worktreeRealpaths > 1) {
+            return Promise.reject(Object.assign(new Error("gone"), { code: "ENOENT" }));
+          }
+        }
+        return originalRealpath(input);
+      }
+      const realpathSpy = vi.spyOn(fsPromises, "realpath").mockImplementation(racingRealpath);
+      try {
+        const err = await captureRejection(
+          executor.writeTextFile(
+            { path: "missing/file.txt", content: "x" },
+            {
+              toolName: "fs.write_text_file",
+              rawInput: {},
+              dispatchId: "d-test",
+            },
+          ),
+        );
+
+        expect(worktreeRealpaths).toBeGreaterThan(1);
+        expect(err).toBeInstanceOf(FsPathError);
+        expect((err as FsPathError).code).toBe("worktree_missing");
+      } finally {
+        realpathSpy.mockRestore();
+      }
+    });
+  });
+
+  test("parent auto-create maps the second worktree realpath failure to worktree_missing", async () => {
+    await withSandboxedExecutor(async ({ executor, worktreeRoot }) => {
+      await mkdir(join(worktreeRoot, "real-dir"), { recursive: true });
+      await symlink(join(worktreeRoot, "real-dir"), join(worktreeRoot, "link"), "dir");
+      const originalRealpath = fsPromises.realpath;
+      let worktreeRealpaths = 0;
+      function racingRealpath(input: fs.PathLike): Promise<string>;
+      function racingRealpath(
+        input: fs.PathLike,
+        options: fs.BufferEncodingOption,
+      ): Promise<Buffer<ArrayBuffer>>;
+      function racingRealpath(
+        input: fs.PathLike,
+        options?: fs.ObjectEncodingOptions | BufferEncoding | null,
+      ): Promise<string | Buffer>;
+      function racingRealpath(input: fs.PathLike): Promise<string | Buffer<ArrayBuffer>> {
+        if (String(input) === resolve(worktreeRoot)) {
+          worktreeRealpaths += 1;
+          if (worktreeRealpaths > 2) {
+            return Promise.reject(Object.assign(new Error("gone"), { code: "ENOENT" }));
+          }
+        }
+        return originalRealpath(input);
+      }
+      const realpathSpy = vi.spyOn(fsPromises, "realpath").mockImplementation(racingRealpath);
+      try {
+        const err = await captureRejection(
+          executor.writeTextFile(
+            { path: "link/missing/file.txt", content: "x" },
+            {
+              toolName: "fs.write_text_file",
+              rawInput: {},
+              dispatchId: "d-test",
+            },
+          ),
+        );
+
+        expect(worktreeRealpaths).toBe(3);
+        expect(err).toBeInstanceOf(FsPathError);
+        expect((err as FsPathError).code).toBe("worktree_missing");
+      } finally {
+        realpathSpy.mockRestore();
+      }
     });
   });
 
@@ -456,6 +618,63 @@ describe("WriteToolsExecutor.terminal* (one-shot)", () => {
     });
   });
 
+  test("terminal.exited carries the executor and the fallback reason when a check ran", async () => {
+    // Kills mutation: "drop executor fields from the terminal.exited audit payload".
+    const binRoot = await mkdtemp(join(tmpdir(), "phase1d-remote-bin-"));
+    try {
+      const bunDir = join(binRoot, "bin");
+      await mkdir(bunDir, { recursive: true });
+      fs.writeFileSync(join(bunDir, "bun"), "#!/bin/sh\necho local-bun\nexit 0\n", {
+        mode: 0o755,
+      });
+      const successClient = join(binRoot, "fake-success");
+      fs.writeFileSync(successClient, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const deferClient = join(binRoot, "fake-defer");
+      fs.writeFileSync(
+        deferClient,
+        "#!/bin/sh\necho 'testhost-run: DEFER saturated' >&2\nexit 75\n",
+        { mode: 0o755 },
+      );
+
+      const configFor = (client: string): ResolvedRemoteHeavyConfig => ({
+        backend: "testhost",
+        command: [client],
+        terminals: true,
+        reconciler: true,
+        deadlineSlackMs: 100,
+      });
+      let client = successClient;
+
+      await withRemoteHeavyExecutor(
+        {
+          remoteHeavy: (): ResolvedRemoteHeavyConfig => configFor(client),
+          sandboxPath: `${bunDir}:${DEFAULT_SANDBOX_CONFIG.path}`,
+        },
+        async ({ executor, events }) => {
+          const ctx = { toolName: "terminal.create", rawInput: {}, dispatchId: "d-test" };
+          const remote = await executor.terminalCreate({ argv: ["bun", "test", "x"] }, ctx);
+          await executor.terminalWaitForExit({ terminal_id: remote.terminal_id });
+          const exitedRemote = events.find((e) => e.type === "terminal.exited");
+          expect(exitedRemote).toBeDefined();
+          const remotePayload = asExitedPayload(exitedRemote?.payload);
+          expect(remotePayload.executor).toBe("testhost");
+          expect(remotePayload.executor_fallback_reason).toBeUndefined();
+
+          client = deferClient;
+          const fellBack = await executor.terminalCreate({ argv: ["bun", "test", "x"] }, ctx);
+          await executor.terminalWaitForExit({ terminal_id: fellBack.terminal_id });
+          const exitedFallback = events.filter((e) => e.type === "terminal.exited")[1];
+          expect(exitedFallback).toBeDefined();
+          const fallbackPayload = asExitedPayload(exitedFallback?.payload);
+          expect(fallbackPayload.executor).toBe("local");
+          expect(fallbackPayload.executor_fallback_reason).toBe("defer:saturated");
+        },
+      );
+    } finally {
+      await rm(binRoot, { recursive: true, force: true });
+    }
+  });
+
   test("terminal.spawned env_keys reflects LANG/LC_ALL when set on host", async () => {
     const priorLang = process.env.LANG;
     const priorLcAll = process.env.LC_ALL;
@@ -602,6 +821,68 @@ describe("WriteToolsExecutor.terminal* (one-shot)", () => {
       );
       expect(events.some((e) => e.type === "terminal.spawned")).toBe(false);
     });
+  });
+
+  test("default and dot terminal cwd surface worktree_missing after the worktree is removed", async () => {
+    for (const cwd of [undefined, "."] as const) {
+      await withSandboxedExecutor(async ({ executor, worktreeRoot }) => {
+        await rm(worktreeRoot, { recursive: true, force: true });
+        const err = await captureRejection(
+          executor.terminalCreate(
+            { argv: ["echo", "x"], ...(cwd === undefined ? {} : { cwd }) },
+            {
+              toolName: "terminal.create",
+              rawInput: {},
+              dispatchId: "d-test",
+            },
+          ),
+        );
+
+        expect(err).toBeInstanceOf(FsPathError);
+        expect((err as FsPathError).code).toBe("worktree_missing");
+      });
+    }
+  });
+
+  test("default terminal cwd remains the spelled worktree root under a symlinked root", async () => {
+    const fixtureRoot = await mkdtemp(join(tmpdir(), "wte-symlinked-root-"));
+    const realWorktree = join(fixtureRoot, "real-worktree");
+    const symlinkedWorktree = join(fixtureRoot, "linked-worktree");
+    await mkdir(realWorktree, { recursive: true });
+    await symlink(realWorktree, symlinkedWorktree, "dir");
+    const events: CapturedEvent[] = [];
+    const executor = new WriteToolsExecutor({
+      worktreeRoot: symlinkedWorktree,
+      permissionCallback: (): Promise<"approve"> => Promise.resolve("approve"),
+      auditEmitter: {
+        emit: (type, payload): Promise<void> => {
+          events.push({ type, payload });
+          return Promise.resolve();
+        },
+      },
+      sandboxConfig: { ...DEFAULT_SANDBOX_CONFIG },
+      logger: { warn: noop, info: noop, debug: noop, error: noop },
+      handoffId: "h-test",
+      dispatchId: "d-test",
+    });
+
+    try {
+      const { terminal_id } = await executor.terminalCreate(
+        { argv: ["echo", "ok"] },
+        {
+          toolName: "terminal.create",
+          rawInput: {},
+          dispatchId: "d-test",
+        },
+      );
+
+      expect(executor.__oneShotTerminals.get(terminal_id)?.cwd).toBe(symlinkedWorktree);
+      await executor.terminalWaitForExit({ terminal_id });
+      await executor.terminalRelease({ terminal_id });
+    } finally {
+      await executor.dispose();
+      await rm(fixtureRoot, { recursive: true, force: true });
+    }
   });
 
   test("release before wait_for_exit cleans up running process", async () => {

@@ -1,3 +1,6 @@
+import type { Attribution } from "@penumbra/api-contract";
+import type { StartIdempotencyClaim } from "@penumbra/core/idempotency";
+
 import {
   type AgentDescriptor,
   AgentTaskTypeSchema,
@@ -14,6 +17,18 @@ import { z } from "zod";
 import { orchestrateOneTask } from "../maestro/orchestrate-one-task.js";
 import { json } from "./_helpers.js";
 import { chainStartInternal } from "./chains.js";
+import {
+  ambientStarterRequirement,
+  recordIsolationRequirement,
+  t1AmbientRouteRefusal,
+  withAmbientIsolationRequirement,
+} from "./isolation-requirement.js";
+import {
+  readStartAttribution,
+  resolveTaskAttribution,
+  withAcceptedAttribution,
+} from "./start-attribution.js";
+import { startIdempotently } from "./start-idempotency.js";
 
 function isEnvTruthy(value: string | undefined): boolean {
   if (value === undefined) return false;
@@ -108,6 +123,10 @@ export async function maestroSessionStartRoute(
       400,
     );
   }
+  // #713 r16: binding a maestro session to a chain handoff decides which
+  // branch plan-runtime builds downstream work on; a t1 caller may not.
+  const isolationRefusal = t1AmbientRouteRefusal(req, services, "maestro_session_start");
+  if (isolationRefusal) return isolationRefusal;
   const parsed = StartMaestroSessionRequestSchema.safeParse(body);
   if (!parsed.success) {
     return json(
@@ -204,20 +223,28 @@ export async function maestroSessionStartRoute(
   }
 }
 
-export async function maestroSessionStartAdhocRoute(
-  req: Request,
-  services: Services,
-): Promise<Response> {
-  const body = await safeJson(req);
-  if (body === null) {
-    return json(
-      { error: { code: "invalid_json", message: "request body was not valid JSON" } },
-      400,
-    );
+type StartAdhocBody =
+  | {
+      ok: true;
+      data: z.infer<typeof StartAdhocMaestroSessionRequestSchema>;
+      attribution: Attribution | null;
+    }
+  | { ok: false; response: Response };
+
+function parseStartAdhocBody(req: Request, body: unknown, services: Services): StartAdhocBody {
+  // #714: the envelope is set aside before the strict body schema; the filed
+  // task stores it and the chain started for that task inherits it.
+  const attribution = readStartAttribution(req, body, services);
+  if (!attribution.ok) return attribution;
+  const parsed = StartAdhocMaestroSessionRequestSchema.safeParse(
+    withAcceptedAttribution(body, null),
+  );
+  if (parsed.success) {
+    return { ok: true, data: parsed.data, attribution: attribution.attribution };
   }
-  const parsed = StartAdhocMaestroSessionRequestSchema.safeParse(body);
-  if (!parsed.success) {
-    return json(
+  return {
+    ok: false,
+    response: json(
       {
         error: {
           code: "validation_error",
@@ -229,8 +256,35 @@ export async function maestroSessionStartAdhocRoute(
         },
       },
       400,
+    ),
+  };
+}
+
+export async function maestroSessionStartAdhocRoute(
+  req: Request,
+  services: Services,
+): Promise<Response> {
+  const body = await safeJson(req);
+  if (body === null) {
+    return json(
+      { error: { code: "invalid_json", message: "request body was not valid JSON" } },
+      400,
     );
   }
+  // #715: the filed task holds the key (task_file namespace).
+  return await startIdempotently(req, services, "maestro.sessions.adhoc", body, (claim) =>
+    startAdhocSession(req, body, services, claim),
+  );
+}
+
+async function startAdhocSession(
+  req: Request,
+  body: unknown,
+  services: Services,
+  idempotency: StartIdempotencyClaim | null,
+): Promise<Response> {
+  const parsed = parseStartAdhocBody(req, body, services);
+  if (!parsed.ok) return parsed.response;
 
   const configAgents = getConfigAgents(services);
   const knownAgents = getKnownAgents(services, configAgents);
@@ -272,6 +326,7 @@ export async function maestroSessionStartAdhocRoute(
       now: (): number => services.clock().getTime(),
       resolveAgent,
       maestroSessions,
+      attributionEnabled: (): boolean => services.settings.startAttribution,
     });
 
   const maestroCwd = getMaestroCwd(services);
@@ -312,26 +367,52 @@ export async function maestroSessionStartAdhocRoute(
     );
   }
 
-  const created = taskWriter.file({
-    prompt: parsed.data.message,
-    project_id: resolvedProject.project_id,
-    kind: "orchestrate",
-    eligibility: { allow_agents: [parsed.data.agent_id] },
-    bounds: {
-      wall_clock_ms: parsed.data.wall_clock_budget_ms,
-      cost_cents: parsed.data.cost_budget_cents,
-      max_sub_dispatches: parsed.data.sub_dispatch_budget,
-    },
-    created_by_kind: "human",
-    created_by_id: "maestro.session.start_adhoc",
-  });
+  // #713: the adhoc session's chain is started on the caller's behalf, so it
+  // inherits the caller's ambient isolation requirement (worker-held or the
+  // dispatch its MCP declares), strongest-wins.
+  const ambientRequirement = ambientStarterRequirement(req, services);
 
+  const created = taskWriter.file(
+    {
+      prompt: parsed.data.message,
+      project_id: resolvedProject.project_id,
+      kind: "orchestrate",
+      eligibility: { allow_agents: [parsed.data.agent_id] },
+      bounds: {
+        wall_clock_ms: parsed.data.wall_clock_budget_ms,
+        cost_cents: parsed.data.cost_budget_cents,
+        max_sub_dispatches: parsed.data.sub_dispatch_budget,
+      },
+      created_by_kind: "human",
+      created_by_id: "maestro.session.start_adhoc",
+    },
+    {
+      attribution: resolveTaskAttribution(services, null, parsed.attribution),
+      idempotency,
+      // #713 r15: the filed task must carry the ambient requirement too, not
+      // just the inline chain — a later dispatch of the same task (lease
+      // released, reactor backlog) would otherwise run unconstrained.
+      beforePublish: (filedTaskId): void => {
+        if (ambientRequirement === null || ambientRequirement === "none") return;
+        recordIsolationRequirement(
+          services,
+          filedTaskId,
+          ambientRequirement,
+          services.clock().toISOString(),
+        );
+      },
+    },
+  );
   const dispatched = await orchestrateOneTask(created.task_id, {
     db: services.db,
     sessions: maestroSessions,
     taskWriter,
     chainStart: async (input) => {
-      const response = await chainStartInternal(input, services, { applyMaestroBudgetGate: false });
+      const response = await chainStartInternal(
+        withAmbientIsolationRequirement(input, ambientRequirement),
+        services,
+        { applyMaestroBudgetGate: false },
+      );
       if (!response.ok) {
         const bodyText = await response.text();
         let errorBody: Record<string, unknown> | null = null;

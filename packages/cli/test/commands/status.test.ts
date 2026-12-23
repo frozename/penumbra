@@ -228,6 +228,51 @@ describe("penumbra status provider quotas (#259)", () => {
   });
 });
 
+describe("penumbra status agentic slot visibility (penumbra#711)", () => {
+  test("status reports the held slot from the daemon's occupied quota snapshot", async () => {
+    // The same provider_quotas + seat_quotas row set that the route serves
+    // for one claimed agentic dispatch, pinned in
+    // packages/daemon/test/routes/usage-provider-quotas-agentic.test.ts:
+    // the included provider's single slot is held by the anthropic seat.
+    const daemon = fakeDaemon(
+      handoffRows([
+        {
+          handoff_id: "agentic-run-1",
+          to_agent: "included-anthropic-agent-acp",
+          status: "dispatched",
+        },
+      ]),
+      200,
+      () =>
+        Promise.resolve(
+          Response.json({
+            provider_quotas: [{ provider: "llamactl", max_in_flight: 1, in_flight: 1 }],
+            seat_quotas: [
+              {
+                seat: "included-anthropic-agent-acp",
+                provider: "llamactl",
+                max_in_flight: 1,
+                in_flight: 1,
+              },
+              {
+                seat: "included-openai-agent-acp",
+                provider: "llamactl",
+                max_in_flight: 1,
+                in_flight: 0,
+              },
+            ],
+          }),
+        ),
+    );
+    const r = await runStatus({ storageRoot: dir, fetchImpl: daemon.fetchImpl });
+    expect(r.status).toBe("running");
+    expect(r.provider_quotas).toEqual({
+      ok: true,
+      quotas: [{ provider: "llamactl", max_in_flight: 1, in_flight: 1 }],
+    });
+  });
+});
+
 describe("penumbra status last claim (#259)", () => {
   test("a running daemon reports the last claim timestamp", async () => {
     const daemon = fakeDaemon(handoffRows([]), 200, undefined, () =>
@@ -315,4 +360,29 @@ describe("penumbra status last claim (#259)", () => {
     expect(r.last_claim).toBeUndefined();
     expect(daemon.calls.map((c) => new URL(c.url).pathname)).toEqual(["/metrics"]);
   });
+});
+
+test("#258: status includes admission from metrics and tolerates older daemons", async () => {
+  const daemon = fakeDaemon(handoffRows([]));
+  const worker_admission = [
+    {
+      worker_id: "w",
+      floor_gib: 20,
+      available_gib: 5,
+      explicit: false,
+      sampled_at_ms: 123,
+      last_wait: null,
+    },
+  ];
+  const result = await runStatus({
+    storageRoot: dir,
+    fetchImpl: (url, init) =>
+      url.endsWith("/metrics")
+        ? Promise.resolve(Response.json({ ...METRICS, worker_admission }))
+        : daemon.fetchImpl(url, init),
+  });
+  expect(result.worker_admission).toEqual(worker_admission);
+  expect(
+    (await runStatus({ storageRoot: dir, fetchImpl: daemon.fetchImpl })).worker_admission,
+  ).toBeUndefined();
 });

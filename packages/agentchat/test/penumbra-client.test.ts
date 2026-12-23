@@ -1168,3 +1168,42 @@ test("reconcileDispatchOrphans without opts posts {worker_id} exactly as before"
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("#258: the client sends the admission sample on the worker heartbeat", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pen-admission-"));
+  try {
+    writeFileSync(join(root, "port"), "1");
+    writeFileSync(join(root, "token"), "fixture");
+    const requests: unknown[] = [];
+    const fetchImpl: FetchImpl = async (input, init) => {
+      const req = toRequest(input, init);
+      if (new URL(req.url).pathname === "/worker/register")
+        return Response.json({ worker_id: "w", worker_token: "worker-fixture" });
+      requests.push({
+        path: new URL(req.url).pathname,
+        body: await req.json(),
+        auth: req.headers.get("authorization"),
+      });
+      return Response.json({ ok: true });
+    };
+    const client = new PenumbraClient({ storageRoot: root, fetch: fetchImpl as typeof fetch });
+    await client.registerWorker({ worker_id: "w" });
+    const admission = {
+      floor_gib: 8,
+      explicit: true,
+      available_gib: null,
+      sampled_at_ms: 123,
+      last_wait: null,
+    };
+    await client.postHeartbeat("w", undefined, admission);
+    expect(requests).toEqual([
+      {
+        path: "/worker/heartbeat",
+        auth: "Bearer worker-fixture",
+        body: { worker_id: "w", admission },
+      },
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -35,6 +35,8 @@ export function costRecentHandler(
 
 type CostRecentShape = {
   handoff_count: number;
+  // Optional: a daemon older than the field omits it.
+  total_tokens_output?: number;
   window: { from: string; to: string };
   by_provider: {
     provider: string | null;
@@ -46,8 +48,12 @@ type CostRecentShape = {
 };
 
 function formatCostRecent(out: CostRecentShape): string {
+  const tokensOutput =
+    typeof out.total_tokens_output === "number"
+      ? `  tokens_output=${String(out.total_tokens_output)}`
+      : "";
   const lines = [
-    `● cost.recent  providers=${String(out.by_provider.length)}  handoffs=${String(out.handoff_count)}  window=${out.window.from}..${out.window.to}`,
+    `● cost.recent  providers=${String(out.by_provider.length)}  handoffs=${String(out.handoff_count)}${tokensOutput}  window=${out.window.from}..${out.window.to}`,
   ];
   for (const providerRow of out.by_provider) {
     const pressureSummary = formatPressure(providerRow.subscription_pressure);

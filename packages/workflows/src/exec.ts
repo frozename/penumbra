@@ -14,6 +14,7 @@ import {
   type NextSessionPromptMode,
   taskOutput,
 } from "./outputs/index.js";
+import { type AmbientIsolationRequirement } from "./outputs/task.js";
 import { resolveTemplateVars, type TemplateVarContext } from "./template-vars.js";
 import { renderTemplate } from "./template.js";
 
@@ -54,6 +55,12 @@ export type ExecuteOpts = {
   };
   templateCtx?: TemplateVarContext;
   repoRoot?: string;
+  /**
+   * #713: the run's ambient isolation context, carried onto task sinks so an
+   * orchestrate task filed by the run inherits the starter's requirement.
+   */
+  ambientHandoffId?: string;
+  ambientIsolationRequirement?: AmbientIsolationRequirement;
 };
 
 export type WorkflowFn<TArgs = Record<string, unknown>> = (
@@ -224,7 +231,7 @@ async function handleTaskSink(
   artifacts: string[],
   warnings: string[],
 ): Promise<SinkOutcome> {
-  const { storageRoot, spec, tplCtx } = octx;
+  const { storageRoot, spec, tplCtx, opts } = octx;
   const r = await taskOutput(sink, {
     storageRoot,
     workflow: {
@@ -236,6 +243,10 @@ async function handleTaskSink(
     sessionStart: tplCtx.sessionStart,
     tz: tplCtx.tz,
     filePath: tplCtx.filePath,
+    ...(opts.ambientHandoffId === undefined ? {} : { ambientHandoffId: opts.ambientHandoffId }),
+    ...(opts.ambientIsolationRequirement === undefined
+      ? {}
+      : { ambientIsolationRequirement: opts.ambientIsolationRequirement }),
   });
   warnings.push(...r.warnings);
   if (r.taskId) {

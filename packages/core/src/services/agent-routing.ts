@@ -382,13 +382,14 @@ export const SUCCESS_OUTCOME_VALUES = [
   "pr_opened",
   "merged_with_concerns",
   "completed_with_output",
+  "red_confirmed",
 ] as const;
 // Single source for outcomes that should NOT count toward success_rate
 // denominators. The SQL summary path (buildRecommendations) and the in-memory
 // rank path (rowOutcomeBucket + the visibleRows filter in buildRank) must
 // derive from this array — change it here, never inline, or the two paths
 // diverge on which seats appear in the ranked pool.
-export const NEUTRAL_OUTCOME_VALUES = ["no_changes", "bypassed"] as const;
+export const NEUTRAL_OUTCOME_VALUES = ["no_changes", "bypassed", "cancelled"] as const;
 export const ENVIRONMENT_FAILURE_VALUE = "y" as const;
 export const GATE_OUTCOME_PASS_VALUES = ["passed", "skipped"] as const;
 
@@ -488,6 +489,7 @@ function rowOutcomeScore(row: PerformanceRow): number {
     case "merged":
     case "pr_opened":
     case "completed_with_output":
+    case "red_confirmed":
       return 1;
     case "merged_with_concerns":
       return 0.85;
@@ -502,6 +504,7 @@ function rowOutcomeScore(row: PerformanceRow): number {
       return 0;
     case "no_changes":
     case "bypassed":
+    case "cancelled":
       return 0.5;
     default:
       return 0;
@@ -846,6 +849,23 @@ function isOverPressure(
     if (excludedKeys.has(pressureSnapshotKey(snapshot))) return false;
     return snapshot.used_pct >= 90 || snapshot.source_kind === "cooldown";
   });
+}
+
+// #298: a cooldown snapshot is an explicit "this provider refuses work until
+// resets_at", unlike soft usage pressure. Same exclusion rule as isOverPressure
+// (allowlisted stale/expired groups fail open), scoped to source_kind cooldown.
+export function isUnderCooldown(
+  provider: string,
+  pressureSnapshot?: RouteAgentInput["applyPressure"],
+): boolean {
+  if (!pressureSnapshot) return false;
+  const excludedKeys = buildPressureExcludedKeys(pressureSnapshot);
+  return pressureSnapshot.snapshots.some(
+    (snapshot) =>
+      snapshot.provider === provider &&
+      snapshot.source_kind === "cooldown" &&
+      !excludedKeys.has(pressureSnapshotKey(snapshot)),
+  );
 }
 
 export function isTextOnlyAdapter(adapter: string | undefined | null): boolean {
@@ -1337,20 +1357,25 @@ function chooseSingle(
           defaultAgent ?? null,
           roleAgents[0] ?? null,
         ];
-  const candidateOrder = hasBiases
-    ? [...legacyCandidateOrder, ...roleAgents]
-    : legacyCandidateOrder;
-
-  const isBiasExcluded = (agentName: string): boolean => {
-    if (!hasBiases) return false;
+  const providerOf = (agentName: string): string | null => {
     const agent = input.agentchatConfig?.agents.find((candidate) => candidate.name === agentName);
-    const provider = agent ? resolveProvider(agent) : null;
-    return resolveBiasEffect(agentName, provider, input.activeBiases).exclude;
+    return agent ? resolveProvider(agent) : null;
   };
+  // A cooled-down seat must not starve the route: when one is present the whole
+  // roster becomes a fallback tail, as it already is under biases. Soft usage
+  // pressure keeps the legacy order byte-identical.
+  const hasCooldown = roleAgents.some((agentName) => {
+    const provider = providerOf(agentName);
+    return provider !== null && isUnderCooldown(provider, input.applyPressure);
+  });
+  const candidateOrder =
+    hasBiases || hasCooldown ? [...legacyCandidateOrder, ...roleAgents] : legacyCandidateOrder;
+
+  const isBiasExcluded = (agentName: string): boolean =>
+    hasBiases && resolveBiasEffect(agentName, providerOf(agentName), input.activeBiases).exclude;
   const passesPressure = (agentName: string): boolean => {
     if (!input.applyPressure) return true;
-    const agent = input.agentchatConfig?.agents.find((candidate) => candidate.name === agentName);
-    const provider = agent ? resolveProvider(agent) : null;
+    const provider = providerOf(agentName);
     return !provider || !isOverPressure(provider, input.applyPressure);
   };
   const pick = (applyBiasExclude: boolean): string | null =>

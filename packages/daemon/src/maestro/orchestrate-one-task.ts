@@ -1,3 +1,4 @@
+import type { IsolationRequirement } from "@penumbra/api-contract";
 import type {
   AgentDescriptor,
   ChainStartRequest,
@@ -17,6 +18,9 @@ import {
   synthesizeMaestroPrompt,
   TaskNotFound,
 } from "@penumbra/core";
+
+import { withAmbientIsolationRequirement } from "../routes/isolation-requirement.js";
+import { taskAttributionField } from "../routes/start-attribution.js";
 
 interface OrchestrateDefaults {
   wall_clock_ms: number;
@@ -44,6 +48,13 @@ export type OrchestrateOneTaskOpts = {
   defaults: OrchestrateDefaults;
   routeAgent?: typeof routeAgent;
   now?: () => number;
+  /**
+   * #713: the ambient isolation requirement recorded on the task (the filer's,
+   * copied from the plan when the plan-runtime fired it). Raised onto the
+   * started chain so a constrained dispatch cannot spawn an unconstrained
+   * sibling through the task board.
+   */
+  isolationRequirementOf?: (task_id: string) => IsolationRequirement | null;
 };
 
 export type OrchestrateOneTaskResult =
@@ -367,19 +378,27 @@ export async function orchestrateOneTask(
 
   let chain: { handoff_id: string; conversation_id: string };
   try {
-    chain = await opts.chainStart({
-      initial_agent: agentName,
-      message: prompt,
-      project_id: task.project_id,
-      task_type: "implement_substantial",
-      use_worktree: true,
-      trust_mode: "all",
-      branch_base: task.branch_base ?? undefined,
-      // Marks the worker as an orchestrate maestro so the dispatch path grants
-      // it the task-board resolution tools (task.get/complete/fail) it needs to
-      // self-complete this task. See agentchat withOrchestrateTools.
-      dispatch_kind: "orchestrate",
-    });
+    const ambientRequirement = opts.isolationRequirementOf?.(taskId) ?? null;
+    chain = await opts.chainStart(
+      withAmbientIsolationRequirement(
+        {
+          initial_agent: agentName,
+          message: prompt,
+          project_id: task.project_id,
+          task_type: "implement_substantial",
+          use_worktree: true,
+          trust_mode: "all",
+          branch_base: task.branch_base ?? undefined,
+          // Marks the worker as an orchestrate maestro so the dispatch path grants
+          // it the task-board resolution tools (task.get/complete/fail) it needs to
+          // self-complete this task. See agentchat withOrchestrateTools.
+          dispatch_kind: "orchestrate",
+          // #714: the chain inherits the board task's caller attribution.
+          ...taskAttributionField(opts.db, taskId),
+        },
+        ambientRequirement,
+      ),
+    );
   } catch (error) {
     releaseLeaseAfterChainFailure(opts, taskId, leaseId, now());
     return handleChainStartFailure(error, agentName, now());

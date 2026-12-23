@@ -1,5 +1,21 @@
 import { z } from "zod";
 
+import { IsolationRequirementSchema, IsolationStateSchema } from "./handoffs.js";
+
+export const WorkerAdmissionSchema = z.object({
+  floor_gib: z.number().nonnegative(),
+  available_gib: z.number().nonnegative().nullable(),
+  explicit: z.boolean(),
+  sampled_at_ms: z.number().int().nonnegative(),
+  last_wait: z
+    .object({
+      outcome: z.enum(["admitted", "timeout", "aborted"]),
+      waited_ms: z.number().nonnegative(),
+    })
+    .nullable(),
+});
+export type WorkerAdmission = z.infer<typeof WorkerAdmissionSchema>;
+
 export const DispatchEventKindSchema = z.enum([
   "dispatch.start",
   "dispatch.worktree_setup",
@@ -35,10 +51,14 @@ export const DispatchEventKindSchema = z.enum([
   "terminal.failed",
   "watchdog.tick",
   "watchdog.auto_fail",
+  "watchdog.requeue_skipped_live",
+  "watchdog.readopted_live_prior_attempt",
   "claim",
+  "claim.memory_timeout",
   "claim.provider_cap_refused",
   // #257: emitted when a claim is refused by a seat's own max_in_flight.
   "claim.seat_cap_refused",
+  "claim.capacity_group_cap_refused",
   // claim.reoffer meta varies by cause: provider-capacity causes include capacity fields,
   // while orphan_requeue includes recovery fields such as from_worker_id/attempt/max_attempts.
   "claim.reoffer",
@@ -74,8 +94,44 @@ export const DispatchEventKindSchema = z.enum([
   "acp.model_select_failed",
   // #392: capsule shadow compile recorded beside a chain_start dispatch.
   "dispatch.capsule_shadow",
+  // #713: the sandbox refused a command on an isolation-required dispatch,
+  // and the dispatch ended blocked because the refusal could not be retried.
+  "sandbox.refused",
+  "sandbox.blocked",
+  // #713: the dispatcher's isolation requirement for the handoff, recorded at
+  // creation time. The handoffs table has no column for it, so the event stream
+  // is the carrier the daemon hands to each hop and to the claiming worker.
+  "dispatch.isolation_requirement",
+  // Agentic (deny_sensitive_reads) cancel/timeout grace: the worker holds the
+  // provider slot this long after an abandoned upstream call before ending.
+  "acp.cancel_grace_held",
+  // #715: PENUMBRA_START_IDEMPOTENCY=shadow saw a reused Idempotency-Key and
+  // records what `on` would have answered; the request still ran.
+  "start.idempotency_shadow",
+  // The follow-up turn a handoff continues, recorded by the daemon at
+  // creation (daemon-only), and what the adapter did with it.
+  "dispatch.continuation",
+  "acp.session.continue",
 ]);
 export type DispatchEventKind = z.infer<typeof DispatchEventKindSchema>;
+
+export const SandboxRefusedEventMetaSchema = z.object({
+  reason: z.string().min(1),
+  retry_after_ms: z.number().int().nonnegative().optional(),
+});
+export type SandboxRefusedEventMeta = z.infer<typeof SandboxRefusedEventMetaSchema>;
+
+export const SandboxBlockedEventMetaSchema = z.object({
+  reason: z.string().min(1),
+  // #713: which block marker the worker recorded; absent on older workers.
+  state: IsolationStateSchema.optional(),
+});
+export type SandboxBlockedEventMeta = z.infer<typeof SandboxBlockedEventMetaSchema>;
+
+export const IsolationRequirementEventMetaSchema = z.object({
+  requirement: IsolationRequirementSchema,
+});
+export type IsolationRequirementEventMeta = z.infer<typeof IsolationRequirementEventMetaSchema>;
 
 // Read contract for stored rows. "workflow" marks rows a workflow writes
 // directly (the wait-timeout cancel marker) and "sweeper" marks stale-handoff
@@ -86,6 +142,8 @@ export type DispatchEventSource = z.infer<typeof DispatchEventSourceSchema>;
 
 export const DispatchEventSchema = z
   .object({
+    // dispatch_events row id; absent on daemons that predate it.
+    id: z.number().int().positive().optional(),
     handoff_id: z.string(),
     worker_id: z.string().nullable(),
     source: DispatchEventSourceSchema,
@@ -100,10 +158,12 @@ export const DispatchEventsListResponseSchema = z.object({
   events: z.array(DispatchEventSchema),
 });
 
-// SSE stream query — replay since (unix-ms), filter by handoff/kind/source.
+// SSE stream query — replay since (unix-ms) and/or after a row id, filter by
+// handoff/kind/source. Frames carry the row id as the SSE `id:` field.
 export const DispatchEventsStreamQuerySchema = z
   .object({
     since: z.coerce.number().int().nonnegative().optional(),
+    after_id: z.coerce.number().int().nonnegative().optional(),
     handoff_id: z.string().min(1).optional(),
     kind: z.string().min(1).optional(),
     source: DispatchEventSourceSchema.optional(),

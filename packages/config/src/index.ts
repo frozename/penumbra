@@ -1,16 +1,20 @@
 export {
+  DEFAULT_AGENTIC_CANCEL_GRACE_MS,
   DEFAULT_ALIBABA_SYNTH_MAX_PLAUSIBLE_PCT,
   type DispatchCapsuleMode,
   ENV_REGISTRY,
   type EnvConfig,
   EnvSchema,
+  getAgenticCancelGraceMs,
   getDispatchCapsuleMode,
   getJobResourceEnv,
   getMcpResponseBudgetTokens,
   getRoleMemoryBudgetEnv,
+  getScopedWorkEnv,
   getSessionExtractMaxCharsPerChunk,
   getSessionExtractMaxChunks,
   getUpdateEnv,
+  isConversationEventsEnabled,
   isMcpInvocationLogEnabled,
   type JobResourceEnv,
   parseEnv,
@@ -26,6 +30,14 @@ export {
 } from "./files/agent-pool.js";
 export { type AgentChatConfig } from "./files/agentchat-types.js";
 export {
+  AGENTIC_DEFAULT_POST_WINDOW_MS,
+  AGENTIC_DEFAULT_REQUEST_TIMEOUT_MS,
+  AGENTIC_SETTLE_MARGIN_MS,
+  type AgenticSettleVerdict,
+  evaluateAgenticSettleRule,
+  refineAgenticSettleRule,
+} from "./files/agentic-settle-rule.js";
+export {
   ADAPTER_SPECIFIC_OPTION_KEYS,
   type AgentConfig,
   AgentConfigSchema,
@@ -40,7 +52,16 @@ export {
   allowedKeysFor,
   CARRIER_TOOL_OPTION_KEYS,
   GENERATION_MAX_TOKENS_CAP,
+  type HeavyJobsConfig,
+  HeavyJobsConfigSchema,
+  type HeavyJobsRemoteConfig,
+  HeavyJobsRemoteConfigSchema,
+  type NoProgressLoopConfig,
+  NoProgressLoopConfigSchema,
   refineAgentConfigAdapterOptions,
+  sanitizeFleetRequestPayloadExtrasForRuntime,
+  type ToolFailureLoopConfig,
+  ToolFailureLoopConfigSchema,
   UNIVERSAL_OPTION_KEYS,
 } from "./files/agents.js";
 export {
@@ -68,6 +89,12 @@ export {
   resolveOperatorConfigPath,
 } from "./files/operator-paths.js";
 export {
+  CREDIT_POOL_ID_RE,
+  MAX_EXPIRING_CREDIT_BOOST,
+  type PreferExpiringCreditConfig,
+  PreferExpiringCreditConfigSchema,
+} from "./files/prefer-expiring-credit.js";
+export {
   loadProviderSourcesFromDir,
   type ProviderBinding,
   ProviderBindingCarriersSchema,
@@ -86,6 +113,13 @@ export {
 } from "./files/quotas.js";
 export { type RoutingConfig, RoutingConfigSchema } from "./files/routing.js";
 export {
+  SHARD_PILOT_MAX_SLOTS,
+  type ShardPilotConfig,
+  ShardPilotConfigSchema,
+} from "./files/shard-pilot.js";
+export { mergeSpawnEnvLayers, stdioAcpUnsetEnv } from "./files/spawn-env.js";
+export {
+  CodingSeatTaskTypeSchema,
   loadTaskRouterConfigFromDir,
   type TaskRouterConfig,
   TaskRouterConfigSchema,

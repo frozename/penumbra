@@ -1,9 +1,12 @@
-import type { PermissionProfile } from "@penumbra/api-contract";
+import type { Attribution, PermissionProfile } from "@penumbra/api-contract";
 import type { Database } from "bun:sqlite";
 
 import type { HandoffEventBus } from "../events/handoff-events.js";
 import type { HandoffTransitionBus, LeftDispatchedEvent } from "../events/handoff-transitions.js";
+import type { StartIdempotencyClaim } from "../idempotency/start-keys.js";
 import type { CreateHandoffRequest, HandoffRow, HandoffStatus } from "../schemas/handoff.js";
+
+import { attributionColumns } from "../attribution/schema.js";
 type SqlParam = string | number | null;
 type DispatchedExitStatus = "approved" | "completed" | "failed" | "expired";
 const CANCELLABLE_HANDOFF_STATUSES = [
@@ -23,6 +26,8 @@ export interface HandoffWriterOpts {
 export interface CreateHandoffParams extends CreateHandoffRequest {
   handoff_id: string;
   ts: string;
+  /** Already resolved (inherited or caller-supplied); null leaves the columns NULL. */
+  attribution?: Attribution | null;
 }
 export interface CreateApprovedParams {
   handoff_id: string;
@@ -55,6 +60,9 @@ export interface CreateApprovedParams {
   permission_profile?: PermissionProfile | null;
   caller_cwd?: string | null;
   cwd_override?: string | null;
+  attribution?: Attribution | null;
+  /** #715: the start's Idempotency-Key; a duplicate fails the insert before the row is emitted. */
+  idempotency?: StartIdempotencyClaim | null;
 }
 export interface ApproveOpts {
   resolved_by: string;
@@ -64,6 +72,12 @@ export interface ApproveOpts {
 export interface ApproveResult {
   status: "approved" | "redirected" | "rejected";
   redirected_to: string | null;
+}
+function attributionValues(
+  attribution: Attribution | null | undefined,
+): [string | null, string | null, string | null] {
+  const columns = attributionColumns(attribution);
+  return [columns.attribution_json, columns.attribution_session, columns.attribution_run];
 }
 export class HandoffWriter {
   private readonly db: Database;
@@ -104,12 +118,16 @@ export class HandoffWriter {
           string | null,
           string | null,
           string | null,
+          string | null,
+          string | null,
+          string | null,
         ]
       >(
         `INSERT INTO handoffs (
           handoff_id, ts, project_id, conversation_id,
-          from_agent, to_agent, to_role, message, status, triggered_by_event_id, use_worktree, isolated_install, parent_handoff_id, chain_task_type, branch_base, chain_max_hops, branch_name, root_handoff_id, permission_profile, caller_cwd, cwd_override
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          from_agent, to_agent, to_role, message, status, triggered_by_event_id, use_worktree, isolated_install, parent_handoff_id, chain_task_type, branch_base, chain_max_hops, branch_name, root_handoff_id, permission_profile, caller_cwd, cwd_override,
+          attribution_json, attribution_session, attribution_run
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         params.handoff_id,
@@ -132,6 +150,7 @@ export class HandoffWriter {
         params.permission_profile ?? null,
         params.caller_cwd ?? null,
         params.cwd_override ?? null,
+        ...attributionValues(params.attribution),
       );
     return params.handoff_id;
   }
@@ -176,13 +195,19 @@ export class HandoffWriter {
           string | null,
           string | null,
           string | null,
+          string | null,
+          string | null,
+          string | null,
+          string | null,
+          string | null,
         ]
       >(
         `INSERT INTO handoffs (
           handoff_id, ts, project_id, conversation_id,
           from_agent, to_agent, to_role, requested_agent, routing_resolution_reason, message, status,
-          resolved_by, resolved_at, dispatch_kind, long_lived_agent_id, long_lived_tick_id, chain_max_hops, chain_trust_mode, triggered_by_event_id, use_worktree, isolated_install, open_pr_on_review, parent_handoff_id, chain_task_type, branch_base, branch_name, root_handoff_id, workflow_run_id, max_dispatch_attempts, permission_profile, caller_cwd, cwd_override
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          resolved_by, resolved_at, dispatch_kind, long_lived_agent_id, long_lived_tick_id, chain_max_hops, chain_trust_mode, triggered_by_event_id, use_worktree, isolated_install, open_pr_on_review, parent_handoff_id, chain_task_type, branch_base, branch_name, root_handoff_id, workflow_run_id, max_dispatch_attempts, permission_profile, caller_cwd, cwd_override,
+          attribution_json, attribution_session, attribution_run, idempotency_key, idempotency_request_hash
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         params.handoff_id,
@@ -216,6 +241,9 @@ export class HandoffWriter {
         params.permission_profile ?? null,
         params.caller_cwd ?? null,
         params.cwd_override ?? null,
+        ...attributionValues(params.attribution),
+        params.idempotency?.key ?? null,
+        params.idempotency?.request_hash ?? null,
       );
     if (this.events) {
       const row = this.db
@@ -326,7 +354,16 @@ export class HandoffWriter {
           const changes = this.db
             .query<unknown, [string, string | null, string, string, string]>(
               `UPDATE handoffs
-                  SET status='failed', resolution_reason=?, resolved_by=?, resolved_at=?
+                  SET status='failed',
+                      resolution_reason=CASE
+                        WHEN status='expired' AND resolution_reason IS NOT NULL THEN resolution_reason
+                        ELSE ?
+                      END,
+                      resolved_by=?,
+                      resolved_at=CASE
+                        WHEN status='expired' AND resolved_at IS NOT NULL THEN resolved_at
+                        ELSE ?
+                      END
                 WHERE handoff_id=? AND status NOT IN ('completed', 'rejected', 'failed', 'dispatched') AND worker_id=?`,
             )
             .run(opts.reason, opts.resolved_by ?? null, ts, handoff_id, opts.expected_worker_id);
@@ -335,7 +372,16 @@ export class HandoffWriter {
         const changes = this.db
           .query<unknown, [string, string | null, string, string]>(
             `UPDATE handoffs
-                SET status='failed', resolution_reason=?, resolved_by=?, resolved_at=?
+                SET status='failed',
+                    resolution_reason=CASE
+                      WHEN status='expired' AND resolution_reason IS NOT NULL THEN resolution_reason
+                      ELSE ?
+                    END,
+                    resolved_by=?,
+                    resolved_at=CASE
+                      WHEN status='expired' AND resolved_at IS NOT NULL THEN resolved_at
+                      ELSE ?
+                    END
               WHERE handoff_id=? AND status NOT IN ('completed', 'rejected', 'failed', 'dispatched')`,
           )
           .run(opts.reason, opts.resolved_by ?? null, ts, handoff_id);
@@ -354,6 +400,8 @@ export class HandoffWriter {
       providerSeatNames?: string[] | null;
       maxProviderInFlight?: number | null;
       maxSeatInFlight?: number | null;
+      groupSeatNames?: string[] | null;
+      maxGroupInFlight?: number | null;
     },
   ): boolean {
     const last_dispatch_started_at = new Date().toISOString();
@@ -401,6 +449,24 @@ export class HandoffWriter {
       params.push(...opts.providerSeatNames, opts.maxProviderInFlight);
     }
 
+    if (
+      Array.isArray(opts?.groupSeatNames) &&
+      opts.groupSeatNames.length > 0 &&
+      opts.maxGroupInFlight !== null &&
+      opts.maxGroupInFlight !== undefined &&
+      Number.isFinite(opts.maxGroupInFlight) &&
+      opts.maxGroupInFlight >= 0
+    ) {
+      const seatPlaceholders = opts.groupSeatNames.map(() => "?").join(",");
+      whereClauses.push(`(
+            SELECT COUNT(*)
+              FROM handoffs group_sibling
+             WHERE group_sibling.status='dispatched'
+               AND group_sibling.to_agent IN (${seatPlaceholders})
+          ) < ?`);
+      params.push(...opts.groupSeatNames, opts.maxGroupInFlight);
+    }
+
     // #257: the per-seat cap correlates on the row's own to_agent — the seat
     // counted is by construction the handoff being claimed, so a caller cannot
     // scope the check to the wrong seat.
@@ -445,6 +511,25 @@ export class HandoffWriter {
       ts,
     });
   }
+  /**
+   * Hand a dispatched handoff back to the worker of its prior attempt (CAS on
+   * the current claimer). Used when a re-claim finds the prior attempt's
+   * session still alive and its worktree in use: the row stays dispatched so
+   * the live attempt can still complete it.
+   */
+  readoptDispatchedByPriorWorker(
+    handoffId: string,
+    currentWorkerId: string,
+    priorWorkerId: string,
+  ): boolean {
+    const changes = this.db
+      .query<
+        unknown,
+        [string, string, string]
+      >(`UPDATE handoffs SET worker_id=? WHERE handoff_id=? AND status='dispatched' AND worker_id=?`)
+      .run(priorWorkerId, handoffId, currentWorkerId);
+    return changes.changes > 0;
+  }
   failOrphanedDispatchExhausted(handoffId: string, deadWorkerId: string): boolean {
     const ts = new Date().toISOString();
     const reason = "failed_worker_restart: attempts exhausted";
@@ -464,8 +549,9 @@ export class HandoffWriter {
   ): boolean {
     return this.exitDispatched({
       handoff_id,
-      extraSet: "resolved_at=?, resolution_reason=?",
-      setParams: [opts.ts, opts.reason],
+      extraSet:
+        "resolved_at=?, resolution_reason=?, cancel_requested_at=COALESCE(cancel_requested_at, ?)",
+      setParams: [opts.ts, opts.reason, opts.ts],
       extraWhere: "AND NOT EXISTS (SELECT 1 FROM dispatch_events WHERE handoff_id=? AND ts >= ?)",
       extraParams: [handoff_id, opts.activitySinceIso],
       to_status: "expired",

@@ -76,7 +76,7 @@ test("the poller dispatch.end probe reverse-scans the partial ts index", () => {
   expect(detail).not.toContain("TEMP B-TREE");
 });
 
-test("aggregateHandoffUsage sums only the target handoff and survives malformed payloads", () => {
+test("aggregateHandoffUsage reads only the target handoff and survives malformed payloads", () => {
   const db = freshDb();
   insertUsageUpdate(db, "u-a1", JSON.stringify({ handoff_id: "h-a", used: 100 }), 0.5);
   insertUsageUpdate(db, "u-a2", JSON.stringify({ handoff_id: "h-a", used: 250 }), 0.25);
@@ -86,7 +86,9 @@ test("aggregateHandoffUsage sums only the target handoff and survives malformed 
 
   const a = aggregateHandoffUsage(db, "h-a");
   expect(a.cost_usd).toBe(0.75);
-  expect(a.tokens_used).toBe(350);
+  // `used` is an occupancy snapshot: the handoff's peak (250), not the sum
+  // (350) that counted the same context once per update.
+  expect(a.tokens_used).toBe(250);
 
   const c = aggregateHandoffUsage(db, "h-c");
   expect(c.cost_usd).toBeNull();
@@ -143,4 +145,24 @@ test("the shipped statements keep the forms the indexes cover", async () => {
     resolve(import.meta.dir, "../../../..", "packages/workflows/src/poller.ts"),
   ).text();
   expect(pollerSource).toContain(POLLER_DISPATCH_END_SQL);
+});
+
+test("aggregateHandoffUsage keeps the peak occupancy snapshot per group and sums groups", () => {
+  const db = freshDb();
+  // An ACP loop: occupancy grows 600 -> 1700 -> 2100, then drops after a
+  // context compaction. The handoff's usage is the peak, not the running sum.
+  insertUsageUpdate(db, "s1", JSON.stringify({ handoff_id: "h-acp", used: 600 }), 0.1);
+  insertUsageUpdate(db, "s2", JSON.stringify({ handoff_id: "h-acp", used: 1700 }), 0.2);
+  insertUsageUpdate(db, "s3", JSON.stringify({ handoff_id: "h-acp", used: 2100 }), 0.3);
+  insertUsageUpdate(db, "s4", JSON.stringify({ handoff_id: "h-acp", used: 900 }), null);
+  // A second (provider, model) group on the same handoff is a separate
+  // context, so its peak adds to the first group's.
+  db.prepare(
+    `INSERT INTO t0_events (event_id, ts, ingest_ts, source, user_id, machine_id, event_type, lane, provider, model, cost_usd, payload_json)
+     VALUES ('s5', '2026-10-06T14:01:00.000Z', '2026-10-06T14:01:00.000Z', 'agentchat', 'u', 'm', 'usage-update', 'cli-subscription', 'other', 'other-model', NULL, ?)`,
+  ).run(JSON.stringify({ handoff_id: "h-acp", used: 40 }));
+
+  const usage = aggregateHandoffUsage(db, "h-acp");
+  expect(usage.tokens_used).toBe(2100 + 40);
+  expect(usage.cost_usd).toBeCloseTo(0.6, 10);
 });

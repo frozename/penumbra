@@ -48,6 +48,7 @@ describe("cost.recent handler", () => {
         total_cost_usd_billed: 1.25,
         total_cost_usd_synth: 1.25,
         total_tokens_used: 42,
+        total_tokens_output: 17,
         handoff_count: 1,
         by_provider: [
           {
@@ -56,6 +57,7 @@ describe("cost.recent handler", () => {
             cost_usd_billed: 0.5,
             cost_usd_synth: 0.75,
             tokens_used: 42,
+            tokens_output: 17,
             tokens_cache_read: 0,
             tokens_cache_write: 0,
             cache_read_pct: 0,
@@ -94,6 +96,7 @@ describe("cost.recent handler", () => {
     expect(block.type).toBe("text");
     const rendered = JSON.parse(block.text) as string;
     expect(rendered).toContain("● cost.recent");
+    expect(rendered).toContain("tokens_output=17");
     expect(rendered).toContain("◐ anthropic pressure five_hour:55%");
     expect(rendered).not.toContain("daily:0%");
     const [, jsonText] = rendered.split("\n\n");
@@ -102,6 +105,7 @@ describe("cost.recent handler", () => {
       total_cost_usd_billed: 1.25,
       total_cost_usd_synth: 1.25,
       total_tokens_used: 42,
+      total_tokens_output: 17,
       handoff_count: 1,
       by_provider: [
         {
@@ -110,6 +114,7 @@ describe("cost.recent handler", () => {
           cost_usd_billed: 0.5,
           cost_usd_synth: 0.75,
           tokens_used: 42,
+          tokens_output: 17,
           tokens_cache_read: 0,
           tokens_cache_write: 0,
           cache_read_pct: 0,
@@ -158,5 +163,25 @@ describe("cost.quota_status handler", () => {
       window: { from: "a", to: "b" },
       providers: [],
     });
+  });
+});
+
+describe("cost.recent summary without tokens_output", () => {
+  it("omits the tokens_output field when an older daemon does not report it", async () => {
+    const costRecent: CostRecentFn = () =>
+      Promise.resolve({
+        total_cost_usd: null,
+        total_cost_usd_billed: null,
+        total_cost_usd_synth: null,
+        total_tokens_used: 0,
+        handoff_count: 0,
+        by_provider: [],
+        by_provider_model: [],
+        window: { from: "a", to: "b" },
+      } as unknown as RecentCostOutput);
+    const handler = costRecentHandler(fakeDaemon({ costRecent }));
+    const rendered = JSON.parse(firstBlockText(await handler({}))) as string;
+    expect(rendered).toContain("● cost.recent");
+    expect(rendered).not.toContain("tokens_output=");
   });
 });

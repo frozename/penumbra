@@ -5,7 +5,9 @@ import {
   isAncestorOf,
   type WorktreeCommandRunner,
   type WorktreeCommandRunnerOptions,
+  type WorktreeHandle,
 } from "@penumbra/core";
+import { hooklessGitEnv } from "@penumbra/core/worktree/git-hooks";
 import { execFile as execFileCb } from "node:child_process";
 import { promisify } from "node:util";
 
@@ -50,6 +52,7 @@ interface ExpectedIdents {
 }
 
 export interface CommitIntegrityProbeDeps {
+  baseline?: WorktreeHandle["dispatchBaseline"] | null;
   runner?: WorktreeCommandRunner;
   env?: NodeJS.ProcessEnv;
 }
@@ -93,6 +96,10 @@ function parseIdent(raw: string | null): GitIdent | null {
   return { name: raw.slice(0, open), email: raw.slice(open + 2, close) };
 }
 
+function expectedFromProvisioned(identity: GitIdent | null): ExpectedIdents | null {
+  return identity && { author: identity, committer: identity };
+}
+
 async function readExpectedIdents(
   runner: WorktreeCommandRunner,
   opts: WorktreeCommandRunnerOptions,
@@ -108,7 +115,7 @@ async function readExpectedIdents(
 }
 
 // Only commits unique to the dispatch branch count: anything reachable from
-// another local branch or any remote-tracking ref (a newer main the agent
+// a pre-dispatch tip, the parent or a remote-tracking ref (a newer main the agent
 // rebased onto, or the parent branch of a stacked dispatch) was not created
 // by this dispatch. The branch's own remote-tracking copies stay counted.
 // #238: the same holds for the worktree's FETCH_HEAD after
@@ -120,6 +127,7 @@ function branchOnlyLogArgs(
   baseSha: string,
   branchName: string,
   fetchHeadSha: string | null,
+  baseline?: WorktreeHandle["dispatchBaseline"],
 ): string[] {
   return [
     "log",
@@ -129,8 +137,10 @@ function branchOnlyLogArgs(
     `refs/heads/${branchName}`,
     `^${baseSha}`,
     "--not",
-    `--exclude=${branchName}`,
-    "--branches",
+    ...(baseline ? baseline.localTips : [`--exclude=${branchName}`, "--branches"]),
+    ...(baseline?.parentRef && baseline.parentRef !== `refs/heads/${branchName}`
+      ? [baseline.parentRef]
+      : []),
     `--exclude=*/${branchName}`,
     "--remotes",
     ...(fetchHeadSha === null ? [] : [fetchHeadSha]),
@@ -151,7 +161,7 @@ function mismatchedSha(line: string, expected: ExpectedIdents): string | null {
 async function listMismatchedCommits(
   runner: WorktreeCommandRunner,
   opts: WorktreeCommandRunnerOptions,
-  range: { baseSha: string; branchName: string },
+  range: { baseSha: string; branchName: string; baseline?: WorktreeHandle["dispatchBaseline"] },
   expected: ExpectedIdents,
 ): Promise<string[] | null> {
   // FETCH_HEAD is per-worktree, and opts.cwd is the dispatch worktree.
@@ -162,7 +172,7 @@ async function listMismatchedCommits(
   );
   const log = await gitOutput(
     runner,
-    branchOnlyLogArgs(range.baseSha, range.branchName, fetchHeadSha),
+    branchOnlyLogArgs(range.baseSha, range.branchName, fetchHeadSha, range.baseline),
     { ...opts, maxBuffer: LOG_MAX_BUFFER_BYTES },
   );
   if (log === null) return null;
@@ -234,13 +244,19 @@ export async function probeCommitIntegrity(
   deps: CommitIntegrityProbeDeps = {},
 ): Promise<CommitIntegrityEvidence | null> {
   const baseRunner = deps.runner ?? defaultRunner;
-  const env = withoutIdentityEnv(deps.env ?? process.env);
+  // The default env carries the hook fence: the defaultRunner may be called
+  // with no runner of its own in an agent worktree, where git log/diff refresh
+  // could fire agent-authored hooks.
+  const env = withoutIdentityEnv(deps.env ?? hooklessGitEnv());
   // isAncestorOf passes only cwd, so the env is applied here: every git call,
   // the shared ancestry helper included, sees the same environment.
   const runner: WorktreeCommandRunner = (cmd, args, runOpts) =>
     baseRunner(cmd, args, { ...runOpts, env });
   const opts = { cwd: wtPath };
-  const baseSha = await readSha(runner, ["config", "--get", DISPATCH_BASE_CONFIG_KEY], opts);
+  const baseline = deps.baseline;
+  const baseSha =
+    baseline?.baseSha ??
+    (await readSha(runner, ["config", "--get", DISPATCH_BASE_CONFIG_KEY], opts));
   const headSha = await readSha(
     runner,
     ["rev-parse", "--verify", "--quiet", `refs/heads/${branchName}`],
@@ -258,11 +274,16 @@ export async function probeCommitIntegrity(
     return null;
   }
 
-  const expected = await readExpectedIdents(runner, opts);
-  const mismatched = expected
-    ? await listMismatchedCommits(runner, opts, { baseSha, branchName }, expected)
-    : null;
+  const provisioned = parseIdent(baseline?.authorIdent ?? null);
+  const expected = baseline
+    ? expectedFromProvisioned(provisioned)
+    : await readExpectedIdents(runner, opts);
+  const mismatched =
+    expected && baseline !== null
+      ? await listMismatchedCommits(runner, opts, { baseSha, branchName, baseline }, expected)
+      : null;
   return {
+    ...(baseline === null ? { baseline_unavailable: true } : {}),
     base_sha: baseSha,
     head_sha: headSha,
     base_is_ancestor: baseIsAncestor,

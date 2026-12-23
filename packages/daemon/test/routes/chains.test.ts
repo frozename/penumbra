@@ -8,6 +8,9 @@ import {
   type AgentRoutingConfig,
   buildServices,
   ChainStartRequestSchema,
+  type FleetMeasurement,
+  type FleetOwnerObservation,
+  type FleetPolicySnapshot,
   loadSqliteVec,
   migrate,
   ProjectRegistry,
@@ -43,6 +46,7 @@ import {
   handoffsStatusRoute,
 } from "@src/routes/handoffs.js";
 import type { WorkerAuthzMap } from "@src/routes/worker-profile-gate.js";
+import { publishFleetEvidence } from "@src/services/fleet-evidence-publisher.js";
 import {
   createLocalSeatHealthService,
   LOCAL_SEAT_HEALTH_TTL_MS,
@@ -1211,6 +1215,116 @@ test("POST /chains/:handoff_id/messages returns 400 for missing content", async 
     services,
   );
   expect(res.status).toBe(400);
+});
+
+function recordChainTestRequirement(
+  services: Services,
+  handoff_id: string,
+  requirement: "none" | "t1_required",
+): void {
+  services.dispatchEventLog.record({
+    handoff_id,
+    source: "daemon",
+    kind: "dispatch.isolation_requirement",
+    ts: "2026-04-26T00:00:00Z",
+    meta: { requirement },
+  });
+}
+
+test("POST /chains/:handoff_id/messages refuses a t1 ambient injecting into an unconstrained chain", async () => {
+  const services = tempServices();
+  const caller = await createHandoff(services, "conv-t1-caller");
+  const target = await createHandoff(services, "conv-free-target");
+  recordChainTestRequirement(services, caller, "t1_required");
+
+  const injected: { role: string; text: string }[] = [];
+  installWorkerManager(services, {
+    lookupSession: (): Promise<WorkerSessionMock> =>
+      Promise.resolve({
+        adapter: "stdio-acp",
+        inject: (message: { role: string; text: string }): void => {
+          injected.push(message);
+        },
+      }),
+  });
+
+  const res = await chainSendMessageRoute(
+    new Request(`http://x/chains/${target}/messages`, {
+      method: "POST",
+      headers: { "x-penumbra-handoff-id": caller },
+      body: JSON.stringify({ content: "answer the question" }),
+    }),
+    target,
+    services,
+  );
+
+  expect(res.status).toBe(409);
+  const body = await readJsonBody<ChainResponseBody>(res);
+  expect(body.error?.code).toBe("isolation_required");
+  expect(injected).toEqual([]);
+});
+
+test("POST /chains/:handoff_id/messages allows same-strength injection into a t1 chain", async () => {
+  const services = tempServices();
+  const caller = await createHandoff(services, "conv-t1-caller");
+  const target = await createHandoff(services, "conv-t1-target");
+  recordChainTestRequirement(services, caller, "t1_required");
+  recordChainTestRequirement(services, target, "t1_required");
+
+  const injected: { role: string; text: string }[] = [];
+  installWorkerManager(services, {
+    lookupSession: (): Promise<WorkerSessionMock> =>
+      Promise.resolve({
+        adapter: "stdio-acp",
+        inject: (message: { role: string; text: string }): void => {
+          injected.push(message);
+        },
+      }),
+  });
+
+  const res = await chainSendMessageRoute(
+    new Request(`http://x/chains/${target}/messages`, {
+      method: "POST",
+      headers: { "x-penumbra-handoff-id": caller },
+      body: JSON.stringify({ content: "answer the question" }),
+    }),
+    target,
+    services,
+  );
+
+  expect(res.status).toBe(200);
+  expect(injected).toEqual([{ role: "user", text: "answer the question" }]);
+});
+
+test("POST /chains/:handoff_id/messages allows injection under a 'none' ambient", async () => {
+  const services = tempServices();
+  const caller = await createHandoff(services, "conv-none-caller");
+  const target = await createHandoff(services, "conv-free-target");
+  recordChainTestRequirement(services, caller, "none");
+
+  const injected: { role: string; text: string }[] = [];
+  installWorkerManager(services, {
+    lookupSession: (): Promise<WorkerSessionMock> =>
+      Promise.resolve({
+        adapter: "stdio-acp",
+        inject: (message: { role: string; text: string }): void => {
+          injected.push(message);
+        },
+      }),
+  });
+
+  const res = await chainSendMessageRoute(
+    new Request(`http://x/chains/${target}/messages`, {
+      method: "POST",
+      headers: { "x-penumbra-handoff-id": caller },
+      body: JSON.stringify({ content: "answer the question" }),
+    }),
+    target,
+    services,
+  );
+
+  expect(res.status).toBe(200);
+  expect(injected).toEqual([{ role: "user", text: "answer the question" }]);
 });
 
 test("POST /chains/start succeeds if initial_agent is in registry", async () => {
@@ -4298,6 +4412,166 @@ test("chain_start with taskRouterConfig mode:'auto' applies the router's own sel
   expect(decisions[0]?.selectedAgent).toBe("codex-mini");
 });
 
+test.each([
+  { taskClass: "BOUNDARY", workload: "implement_substantial", expected: "deep-local" },
+  {
+    taskClass: "BOUNDARY",
+    workload: "implement_substantial",
+    excluded: "deep-local",
+    expected: "fast-local",
+  },
+  {
+    taskClass: "BOUNDARY",
+    workload: "implement_substantial",
+    excluded: "all-local",
+    expected: "codex-mini",
+  },
+  { taskClass: "STANDARD", workload: "implement_small", expected: "fast-local" },
+  { taskClass: "STANDARD", workload: "implement_substantial", expected: "codex-mini" },
+  { workload: "implement_substantial", expected: "deep-local" },
+  { workload: "implement_small", expected: "fast-local" },
+  { taskMessage: "Task type: implement_small\nImplement the change", expected: "fast-local" },
+  { expected: "codex-mini" },
+  { taskClass: "BOUNDARY", workload: "docs_mechanical", expected: "gemini" },
+  {
+    taskClass: "BOUNDARY",
+    workload: "implement_substantial",
+    toolFree: true,
+    expected: "codex-mini",
+  },
+  { taskClass: "BOUNDARY", workload: "implement_substantial", exact: true, expected: "fast-local" },
+])(
+  "chain_start applies scoped coding seat preferences: %j",
+  async ({ taskClass, workload, excluded, exact, expected, toolFree, taskMessage }) => {
+    const services = tempServices({
+      agentRegistry: ["gemini", "codex-mini", "deep-local", "fast-local"],
+      agentRouting: {
+        ...executorRouting(),
+        agents: [
+          ...executorRouting().agents.map((agent) => ({ ...agent, api_provider: "openai" })),
+          { name: "deep-local", roles: [], api_provider: "local", adapter: "stdio-acp" },
+          { name: "fast-local", roles: [], api_provider: "local", adapter: "stdio-acp" },
+        ],
+      },
+    });
+    seedExecutorLedger(services);
+    const config = {
+      ...TaskRouterConfigSchema.parse({ mode: "auto" }),
+      coding_seat_preferences: {
+        BOUNDARY: { implement_substantial: ["deep-local", "fast-local"] },
+        STANDARD: { implement_small: ["fast-local"], implement_substantial: ["codex-mini"] },
+        default: {
+          implement_small: ["fast-local"],
+          implement_substantial: ["deep-local", "fast-local"],
+        },
+      },
+    };
+    services.taskRouterConfig = config;
+    if (excluded === "deep-local") {
+      setRoutingBias(services.db, {
+        scope: "agent",
+        value: "deep-local",
+        mode: "exclude",
+        weight: null,
+        reason: "test",
+        ttl_seconds: 3600,
+        now: services.clock(),
+      });
+    } else if (excluded === "all-local") {
+      excludeProvider(services, "local");
+    }
+
+    const res = await chainsStartRoute(
+      new Request("http://x/chains/start", {
+        method: "POST",
+        body: JSON.stringify({
+          initial_agent: exact ? "agent:fast-local" : "executor",
+          workload,
+          task_class: taskClass,
+          tool_free: toolFree,
+          message: taskMessage ?? "Implement the change",
+        }),
+      }),
+      services,
+    );
+    expect(res.status).toBe(200);
+    const body = await readJsonBody<ChainResponseBody>(res);
+    expect(selectHandoff(services, body.handoff_id!).to_agent).toBe(expected);
+    const decisions = readRoutingDecisions(services.db, { handoffId: body.handoff_id! });
+    if (exact) {
+      expect(decisions).toHaveLength(0);
+      return;
+    }
+    expect(decisions[0]?.applied).toBe(true);
+    expect(decisions[0]?.selectedAgent).toBe(expected);
+    if (expected === "deep-local") {
+      expect(decisions[0]?.fallbackChain).toEqual(["fast-local", "codex-mini"]);
+      expect(decisions[0]?.factors).toContainEqual({
+        name: "coding_seat_preference",
+        rawValue: "deep-local",
+        source: "config",
+      });
+    }
+  },
+);
+
+test.each([
+  { activeSeat: "incumbent-z13", cap: 2, expected: "cross-device" },
+  { activeSeat: "preferred-z13", cap: 1, expected: "cross-device" },
+  { activeSeat: "preferred-z13", cap: 2, expected: "preferred-z13" },
+])(
+  "coding seat preferences honor shared runtime availability: %j",
+  async ({ activeSeat, cap, expected }) => {
+    const seats = [
+      { name: "preferred-z13", roles: [], tags: ["z13"], max_in_flight: cap },
+      { name: "incumbent-z13", roles: [], tags: ["z13"] },
+      { name: "cross-device", roles: [], tags: ["macbook"] },
+    ];
+    const services = tempServices({
+      agentRegistry: ["gemini", ...seats.map((seat) => seat.name)],
+      agentRouting: { ...executorRouting(), agents: [...executorRouting().agents, ...seats] },
+    });
+    services.agentchatConfig = { agents: seats };
+    const config = {
+      ...TaskRouterConfigSchema.parse({ mode: "auto" }),
+      coding_seat_preferences: {
+        default: { implement_substantial: ["preferred-z13", "cross-device"] },
+      },
+      coding_seat_shared_tags: ["z13"],
+    };
+    services.taskRouterConfig = config;
+    services.db.run(
+      `INSERT INTO handoffs (handoff_id, ts, conversation_id, from_agent, to_agent, message, status, redirected_to)
+     VALUES ('existing', ?, 'existing-conv', 'caller', 'gemini', 'ongoing', 'dispatched', ?)`,
+      [services.clock().toISOString(), activeSeat],
+    );
+
+    const res = await chainsStartRoute(
+      new Request("http://x/chains/start", {
+        method: "POST",
+        body: JSON.stringify({
+          initial_agent: "executor",
+          workload: "implement_substantial",
+          message: "Implement a cross-package change",
+        }),
+      }),
+      services,
+    );
+    expect(res.status).toBe(200);
+    const body = await readJsonBody<ChainResponseBody>(res);
+    expect(body.routed_agent).toBe(expected);
+    const decisions = readRoutingDecisions(services.db, { handoffId: body.handoff_id! });
+    if (expected === "cross-device") {
+      expect(decisions[0]?.fallbackChain).not.toContain("preferred-z13");
+      expect(decisions[0]?.factors).toContainEqual({
+        name: "coding_seat_unavailable",
+        rawValue: "preferred-z13",
+        source: "harness",
+      });
+    }
+  },
+);
+
 test("chain_start auto routing fails closed when provider-scoped biases exist but provider facts are unavailable", async () => {
   const services = tempServices({
     agentRegistry: ["anthropic-seat"],
@@ -4423,6 +4697,190 @@ test("chain_start auto fallback does not re-admit a bias-excluded strict role ho
   const decisions = readRoutingDecisions(services.db, { limit: 10 });
   expect(decisions).toHaveLength(0);
 });
+
+function seedQuotaCooldown(services: Services, provider: string): void {
+  const now = services.clock();
+  services.db
+    .prepare(
+      `INSERT INTO t0_events (
+        event_id, ts, ingest_ts, source, user_id, machine_id,
+        event_type, lane, provider, payload_json
+      ) VALUES (?, ?, ?, 'agentchat', 'u', 'm', 'rate-limit-snapshot', 'cli-subscription', ?, ?)`,
+    )
+    .run(
+      `cooldown-${provider}`,
+      now.toISOString(),
+      now.toISOString(),
+      provider,
+      JSON.stringify({
+        window_label: "quota",
+        model: null,
+        used_pct: 100,
+        resets_at: now.getTime() / 1000 + 5 * 60 * 60,
+        source_kind: "cooldown",
+      }),
+    );
+}
+
+function quotaCooldownServices(): Services {
+  return tempServices({
+    agentRegistry: ["cooled-first", "pressured-second"],
+    agentRouting: {
+      agents: [
+        {
+          name: "cooled-first",
+          roles: ["executor"],
+          pricing_mode: "subscription",
+          subscription_provider: "google",
+        },
+        {
+          name: "pressured-second",
+          roles: ["executor"],
+          pricing_mode: "subscription",
+          subscription_provider: "anthropic",
+        },
+      ],
+      default_roles: { executor: "cooled-first" },
+      role_exploration_policy: "ranked-first",
+    },
+  });
+}
+
+async function startExecutorChain(services: Services): Promise<Response> {
+  return await chainsStartRoute(
+    new Request("http://x/chains/start", {
+      method: "POST",
+      body: JSON.stringify({
+        initial_agent: "executor",
+        task_type: "implement_small",
+        message: "implement the change",
+      }),
+    }),
+    services,
+  );
+}
+
+test("a thought analyzer skips a cooled seat before enqueue and admits it after reset (#298)", async () => {
+  const services = quotaCooldownServices();
+  seedQuotaCooldown(services, "google");
+  const start = (agent: string, dispatchKind?: "thought_analyzer"): Promise<Response> =>
+    chainsStartRoute(
+      new Request("http://x/chains/start", {
+        method: "POST",
+        body: JSON.stringify({
+          initial_agent: agent,
+          message: "extract evidence",
+          task_type: "unknown",
+          dispatch_kind: dispatchKind,
+        }),
+      }),
+      services,
+    );
+
+  const cooled = await start("cooled-first", "thought_analyzer");
+  expect(cooled.status).toBe(429);
+  expect(await cooled.json()).toMatchObject({
+    error: { code: "provider_quota_exhausted", agent: "cooled-first" },
+  });
+  expect(services.db.query("SELECT COUNT(*) AS n FROM handoffs").get()).toEqual({ n: 0 });
+  expect((await start("pressured-second", "thought_analyzer")).status).toBe(200);
+  expect((await start("cooled-first")).status).toBe(200);
+  const afterReset = new Date(services.clock().getTime() + 6 * 60 * 60 * 1000);
+  services.clock = (): Date => afterReset;
+  expect((await start("cooled-first", "thought_analyzer")).status).toBe(200);
+});
+
+test("chain_start legacy refill skips a quota-cooled first role holder (#298)", async () => {
+  const services = quotaCooldownServices();
+  seedQuotaCooldown(services, "google");
+  seedSubscriptionPressure(services, "anthropic", 95);
+
+  const res = await startExecutorChain(services);
+
+  expect(res.status).toBe(200);
+  const body = await readJsonBody<ChainResponseBody>(res);
+  expect(body.routed_agent).toBe("pressured-second");
+  expect(selectHandoff(services, body.handoff_id!).to_agent).toBe("pressured-second");
+});
+
+test("chain_start legacy refill fails closed when every role holder is quota-cooled (#298)", async () => {
+  const services = quotaCooldownServices();
+  seedQuotaCooldown(services, "google");
+  seedQuotaCooldown(services, "anthropic");
+
+  const res = await startExecutorChain(services);
+
+  expect(res.status).toBe(422);
+  const body = await readJsonBody<ChainResponseBody>(res);
+  expect(body.error?.code).toBe("role_route_unavailable");
+  expect(
+    services.db.query<{ c: number }, []>("SELECT COUNT(*) as c FROM handoffs").get()?.c ?? 0,
+  ).toBe(0);
+});
+
+test("chain_start legacy refill still admits the first soft-pressured holder", async () => {
+  const services = quotaCooldownServices();
+  seedSubscriptionPressure(services, "google", 95);
+  seedSubscriptionPressure(services, "anthropic", 95);
+
+  const res = await startExecutorChain(services);
+
+  expect(res.status).toBe(200);
+  const body = await readJsonBody<ChainResponseBody>(res);
+  expect(body.routed_agent).toBe("cooled-first");
+});
+
+function seedLapsedQuotaCooldown(
+  services: Services,
+  provider: string,
+  resetsAt: number | null,
+): void {
+  // Observed two hours ago: past the 30-minute stale threshold.
+  const observedAt = new Date(services.clock().getTime() - 2 * 60 * 60 * 1000).toISOString();
+  services.db
+    .prepare(
+      `INSERT INTO t0_events (
+        event_id, ts, ingest_ts, source, user_id, machine_id,
+        event_type, lane, provider, payload_json
+      ) VALUES (?, ?, ?, 'agentchat', 'u', 'm', 'rate-limit-snapshot', 'cli-subscription', ?, ?)`,
+    )
+    .run(
+      `lapsed-cooldown-${provider}`,
+      observedAt,
+      observedAt,
+      provider,
+      JSON.stringify({
+        window_label: "quota",
+        model: null,
+        used_pct: 100,
+        resets_at: resetsAt,
+        source_kind: "cooldown",
+      }),
+    );
+}
+
+for (const { label, resetsAt } of [
+  { label: "stale (resets_at null)", resetsAt: (): number | null => null },
+  {
+    label: "expired (resets_at in the past)",
+    resetsAt: (services: Services): number | null => services.clock().getTime() / 1000 - 60,
+  },
+]) {
+  test(`chain_start legacy refill fails open on a ${label} cooldown and takes roleAgents[0] (#298)`, async () => {
+    const services = quotaCooldownServices();
+    seedLapsedQuotaCooldown(services, "google", resetsAt(services));
+    // Soft pressure on both holders empties chooseSingle, forcing the refill.
+    seedSubscriptionPressure(services, "google", 95);
+    seedSubscriptionPressure(services, "anthropic", 95);
+
+    const res = await startExecutorChain(services);
+
+    expect(res.status).toBe(200);
+    const body = await readJsonBody<ChainResponseBody>(res);
+    expect(body.routed_agent).toBe("cooled-first");
+    expect(selectHandoff(services, body.handoff_id!).to_agent).toBe("cooled-first");
+  });
+}
 
 test("chain_start auto routing explores a known role with zero live strict holders", async () => {
   const services = tempServices({
@@ -5570,3 +6028,374 @@ test("chain_start admits a profiled dispatch when a worker's newest fresh token 
   const body = await readJsonBody<ChainResponseBody & PermissionProfileBody>(res);
   expect(body.permission_profile).toBe("review_readonly");
 });
+
+const FLEET_DEEP = "deep-z13";
+const FLEET_FAST = "fast-macbook";
+function fleetIdentity(
+  seat: string,
+): Pick<FleetMeasurement, "seat" | "owner" | "model" | "runtimeRevision" | "profileDigest"> {
+  return {
+    seat,
+    owner: seat === FLEET_DEEP ? "z13" : "macbook",
+    model: seat + "-model",
+    runtimeRevision: "fixture-runtime",
+    profileDigest: "a".repeat(64),
+  };
+}
+
+function fleetMeasurement(seat: string): FleetMeasurement {
+  return {
+    ...fleetIdentity(seat),
+    queueMs: 0,
+    switchMs: seat === FLEET_DEEP ? 80_000 : 0,
+    prefillMs: 1000,
+    executionMs: 8000,
+    validationMs: 1000,
+    retryMs: 0,
+    quality: { accepted: 8, attempted: 10 },
+    artifact: "matched-workload.json",
+  };
+}
+
+function fleetObservation(
+  seat: string,
+  observedAtMs: number,
+  overrides: Partial<FleetOwnerObservation> = {},
+): FleetOwnerObservation {
+  const identity = fleetIdentity(seat);
+  const verification = {
+    owner: identity.owner,
+    model: identity.model,
+    runtimeRevision: identity.runtimeRevision,
+    profileDigest: identity.profileDigest,
+    observedAtMs,
+    outcome: "passed" as const,
+    artifact: "generation-verification.json",
+  };
+  return {
+    ...identity,
+    generation: { ...verification, generationId: "fixture-generation" },
+    qualification: verification,
+    generationId: "fixture-generation",
+    resourceGroup: identity.owner,
+    residency: "resident",
+    contextWindowTokens: 131072,
+    maxOutputTokens: 8192,
+    capabilities: ["tool_use", "coding"],
+    observedAtMs,
+    admission: "available",
+    artifact: "owner-observation.json",
+    ...overrides,
+  };
+}
+
+function failedFleetGeneration(
+  seat: string,
+  observedAtMs: number,
+): FleetOwnerObservation["generation"] {
+  const { generation } = fleetObservation(seat, observedAtMs);
+  return generation ? { ...generation, outcome: "failed" } : undefined;
+}
+
+type FleetScenario = {
+  mode: "off" | "shadow" | "apply";
+  proposed: string | null;
+  exact?: boolean;
+  stale?: boolean;
+  unhealthy?: boolean;
+  unverified?: boolean;
+  insecure?: boolean;
+  unknownAdmission?: boolean;
+  missingFast?: boolean;
+  workflow?: boolean;
+  shortOutput?: boolean;
+  shortContext?: boolean;
+  noTools?: boolean;
+  modelMismatch?: boolean;
+  noModelIdentity?: boolean;
+  unboundAcp?: boolean;
+  directWireModel?: boolean;
+  managedBinding?: "matching" | "different-runtime" | "different-dispatch";
+  staleBaselineBinding?: boolean;
+  futureSource?: "owner" | "generation";
+  existingFast?: boolean;
+  malformed?: boolean;
+  duplicate?: boolean;
+} & ({ bothDenied: true; expected: null } | { bothDenied?: false; expected: string });
+
+function alterFleetEvidence(
+  snapshot: FleetPolicySnapshot,
+  outputPath: string,
+  nowMs: number,
+  scenario: FleetScenario,
+): void {
+  const candidates = snapshot.workloads.implement_substantial?.candidates ?? [];
+  const fast = candidates.find(({ seat }) => seat === FLEET_FAST);
+  if (scenario.futureSource === "owner" && fast) fast.provenance.ownerObservedAtMs = nowMs + 1;
+  if (scenario.futureSource === "generation" && fast)
+    fast.provenance.verificationObservedAtMs = nowMs + 1;
+  if (scenario.duplicate && candidates[0]) candidates.push(candidates[0]);
+  fs.writeFileSync(outputPath, JSON.stringify(snapshot));
+}
+
+function fastFleetObservation(
+  observedAtMs: number,
+  scenario: FleetScenario,
+): FleetOwnerObservation {
+  const admission = scenario.insecure || scenario.bothDenied ? "blocked" : "available";
+  return fleetObservation(FLEET_FAST, observedAtMs, {
+    admission: scenario.unknownAdmission ? "unknown" : admission,
+    capabilities: scenario.noTools ? [] : ["coding", "tool_use"],
+    maxOutputTokens: scenario.shortOutput ? 1 : 8192,
+    contextWindowTokens: scenario.shortContext ? 1 : 131072,
+    ...(scenario.unverified ? { generation: undefined } : {}),
+    ...(scenario.unhealthy ? { generation: failedFleetGeneration(FLEET_FAST, observedAtMs) } : {}),
+  });
+}
+
+async function writeFleetEvidence(
+  outputPath: string,
+  nowMs: number,
+  scenario: FleetScenario,
+): Promise<void> {
+  if (scenario.malformed) {
+    fs.writeFileSync(outputPath, "invalid-json");
+    return;
+  }
+  const observedAtMs = nowMs - (scenario.stale ? 40_000 : 0);
+  const ownerPath = path.join(path.dirname(outputPath), "owner.json");
+  const measurementsPath = path.join(path.dirname(outputPath), "measurements.json");
+  fs.writeFileSync(
+    ownerPath,
+    JSON.stringify({
+      schemaVersion: 1,
+      candidates: [
+        fleetObservation(FLEET_DEEP, observedAtMs, {
+          residency: scenario.bothDenied ? "resident" : "cold",
+          admission: scenario.bothDenied ? "blocked" : "available",
+          ...(scenario.unverified ? { qualification: undefined } : {}),
+        }),
+        fastFleetObservation(observedAtMs, scenario),
+      ].filter(({ seat }) => !scenario.missingFast || seat !== FLEET_FAST),
+    }),
+  );
+  fs.writeFileSync(
+    measurementsPath,
+    JSON.stringify({
+      schemaVersion: 1,
+      workloads: {
+        implement_substantial: {
+          candidates: [fleetMeasurement(FLEET_DEEP), fleetMeasurement(FLEET_FAST)],
+        },
+      },
+    }),
+  );
+  const { snapshot } = await publishFleetEvidence({
+    ownerPath,
+    measurementsPath,
+    outputPath,
+    nowMs: observedAtMs,
+    maxAgeMs: 30_000,
+  });
+  if (scenario.duplicate || scenario.futureSource)
+    alterFleetEvidence(snapshot, outputPath, nowMs, scenario);
+}
+
+const fleetScenarios: FleetScenario[] = [
+  { mode: "off", expected: FLEET_DEEP, proposed: null },
+  { mode: "shadow", expected: FLEET_DEEP, proposed: FLEET_FAST },
+  { mode: "off", workflow: true, expected: FLEET_DEEP, proposed: null },
+  { mode: "shadow", workflow: true, expected: FLEET_DEEP, proposed: FLEET_FAST },
+  { mode: "shadow", workflow: true, exact: true, expected: FLEET_DEEP, proposed: null },
+  { mode: "apply", workflow: true, expected: FLEET_DEEP, proposed: null },
+  { mode: "shadow", missingFast: true, expected: FLEET_DEEP, proposed: FLEET_DEEP },
+  { mode: "apply", missingFast: true, expected: FLEET_DEEP, proposed: null },
+  { mode: "apply", expected: FLEET_FAST, proposed: FLEET_FAST },
+  { mode: "apply", exact: true, expected: FLEET_DEEP, proposed: null },
+  { mode: "apply", stale: true, expected: FLEET_DEEP, proposed: null },
+  { mode: "apply", unhealthy: true, expected: FLEET_DEEP, proposed: FLEET_DEEP },
+  { mode: "apply", unverified: true, expected: FLEET_DEEP, proposed: null },
+  { mode: "apply", insecure: true, expected: FLEET_DEEP, proposed: FLEET_DEEP },
+  { mode: "apply", unknownAdmission: true, expected: FLEET_DEEP, proposed: null },
+  { mode: "apply", staleBaselineBinding: true, expected: FLEET_DEEP, proposed: null },
+  { mode: "apply", shortOutput: true, expected: FLEET_DEEP, proposed: FLEET_DEEP },
+  { mode: "apply", shortContext: true, expected: FLEET_DEEP, proposed: FLEET_DEEP },
+  { mode: "apply", noTools: true, expected: FLEET_DEEP, proposed: FLEET_DEEP },
+  { mode: "apply", modelMismatch: true, expected: FLEET_DEEP, proposed: null },
+  { mode: "apply", noModelIdentity: true, expected: FLEET_DEEP, proposed: null },
+  { mode: "apply", unboundAcp: true, expected: FLEET_DEEP, proposed: null },
+  { mode: "apply", managedBinding: "matching", expected: FLEET_FAST, proposed: FLEET_FAST },
+  {
+    mode: "apply",
+    managedBinding: "different-runtime",
+    expected: FLEET_DEEP,
+    proposed: null,
+  },
+  { mode: "apply", managedBinding: "different-dispatch", expected: FLEET_DEEP, proposed: null },
+  { mode: "shadow", noModelIdentity: true, expected: FLEET_DEEP, proposed: FLEET_DEEP },
+  {
+    mode: "apply",
+    modelMismatch: true,
+    directWireModel: true,
+    expected: FLEET_FAST,
+    proposed: FLEET_FAST,
+  },
+  { mode: "apply", futureSource: "owner", expected: FLEET_DEEP, proposed: null },
+  { mode: "apply", futureSource: "generation", expected: FLEET_DEEP, proposed: null },
+  { mode: "apply", existingFast: true, expected: FLEET_DEEP, proposed: FLEET_DEEP },
+  { mode: "apply", bothDenied: true, expected: null, proposed: null },
+  { mode: "apply", malformed: true, expected: FLEET_DEEP, proposed: null },
+  { mode: "apply", duplicate: true, expected: FLEET_DEEP, proposed: null },
+];
+
+function fleetDispatchModel(name: string): string {
+  return `test-provider/fixture-${name}-model`;
+}
+
+function fleetDispatchAgent(
+  name: string,
+  scenario: FleetScenario,
+): NonNullable<NonNullable<Services["agentchatConfig"]>["agents"]>[number] {
+  const fast = name === FLEET_FAST;
+  const direct = fast && scenario.directWireModel;
+  const model = fleetIdentity(name).model;
+  const catalogModel = fast && scenario.modelMismatch ? "another-model" : model;
+  return {
+    name,
+    roles: scenario.workflow && !fast ? ["executor"] : [],
+    max_in_flight: 1,
+    adapter: direct ? "openai-compat-http" : "stdio-acp",
+    options: { model: direct ? model : fleetDispatchModel(name) },
+    health: {
+      url: "http://fixture.invalid/v1/models",
+      expect_model: fast && scenario.noModelIdentity ? undefined : catalogModel,
+    },
+  };
+}
+
+function fleetScenarioBindings(
+  scenario: FleetScenario,
+): NonNullable<NonNullable<Services["taskRouterConfig"]>["experimental_fleet"]>["seat_bindings"] {
+  const names =
+    scenario.directWireModel || scenario.unboundAcp || scenario.noModelIdentity
+      ? [FLEET_DEEP]
+      : [FLEET_DEEP, FLEET_FAST];
+  return Object.fromEntries(
+    names.map((name) => {
+      const identity = fleetIdentity(name);
+      const fast = name === FLEET_FAST;
+      const staleRuntime = fast
+        ? scenario.managedBinding === "different-runtime"
+        : scenario.staleBaselineBinding;
+      return [
+        name,
+        {
+          dispatch_model:
+            fast && scenario.managedBinding === "different-dispatch"
+              ? "test-provider/old-model"
+              : fleetDispatchModel(name),
+          owner: identity.owner,
+          model: fast && scenario.modelMismatch ? "another-model" : identity.model,
+          runtime_revision: staleRuntime ? "old-runtime" : identity.runtimeRevision,
+          profile_digest: identity.profileDigest,
+        },
+      ];
+    }),
+  );
+}
+
+test.each(fleetScenarios)(
+  "runs the experimental fleet policy through the existing executor route %j",
+  async (scenario) => {
+    const services = tempServices({
+      agentRegistry: [FLEET_DEEP, FLEET_FAST],
+      agentRouting: {
+        default_roles: { executor: FLEET_DEEP },
+        agents: [FLEET_DEEP, FLEET_FAST].map((name) => ({
+          name,
+          roles: scenario.workflow && name === FLEET_DEEP ? ["executor"] : [],
+          api_provider: "local",
+          adapter: "stdio-acp",
+        })),
+      },
+    });
+    services.agentchatConfig = {
+      agents: [FLEET_DEEP, FLEET_FAST].map((name) => fleetDispatchAgent(name, scenario)),
+    };
+    if (scenario.existingFast) {
+      services.db.run(
+        `INSERT INTO handoffs (handoff_id, ts, conversation_id, from_agent, to_agent, message, status)
+        VALUES ('already-dispatched', ?, 'existing-conv', 'caller', ?, 'ongoing', 'dispatched')`,
+        [services.clock().toISOString(), FLEET_FAST],
+      );
+    }
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-routing-evidence-"));
+    const snapshotPath = path.join(dir, "snapshot.json");
+    try {
+      await writeFleetEvidence(snapshotPath, services.clock().getTime(), scenario);
+      services.taskRouterConfig = TaskRouterConfigSchema.parse({
+        mode: "auto",
+        coding_seat_preferences: { default: { implement_substantial: [FLEET_DEEP, FLEET_FAST] } },
+        experimental_fleet: {
+          mode: scenario.mode,
+          policy: "resident_first",
+          snapshot_path: snapshotPath,
+          seat_bindings: fleetScenarioBindings(scenario),
+        },
+      });
+      let workflowRunId: string | null = null;
+      if (scenario.workflow) {
+        services.workflowRuns = createWorkflowRunsRegistry({
+          uuid: () => "fleet-workflow",
+          clock: services.clock,
+          db: services.db,
+          storageRoot: dir,
+        });
+        workflowRunId = services.workflowRuns.register("penumbra-fanout", null);
+        expect(workflowRunId).not.toBeNull();
+      }
+      const response = await chainsStartRoute(
+        new Request("http://x/chains/start", {
+          method: "POST",
+          body: JSON.stringify({
+            initial_agent: scenario.exact ? `agent:${FLEET_DEEP}` : "executor",
+            ...(workflowRunId ? { dispatch_kind: "workflow", workflow_run_id: workflowRunId } : {}),
+            task_type: "implement_substantial",
+            message: "Implement the cross-package change",
+          }),
+        }),
+        services,
+      );
+      const body = await readJsonBody<ChainResponseBody>(response);
+      if (scenario.bothDenied) {
+        expect(response.status).toBe(422);
+        expect(body.error?.code).toBe("router_hard_constraint_exhausted");
+        expect(
+          body.error?.reasons?.map(({ reasons }) =>
+            reasons.includes("physical_admission_unavailable"),
+          ),
+        ).toEqual([true, true]);
+        expect(services.db.query("SELECT count(*) AS count FROM handoffs").get()).toEqual({
+          count: 0,
+        });
+        return;
+      }
+      expect(response.status).toBe(200);
+      expect(selectHandoff(services, body.handoff_id!).to_agent).toBe(scenario.expected);
+      const [decision] = readRoutingDecisions(services.db, { handoffId: body.handoff_id! });
+      const proposal = decision?.factors.find(
+        (factor) => factor.name === "experimental_fleet_proposed",
+      );
+      expect(proposal?.rawValue ?? null).toBe(scenario.proposed);
+      if (scenario.missingFast && scenario.mode === "shadow") {
+        expect(decision?.factors).toContainEqual({
+          name: "experimental_fleet_missing_seat",
+          rawValue: FLEET_FAST,
+          source: "local_history",
+        });
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);

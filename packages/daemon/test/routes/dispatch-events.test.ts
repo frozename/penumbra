@@ -149,12 +149,24 @@ describe("dispatch events routes", () => {
     ]);
   });
 
-  test("POST accepts every externally writable DispatchEventKind", async () => {
+  test("POST accepts every unguarded DispatchEventKind and refuses the isolation-guarded ones", async () => {
     // The route derives its accepted kinds from DispatchEventKindSchema, so a
     // kind added to the api-contract enum can never again be silently dropped at
-    // ingestion. Posts one event per enum value (batched under the 50 cap).
+    // ingestion, and a new kind lands in the accepted bucket by default. The
+    // isolation guards are the deliberate exceptions: the sandbox markers need
+    // the credential of the worker holding the handoff (or a shared principal),
+    // and the requirement kind is written only by the daemon's chain
+    // start/hop/child paths, never through this route. The continuation plan
+    // is likewise written only by the follow-up turn route.
+    const guarded = new Set([
+      "sandbox.refused",
+      "sandbox.blocked",
+      "dispatch.isolation_requirement",
+      "dispatch.continuation",
+    ]);
     const kinds = DispatchEventKindSchema.options.filter(
-      (kind) => kind !== COMPLETION_EVIDENCE_EVENT && kind !== REVIEW_TARGET_EVENT,
+      (kind) =>
+        !guarded.has(kind) && kind !== COMPLETION_EVIDENCE_EVENT && kind !== REVIEW_TARGET_EVENT,
     );
     const events = kinds.map((kind, i) => ({
       handoff_id: "h-all",
@@ -174,6 +186,25 @@ describe("dispatch events routes", () => {
       expect(res.status).toBe(200);
     }
     expect(services.dispatchEventLog.listByHandoff("h-all")).toHaveLength(kinds.length);
+
+    // A 403 rejects the whole batch: an unguarded event batched with a guarded
+    // kind is refused too, so the guard cannot be bypassed by piggybacking.
+    for (const kind of guarded) {
+      const res = await dispatchEventsPostRoute(
+        new Request("http://x/dispatch/events", {
+          method: "POST",
+          body: JSON.stringify({
+            events: [
+              { handoff_id: "h-guarded", source: "worker", kind: "dispatch.start", ts: "t0" },
+              { handoff_id: "h-guarded", source: "worker", kind, ts: "t1" },
+            ],
+          }),
+        }),
+        services,
+      );
+      expect(res.status).toBe(403);
+      expect(services.dispatchEventLog.listByHandoff("h-guarded")).toHaveLength(0);
+    }
   });
 
   test.each([COMPLETION_EVIDENCE_EVENT, REVIEW_TARGET_EVENT])(

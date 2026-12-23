@@ -2,11 +2,7 @@ import { type TextContentEnvelope, toTextContent } from "@novaproto/mcp-shared";
 import { TaskClassSchema } from "@penumbra/core";
 import { z } from "zod";
 
-import {
-  type DaemonClient,
-  daemonRequestSignal,
-  DEFAULT_DAEMON_REQUEST_TIMEOUT_MS,
-} from "../daemon-client.js";
+import { type DaemonClient, DEFAULT_DAEMON_REQUEST_TIMEOUT_MS } from "../daemon-client.js";
 
 export const LaneLedgerRecentInputShape = {
   status: z.enum(["open", "passed", "failed", "skipped", "review_debt"]).optional(),
@@ -41,20 +37,14 @@ async function getFromDaemon(
   path: string,
   query: Record<string, string | number | undefined>,
 ): Promise<unknown> {
-  const { baseUrl, token } = (
-    daemon as unknown as { resolve: () => { baseUrl: string; token: string } }
-  ).resolve();
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(query)) {
     if (value !== undefined) params.set(key, String(value));
   }
   const queryString = params.toString();
-  const res = await fetch(`${baseUrl}${path}${queryString ? `?${queryString}` : ""}`, {
+  const res = await daemon.fetchDaemon(`${path}${queryString ? `?${queryString}` : ""}`, {
     method: "GET",
-    headers: {
-      authorization: `Bearer ${token}`,
-    },
-    signal: daemonRequestSignal(DEFAULT_DAEMON_REQUEST_TIMEOUT_MS),
+    timeoutMs: DEFAULT_DAEMON_REQUEST_TIMEOUT_MS,
   });
   if (!res.ok) throw await daemonHttpError(path, res);
   return await res.json();

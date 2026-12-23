@@ -43,6 +43,7 @@ type InspectionMock = {
   totalTruncated?: boolean;
   projectId?: string;
   baseRef?: string;
+  baseScope?: NonNullable<WorktreeInspection>["base_scope"];
 };
 
 type ReinspectionOverride = {
@@ -73,6 +74,7 @@ function makeInspection(handoffId: string, opts: Partial<InspectionMock> = {}): 
     head_sha: opts.headSha ?? FULL_SHA_40,
     branch_name: opts.branchName ?? `feature/${handoffId}`,
     base_ref: opts.baseRef ?? "main",
+    base_scope: opts.baseScope ?? "task",
     base_fallback: false,
     base_attempted_ref: opts.baseRef ?? "main",
     base_fallback_reason: null,
@@ -1441,6 +1443,7 @@ test("judge prompt contains do NOT modify or land instruction", async () => {
         diff: "diff content",
         log: "log content",
         baseRef: "feature/stacked-base",
+        baseScope: "stack",
       },
     ],
   });
@@ -1450,6 +1453,7 @@ test("judge prompt contains do NOT modify or land instruction", async () => {
   const judgeRequest = capturedRequests.find((r) => r.tool_free === true);
   expect(judgeRequest?.message).toContain("Do NOT modify or land anything");
   expect(judgeRequest?.message).toContain("diff content");
+  expect(judgeRequest?.message).toContain("Inspection scope: stack");
   expect(judgeRequest?.message).toContain("**Diff against feature/stacked-base:**\ndiff content");
   expect(judgeRequest?.message).toContain("log content");
   expect(judgeRequest?.message).toContain("feature/cand-0");

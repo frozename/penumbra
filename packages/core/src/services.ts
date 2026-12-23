@@ -1,4 +1,5 @@
-import type { ModelAliasMap, TaskRouterConfig } from "@penumbra/config";
+import type { WorkerAdmission } from "@penumbra/api-contract";
+import type { ModelAliasMap, PreferExpiringCreditConfig, TaskRouterConfig } from "@penumbra/config";
 
 import { Database } from "bun:sqlite";
 import { resolve as pathResolve } from "node:path";
@@ -105,7 +106,12 @@ export interface AgentRoutingConfig {
     adapter?: string;
     // Permission profiles this seat can enforce (e.g. ["review_readonly"]).
     // Read by agentEnforcesPermissionProfile for profile-constrained routing.
+    allowed_project_ids?: readonly string[];
     enforces_permission_profiles?: readonly string[];
+    // Explicit sensitive-read enforcement declaration for external-provider
+    // seats; decoupled from project scoping. Claim gate requires the worker
+    // build to declare agentic enforcement for such seats.
+    read_policy?: "deny_sensitive";
   }[];
   default_roles: Record<string, string>;
   role_exploration_policy?: "unsampled-first" | "ranked-first";
@@ -117,7 +123,8 @@ export interface AgentRoutingConfig {
 }
 
 export interface Watchdog {
-  recordHeartbeat(worker_id: string): void;
+  recordHeartbeat(worker_id: string, admission?: WorkerAdmission): void;
+  workerAdmission?: () => (WorkerAdmission & { worker_id: string })[];
   hasActiveWorker(timeoutMs: number): boolean;
   getStaleWorkers(timeoutMs: number): string[];
   getStaleHeartbeatAges(timeoutMs: number): { worker_id: string; last_seen_age_ms: number }[];
@@ -291,17 +298,24 @@ export interface Services {
     agents?: {
       name: string;
       roles: string[];
+      tags?: string[];
       adapter?: string;
       options?: Record<string, unknown>;
+      health?: { url: string; bearer_file?: string; ca_file?: string; expect_model?: string };
       subscription_provider?: string;
       subscription_model?: string;
       api_provider?: string;
       pricing_mode?: "api" | "subscription";
       max_in_flight?: number;
+      capacity_group?: { id: string; max_in_flight: number };
       maestro_capable?: boolean;
       auto_approve_to?: string[];
+      allowed_project_ids?: readonly string[];
       enforces_permission_profiles?: readonly string[];
+      read_policy?: "deny_sensitive";
     }[];
+    // routing.yaml#prefer_expiring_credit; absent means off.
+    prefer_expiring_credit?: PreferExpiringCreditConfig;
   };
   providerQuotas: ProviderQuota[];
   subscriptionPressureCache: SubscriptionPressureCache;
@@ -343,6 +357,7 @@ export interface BuildServicesOpts {
   workflowRegistry?: WorkflowRegistry;
   projectRegistry?: ProjectRegistry;
   workflowRuns?: WorkflowRunsRegistry;
+  log?: Logger;
 }
 
 // chain_start falls back to the manager's mapping when the registry cannot be
@@ -411,10 +426,16 @@ function createServicesWorktreeManager(
 }
 
 export function buildServices(opts: BuildServicesOpts): Services {
-  const settings = SettingsDefaults.build({ env: opts.env, input: opts.input });
+  const { settings, warnings: settingsWarnings } = SettingsDefaults.buildWithWarnings({
+    env: opts.env,
+    input: opts.input,
+  });
   const clock = opts.clock ?? systemClock;
   const uuid = opts.uuid ?? systemUuid;
-  const log = createLogger({ component: "penumbra" });
+  const log = opts.log ?? createLogger({ component: "penumbra" });
+  // An invalid value falls back to its default; say so, or a flag such as
+  // PENUMBRA_START_ATTRIBUTION=true reads as off with no trace.
+  for (const warning of settingsWarnings) log.warn(warning);
   const machineId = new MachineId({ storageRoot: opts.storageRoot, uuid });
   const handoffEvents = new HandoffEventBus();
   const handoffTransitions = new HandoffTransitionBus();

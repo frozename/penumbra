@@ -38,7 +38,7 @@ const LEGACY_LARGE_FILES = [
   "packages/agentchat/src/penumbra-client.ts",
   "packages/agentchat/src/worker/dispatcher.ts",
   "packages/agentchat/src/worker/merge-reconciler.ts",
-  "packages/cli/bin/penumbra.ts",
+  "packages/cli/bin/penumbra-main.ts",
   "packages/cli/src/commands/config-sync-providers.ts",
   "packages/config/src/env.ts",
   "packages/core/src/db/schema.ts",

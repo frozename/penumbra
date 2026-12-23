@@ -1,6 +1,8 @@
 import type { FanoutTaskResult } from "../_shared/fanout.js";
+import type { RepairCheckpoint } from "./checkpoint.js";
 
 export type CandidateRef = {
+  checkpoint?: RepairCheckpoint;
   branch: string;
   handoffId: string;
 };

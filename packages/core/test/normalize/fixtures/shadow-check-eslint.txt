@@ -1,0 +1,8 @@
+/Volumes/AI-DATA/maestro/repos/personal/penumbra-worktrees/x/packages/core/src/db/shadow-pairs.ts
+  12:10  error  Use `for...of` instead of .forEach()  unicorn/no-array-for-each
+  88:3   error  Unexpected console.log                no-console
+
+/Volumes/AI-DATA/maestro/repos/personal/penumbra-worktrees/x/packages/core/src/normalize/shadow-check-output.ts
+  40:1  error  Missing return type on function  @typescript-eslint/explicit-function-return-type
+
+✖ 3 problems (3 errors, 0 warnings)

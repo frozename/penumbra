@@ -53,6 +53,7 @@ export class OrphanHandoffRecoveryService {
   private failFastMode: boolean;
   private timer: ReturnType<typeof setInterval> | null = null;
   private recoveryInFlight: Promise<void> | null = null;
+  private readonly skipLiveRecordedAt = new Map<string, number>();
 
   constructor(
     private readonly services: Services,
@@ -70,7 +71,13 @@ export class OrphanHandoffRecoveryService {
     if (opts?.workerKnownDead) {
       deepStale.push(workerId);
     }
-    return this.recoverForWorkerIds([workerId], deepStale, ts);
+    return this.recoverForWorkerIds(
+      [workerId],
+      deepStale,
+      ts,
+      undefined,
+      opts?.workerKnownDead ? [workerId] : [],
+    );
   }
 
   async recoverAll(): Promise<void> {
@@ -106,7 +113,13 @@ export class OrphanHandoffRecoveryService {
       if (opts?.workerKnownDead) {
         deepStale.push(workerId);
       }
-      return this.recoverForWorkerIds([workerId], deepStale, ts, opts?.claimedBefore);
+      return this.recoverForWorkerIds(
+        [workerId],
+        deepStale,
+        ts,
+        opts?.claimedBefore,
+        opts?.workerKnownDead ? [workerId] : [],
+      );
     }
     return this.recoverAllInner(ts);
   }
@@ -116,6 +129,7 @@ export class OrphanHandoffRecoveryService {
     additionalVeryStaleWorkerIds: string[] = [],
     ts: string,
     claimedBefore?: string,
+    knownDeadWorkerIds: string[] = [],
   ): RecoveryResult {
     let requeued = 0;
     let exhausted = 0;
@@ -156,6 +170,7 @@ export class OrphanHandoffRecoveryService {
     // base threshold and the worker is usually still alive — requeueing then
     // double-dispatches the handoff. A dead worker's staleness keeps growing,
     // so the deeper threshold rescues genuinely stuck work.
+    const knownDead = new Set(knownDeadWorkerIds);
     const veryStaleWorkers = new Set([
       ...this.services.watchdog.getStaleWorkers(this.staleMs * POST_START_STALENESS_MULTIPLIER),
       ...additionalVeryStaleWorkerIds,
@@ -168,6 +183,17 @@ export class OrphanHandoffRecoveryService {
         if (!orphan.worker_id) return "skip";
         if (this.hasDispatchStarted(orphan.handoff_id) && !veryStaleWorkers.has(orphan.worker_id)) {
           return "skip";
+        }
+        // A stale worker heartbeat alone is not proof the dispatch is dead:
+        // on an overloaded host the heartbeat loop (or the daemon reading it)
+        // stalls while the agent session keeps working and reporting. Only a
+        // worker known dead skips this per-handoff liveness check.
+        if (!knownDead.has(orphan.worker_id)) {
+          const lastActivityTs = this.lastSessionActivityTs(orphan.handoff_id, orphan.worker_id);
+          if (lastActivityTs !== null) {
+            this.recordRequeueSkippedLive(orphan, lastActivityTs, ts);
+            return "skip";
+          }
         }
         const orphanedTick = orphan.dispatch_kind === "long_lived_tick";
         const terminal = orphanedTick || failFastMode || attempt >= maxAttempts;
@@ -188,6 +214,9 @@ export class OrphanHandoffRecoveryService {
             max_attempts: maxAttempts,
             from_worker_id: orphan.worker_id,
             handoff_id: orphan.handoff_id,
+            // A re-claim may adopt this attempt's worktree only with proof the
+            // attempt is gone; see services/prior-attempt-evidence.ts.
+            ...(knownDead.has(orphan.worker_id) ? { worker_known_dead: true } : {}),
             ...(orphanedTick ? { reason: "orphaned_long_lived_tick" } : {}),
           },
         });
@@ -289,12 +318,79 @@ export class OrphanHandoffRecoveryService {
             AND last_dispatch_started_at < ?`,
       )
       .all(cutoff);
-    return rows.map((row) => row.worker_id).filter((workerId) => !this.hasWatchdogWorker(workerId));
+    return rows
+      .map((row) => row.worker_id)
+      .filter((workerId) => !this.hasWatchdogWorker(workerId) && !this.seenRecently(workerId));
+  }
+
+  // A worker the watchdog evicted a moment ago is not a "never heartbeated"
+  // worker: treating it as one made the very next sweep requeue its started
+  // dispatches as deep-stale, bypassing the 3x post-start threshold.
+  private seenRecently(workerId: string): boolean {
+    const watchdog = this.services.watchdog as {
+      lastSeenAt?: (workerId: string) => number | undefined;
+    };
+    if (typeof watchdog.lastSeenAt !== "function") return false;
+    const lastSeen = watchdog.lastSeenAt(workerId);
+    return (
+      lastSeen !== undefined &&
+      Date.now() - lastSeen <= this.staleMs * POST_START_STALENESS_MULTIPLIER
+    );
   }
 
   private hasWatchdogWorker(workerId: string): boolean {
     const watchdog = this.services.watchdog as { hasWorker?: (workerId: string) => boolean };
     return typeof watchdog.hasWorker === "function" ? watchdog.hasWorker(workerId) : false;
+  }
+
+  /**
+   * Latest event the worker reported for this handoff (agent.heartbeat,
+   * tool calls, thoughts, ...) if it is newer than the stale threshold, else
+   * null. Daemon-sourced events (claim, reoffer, recovery) are not liveness.
+   */
+  private lastSessionActivityTs(handoffId: string, workerId: string): string | null {
+    const cutoff = new Date(Date.now() - this.staleMs).toISOString();
+    const row = this.services.db
+      .query<{ ts: string }, [string, string, string]>(
+        `SELECT ts FROM dispatch_events
+          WHERE handoff_id = ? AND worker_id = ? AND source != 'daemon' AND ts > ?
+          ORDER BY ts DESC LIMIT 1`,
+      )
+      .get(handoffId, workerId, cutoff);
+    return row?.ts ?? null;
+  }
+
+  private recordRequeueSkippedLive(orphan: HandoffRow, lastActivityTs: string, ts: string): void {
+    // The sweep re-evaluates every 15 s; record the skip at most once per
+    // stale window per handoff so a long stall does not flood the event log.
+    const now = Date.now();
+    const last = this.skipLiveRecordedAt.get(orphan.handoff_id);
+    if (last !== undefined && now - last < Math.max(this.staleMs, 15_000)) return;
+    this.skipLiveRecordedAt.set(orphan.handoff_id, now);
+    if (this.skipLiveRecordedAt.size > 1000) {
+      const oldest = this.skipLiveRecordedAt.keys().next().value;
+      if (oldest !== undefined) this.skipLiveRecordedAt.delete(oldest);
+    }
+    this.services.log.warn(
+      {
+        handoff_id: orphan.handoff_id,
+        worker_id: orphan.worker_id,
+        last_activity_ts: lastActivityTs,
+      },
+      "orphan-recovery: worker heartbeat stale but dispatch session still active; not requeueing",
+    );
+    this.services.dispatchEventLog.record({
+      handoff_id: orphan.handoff_id,
+      worker_id: orphan.worker_id,
+      source: "daemon",
+      kind: "watchdog.requeue_skipped_live",
+      ts,
+      meta: {
+        worker_id: orphan.worker_id,
+        last_activity_ts: lastActivityTs,
+        stale_ms: this.staleMs,
+      },
+    });
   }
 
   private hasDispatchStarted(handoffId: string): boolean {

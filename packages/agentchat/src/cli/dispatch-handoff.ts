@@ -5,7 +5,12 @@ import type { ChatTurnInput, ChatTurnResult } from "./loop.js";
 import { detectQuotaExhaustion } from "../adapters/cli-spawn.js";
 import { classifierDeclineMetaFromUnknown } from "../classifier-decline.js";
 import { isTerminalHttpStatus, PenumbraHttpError } from "../penumbra-client.js";
+import { createDispatchGuard, type DispatchGuard } from "../worker/dispatch-guard.js";
 import { runChatTurn as realRunChatTurn } from "./loop.js";
+import {
+  isNonRetryableStructuralErrorMessage,
+  normalizeStructuralDispatchErrorMessage,
+} from "./structural-dispatch-errors.js";
 import { buildNextPrompt } from "./transcript.js";
 import { isAutoApproved } from "./trust.js";
 
@@ -58,7 +63,10 @@ export interface DispatchHandoffOpts {
     long_lived_agent_id?: string | null;
     long_lived_tick_id?: string | null;
     permission_profile?: ChatTurnInput["permission_profile"];
+    attribution?: ChatTurnInput["attribution"];
   };
+  /** Not read off `handoff`: the row carries the plan but not the worker-built replay. */
+  continuation?: ChatTurnInput["continuation"];
   config: AgentChatConfig;
   conversation: { id: string; project_id: string | null };
   transcript: { agent: string; text: string }[];
@@ -82,6 +90,10 @@ export interface DispatchHandoffOpts {
    * DispatchInput so every spawn surface shares one deny set.
    */
   sandboxDenyRoots?: readonly string[];
+  /** The read policy the daemon's claim response required for the dispatched
+   *  seat (seat_read_policy). Forwarded to every turn so the fence is
+   *  daemon-driven; a seat that does not declare it fails the dispatch. */
+  daemonRequiredReadPolicy?: "deny_sensitive" | null;
   requestPermission?: ChatTurnInput["requestPermission"];
   eventContext?: ChatTurnInput["eventContext"];
   onEvent?: ChatTurnInput["onEvent"];
@@ -155,9 +167,32 @@ export function attachPendingObservations(
 }
 
 const RETRY_BACKOFF_MS = [200, 400, 800] as const;
+// #322: each stall costs a full requestTimeoutMs, so a stall is retried at most once per turn.
+const MAX_STALL_RETRIES = 1;
 
 async function defaultDelay(ms: number): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForBackoffOrGuard(
+  delay: (ms: number) => Promise<void>,
+  backoffMs: number,
+  signal: AbortSignal,
+): Promise<"elapsed" | "guard"> {
+  if (signal.aborted) return "guard";
+  let resolveGuard!: (value: "guard") => void;
+  const guardPromise = new Promise<"guard">((resolve) => {
+    resolveGuard = resolve;
+  });
+  const onAbort = (): void => {
+    resolveGuard("guard");
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    return await Promise.race([delay(backoffMs).then((): "elapsed" => "elapsed"), guardPromise]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
 }
 
 function extractTurnErrorMessage(turn: ChatTurnResult): string | null {
@@ -175,6 +210,7 @@ async function runTurnOnce(
   opts: DispatchHandoffOpts,
   targetAgent: string,
   promptText: string | undefined,
+  dispatchGuard: DispatchGuard,
 ): Promise<TurnAttempt> {
   const turnRunner = opts.runChatTurn ?? realRunChatTurn;
   try {
@@ -190,18 +226,24 @@ async function runTurnOnce(
       requestPermission: opts.requestPermission,
       trust_mode: opts.trustMode,
       permission_profile: opts.handoff.permission_profile,
+      attribution: opts.handoff.attribution,
+      continuation: opts.continuation,
       sandbox_deny_roots: opts.sandboxDenyRoots,
+      daemon_required_read_policy: opts.daemonRequiredReadPolicy ?? null,
       executor: opts.executor,
       eventContext: opts.eventContext,
       onEvent: opts.onEvent,
       signal: opts.signal,
+      dispatchGuard,
       long_lived_identity: {
         dispatch_kind: opts.handoff.dispatch_kind,
         long_lived_agent_id: opts.handoff.long_lived_agent_id,
         long_lived_tick_id: opts.handoff.long_lived_tick_id,
       },
     });
-    const errMsg = extractTurnErrorMessage(turn);
+    const extractedErrMsg = extractTurnErrorMessage(turn);
+    const errMsg =
+      extractedErrMsg === null ? null : normalizeStructuralDispatchErrorMessage(extractedErrMsg);
     const errMeta = turn.meta?.classifier_declined ? turn.meta : undefined;
     return {
       turn,
@@ -210,7 +252,9 @@ async function runTurnOnce(
       ...(turn.pendingObservations ? { pending: turn.pendingObservations } : {}),
     };
   } catch (err) {
-    const errMsg = err instanceof Error ? err.message : String(err);
+    const errMsg = normalizeStructuralDispatchErrorMessage(
+      err instanceof Error ? err.message : String(err),
+    );
     const classifierDecline = classifierDeclineMetaFromUnknown(err);
     const pending = pendingObservationsOf(err);
     return {
@@ -276,6 +320,7 @@ interface RetryState {
   lastErrMsg: string;
   lastAdapterErrMsg: string | null;
   lastErrMeta: ChatTurnResult["meta"] | undefined;
+  stallFailures: number;
 }
 
 /** Fold one attempt into retry state. Returns the ok-shape when the turn
@@ -291,6 +336,9 @@ function foldAttempt(
   if (!result.turn || result.errMsg !== null) {
     if (result.turn !== null) state.lastAdapterErrMsg = result.errMsg;
     state.lastErrMsg = result.errMsg ?? state.lastErrMsg;
+    if (result.errMsg !== null && classifyTurnRetryError(result.errMsg) === "stall") {
+      state.stallFailures++;
+    }
     return null;
   }
   // `pending` already includes this turn's own pendingObservations (pushed
@@ -301,9 +349,34 @@ function foldAttempt(
   return { ok: true, turn: result.turn };
 }
 
-/** #298: no further attempt once an attempt failed on a provider quota; the seat stays exhausted until its reset. */
-function nextBackoffMs(attempt: number, result: TurnAttempt): number | undefined {
-  if (result.errMsg !== null && detectQuotaExhaustion(result.errMsg) !== null) return undefined;
+function isManagedStandbyRefusal(message: string): boolean {
+  const frame =
+    /^stdio-acp-client: Internal error: 503 (\{[^\r\n]{1,512}\}) \(code: -32603\)$/.exec(message);
+  if (!frame?.[1]) return false;
+  try {
+    const error = JSON.parse(frame[1]) as { type?: unknown; code?: unknown };
+    return error.type === "managed_profile_demand" && error.code === "managed_profile_not_resident";
+  } catch {
+    return false;
+  }
+}
+
+/** #298: no further attempt once an attempt failed on a provider quota; the seat stays exhausted until its reset.
+ *  #322: likewise once a turn has stalled more than MAX_STALL_RETRIES times — each stall costs a full
+ *  requestTimeoutMs, so a repeating stall must not run out the whole 4-attempt budget. */
+function nextBackoffMs(
+  attempt: number,
+  result: TurnAttempt,
+  stallFailures: number,
+): number | undefined {
+  if (stallFailures > MAX_STALL_RETRIES) return undefined;
+  if (
+    result.errMsg !== null &&
+    (detectQuotaExhaustion(result.errMsg) !== null ||
+      isManagedStandbyRefusal(result.errMsg) ||
+      isNonRetryableStructuralErrorMessage(result.errMsg))
+  )
+    return undefined;
   return RETRY_BACKOFF_MS[attempt];
 }
 
@@ -374,45 +447,131 @@ function turnRetryPrompt(
   ].join("\n");
 }
 
+type RunTurnWithRetryOutcome =
+  | { ok: true; turn: ChatTurnResult }
+  | { ok: false; result: DispatchHandoffResult };
+
+type RetryLoopStep =
+  | { kind: "done"; outcome: RunTurnWithRetryOutcome }
+  | { kind: "break" }
+  | { kind: "retry"; nextPrompt: string };
+
+interface RetryLoopContext {
+  explicitOnly: boolean;
+  opts: DispatchHandoffOpts;
+  targetAgent: string;
+  promptText: string | undefined;
+  state: RetryState;
+  pending: Record<string, unknown>[];
+  dispatchGuard: DispatchGuard;
+  delay: (ms: number) => Promise<void>;
+}
+
+function cancelledRetryOutcome(
+  targetAgent: string,
+  errMeta: ChatTurnResult["meta"] | undefined,
+): RunTurnWithRetryOutcome {
+  return { ok: false, result: cancelledRetryResult(targetAgent, errMeta) };
+}
+
+async function backoffInterruption(
+  ctx: RetryLoopContext,
+  backoffMs: number,
+): Promise<"continue" | "break" | "cancelled"> {
+  const outcome = await waitForBackoffOrGuard(ctx.delay, backoffMs, ctx.dispatchGuard.signal);
+  if (outcome !== "guard") return "continue";
+  if (ctx.dispatchGuard.error === null) return "cancelled";
+  ctx.state.lastErrMsg = ctx.dispatchGuard.error.message;
+  ctx.state.lastAdapterErrMsg = ctx.dispatchGuard.error.message;
+  return "break";
+}
+
+async function runRetryAttempt(
+  ctx: RetryLoopContext,
+  turnPrompt: string | undefined,
+  attempt: number,
+): Promise<RetryLoopStep> {
+  ctx.dispatchGuard.resetProgress();
+  const result = await runTurnOnce(ctx.opts, ctx.targetAgent, turnPrompt, ctx.dispatchGuard);
+  const done = foldAttempt(ctx.state, ctx.pending, result);
+  if (done) return { kind: "done", outcome: done };
+  if (ctx.opts.signal?.aborted) {
+    return { kind: "done", outcome: cancelledRetryOutcome(ctx.targetAgent, ctx.state.lastErrMeta) };
+  }
+  // A scoped handoff authorizes one submission. Replaying it also masks the first error.
+  if (ctx.explicitOnly) return { kind: "break" };
+  const backoff = nextBackoffMs(attempt, result, ctx.state.stallFailures);
+  if (backoff === undefined) return { kind: "break" };
+  emitTurnRetry(ctx.opts, attempt, backoff, result.errMsg ?? "");
+  const interruption = await backoffInterruption(ctx, backoff);
+  if (interruption === "continue") {
+    return {
+      kind: "retry",
+      nextPrompt: turnRetryPrompt(ctx.opts, ctx.promptText, attempt + 2, result.errMsg),
+    };
+  }
+  if (interruption === "cancelled") {
+    return { kind: "done", outcome: cancelledRetryOutcome(ctx.targetAgent, ctx.state.lastErrMeta) };
+  }
+  return { kind: "break" };
+}
+
 async function runTurnWithRetry(
   opts: DispatchHandoffOpts,
   targetAgent: string,
   promptText: string | undefined,
-): Promise<{ ok: true; turn: ChatTurnResult } | { ok: false; result: DispatchHandoffResult }> {
-  const delay = opts.delay ?? defaultDelay;
+): Promise<RunTurnWithRetryOutcome> {
   const state: RetryState = {
     lastErrMsg: "adapter dispatch failed",
     lastAdapterErrMsg: null,
     lastErrMeta: undefined,
+    stallFailures: 0,
   };
   const pending: Record<string, unknown>[] = [];
   // #322: attempt 0 sends promptText unchanged; each later attempt gets the worktree note.
   let turnPrompt = promptText;
-
-  for (let attempt = 0; attempt <= RETRY_BACKOFF_MS.length; attempt++) {
-    if (opts.signal?.aborted)
-      return { ok: false, result: cancelledRetryResult(targetAgent, state.lastErrMeta) };
-    const result = await runTurnOnce(opts, targetAgent, turnPrompt);
-    const done = foldAttempt(state, pending, result);
-    if (done) return done;
-    if (opts.signal?.aborted)
-      return { ok: false, result: cancelledRetryResult(targetAgent, state.lastErrMeta) };
-    const backoff = nextBackoffMs(attempt, result);
-    if (backoff === undefined) break;
-    emitTurnRetry(opts, attempt, backoff, result.errMsg ?? "");
-    await delay(backoff);
-    turnPrompt = turnRetryPrompt(opts, promptText, attempt + 2, result.errMsg);
-  }
-
-  const failed = await handleRetryExhaustion(
+  const targetConfig = opts.config.agents.find((agent) => agent.name === targetAgent);
+  const dispatchGuard = createDispatchGuard(
+    opts.signal ?? new AbortController().signal,
+    targetConfig ?? {},
+  );
+  const ctx: RetryLoopContext = {
+    explicitOnly: targetConfig?.allowed_project_ids !== undefined,
     opts,
     targetAgent,
-    state.lastAdapterErrMsg ?? state.lastErrMsg,
-    state.lastErrMeta,
+    promptText,
+    state,
     pending,
-  );
-  if (failed) return { ok: false, result: failed };
-  throw attachPendingObservations(new Error(state.lastAdapterErrMsg ?? state.lastErrMsg), pending);
+    dispatchGuard,
+    delay: opts.delay ?? defaultDelay,
+  };
+
+  try {
+    for (let attempt = 0; attempt <= RETRY_BACKOFF_MS.length; attempt++) {
+      if (opts.signal?.aborted) {
+        return cancelledRetryOutcome(targetAgent, state.lastErrMeta);
+      }
+      const step = await runRetryAttempt(ctx, turnPrompt, attempt);
+      if (step.kind === "done") return step.outcome;
+      if (step.kind === "break") break;
+      turnPrompt = step.nextPrompt;
+    }
+
+    const failed = await handleRetryExhaustion(
+      opts,
+      targetAgent,
+      state.lastAdapterErrMsg ?? state.lastErrMsg,
+      state.lastErrMeta,
+      pending,
+    );
+    if (failed) return { ok: false, result: failed };
+    throw attachPendingObservations(
+      new Error(state.lastAdapterErrMsg ?? state.lastErrMsg),
+      pending,
+    );
+  } finally {
+    dispatchGuard.dispose();
+  }
 }
 
 function resolveNextHop(turn: ChatTurnResult): { nextTo: string; nextRole: string | null } | null {

@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { AttributionIdSchema, AttributionSchema } from "./attribution.js";
+import { HandoffContinuationSchema } from "./continuation.js";
 import {
   DispatchRecommendedActionSchema,
   DispatchReliabilityStatusSchema,
@@ -19,6 +21,16 @@ export const HandoffStatusSchema = z.enum([
 export type HandoffStatus = z.infer<typeof HandoffStatusSchema>;
 
 const NumericBoolean = z.preprocess((v) => (v === 1 ? true : v === 0 ? false : v), z.boolean());
+
+// #713: the dispatcher's isolation intent for a handoff. "t1_required" means a
+// sandbox refusal must never fall back to running the command on the host.
+export const IsolationRequirementSchema = z.enum(["none", "t1_required"]);
+export type IsolationRequirement = z.infer<typeof IsolationRequirementSchema>;
+
+// Additive terminal marker beside `status`: the dispatch ended because a
+// required isolation could not be met, not because the check itself failed.
+export const IsolationStateSchema = z.enum(["blocked_isolation", "blocked_isolation_timeout"]);
+export type IsolationState = z.infer<typeof IsolationStateSchema>;
 
 export const HandoffRowSchema = z
   .object({
@@ -53,6 +65,14 @@ export const HandoffRowSchema = z
     permission_profile: PermissionProfileSchema.nullable().optional(),
     caller_cwd: z.string().nullable().optional(),
     cwd_override: z.string().nullable().optional(),
+    // #713: not a handoffs column. The daemon reconstructs it from the
+    // creation-time dispatch.isolation_requirement event on GET /handoffs/:id,
+    // which is how the claiming worker learns the handoff's isolation intent.
+    isolation_requirement: IsolationRequirementSchema.nullable().optional(),
+    attribution: AttributionSchema.nullable().optional(),
+    // Not a handoffs column; attached from the creation-time
+    // dispatch.continuation event on a follow-up turn's row.
+    continuation: HandoffContinuationSchema.nullable().optional(),
   })
   .loose();
 export type HandoffRow = z.infer<typeof HandoffRowSchema>;
@@ -65,6 +85,8 @@ export const HandoffsListQuerySchema = z
     agent: z.string().min(1).optional(),
     project_id: z.string().min(1).optional(),
     project_scope: z.enum(["global"]).optional(),
+    "attribution.session": AttributionIdSchema.optional(),
+    "attribution.run": AttributionIdSchema.optional(),
   })
   .strict();
 
@@ -134,6 +156,9 @@ export const HandoffStatusResponseSchema = z
     started_at: z.string(),
     resolved_at: z.string().nullable(),
     latency_seconds: z.number().nullable(),
+    // #713: additive sub-state beside `status`, present only when the dispatch
+    // ended because a required isolation could not be met.
+    isolation_state: IsolationStateSchema.optional(),
     reliability: HandoffStatusReliabilitySchema,
   })
   .loose();

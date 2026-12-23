@@ -9,6 +9,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 export interface LocalSeatHealthAgent {
+  allowed_project_ids?: readonly string[];
   name: string;
   adapter?: string;
   options?: Record<string, unknown>;
@@ -58,6 +59,7 @@ export interface CreateLocalSeatHealthServiceOpts {
 }
 
 type ProbeTarget = {
+  projectScoped?: boolean;
   name: string;
   baseUrl: string;
   model: string | null;
@@ -139,6 +141,7 @@ function probeTargetFor(
     return {
       name: agent.name,
       baseUrl: health.url,
+      projectScoped: agent.allowed_project_ids !== undefined,
       model,
       bearerFile: health.bearer_file ?? null,
       caFile: health.ca_file ?? null,
@@ -256,6 +259,21 @@ function logSeatTransition(
   }
 }
 
+function isFreshProbe(checkedAtMs: number, nowMs: number, ttlMs: number): boolean {
+  if (
+    !Number.isSafeInteger(checkedAtMs) ||
+    checkedAtMs < 0 ||
+    !Number.isSafeInteger(nowMs) ||
+    nowMs < 0 ||
+    !Number.isSafeInteger(ttlMs) ||
+    ttlMs < 0
+  ) {
+    return false;
+  }
+  const age = nowMs - checkedAtMs;
+  return age >= 0 && age < ttlMs;
+}
+
 export function createLocalSeatHealthService(
   opts: CreateLocalSeatHealthServiceOpts,
 ): LocalSeatHealthService {
@@ -274,7 +292,7 @@ export function createLocalSeatHealthService(
 
   const hasFreshHealthyProbe = (agentName: string): boolean => {
     const cached = cache.get(agentName);
-    return cached?.healthy === true && now() - cached.checkedAtMs < ttlMs;
+    return cached?.healthy === true && isFreshProbe(cached.checkedAtMs, now(), ttlMs);
   };
 
   const readSecretFile = async (path: string): Promise<string> => {
@@ -301,6 +319,20 @@ export function createLocalSeatHealthService(
     logSeatTransition(opts.log, seat.name, previous, next);
   };
 
+  const refresh = async (scheduled = false): Promise<void> => {
+    const checkedAtMs = now();
+    await Promise.all(
+      localSeats().map(async (seat) => {
+        const cached = cache.get(seat.name);
+        // Refresh scoped capacity while the prior sample is still valid.
+        // Admission always applies the original hard expiry, even during a slow refresh.
+        const refreshAfter = scheduled && seat.projectScoped ? Math.floor(ttlMs / 2) : ttlMs;
+        if (cached && isFreshProbe(cached.checkedAtMs, checkedAtMs, refreshAfter)) return;
+        await refreshSeat(seat, checkedAtMs);
+      }),
+    );
+  };
+
   return {
     getUnhealthyAgents(): ReadonlySet<string> {
       const unhealthy = new Set<string>();
@@ -322,18 +354,7 @@ export function createLocalSeatHealthService(
         ...(cached.httpStatus === undefined ? {} : { httpStatus: cached.httpStatus }),
       };
     },
-    async refresh(): Promise<void> {
-      const checkedAtMs = now();
-      await Promise.all(
-        localSeats().map(async (seat) => {
-          const cached = cache.get(seat.name);
-          if (cached && checkedAtMs - cached.checkedAtMs < ttlMs) return;
-          await refreshSeat(seat, checkedAtMs);
-        }),
-      );
-    },
-    tick(): Promise<void> {
-      return this.refresh();
-    },
+    refresh: () => refresh(),
+    tick: () => refresh(true),
   };
 }

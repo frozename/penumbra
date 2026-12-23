@@ -1,6 +1,6 @@
 // packages/agentchat/test/config/load.test.ts
 import { profilesEnforcedBySeats } from "@penumbra/core";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -603,6 +603,35 @@ agents:
       const cfg = loadConfigFromDir(writeSplitDir());
       expect(cfg.agents[0]!.name).toBe("planner");
       expect(cfg.providers[0]!.name).toBe("anthropic");
+    });
+
+    test("drops malformed request payload extras instead of rejecting the worker config", () => {
+      const dir = tmp.make("agentchat-split-malformed-extras-");
+      writeFileSync(
+        join(dir, "agents.yaml"),
+        `
+agents:
+  - name: judge
+    adapter: openai-compat-http
+    api_provider: local
+    options:
+      baseUrl: http://localhost:1111/v1
+      model: judge-model
+      requestExtras: not-an-object
+`,
+      );
+      writeFileSync(join(dir, "routing.yaml"), `default_roles: {}`);
+      writeFileSync(join(dir, "quotas.yaml"), `providers: []`);
+      const warn = spyOn(console, "warn").mockImplementation((): void => undefined);
+
+      try {
+        const cfg = loadConfigFromDir(dir);
+        expect(cfg.agents[0]!.options.model).toBe("judge-model");
+        expect(Object.hasOwn(cfg.agents[0]!.options, "requestExtras")).toBe(false);
+        expect(warn).toHaveBeenCalledTimes(1);
+      } finally {
+        warn.mockRestore();
+      }
     });
 
     test("reads reconcilerAutoRebase from routing.yaml", () => {

@@ -64,14 +64,14 @@ interface LogEntry {
 interface StageCall {
   ancestorRefs: string[];
   handoffId: string;
-  opts?: { project_id?: string };
+  opts?: { project_id?: string; agentic?: boolean };
 }
 
 interface StageMergedBaseMock {
   stageMergedBase(
     handoffId: string,
     ancestorRefs: string[],
-    opts?: { project_id?: string },
+    opts?: { project_id?: string; agentic?: boolean },
   ): Promise<string>;
 }
 
@@ -128,6 +128,42 @@ function seedMaestroSession(db: Database, taskId: string, handoffId: string): vo
       wall_clock_budget_ms, cost_budget_cents, sub_dispatch_budget
     ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
     [taskId, handoffId, "agent", Date.now(), 1, 1, 1],
+  );
+}
+
+function seedHandoffRow(
+  db: Database,
+  handoffId: string,
+  toAgent: string,
+  redirectedTo?: string,
+  branchName?: string,
+): void {
+  db.run(
+    `INSERT INTO handoffs (
+      handoff_id, ts, conversation_id, from_agent, to_agent, message, status, redirected_to, branch_name
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      handoffId,
+      new Date().toISOString(),
+      `c-${handoffId}`,
+      "maestro",
+      toAgent,
+      `dispatch ${handoffId}`,
+      "completed",
+      redirectedTo ?? null,
+      branchName ?? null,
+    ],
+  );
+}
+
+// The claim gate persists the fan-in staging posture on the handoff's
+// 'claim' dispatch event; the sweeper reads it back from there (the handoffs
+// table has no posture column).
+function seedClaimedPosture(db: Database, handoffId: string, posture: number): void {
+  db.run(
+    `INSERT INTO dispatch_events (handoff_id, worker_id, source, kind, ts, meta_json)
+     VALUES (?, 'w-claim', 'daemon', 'claim', ?, ?)`,
+    [handoffId, new Date().toISOString(), JSON.stringify({ agentic_posture: posture })],
   );
 }
 
@@ -196,7 +232,7 @@ function makeWorktreeManagerMock(): { calls: StageCall[]; mock: WorktreeManager 
     stageMergedBase: (
       handoffId: string,
       ancestorRefs: string[],
-      opts?: { project_id?: string },
+      opts?: { project_id?: string; agentic?: boolean },
     ): Promise<string> => {
       calls.push({ handoffId, ancestorRefs: [...ancestorRefs], opts });
       return Promise.resolve(`stage/${handoffId}`);
@@ -559,6 +595,451 @@ test("multi same-project fan-in stages a merged base and uses the returned ref",
   expect(stageCalls[0]?.opts).toEqual({ project_id: "penumbra" });
   expect(calls[3]?.branch_base).toBe("stage/p1__1.4");
   expect(logs.some((entry) => entry.msg.includes("multiple same-project ancestors"))).toBe(true);
+});
+
+test("fan-in staging disables hooks when an ancestor seat is agentic", async () => {
+  const db = makeDb();
+  const plans = new PlanWriter(db);
+  const calls: FileTaskInput[] = [];
+  const logs: LogEntry[] = [];
+  const taskWriter = makeCapturingTaskWriter(db, calls);
+  const { mock: worktreeManager, calls: stageCalls } = makeWorktreeManagerMock();
+  plans.register({
+    plan_id: "p1",
+    file_path: makePlanFile("p1.md"),
+    home_project: "penumbra",
+    tasks: [
+      { task_meta_id: "1.1", project_id: "penumbra" },
+      { task_meta_id: "1.2", project_id: "sirius" },
+      { task_meta_id: "1.3", project_id: "penumbra" },
+      { task_meta_id: "1.4", project_id: "penumbra" },
+    ],
+  });
+  const sweeper = createPlanRuntimeSweeper({
+    db,
+    plans,
+    taskWriter,
+    log: { warn: (msg: string, meta?: unknown) => logs.push({ msg, meta }) },
+    worktreeManager,
+    isAgenticSeat: (seat: string): boolean => seat === "agentic-seat",
+    planParser: fakeParser({ plan_id: "p1", home_project: "penumbra" }, [
+      { ...baseTask, id: "1.1", depends_on: [] },
+      { ...baseTask, id: "1.2", depends_on: ["penumbra/1.1"], project: "sirius" },
+      { ...baseTask, id: "1.3", depends_on: [] },
+      { ...baseTask, id: "1.4", depends_on: ["1.3", "sirius/1.2"] },
+    ]),
+  });
+
+  await sweeper.tick();
+  const task11 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.1");
+  const task13 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.3");
+  const task12 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.2");
+  seedHandoffRow(db, "h-root-1", "agentic-seat");
+  seedHandoffRow(db, "h-root-3", "plain-seat");
+  seedMaestroSession(db, task11!.task_id_in_board!, "h-root-1");
+  seedMaestroSession(db, task13!.task_id_in_board!, "h-root-3");
+  plans.markTaskStatus("p1", "1.1", "completed");
+  plans.markTaskStatus("p1", "1.3", "completed");
+
+  await sweeper.tick();
+  seedHandoffRow(db, "h-cross-1", "plain-seat");
+  seedMaestroSession(db, task12!.task_id_in_board!, "h-cross-1");
+  plans.markTaskStatus("p1", "1.2", "completed");
+  await sweeper.tick();
+
+  expect(stageCalls[0]?.opts).toEqual({ project_id: "penumbra", agentic: true });
+});
+
+test("fan-in staging disables hooks when an agentic ancestor is redirected to a plain seat", async () => {
+  const db = makeDb();
+  const plans = new PlanWriter(db);
+  const calls: FileTaskInput[] = [];
+  const logs: LogEntry[] = [];
+  const taskWriter = makeCapturingTaskWriter(db, calls);
+  const { mock: worktreeManager, calls: stageCalls } = makeWorktreeManagerMock();
+  plans.register({
+    plan_id: "p1",
+    file_path: makePlanFile("p1.md"),
+    home_project: "penumbra",
+    tasks: [
+      { task_meta_id: "1.1", project_id: "penumbra" },
+      { task_meta_id: "1.2", project_id: "sirius" },
+      { task_meta_id: "1.3", project_id: "penumbra" },
+      { task_meta_id: "1.4", project_id: "penumbra" },
+    ],
+  });
+  const sweeper = createPlanRuntimeSweeper({
+    db,
+    plans,
+    taskWriter,
+    log: { warn: (msg: string, meta?: unknown) => logs.push({ msg, meta }) },
+    worktreeManager,
+    isAgenticSeat: (seat: string): boolean => seat === "agentic-seat",
+    planParser: fakeParser({ plan_id: "p1", home_project: "penumbra" }, [
+      { ...baseTask, id: "1.1", depends_on: [] },
+      { ...baseTask, id: "1.2", depends_on: ["penumbra/1.1"], project: "sirius" },
+      { ...baseTask, id: "1.3", depends_on: [] },
+      { ...baseTask, id: "1.4", depends_on: ["1.3", "sirius/1.2"] },
+    ]),
+  });
+
+  await sweeper.tick();
+  const task11 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.1");
+  const task13 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.3");
+  const task12 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.2");
+  seedHandoffRow(db, "h-root-1", "agentic-seat", "plain-seat");
+  seedHandoffRow(db, "h-root-3", "plain-seat");
+  seedMaestroSession(db, task11!.task_id_in_board!, "h-root-1");
+  seedMaestroSession(db, task13!.task_id_in_board!, "h-root-3");
+  plans.markTaskStatus("p1", "1.1", "completed");
+  plans.markTaskStatus("p1", "1.3", "completed");
+
+  await sweeper.tick();
+  seedHandoffRow(db, "h-cross-1", "plain-seat");
+  seedMaestroSession(db, task12!.task_id_in_board!, "h-cross-1");
+  plans.markTaskStatus("p1", "1.2", "completed");
+  await sweeper.tick();
+
+  expect(stageCalls[0]?.opts).toEqual({ project_id: "penumbra", agentic: true });
+});
+
+test("fan-in staging stays hook-enabled when every ancestor seat is plain", async () => {
+  const db = makeDb();
+  const plans = new PlanWriter(db);
+  const calls: FileTaskInput[] = [];
+  const logs: LogEntry[] = [];
+  const taskWriter = makeCapturingTaskWriter(db, calls);
+  const { mock: worktreeManager, calls: stageCalls } = makeWorktreeManagerMock();
+  plans.register({
+    plan_id: "p1",
+    file_path: makePlanFile("p1.md"),
+    home_project: "penumbra",
+    tasks: [
+      { task_meta_id: "1.1", project_id: "penumbra" },
+      { task_meta_id: "1.2", project_id: "sirius" },
+      { task_meta_id: "1.3", project_id: "penumbra" },
+      { task_meta_id: "1.4", project_id: "penumbra" },
+    ],
+  });
+  const sweeper = createPlanRuntimeSweeper({
+    db,
+    plans,
+    taskWriter,
+    log: { warn: (msg: string, meta?: unknown) => logs.push({ msg, meta }) },
+    worktreeManager,
+    isAgenticSeat: (): boolean => false,
+    planParser: fakeParser({ plan_id: "p1", home_project: "penumbra" }, [
+      { ...baseTask, id: "1.1", depends_on: [] },
+      { ...baseTask, id: "1.2", depends_on: ["penumbra/1.1"], project: "sirius" },
+      { ...baseTask, id: "1.3", depends_on: [] },
+      { ...baseTask, id: "1.4", depends_on: ["1.3", "sirius/1.2"] },
+    ]),
+  });
+
+  await sweeper.tick();
+  const task11 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.1");
+  const task13 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.3");
+  const task12 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.2");
+  seedHandoffRow(db, "h-root-1", "plain-seat");
+  seedHandoffRow(db, "h-root-3", "plain-seat");
+  seedMaestroSession(db, task11!.task_id_in_board!, "h-root-1");
+  seedMaestroSession(db, task13!.task_id_in_board!, "h-root-3");
+  plans.markTaskStatus("p1", "1.1", "completed");
+  plans.markTaskStatus("p1", "1.3", "completed");
+
+  await sweeper.tick();
+  seedHandoffRow(db, "h-cross-1", "plain-seat");
+  seedMaestroSession(db, task12!.task_id_in_board!, "h-cross-1");
+  plans.markTaskStatus("p1", "1.2", "completed");
+  await sweeper.tick();
+
+  expect(stageCalls[0]?.opts).toEqual({ project_id: "penumbra" });
+});
+
+test("fan-in staging falls back to the persisted posture when an ancestor seat is unknown", async () => {
+  const db = makeDb();
+  const plans = new PlanWriter(db);
+  const calls: FileTaskInput[] = [];
+  const logs: LogEntry[] = [];
+  const taskWriter = makeCapturingTaskWriter(db, calls);
+  const { mock: worktreeManager, calls: stageCalls } = makeWorktreeManagerMock();
+  plans.register({
+    plan_id: "p1",
+    file_path: makePlanFile("p1.md"),
+    home_project: "penumbra",
+    tasks: [
+      { task_meta_id: "1.1", project_id: "penumbra" },
+      { task_meta_id: "1.2", project_id: "sirius" },
+      { task_meta_id: "1.3", project_id: "penumbra" },
+      { task_meta_id: "1.4", project_id: "penumbra" },
+    ],
+  });
+  const sweeper = createPlanRuntimeSweeper({
+    db,
+    plans,
+    taskWriter,
+    log: { warn: (msg: string, meta?: unknown) => logs.push({ msg, meta }) },
+    worktreeManager,
+    isAgenticSeat: (): boolean => false,
+    isKnownSeat: (seat: string): boolean => seat !== "ghost-seat",
+    planParser: fakeParser({ plan_id: "p1", home_project: "penumbra" }, [
+      { ...baseTask, id: "1.1", depends_on: [] },
+      { ...baseTask, id: "1.2", depends_on: ["penumbra/1.1"], project: "sirius" },
+      { ...baseTask, id: "1.3", depends_on: [] },
+      { ...baseTask, id: "1.4", depends_on: ["1.3", "sirius/1.2"] },
+    ]),
+  });
+
+  await sweeper.tick();
+  const task11 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.1");
+  const task13 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.3");
+  const task12 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.2");
+  seedHandoffRow(db, "h-root-1", "ghost-seat");
+  seedHandoffRow(db, "h-root-3", "plain-seat");
+  seedClaimedPosture(db, "h-root-1", 1);
+  seedMaestroSession(db, task11!.task_id_in_board!, "h-root-1");
+  seedMaestroSession(db, task13!.task_id_in_board!, "h-root-3");
+  plans.markTaskStatus("p1", "1.1", "completed");
+  plans.markTaskStatus("p1", "1.3", "completed");
+
+  await sweeper.tick();
+  seedHandoffRow(db, "h-cross-1", "plain-seat");
+  seedMaestroSession(db, task12!.task_id_in_board!, "h-cross-1");
+  plans.markTaskStatus("p1", "1.2", "completed");
+  await sweeper.tick();
+
+  expect(stageCalls[0]?.opts).toEqual({ project_id: "penumbra", agentic: true });
+});
+
+test("the merged handoff read supplies the branch name and the seats together", async () => {
+  const db = makeDb();
+  const plans = new PlanWriter(db);
+  const calls: FileTaskInput[] = [];
+  const logs: LogEntry[] = [];
+  const taskWriter = makeCapturingTaskWriter(db, calls);
+  const { mock: worktreeManager, calls: stageCalls } = makeWorktreeManagerMock();
+  plans.register({
+    plan_id: "p1",
+    file_path: makePlanFile("p1.md"),
+    home_project: "penumbra",
+    tasks: [
+      { task_meta_id: "1.1", project_id: "penumbra" },
+      { task_meta_id: "1.2", project_id: "sirius" },
+      { task_meta_id: "1.3", project_id: "penumbra" },
+      { task_meta_id: "1.4", project_id: "penumbra" },
+    ],
+  });
+  const sweeper = createPlanRuntimeSweeper({
+    db,
+    plans,
+    taskWriter,
+    log: { warn: (msg: string, meta?: unknown) => logs.push({ msg, meta }) },
+    worktreeManager,
+    isAgenticSeat: (): boolean => false,
+    isKnownSeat: (seat: string): boolean => seat !== "ghost-seat",
+    planParser: fakeParser({ plan_id: "p1", home_project: "penumbra" }, [
+      { ...baseTask, id: "1.1", depends_on: [] },
+      { ...baseTask, id: "1.2", depends_on: ["penumbra/1.1"], project: "sirius" },
+      { ...baseTask, id: "1.3", depends_on: [] },
+      { ...baseTask, id: "1.4", depends_on: ["1.3", "sirius/1.2"] },
+    ]),
+  });
+
+  await sweeper.tick();
+  const task11 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.1");
+  const task13 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.3");
+  const task12 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.2");
+  seedHandoffRow(db, "h-root-1", "ghost-seat", undefined, "feat/custom-root-1");
+  seedHandoffRow(db, "h-root-3", "plain-seat");
+  seedClaimedPosture(db, "h-root-1", 1);
+  seedMaestroSession(db, task11!.task_id_in_board!, "h-root-1");
+  seedMaestroSession(db, task13!.task_id_in_board!, "h-root-3");
+  plans.markTaskStatus("p1", "1.1", "completed");
+  plans.markTaskStatus("p1", "1.3", "completed");
+
+  await sweeper.tick();
+  seedHandoffRow(db, "h-cross-1", "plain-seat");
+  seedMaestroSession(db, task12!.task_id_in_board!, "h-cross-1");
+  plans.markTaskStatus("p1", "1.2", "completed");
+  await sweeper.tick();
+
+  // The explicit branch name and the claim-event posture come from the same
+  // resolution: one read, one row, no chance for the two to disagree.
+  expect(stageCalls[0]?.ancestorRefs).toEqual(["agent/h-root-3", "feat/custom-root-1"]);
+  expect(stageCalls[0]?.opts).toEqual({ project_id: "penumbra", agentic: true });
+});
+
+test("the posture read resolves same-timestamp claim events to the newest by id", async () => {
+  const db = makeDb();
+  const plans = new PlanWriter(db);
+  const calls: FileTaskInput[] = [];
+  const logs: LogEntry[] = [];
+  const taskWriter = makeCapturingTaskWriter(db, calls);
+  const { mock: worktreeManager, calls: stageCalls } = makeWorktreeManagerMock();
+  plans.register({
+    plan_id: "p1",
+    file_path: makePlanFile("p1.md"),
+    home_project: "penumbra",
+    tasks: [
+      { task_meta_id: "1.1", project_id: "penumbra" },
+      { task_meta_id: "1.2", project_id: "sirius" },
+      { task_meta_id: "1.3", project_id: "penumbra" },
+      { task_meta_id: "1.4", project_id: "penumbra" },
+    ],
+  });
+  const sweeper = createPlanRuntimeSweeper({
+    db,
+    plans,
+    taskWriter,
+    log: { warn: (msg: string, meta?: unknown) => logs.push({ msg, meta }) },
+    worktreeManager,
+    isAgenticSeat: (): boolean => false,
+    isKnownSeat: (seat: string): boolean => seat !== "ghost-seat",
+    planParser: fakeParser({ plan_id: "p1", home_project: "penumbra" }, [
+      { ...baseTask, id: "1.1", depends_on: [] },
+      { ...baseTask, id: "1.2", depends_on: ["penumbra/1.1"], project: "sirius" },
+      { ...baseTask, id: "1.3", depends_on: [] },
+      { ...baseTask, id: "1.4", depends_on: ["1.3", "sirius/1.2"] },
+    ]),
+  });
+
+  await sweeper.tick();
+  const task11 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.1");
+  const task13 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.3");
+  const task12 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.2");
+  seedHandoffRow(db, "h-root-1", "ghost-seat");
+  seedHandoffRow(db, "h-root-3", "plain-seat");
+  // A re-claim within the same clock instant must not leave the read
+  // ambiguous: the newest event (posture 0) replaces the older one (1).
+  const sameTs = "2026-05-01T00:00:00.000Z";
+  for (const posture of [1, 0]) {
+    db.run(
+      `INSERT INTO dispatch_events (handoff_id, worker_id, source, kind, ts, meta_json)
+       VALUES ('h-root-1', 'w-claim', 'daemon', 'claim', ?, ?)`,
+      [sameTs, JSON.stringify({ agentic_posture: posture })],
+    );
+  }
+  seedMaestroSession(db, task11!.task_id_in_board!, "h-root-1");
+  seedMaestroSession(db, task13!.task_id_in_board!, "h-root-3");
+  plans.markTaskStatus("p1", "1.1", "completed");
+  plans.markTaskStatus("p1", "1.3", "completed");
+
+  await sweeper.tick();
+  seedHandoffRow(db, "h-cross-1", "plain-seat");
+  seedMaestroSession(db, task12!.task_id_in_board!, "h-cross-1");
+  plans.markTaskStatus("p1", "1.2", "completed");
+  await sweeper.tick();
+
+  expect(stageCalls[0]?.opts).toEqual({ project_id: "penumbra" });
+});
+
+test("fan-in staging fails closed as agentic when an ancestor seat is unknown and no posture persisted", async () => {
+  const db = makeDb();
+  const plans = new PlanWriter(db);
+  const calls: FileTaskInput[] = [];
+  const logs: LogEntry[] = [];
+  const taskWriter = makeCapturingTaskWriter(db, calls);
+  const { mock: worktreeManager, calls: stageCalls } = makeWorktreeManagerMock();
+  plans.register({
+    plan_id: "p1",
+    file_path: makePlanFile("p1.md"),
+    home_project: "penumbra",
+    tasks: [
+      { task_meta_id: "1.1", project_id: "penumbra" },
+      { task_meta_id: "1.2", project_id: "sirius" },
+      { task_meta_id: "1.3", project_id: "penumbra" },
+      { task_meta_id: "1.4", project_id: "penumbra" },
+    ],
+  });
+  const sweeper = createPlanRuntimeSweeper({
+    db,
+    plans,
+    taskWriter,
+    log: { warn: (msg: string, meta?: unknown) => logs.push({ msg, meta }) },
+    worktreeManager,
+    isAgenticSeat: (): boolean => false,
+    isKnownSeat: (seat: string): boolean => seat !== "ghost-seat",
+    planParser: fakeParser({ plan_id: "p1", home_project: "penumbra" }, [
+      { ...baseTask, id: "1.1", depends_on: [] },
+      { ...baseTask, id: "1.2", depends_on: ["penumbra/1.1"], project: "sirius" },
+      { ...baseTask, id: "1.3", depends_on: [] },
+      { ...baseTask, id: "1.4", depends_on: ["1.3", "sirius/1.2"] },
+    ]),
+  });
+
+  await sweeper.tick();
+  const task11 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.1");
+  const task13 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.3");
+  const task12 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.2");
+  seedHandoffRow(db, "h-root-1", "ghost-seat");
+  seedHandoffRow(db, "h-root-3", "plain-seat");
+  seedMaestroSession(db, task11!.task_id_in_board!, "h-root-1");
+  seedMaestroSession(db, task13!.task_id_in_board!, "h-root-3");
+  plans.markTaskStatus("p1", "1.1", "completed");
+  plans.markTaskStatus("p1", "1.3", "completed");
+
+  await sweeper.tick();
+  seedHandoffRow(db, "h-cross-1", "plain-seat");
+  seedMaestroSession(db, task12!.task_id_in_board!, "h-cross-1");
+  plans.markTaskStatus("p1", "1.2", "completed");
+  await sweeper.tick();
+
+  expect(stageCalls[0]?.opts).toEqual({ project_id: "penumbra", agentic: true });
+});
+
+test("fan-in staging keeps the live classification when every seat is known despite a persisted agentic posture", async () => {
+  const db = makeDb();
+  const plans = new PlanWriter(db);
+  const calls: FileTaskInput[] = [];
+  const logs: LogEntry[] = [];
+  const taskWriter = makeCapturingTaskWriter(db, calls);
+  const { mock: worktreeManager, calls: stageCalls } = makeWorktreeManagerMock();
+  plans.register({
+    plan_id: "p1",
+    file_path: makePlanFile("p1.md"),
+    home_project: "penumbra",
+    tasks: [
+      { task_meta_id: "1.1", project_id: "penumbra" },
+      { task_meta_id: "1.2", project_id: "sirius" },
+      { task_meta_id: "1.3", project_id: "penumbra" },
+      { task_meta_id: "1.4", project_id: "penumbra" },
+    ],
+  });
+  const sweeper = createPlanRuntimeSweeper({
+    db,
+    plans,
+    taskWriter,
+    log: { warn: (msg: string, meta?: unknown) => logs.push({ msg, meta }) },
+    worktreeManager,
+    isAgenticSeat: (): boolean => false,
+    isKnownSeat: (): boolean => true,
+    planParser: fakeParser({ plan_id: "p1", home_project: "penumbra" }, [
+      { ...baseTask, id: "1.1", depends_on: [] },
+      { ...baseTask, id: "1.2", depends_on: ["penumbra/1.1"], project: "sirius" },
+      { ...baseTask, id: "1.3", depends_on: [] },
+      { ...baseTask, id: "1.4", depends_on: ["1.3", "sirius/1.2"] },
+    ]),
+  });
+
+  await sweeper.tick();
+  const task11 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.1");
+  const task13 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.3");
+  const task12 = plans.getTasks("p1").find((t) => t.task_meta_id === "1.2");
+  seedHandoffRow(db, "h-root-1", "plain-seat");
+  seedHandoffRow(db, "h-root-3", "plain-seat");
+  seedClaimedPosture(db, "h-root-1", 1);
+  seedMaestroSession(db, task11!.task_id_in_board!, "h-root-1");
+  seedMaestroSession(db, task13!.task_id_in_board!, "h-root-3");
+  plans.markTaskStatus("p1", "1.1", "completed");
+  plans.markTaskStatus("p1", "1.3", "completed");
+
+  await sweeper.tick();
+  seedHandoffRow(db, "h-cross-1", "plain-seat");
+  seedMaestroSession(db, task12!.task_id_in_board!, "h-cross-1");
+  plans.markTaskStatus("p1", "1.2", "completed");
+  await sweeper.tick();
+
+  expect(stageCalls[0]?.opts).toEqual({ project_id: "penumbra" });
 });
 
 test("multi same-project fan-in falls back when merge staging fails", async () => {
@@ -995,4 +1476,147 @@ test("quarantine warn passes context as pino's first positional arg (not dropped
   expect(typeof firstArg).toBe("object");
   expect((firstArg as Record<string, unknown>).plan_id).toBe("p-missing-2");
   expect(typeof secondArg).toBe("string");
+});
+
+// #713: the filer's ambient isolation requirement is recorded on the plan id
+// at registration; the sweeper must copy it onto each fired task so the
+// orchestrate reactor raises it onto the chain it starts.
+test("the plan's ambient isolation requirement is copied onto each fired task", async () => {
+  const db = makeDb();
+  const plans = new PlanWriter(db);
+  const taskWriter = makeTaskWriter(db);
+  plans.register({
+    plan_id: "p-ambient",
+    file_path: makePlanFile("p-ambient.md"),
+    home_project: "penumbra",
+    tasks: [{ task_meta_id: "1.1", project_id: "penumbra" }],
+  });
+
+  const recorded: { task_id: string; requirement: string }[] = [];
+  const sweeper = createPlanRuntimeSweeper({
+    db,
+    plans,
+    taskWriter,
+    planParser: fakeParser({ plan_id: "p-ambient", home_project: "penumbra" }, [
+      { ...baseTask, id: "1.1", depends_on: [] },
+    ]),
+    isolationRequirement: {
+      of: (plan_id) => (plan_id === "p-ambient" ? "t1_required" : null),
+      record: (task_id, requirement) => {
+        recorded.push({ task_id, requirement });
+      },
+    },
+  });
+
+  const r1 = await sweeper.tick();
+  expect(r1.fired).toEqual(["1.1"]);
+  expect(recorded).toHaveLength(1);
+  expect(recorded[0]?.requirement).toBe("t1_required");
+  const bound = db
+    .query<
+      { task_id_in_board: string | null },
+      [string, string]
+    >("SELECT task_id_in_board FROM plan_tasks WHERE plan_id = ? AND task_meta_id = ?")
+    .get("p-ambient", "1.1");
+  const boundTaskId = bound?.task_id_in_board;
+  expect(boundTaskId).not.toBeNull();
+  expect(recorded[0]?.task_id).toBe(boundTaskId ?? undefined);
+  db.close();
+});
+
+test("a plan with no ambient requirement fires unconstrained tasks", async () => {
+  const db = makeDb();
+  const plans = new PlanWriter(db);
+  const taskWriter = makeTaskWriter(db);
+  plans.register({
+    plan_id: "p-free",
+    file_path: makePlanFile("p-free.md"),
+    home_project: "penumbra",
+    tasks: [{ task_meta_id: "1.1", project_id: "penumbra" }],
+  });
+
+  const recorded: { task_id: string; requirement: string }[] = [];
+  const sweeper = createPlanRuntimeSweeper({
+    db,
+    plans,
+    taskWriter,
+    planParser: fakeParser({ plan_id: "p-free", home_project: "penumbra" }, [
+      { ...baseTask, id: "1.1", depends_on: [] },
+    ]),
+    isolationRequirement: {
+      of: () => null,
+      record: (task_id, requirement) => {
+        recorded.push({ task_id, requirement });
+      },
+    },
+  });
+
+  const r1 = await sweeper.tick();
+  expect(r1.fired).toEqual(["1.1"]);
+  expect(recorded).toHaveLength(0);
+  db.close();
+});
+
+// #713 r8: fireLeaf must record the task requirement in the filer's
+// beforePublish hook, not after file() returns. If bindTaskToBoard throws
+// (a concurrent cancel, SQLITE_BUSY), the already-published orchestrate task
+// must not fail open to an unconstrained dispatch.
+test("a throwing bindTaskToBoard still leaves the requirement recorded before publish", async () => {
+  const db = makeDb();
+  class ThrowingPlanWriter extends PlanWriter {
+    override bindTaskToBoard(plan_id: string, task_meta_id: string, task_id: string): void {
+      void plan_id;
+      void task_meta_id;
+      void task_id;
+      throw new Error("concurrent cancel");
+    }
+  }
+  const plans = new ThrowingPlanWriter(db);
+  const bus = new TaskEventBus();
+  const taskWriter = new TaskWriter(db, {
+    bus,
+    resolveAgent: (name: string): { name: string; maestro_capable: boolean } => ({
+      name,
+      maestro_capable: true,
+    }),
+  });
+  plans.register({
+    plan_id: "p-throw",
+    file_path: makePlanFile("p-throw.md"),
+    home_project: "penumbra",
+    tasks: [{ task_meta_id: "1.1", project_id: "penumbra" }],
+  });
+
+  const recordedAtPublish = new Map<string, string | null>();
+  bus.subscribe((event): boolean => {
+    if (event.kind !== "filed") return false;
+    recordedAtPublish.set(event.task_id, recorded.get(event.task_id) ?? null);
+    return false;
+  });
+  const recorded = new Map<string, string>();
+  const sweeper = createPlanRuntimeSweeper({
+    db,
+    plans,
+    taskWriter,
+    planParser: fakeParser({ plan_id: "p-throw", home_project: "penumbra" }, [
+      { ...baseTask, id: "1.1", depends_on: [] },
+    ]),
+    isolationRequirement: {
+      of: () => "t1_required",
+      record: (task_id, requirement) => {
+        recorded.set(task_id, requirement);
+      },
+    },
+  });
+
+  const r1 = await sweeper.tick();
+  expect(r1.fired).toEqual([]);
+  expect(recorded.size).toBe(1);
+  // The filed event was published even though the bind threw, and the
+  // requirement was already on the store when the bus surfaced it.
+  expect(recordedAtPublish.size).toBe(1);
+  const [filedTaskId, requirementAtEmit] = [...recordedAtPublish.entries()][0]!;
+  expect(requirementAtEmit).toBe("t1_required");
+  expect(recorded.get(filedTaskId)).toBe("t1_required");
+  db.close();
 });

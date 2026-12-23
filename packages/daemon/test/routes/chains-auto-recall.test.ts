@@ -607,3 +607,79 @@ test("POST /chains/start in legacy mode does not create a lane row", async () =>
   const lane = services.db.query<LaneRow, []>(`SELECT * FROM lane_ledger`).get();
   expect(lane).toBeNull();
 });
+
+test("an explicitly named scoped seat refuses other projects and skips automatic memory", async () => {
+  const services = tempServices();
+  services.agentRegistry = ["external"];
+  services.agentchatConfig = {
+    agents: [
+      { name: "external", roles: [], adapter: "stdio-acp", allowed_project_ids: ["penumbra"] },
+    ],
+  };
+  let recalls = 0;
+  services.recallReader.recall = (): Promise<RecallResult[]> => {
+    recalls++;
+    return Promise.resolve([fakeRecallHit("ambient", "ignored")]);
+  };
+  const start = (project_id: string): Promise<Response> =>
+    chainsStartRoute(
+      new Request("http://x/chains/start", {
+        method: "POST",
+        body: JSON.stringify({
+          initial_agent: "external",
+          message: "bounded task",
+          task_class: "TRIVIAL",
+          project_id,
+        }),
+      }),
+      services,
+    );
+  const denied = await start("other");
+  expect(denied.status).toBe(403);
+  expect(await denied.json()).toMatchObject({ error: { code: "seat_project_denied" } });
+  const ok = await start("penumbra");
+  expect(ok.status).toBe(200);
+  expect((await readBody(ok)).recalled_memory_ids).toEqual([]);
+  expect(recalls).toBe(0);
+});
+
+test("a scoped seat with a health target requires fresh capacity even on explicit requests", async () => {
+  const services = tempServices();
+  services.agentRegistry = ["external"];
+  services.agentchatConfig = {
+    agents: [
+      {
+        name: "external",
+        roles: [],
+        adapter: "stdio-acp",
+        allowed_project_ids: ["penumbra"],
+        health: { url: "http://127.0.0.1:1/v1", expect_model: "example" },
+      },
+    ],
+  };
+  const start = (): Promise<Response> =>
+    chainsStartRoute(
+      new Request("http://x/chains/start", {
+        method: "POST",
+        body: JSON.stringify({
+          initial_agent: "external",
+          message: "bounded task",
+          task_class: "TRIVIAL",
+          project_id: "penumbra",
+        }),
+      }),
+      services,
+    );
+  expect((await start()).status).toBe(503);
+  const blocked = new Set(["external"]);
+  services.localSeatHealth = {
+    getUnhealthyAgents: (): Set<string> => blocked,
+    getSeatHealth: (): { state: string; checkedAtMs: number } => ({
+      state: "healthy",
+      checkedAtMs: Date.now(),
+    }),
+  };
+  expect((await start()).status).toBe(503);
+  blocked.clear();
+  expect((await start()).status).toBe(200);
+});

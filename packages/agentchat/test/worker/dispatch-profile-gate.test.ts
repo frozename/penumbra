@@ -65,3 +65,33 @@ describe("assertProfileDispatchSeat", () => {
     expect((caught as ProfileEnforcementError).message).toContain("review_readonly");
   });
 });
+
+test("project-scoped seats refuse stale or missing project even without a profile", () => {
+  const check = (
+    projectId?: string,
+    ids = ["cell"],
+  ): ReturnType<typeof assertProfileDispatchSeat> =>
+    assertProfileDispatchSeat({
+      agentName: "external",
+      permissionProfile: null,
+      projectId,
+      seat: { adapter: "stdio-acp", allowed_project_ids: ids },
+    });
+  expect(() => check()).toThrow(/project/);
+  expect(() => check("other")).toThrow(/project/);
+  expect(() => check("cell", [])).toThrow(/project/);
+  expect(() => check("cell")).not.toThrow();
+});
+
+test("scoped handoffs carry only the explicit task and skip ambient context", () => {
+  const scoped = assertProfileDispatchSeat({
+    agentName: "external",
+    projectId: "cell",
+    permissionProfile: null,
+    seat: { adapter: "stdio-acp", allowed_project_ids: ["cell"] },
+  });
+  expect(scoped).toBe("explicit-only");
+  expect(assertProfileDispatchSeat({ agentName: "local", permissionProfile: null })).toBe(
+    "ambient",
+  );
+});

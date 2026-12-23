@@ -1,3 +1,5 @@
+import type { WorkerAdmission } from "@penumbra/api-contract";
+
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -37,6 +39,7 @@ export interface StatusResult {
   pid?: number;
   embedder?: { name: string; dim: number };
   reason?: string;
+  worker_admission?: (WorkerAdmission & { worker_id: string })[];
   activity?: StatusActivity;
   provider_quotas?: StatusProviderQuotas;
   last_claim?: StatusLastClaim;
@@ -64,7 +67,7 @@ export async function runStatus(opts: {
       headers: { authorization: `Bearer ${token}` },
     });
     if (!res.ok) return { status: "stale", pid, port };
-    const body = (await res.json()) as { embedder: { name: string; dim: number } };
+    const body = (await res.json()) as Pick<StatusResult, "embedder" | "worker_admission">;
     const dispatchEventsRes = await fetchImpl(
       `http://127.0.0.1:${String(port)}/dispatch/events?handoff_id=__penumbra_status_probe__`,
       {
@@ -85,6 +88,7 @@ export async function runStatus(opts: {
       activity,
       provider_quotas: providerQuotas,
       last_claim: lastClaim,
+      ...(body.worker_admission ? { worker_admission: body.worker_admission } : {}),
     };
   } catch {
     return { status: "stale", pid, port };

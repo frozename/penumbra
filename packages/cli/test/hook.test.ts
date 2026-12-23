@@ -740,3 +740,64 @@ test("runHook returns 0 (best-effort) when the daemon is unreachable", async () 
   });
   expect(exit).toBe(0);
 });
+
+// #713 r16: hook writes carry the session's content to the daemon; inside a
+// dispatch they declare the ambient handoff so a t1 dispatch's session gets
+// its content provenance stamped, and outside one they declare nothing.
+async function hookAmbientHeaders(
+  handoffId: string | undefined,
+): Promise<{ path: string; ambient: string | null }[]> {
+  const oldHandoff = process.env.PENUMBRA_HANDOFF_ID;
+  const oldEntrypoint = process.env.CLAUDE_CODE_ENTRYPOINT;
+  const seen: { path: string; ambient: string | null }[] = [];
+  const server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const url = new URL(req.url);
+      seen.push({ path: url.pathname, ambient: req.headers.get("x-penumbra-handoff-id") });
+      if (url.pathname === "/workflows/trigger") {
+        return Response.json({ matched: [], additionalContext: null });
+      }
+      return Response.json({ event_id: "ev-1" });
+    },
+  });
+  const root = mkdtempSync(join(tmpdir(), "penumbra-hook-ambient-"));
+  writeFileSync(join(root, "port"), `${String(server.port)}\n`);
+  writeFileSync(join(root, "token"), "tk\n");
+  if (handoffId === undefined) delete process.env.PENUMBRA_HANDOFF_ID;
+  else process.env.PENUMBRA_HANDOFF_ID = handoffId;
+  process.env.CLAUDE_CODE_ENTRYPOINT = "cli";
+  try {
+    const exit = await runHook({
+      storageRoot: root,
+      rawEvent: JSON.stringify({
+        hook_event_name: "PreToolUse",
+        tool_name: "Read",
+        tool_input: { file_path: "/repo/src/foo.ts" },
+        session_id: "cc-ambient-1",
+      }),
+      project: null,
+      sessionId: null,
+    });
+    expect(exit).toBe(0);
+    return seen.filter((s) => s.path === "/observations" || s.path === "/workflows/trigger");
+  } finally {
+    if (oldHandoff === undefined) delete process.env.PENUMBRA_HANDOFF_ID;
+    else process.env.PENUMBRA_HANDOFF_ID = oldHandoff;
+    if (oldEntrypoint === undefined) delete process.env.CLAUDE_CODE_ENTRYPOINT;
+    else process.env.CLAUDE_CODE_ENTRYPOINT = oldEntrypoint;
+    void server.stop(true);
+  }
+}
+
+test("runHook inside a dispatch declares the ambient handoff on trigger and observation", async () => {
+  const seen = await hookAmbientHeaders("h-dispatch");
+  expect(seen.map((s) => s.path).sort()).toEqual(["/observations", "/workflows/trigger"]);
+  for (const entry of seen) expect(entry.ambient).toBe("h-dispatch");
+});
+
+test("runHook outside a dispatch declares no ambient handoff", async () => {
+  const seen = await hookAmbientHeaders(undefined);
+  expect(seen.length).toBeGreaterThan(0);
+  for (const entry of seen) expect(entry.ambient).toBeNull();
+});

@@ -7,7 +7,12 @@ import { createLogger, type Logger } from "../logger.js";
 import { isResourceKill, wrapResourceScopeArgv } from "../process/resource-scope.js";
 import { classifyBranchLandStatus } from "./branch-land-probe.js";
 import { resolveHandoffBranchName } from "./branch-name.js";
-import { classifyGitHooks, detectHookInstallerArgv, type WorktreeGitHooks } from "./git-hooks.js";
+import {
+  classifyGitHooks,
+  detectHookInstallerArgv,
+  hooklessGitEnv,
+  type WorktreeGitHooks,
+} from "./git-hooks.js";
 import {
   assertInstallBinariesOnPath,
   type PackageManager,
@@ -20,9 +25,24 @@ import {
   scratchDirName,
   type ScratchOwnerRecord,
 } from "./scratch.js";
+import {
+  assertGcWorktreeRemovable,
+  branchMatchesHandoffNaming,
+  isLinkedFleetWorktreeGitDir,
+  sameExistingPath,
+} from "./teardown-safety.js";
 
 const execFile = promisify(execFileCb);
 const NOOP_LOG = createLogger({ component: "worktree-manager", level: "silent" });
+// Every git call on the teardown path is bounded: a wedged git process must
+// fail the teardown instead of hanging GC or the sweeper forever.
+const TEARDOWN_GIT_TIMEOUT_MS = 60_000;
+// `git worktree remove` on the GC path gets its own long bound: real fleet
+// worktrees hold ~35k-file node_modules trees on external disks and a
+// removal killed at 60s would leave a half-deleted, still-registered tree
+// whose .git file may be gone. The daemon path passes no timeout so a slow
+// removal is never killed mid-way.
+const WORKTREE_REMOVE_TIMEOUT_MS = 15 * 60_000;
 const UUID_DIR_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const WORKTREE_MODE_FILE = ".test-storage/worktree-mode";
 const WORKTREE_READY_FILE = ".test-storage/worktree-ready";
@@ -74,6 +94,12 @@ export interface WorktreeHandle {
   worktreeMode: WorktreeMode;
   // Set by createWorktree; absent on rediscovered handles.
   gitHooks?: WorktreeGitHooks;
+  readonly dispatchBaseline?: {
+    baseSha: string;
+    authorIdent: string;
+    localTips: string[];
+    parentRef?: string;
+  };
 }
 
 export interface OrphanWorktreeHandle {
@@ -86,6 +112,22 @@ export interface CreateOpts {
   project_id?: string;
   isolated_install?: boolean;
   signal?: AbortSignal;
+  /**
+   * Set for a re-claim of a requeued handoff (a prior dispatch attempt ran). When
+   * the handoff's worktree already exists from the prior attempt, adopt it if
+   * its git state is sane instead of failing with `worktree_path_exists`;
+   * otherwise fail with `worktree_in_use_by_prior_attempt`. Never set this
+   * for a first attempt: two live claimers of one handoff must still collide.
+   */
+  reusePriorAttempt?: boolean;
+  /**
+   * The daemon's evidence (returned by the claim) that the prior attempt is
+   * gone: its session reported nothing within the stale threshold AND its
+   * worker is known dead or ended that dispatch. Adoption requires this to be
+   * exactly `true`; a falsely requeued session may still be working in the
+   * worktree, and adopting it would put two agents in one directory.
+   */
+  priorAttemptDead?: boolean;
 }
 
 export type ResolveProjectRoot = (project_id: string) => string | undefined;
@@ -112,6 +154,25 @@ interface WorktreeManagerOpts {
   resolvePackageManager?: ResolvePackageManager;
   resolveBranchName?: ResolveHandoffBranchNameById;
   onBranchNameDrift?: BranchNameDriftHandler;
+  // Additional `<project-root>-worktrees` directories scanned for discovery
+  // alongside the default base. GC uses this to reach every configured
+  // project's worktree root, not just the daemon's default one.
+  extraDiscoveryBases?: string[];
+  // Read-only consumers (GC) construct the manager purely to enumerate:
+  // rediscovery then never mirrors node_modules, so construction performs
+  // zero filesystem writes even over foreign worktrees.
+  discoveryOnly?: boolean;
+  // Maps a discovery base (e.g. `<project-root>-worktrees`) to the project id
+  // whose worktrees live there, so rediscovered handles know their owning
+  // project and teardown resolves the right repo.
+  resolveProjectIdForBase?: (base: string) => string | undefined;
+  // When provided, discovery scans exactly these bases and skips the default
+  // `<repoRoot>-worktrees` base. GC derives its bases from the project
+  // registry so discovery never depends on the daemon's cwd.
+  discoveryBases?: string[];
+  // Absolute paths (main checkouts, registry roots) that must never be
+  // adopted as worktrees, even when they sit inside a discovery base.
+  protectedRoots?: Set<string>;
   runner?: WorktreeCommandRunner;
   mainBranch?: string;
   now?: () => number;
@@ -312,6 +373,11 @@ export class WorktreeManager {
   private resolvePackageManager?: ResolvePackageManager;
   private resolveBranchName?: ResolveHandoffBranchNameById;
   private onBranchNameDrift?: BranchNameDriftHandler;
+  private extraDiscoveryBases: string[];
+  private discoveryOnly: boolean;
+  private resolveProjectIdForBase?: (base: string) => string | undefined;
+  private discoveryBasesOverride?: string[];
+  private protectedRoots: Set<string>;
   private runner: WorktreeCommandRunner;
   private mainBranch: string;
   private now: () => number;
@@ -324,6 +390,11 @@ export class WorktreeManager {
     this.resolvePackageManager = opts?.resolvePackageManager;
     this.resolveBranchName = opts?.resolveBranchName;
     this.onBranchNameDrift = opts?.onBranchNameDrift;
+    this.extraDiscoveryBases = opts?.extraDiscoveryBases ?? [];
+    this.discoveryOnly = opts?.discoveryOnly ?? false;
+    this.resolveProjectIdForBase = opts?.resolveProjectIdForBase;
+    this.discoveryBasesOverride = opts?.discoveryBases;
+    this.protectedRoots = opts?.protectedRoots ?? new Set();
     this.runner = opts?.runner ?? defaultRunner;
     this.mainBranch = opts?.mainBranch ?? process.env["PENUMBRA_MAIN_BRANCH"] ?? "main";
     this.now = opts?.now ?? ((): number => Date.now());
@@ -338,16 +409,29 @@ export class WorktreeManager {
     return this.#mainRepoDir;
   }
 
+  // Penumbra's own host-side git never runs repository hooks: the refs this
+  // plumbing materialises are agent-owned and may carry package.json-embedded
+  // hook configs the path fence cannot see (post-checkout on add/checkout,
+  // reference-transaction on branch -f). The fence rides in the environment so
+  // the argv shape callers and fixtures match stays unchanged.
   private git(
     args: string[],
-    opts?: { cwd?: string },
+    opts?: { cwd?: string; timeout?: number },
   ): Promise<{ stdout: string; stderr: string }> {
-    return this.runner("git", args, { ...opts, encoding: "utf8" });
+    return this.runner("git", args, { ...opts, encoding: "utf8", env: hooklessGitEnv() });
   }
 
   private async readHooksPath(wtPath: string): Promise<string | null> {
     try {
-      const { stdout } = await this.git(["-C", wtPath, "config", "--get", "core.hooksPath"]);
+      // Must observe the repository's real core.hooksPath: the hookless fence
+      // would mask the configured value with /dev/null.
+      const { stdout } = await this.runner("git", [
+        "-C",
+        wtPath,
+        "config",
+        "--get",
+        "core.hooksPath",
+      ]);
       return stdout.replace(/\r?\n$/, "");
     } catch {
       return null; // git exits 1 when core.hooksPath is unset
@@ -486,7 +570,30 @@ export class WorktreeManager {
   }
 
   private discoveryBases(): string[] {
-    return [...new Set([this.baseFor(undefined)])];
+    if (this.discoveryBasesOverride !== undefined) {
+      return [...new Set(this.discoveryBasesOverride)];
+    }
+    return [...new Set([this.baseFor(undefined), ...this.extraDiscoveryBases])];
+  }
+
+  private isProtectedWorktreePath(wtPath: string): boolean {
+    if (this.protectedRoots.size === 0) return false;
+    if (this.protectedRoots.has(wtPath)) return true;
+    try {
+      return this.protectedRoots.has(fs.realpathSync(wtPath));
+    } catch {
+      return false;
+    }
+  }
+
+  // Discovery eligibility depends on the consumer: daemon rediscovery keeps
+  // main's lenient `.git`-entry check so --separate-git-dir worktrees and
+  // gitfile main checkouts stay discoverable, while GC (discovery-only)
+  // reaps only genuine linked fleet worktrees.
+  private acceptsDiscoveredGitDir(wtPath: string): boolean {
+    return this.discoveryOnly
+      ? isLinkedFleetWorktreeGitDir(wtPath)
+      : fs.existsSync(path.join(wtPath, ".git"));
   }
 
   private rediscoverEntry(base: string, entry: fs.Dirent): void {
@@ -496,7 +603,8 @@ export class WorktreeManager {
     // .stage-* merge sandboxes) are daemon internals — never tracked handles.
     if (handoffId.startsWith(".")) return;
     const wtPath = path.join(base, handoffId);
-    if (!fs.existsSync(path.join(wtPath, ".git"))) return;
+    if (this.isProtectedWorktreePath(wtPath)) return;
+    if (!this.acceptsDiscoveredGitDir(wtPath)) return;
     const branchName = this.branchNameForWorktree(handoffId, wtPath);
     const storageRoot = path.join(wtPath, ".test-storage");
     const worktreeMode = inferWorktreeMode(wtPath);
@@ -509,6 +617,7 @@ export class WorktreeManager {
       // ignore stat errors
     }
 
+    const projectId = this.resolveProjectIdForBase?.(base);
     this.worktrees.set(handoffId, {
       handoffId,
       path: wtPath,
@@ -516,9 +625,10 @@ export class WorktreeManager {
       storageRoot,
       createdAt,
       status: "created",
+      ...(projectId !== undefined ? { projectId } : {}),
       worktreeMode,
     });
-    if (worktreeMode === "symlink_mirror") {
+    if (worktreeMode === "symlink_mirror" && !this.discoveryOnly) {
       mirrorNodeModuleSymlinks(this.#mainRepoDir, wtPath, this.log);
     }
   }
@@ -581,9 +691,7 @@ export class WorktreeManager {
   }
 
   async createWorktree(handoffId: string, opts?: CreateOpts): Promise<WorktreeHandle> {
-    if (this.worktrees.has(handoffId)) {
-      throw new Error(`Worktree for handoff ${handoffId} already exists`);
-    }
+    this.assertNotTracked(handoffId, opts);
 
     const project_id = opts?.project_id;
     if (
@@ -614,7 +722,7 @@ export class WorktreeManager {
     // worktree. Throw non-destructively — a pre-existing wtPath was not
     // created by THIS call and is not ours to remove.
     if (fs.existsSync(wtPath)) {
-      throw new Error(`worktree_path_exists: ${wtPath}`);
+      return await this.existingWorktreePath(handoffId, wtPath, requestedBranchName, opts);
     }
 
     // Kept outside the destructive-cleanup try so a `git worktree add`
@@ -624,8 +732,8 @@ export class WorktreeManager {
 
     let createdBranchName: string | null = null;
     try {
-      await this.configureWorktreeIdentity(wtPath, repoRoot, baseRef);
-      await this.recordDispatchBase(wtPath);
+      const identity = await this.configureWorktreeIdentity(wtPath, repoRoot, baseRef);
+      const baseline = await this.recordDispatchBase(wtPath, repoRoot, baseRef, identity);
 
       const branchName = await this.checkoutNewBranchWithCollisionRetry(
         repoRoot,
@@ -672,12 +780,118 @@ export class WorktreeManager {
         gitHooks,
       };
 
+      // Keep the pre-dispatch evidence off the wire and out of the worktree.
+      Object.defineProperty(handle, "dispatchBaseline", { value: baseline });
       this.worktrees.set(handoffId, handle);
       return handle;
     } catch (err) {
       await this.removePartialWorktree(wtPath, repoRoot, createdBranchName);
       throw err;
     }
+  }
+
+  private assertNotTracked(handoffId: string, opts: CreateOpts | undefined): void {
+    const tracked = this.worktrees.get(handoffId);
+    if (tracked === undefined) return;
+    if (opts?.reusePriorAttempt !== true) {
+      throw new Error(`Worktree for handoff ${handoffId} already exists`);
+    }
+    // A restarted worker rediscovers the prior attempt's worktree at boot and
+    // may adopt it below once the prior attempt is proven dead. Without that
+    // proof this worker may still be running the prior attempt itself.
+    if (opts.priorAttemptDead !== true) {
+      throw new Error(
+        `worktree_in_use_by_prior_attempt: ${tracked.path} (prior attempt not proven dead)`,
+      );
+    }
+  }
+
+  private async existingWorktreePath(
+    handoffId: string,
+    wtPath: string,
+    requestedBranchName: string,
+    opts: CreateOpts | undefined,
+  ): Promise<WorktreeHandle> {
+    if (opts?.reusePriorAttempt !== true) {
+      throw new Error(`worktree_path_exists: ${wtPath}`);
+    }
+    if (opts.priorAttemptDead !== true) {
+      // Non-destructive: the prior attempt's session may still be working in
+      // this worktree (a falsely requeued dispatch). The daemon hands the
+      // dispatch back to the prior worker when this failure is reported.
+      throw new Error(
+        `worktree_in_use_by_prior_attempt: ${wtPath} (prior attempt not proven dead)`,
+      );
+    }
+    return await this.adoptPriorAttemptWorktree(
+      handoffId,
+      wtPath,
+      requestedBranchName,
+      opts.project_id,
+    );
+  }
+
+  /**
+   * Adopt the worktree a prior (requeued) attempt of the same handoff left
+   * behind. Non-destructive either way: a worktree whose state is not
+   * provably reusable is left untouched and the claim fails with
+   * `worktree_in_use_by_prior_attempt`.
+   */
+  private async adoptPriorAttemptWorktree(
+    handoffId: string,
+    wtPath: string,
+    requestedBranchName: string,
+    project_id: string | undefined,
+  ): Promise<WorktreeHandle> {
+    const unsafe = (why: string): Error =>
+      new Error(`worktree_in_use_by_prior_attempt: ${wtPath} (${why})`);
+    const gitDir = resolveWorktreeGitDirSync(wtPath);
+    if (gitDir === null) throw unsafe("not a git worktree");
+    const worktreeMode = inferWorktreeMode(wtPath);
+    if (!isWorktreeReadySync(wtPath, worktreeMode, handoffId)) {
+      throw unsafe("prior attempt never finished worktree setup");
+    }
+    const actualBranch = this.readActualBranchNameSync(wtPath);
+    if (
+      actualBranch === null ||
+      (actualBranch !== requestedBranchName &&
+        !new RegExp(`^${escapeRegExp(requestedBranchName)}-\\d+$`).test(actualBranch))
+    ) {
+      throw unsafe(`branch ${actualBranch ?? "<detached>"} is not ${requestedBranchName}`);
+    }
+    for (const marker of IN_PROGRESS_GIT_MARKERS) {
+      if (fs.existsSync(path.join(gitDir, marker))) {
+        throw unsafe(`git operation in progress (${marker})`);
+      }
+    }
+    try {
+      await this.git(["-C", wtPath, "rev-parse", "--verify", "HEAD"]);
+    } catch {
+      throw unsafe("HEAD does not resolve");
+    }
+    let createdAt = new Date().toISOString();
+    try {
+      createdAt = new Date(effectiveCreationTime(fs.statSync(wtPath))).toISOString();
+    } catch {
+      // ignore stat errors
+    }
+    const handle: WorktreeHandle = {
+      handoffId,
+      path: wtPath,
+      branchName: actualBranch,
+      storageRoot: path.join(wtPath, ".test-storage"),
+      createdAt,
+      status: "created",
+      projectId: project_id,
+      worktreeMode,
+      gitHooks: classifyGitHooks(wtPath, await this.readHooksPath(wtPath)),
+    };
+    this.log.warn(
+      { handoffId, path: wtPath, branchName: actualBranch },
+      "re-claim adopted the prior attempt's worktree",
+    );
+    this.worktrees.set(handoffId, handle);
+    return handle;
   }
 
   /**
@@ -788,7 +1002,7 @@ export class WorktreeManager {
     wtPath: string,
     repoRoot: string,
     baseRef: string,
-  ): Promise<void> {
+  ): Promise<{ name: string; email: string }> {
     const { name, email } = await this.resolveParentGitIdentity(repoRoot, baseRef);
 
     // Enable per-worktree config files. This is a persistent, repo-wide
@@ -818,14 +1032,56 @@ export class WorktreeManager {
 
     await this.git(["-C", wtPath, "config", "--worktree", "user.name", name]);
     await this.git(["-C", wtPath, "config", "--worktree", "user.email", email]);
+    return { name, email };
   }
 
-  private async recordDispatchBase(wtPath: string): Promise<void> {
+  private async recordDispatchBase(
+    wtPath: string,
+    repoRoot: string,
+    baseRef: string,
+    identity: { name: string; email: string },
+  ): Promise<WorktreeHandle["dispatchBaseline"]> {
     try {
       const { stdout } = await this.git(["-C", wtPath, "rev-parse", "HEAD"]);
       const sha = stdout.trim();
       if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) {
         await this.git(["-C", wtPath, "config", "--worktree", DISPATCH_BASE_CONFIG_KEY, sha]);
+        const tips = await this.git([
+          "-C",
+          repoRoot,
+          "for-each-ref",
+          "--format=%(objectname)",
+          "refs/heads/",
+        ]);
+        const localTips = [
+          ...new Set(
+            tips.stdout.split(/\s+/).filter((tip) => /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(tip)),
+          ),
+        ];
+        const parent = await this.git([
+          "-C",
+          repoRoot,
+          "rev-parse",
+          "--symbolic-full-name",
+          "--verify",
+          baseRef,
+        ]);
+        const parentRef = parent.stdout.trim();
+        // Ask Git to apply the same name normalization it uses for a commit.
+        const author = await this.runner("git", ["-C", wtPath, "var", "GIT_AUTHOR_IDENT"], {
+          encoding: "utf8",
+          env: {
+            ...hooklessGitEnv(),
+            GIT_AUTHOR_NAME: identity.name,
+            GIT_AUTHOR_EMAIL: identity.email,
+          },
+        });
+        return {
+          baseSha: sha,
+          authorIdent: author.stdout.trim(),
+          localTips,
+          ...(parentRef.startsWith("refs/heads/") ? { parentRef } : {}),
+        };
       }
     } catch (err) {
       this.log.warn(
@@ -833,6 +1089,7 @@ export class WorktreeManager {
         "dispatch base record failed",
       );
     }
+    return undefined;
   }
 
   private async resolveParentGitIdentity(
@@ -888,7 +1145,7 @@ export class WorktreeManager {
   async stageMergedBase(
     handoffId: string,
     ancestorRefs: string[],
-    opts?: { project_id?: string },
+    opts?: { project_id?: string; agentic?: boolean },
   ): Promise<string> {
     const firstRef = ancestorRefs[0];
     if (firstRef === undefined) {
@@ -908,8 +1165,16 @@ export class WorktreeManager {
     // once every handoff whose branch_base points at the ref is terminal
     // + past grace.
     await this.git(["-C", repoRoot, "branch", "-f", stageBranch, firstRef]);
-    await this.git(["-C", repoRoot, "worktree", "add", "--detach", scratchPath, stageBranch]);
+    await this.git(["worktree", "add", "--detach", scratchPath, stageBranch], {
+      cwd: repoRoot,
+    });
 
+    // Penumbra's own host-side git never runs repository hooks: this.git()
+    // always fences core.hooksPath=/dev/null via the env, and package.json-
+    // embedded hook configs are invisible to the path fence anyway. Agentic
+    // branches (deny_sensitive seats) additionally pass the argv prefix and
+    // --no-verify as defense in depth for the merge commit.
+    const agentic = opts?.agentic === true;
     try {
       for (const ref of ancestorRefs.slice(1)) {
         await this.git([
@@ -919,9 +1184,11 @@ export class WorktreeManager {
           "user.email=plan-runtime@penumbra.local",
           "-c",
           "user.name=Plan Runtime",
+          ...(agentic ? ["-c", "core.hooksPath=/dev/null"] : []),
           "merge",
           "--no-ff",
           "--no-edit",
+          ...(agentic ? ["--no-verify"] : []),
           "-m",
           `stage: merge ${ref}`,
           ref,
@@ -991,11 +1258,8 @@ export class WorktreeManager {
     if (this.worktrees.has(handoffId)) return null;
 
     const wtPath = path.join(base, handoffId);
-    try {
-      await fs.promises.access(path.join(wtPath, ".git"));
-    } catch {
-      return null;
-    }
+    if (this.isProtectedWorktreePath(wtPath)) return null;
+    if (!this.acceptsDiscoveredGitDir(wtPath)) return null;
     const worktreeMode = inferWorktreeMode(wtPath);
     if (await isWorktreeReady(wtPath, worktreeMode, handoffId)) {
       return { path: wtPath, handoffId };
@@ -1028,9 +1292,14 @@ export class WorktreeManager {
   private hydrateMissingHandle(
     handoffId: string,
     project_id: string | undefined,
+    knownPath?: string,
   ): WorktreeHandle | null {
-    const base = this.baseFor(project_id);
-    const wtPath = path.join(base, handoffId);
+    // GC hands us the path it discovered (possibly under a foreign project
+    // base the default lookup would never reach); fall back to the base.
+    const wtPath =
+      knownPath !== undefined && fs.existsSync(knownPath)
+        ? knownPath
+        : path.join(this.baseFor(project_id), handoffId);
     if (!fs.existsSync(wtPath)) return null;
     let createdAt = new Date().toISOString();
     try {
@@ -1050,12 +1319,18 @@ export class WorktreeManager {
     };
   }
 
+  // Daemon-path pre-clean: restore the tracked bun.lock and remove
+  // penumbra's own scratch (.test-storage and mode markers) so a non-force
+  // removal is not refused by them. The GC path never pre-cleans; git does
+  // the deleting there.
   private async preCleanForTeardown(handle: WorktreeHandle, handoffId: string): Promise<void> {
     const wtBunLock = path.join(handle.path, "bun.lock");
     if (fs.existsSync(wtBunLock)) {
       fs.rmSync(wtBunLock, { force: true });
       try {
-        await this.git(["-C", handle.path, "checkout", "bun.lock"]);
+        await this.git(["-C", handle.path, "checkout", "bun.lock"], {
+          timeout: TEARDOWN_GIT_TIMEOUT_MS,
+        });
       } catch (err) {
         this.log.warn(
           { handoff_id: handoffId, path: handle.path, err: String(err) },
@@ -1077,14 +1352,21 @@ export class WorktreeManager {
     handoffId: string,
     force: boolean,
     repoRoot: string,
+    allowForceRetry = true,
   ): Promise<void> {
+    const gcPath = !allowForceRetry;
+    const removeOpts: { cwd: string; timeout?: number } = {
+      cwd: repoRoot,
+      ...(gcPath ? { timeout: WORKTREE_REMOVE_TIMEOUT_MS } : {}),
+    };
     try {
-      await this.git(["worktree", "remove", ...(force ? ["--force"] : []), handle.path], {
-        cwd: repoRoot,
-      });
+      await this.git(
+        ["worktree", "remove", ...(force ? ["--force"] : []), handle.path],
+        removeOpts,
+      );
       return;
     } catch (err) {
-      if (force) {
+      if (force || !allowForceRetry) {
         throw new Error(`Failed to remove worktree ${handle.path}: ${String(err)}`);
       }
       this.log.warn(
@@ -1092,7 +1374,7 @@ export class WorktreeManager {
         "worktree remove failed without force; retrying with --force",
       );
       try {
-        await this.git(["worktree", "remove", "--force", handle.path], { cwd: repoRoot });
+        await this.git(["worktree", "remove", "--force", handle.path], removeOpts);
       } catch (forceErr) {
         throw new Error(`Failed to remove worktree ${handle.path}: ${String(forceErr)}`);
       }
@@ -1103,7 +1385,7 @@ export class WorktreeManager {
     try {
       const { stdout } = await this.git(
         ["rev-parse", "--verify", "--quiet", `refs/heads/${branchName}`],
-        { cwd: repoRoot },
+        { cwd: repoRoot, timeout: TEARDOWN_GIT_TIMEOUT_MS },
       );
       const sha = stdout.trim();
       return sha.length > 0 ? sha : undefined;
@@ -1112,14 +1394,20 @@ export class WorktreeManager {
     }
   }
 
-  // Fail-closed branch delete guard: only delete an agent branch when the
-  // commit has actually landed on main (ancestor) or its work is already
+  // Fail-closed branch delete verification: only delete an agent branch when
+  // the commit has actually landed on main (ancestor) or its work is already
   // present there. Any probe error skips the delete so a still-needed branch
   // survives instead of being lost to a transient git failure or a worktree
   // pruned out from under us.
+  //
+  // `applyDeleteGuard` adds the extra naming/checked-out guards. That guard
+  // is a GC-path-only addition: the daemon path keeps main's land-status-only
+  // behaviour so dispatch-land and the sweepers keep deleting landed branches,
+  // including collision-suffixed names the naming guard would reject.
   private async verifyBranchDeleted(
     handle: WorktreeHandle,
     repoRoot: string,
+    applyDeleteGuard: boolean,
   ): Promise<{ deleted: boolean; sha?: string }> {
     const sha = await this.readBranchSha(handle.branchName, repoRoot);
     if (sha === undefined) {
@@ -1127,12 +1415,26 @@ export class WorktreeManager {
       return { deleted: true };
     }
 
+    if (applyDeleteGuard) {
+      const guardReason = await this.branchDeleteGuardReason(handle, repoRoot);
+      if (guardReason !== null) {
+        this.log.warn(
+          { branch: handle.branchName, sha, reason: guardReason },
+          "branch carries a delete guard; preserving for inspection",
+        );
+        return { deleted: false, sha };
+      }
+    }
+
     try {
+      // GC teardown bounds every probe at 60s (a killed probe classifies as
+      // unlanded and the branch survives); the daemon path stays unbounded.
       const landStatus = await classifyBranchLandStatus(
         this.runner,
         repoRoot,
         sha,
         this.mainBranch,
+        applyDeleteGuard ? TEARDOWN_GIT_TIMEOUT_MS : undefined,
       );
       if (landStatus === "error") throw new Error("branch content land-status probe failed");
       if (landStatus === "unlanded") {
@@ -1151,17 +1453,91 @@ export class WorktreeManager {
     }
 
     try {
-      await this.git(["branch", "-D", handle.branchName], { cwd: repoRoot });
+      await this.git(["branch", "-D", handle.branchName], {
+        cwd: repoRoot,
+        timeout: TEARDOWN_GIT_TIMEOUT_MS,
+      });
     } catch {
       // verified below
     }
     try {
       await this.git(["rev-parse", "--verify", "--quiet", `refs/heads/${handle.branchName}`], {
         cwd: repoRoot,
+        timeout: TEARDOWN_GIT_TIMEOUT_MS,
       });
       return { deleted: false, sha };
     } catch {
       return { deleted: true, sha };
+    }
+  }
+
+  // Fail-closed guards around `git branch -D`: never the default branch, only
+  // handoff-named branches, and never a branch another worktree still has
+  // checked out. Any probe failure preserves the branch.
+  private async branchDeleteGuardReason(
+    handle: WorktreeHandle,
+    repoRoot: string,
+  ): Promise<string | null> {
+    if (handle.branchName === this.mainBranch) return "default_branch";
+    if (!branchMatchesHandoffNaming(handle.branchName, handle.handoffId)) {
+      return "not_handoff_branch_naming";
+    }
+    const checkedOut = await this.listCheckedOutBranches(repoRoot, handle.path);
+    if (checkedOut === null) return "worktree_list_probe_failed";
+    if (checkedOut.has(handle.branchName)) return "checked_out_in_other_worktree";
+    return null;
+  }
+
+  // Branches checked out anywhere except the worktree being torn down: that
+  // one goes away with the removal, so its branch is fair game.
+  private async listCheckedOutBranches(
+    repoRoot: string,
+    excludingPath: string,
+  ): Promise<Set<string> | null> {
+    try {
+      const { stdout } = await this.git(["worktree", "list", "--porcelain"], {
+        cwd: repoRoot,
+        timeout: TEARDOWN_GIT_TIMEOUT_MS,
+      });
+      const branches = new Set<string>();
+      let blockPath = "";
+      for (const line of stdout.split("\n")) {
+        const worktreeLine = /^worktree (.+)$/.exec(line)?.[1];
+        if (worktreeLine !== undefined) {
+          blockPath = worktreeLine;
+          continue;
+        }
+        if (sameExistingPath(blockPath, excludingPath)) continue;
+        const branchLine = /^branch refs\/heads\/(.+)$/.exec(line)?.[1];
+        if (branchLine !== undefined) branches.add(branchLine);
+      }
+      return branches;
+    } catch {
+      return null;
+    }
+  }
+
+  // The worktree's own gitdir is the authority on which repo owns it — but
+  // only for GC-discovered foreign worktrees (identified by the known path
+  // GC hands us). Daemon-path teardown keeps the previous repoRootFor()
+  // resolution so a stale gitdir can never silently redirect a teardown.
+  private async resolveTeardownRepoRoot(
+    handle: WorktreeHandle,
+    fallbackProjectId: string | undefined,
+    useGitCommonDir: boolean,
+  ): Promise<string> {
+    const fallback = this.repoRootFor(handle.projectId ?? fallbackProjectId);
+    if (!useGitCommonDir) return fallback;
+    try {
+      const { stdout } = await this.git(["-C", handle.path, "rev-parse", "--git-common-dir"], {
+        timeout: TEARDOWN_GIT_TIMEOUT_MS,
+      });
+      const raw = stdout.trim();
+      if (raw.length === 0) return fallback;
+      const commonDir = path.isAbsolute(raw) ? raw : path.resolve(handle.path, raw);
+      return path.dirname(commonDir);
+    } catch {
+      return fallback;
     }
   }
 
@@ -1170,23 +1546,51 @@ export class WorktreeManager {
     force?: boolean,
     project_id?: string,
     deleteBranch = true,
+    knownPath?: string,
+    allowForceRetry = true,
   ): Promise<{ worktreeRemoved: boolean; branchDeleted: boolean; branchSha?: string }> {
     let handle = this.worktrees.get(handoffId);
-    const effectiveProjectId = handle?.projectId ?? project_id;
-    const repoRoot = this.repoRootFor(effectiveProjectId);
 
     if (!handle) {
-      const hydrated = this.hydrateMissingHandle(handoffId, project_id);
+      const hydrated = this.hydrateMissingHandle(handoffId, project_id, knownPath);
       if (!hydrated) return { worktreeRemoved: false, branchDeleted: false };
       handle = hydrated;
     }
 
-    if (!force) {
-      await this.preCleanForTeardown(handle, handoffId);
+    // A caller-supplied discovery path that disagrees with the tracked
+    // handle must never redirect the teardown: deleting either path on the
+    // strength of the other would destroy work we never verified.
+    if (knownPath !== undefined && !sameExistingPath(handle.path, knownPath)) {
+      throw new Error(
+        `refusing to tear down ${handoffId}: tracked path ${handle.path} does not match requested path ${knownPath}`,
+      );
     }
-    removeNodeModuleSymlinks(repoRoot, handle.path, this.log);
 
-    await this.runWorktreeRemove(handle, handoffId, force ?? false, repoRoot);
+    // The GC path (allowForceRetry=false) only verifies removability up
+    // front and deletes nothing itself: `git worktree remove` then removes
+    // the whole directory (ignored caches included, never following
+    // symlinks), so a refusal leaves the worktree byte-for-byte intact.
+    const gcPath = !allowForceRetry;
+    const repoRoot = await this.resolveTeardownRepoRoot(
+      handle,
+      project_id,
+      knownPath !== undefined,
+    );
+
+    if (gcPath) {
+      const { stdout } = await this.git(["worktree", "list", "--porcelain"], {
+        cwd: repoRoot,
+        timeout: TEARDOWN_GIT_TIMEOUT_MS,
+      });
+      assertGcWorktreeRemovable({ repoRoot, wtPath: handle.path, porcelain: stdout });
+    } else {
+      if (!force) {
+        await this.preCleanForTeardown(handle, handoffId);
+      }
+      removeNodeModuleSymlinks(repoRoot, handle.path, this.log);
+    }
+
+    await this.runWorktreeRemove(handle, handoffId, force ?? false, repoRoot, allowForceRetry);
 
     if (fs.existsSync(handle.path)) {
       throw new Error(`worktree remove reported success but path still exists: ${handle.path}`);
@@ -1195,7 +1599,7 @@ export class WorktreeManager {
     let branchDeleted = false;
     let branchSha: string | undefined;
     if (deleteBranch) {
-      const result = await this.verifyBranchDeleted(handle, repoRoot);
+      const result = await this.verifyBranchDeleted(handle, repoRoot, gcPath);
       branchDeleted = result.deleted;
       branchSha = result.sha;
     } else {
@@ -1205,6 +1609,36 @@ export class WorktreeManager {
 
     this.worktrees.delete(handoffId);
     return { worktreeRemoved: true, branchDeleted, branchSha };
+  }
+}
+
+// A worktree with any of these in its git dir is mid-operation (or a git
+// process is live in it); adopting it for a new attempt is unsafe.
+const IN_PROGRESS_GIT_MARKERS = [
+  "index.lock",
+  "rebase-merge",
+  "rebase-apply",
+  "MERGE_HEAD",
+  "CHERRY_PICK_HEAD",
+  "REVERT_HEAD",
+  "BISECT_LOG",
+];
+
+function escapeRegExp(value: string): string {
+  return value.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function resolveWorktreeGitDirSync(wtPath: string): string | null {
+  try {
+    const dotGit = path.join(wtPath, ".git");
+    if (!fs.statSync(dotGit).isFile()) return null;
+    const raw = fs.readFileSync(dotGit, "utf8").trim();
+    const parsed = /^gitdir:\s*(\S.*)$/i.exec(raw)?.[1];
+    if (parsed === undefined) return null;
+    const gitDir = path.isAbsolute(parsed) ? parsed : path.resolve(wtPath, parsed);
+    return fs.existsSync(path.join(gitDir, "HEAD")) ? gitDir : null;
+  } catch {
+    return null;
   }
 }
 

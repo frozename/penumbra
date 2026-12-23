@@ -1,4 +1,5 @@
 import { resolveHandoffBranchName } from "@penumbra/core";
+import { hooklessGitArgv } from "@penumbra/core/worktree/git-hooks";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -150,7 +151,7 @@ function stripEditorCommentsAndTrim(raw: string): string {
 
 function runGitRead(args: string[]): string {
   const proc = Bun.spawnSync({
-    cmd: ["git", ...args],
+    cmd: ["git", ...hooklessGitArgv(args)],
     stdout: "pipe",
     stderr: "pipe",
   });

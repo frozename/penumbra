@@ -1,10 +1,14 @@
 import type { Services } from "@penumbra/core";
 
+import { conversationEventsEnabled } from "../routes/conversation-events.js";
+
 export interface RetentionWorkerOpts {
   services: Services;
   retentionDays: number;
   batchSize?: number;
   promoteOrphanEvents?: boolean;
+  /** Never prune the table's newest row. Defaults to PENUMBRA_CONVERSATION_EVENTS, read per tick. */
+  keepNewestRow?: boolean;
 }
 
 export interface T0RetentionWorker {
@@ -32,6 +36,12 @@ export function createT0RetentionWorker(opts: RetentionWorkerOpts): T0RetentionW
           now.getTime() - opts.retentionDays * 24 * 60 * 60 * 1000,
         ).toISOString();
         const batchSize = opts.batchSize ?? 500;
+        // t0_events is not AUTOINCREMENT: a new row gets max(rowid)+1, so
+        // pruning the newest rows hands their rowids out again. Conversation
+        // event cursors are rowids, and `penumbra import` lands rows with their
+        // original (old) ingest_ts at the top of the table. Holding back the
+        // single newest row keeps every new rowid above every delivered cursor.
+        const keepNewest = opts.keepNewestRow ?? conversationEventsEnabled();
 
         // bun:sqlite is synchronous: one statement blocks the event loop. The
         // retention predicate inside a LIMIT'd subquery makes SQLite search
@@ -58,6 +68,7 @@ export function createT0RetentionWorker(opts: RetentionWorkerOpts): T0RetentionW
           DELETE FROM t0_events
           WHERE rowid IN (SELECT CAST(value AS INTEGER) FROM json_each(?1))
             AND ${cachedCondition}
+            ${keepNewest ? "AND rowid < (SELECT max(rowid) FROM t0_events)" : ""}
           RETURNING rowid
         `);
 

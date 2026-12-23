@@ -143,6 +143,10 @@ test("EventTypeSchema accepts reconciler.verdict", () => {
   expect(EventTypeSchema.parse("reconciler.verdict")).toBe("reconciler.verdict");
 });
 
+test("EventTypeSchema accepts reconciler.shard_pilot", () => {
+  expect(EventTypeSchema.parse("reconciler.shard_pilot")).toBe("reconciler.shard_pilot");
+});
+
 test("EventTypeSchema accepts reconciler.pr.swept", () => {
   expect(EventTypeSchema.parse("reconciler.pr.swept")).toBe("reconciler.pr.swept");
 });

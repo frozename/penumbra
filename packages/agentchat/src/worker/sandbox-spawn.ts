@@ -1,127 +1,52 @@
-import type { HeavyJobGate } from "@penumbra/core";
+import type { IsolationRequirement, IsolationState } from "@penumbra/api-contract";
+import type { HeavyJobGate, Logger } from "@penumbra/core";
 
 import { isResourceKill, wrapResourceScopeArgv } from "@penumbra/core";
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 
-export type HeavyCommandClass = "lint" | "typecheck" | "test" | "build";
+import type { RemoteAttempt } from "./remote-heavy-routing.js";
+import type { ShadowHeavyRunner, ShadowPreparation, ShadowResult } from "./shadow-heavy.js";
 
-const SHELL_BASENAMES = new Set(["bash", "sh", "zsh", "dash"]);
-const INFO_FLAGS = new Set(["--version", "-v", "--help", "-h"]);
-const ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const DURATION_RE = /^\d+(?:\.\d+)?(?:ms|[smhdw])?$/;
-const SINGLE_WRAPPERS = new Set(["env", "nice", "npx", "bunx"]);
-const TWO_TOKEN_WRAPPERS = new Map<string, ReadonlySet<string>>([
-  ["pnpm", new Set(["exec", "dlx"])],
-  ["yarn", new Set(["dlx"])],
-  ["bun", new Set(["x", "exec"])],
-]);
-const DIRECT_CLASS = new Map<string, HeavyCommandClass>([
-  ["eslint", "lint"],
-  ["tsc", "typecheck"],
-  ["vue-tsc", "typecheck"],
-  ["vitest", "test"],
-  ["jest", "test"],
-]);
+import {
+  analyzeHeavyCommand,
+  classifyHeavyCommand,
+  type HeavyCommandAnalysis,
+  type HeavyCommandClass,
+  isProjectBuildTypecheck,
+} from "./heavy-command-classifier.js";
+import {
+  isolationBlockedResult,
+  type IsolationEmit,
+  isolationEnforcementActive,
+  isolationGateBlock,
+  runIsolationRetries,
+} from "./isolation-policy.js";
+import { routeRemoteHeavy } from "./remote-heavy-routing.js";
+import { buildSandboxEnv, isExecutableMissingError } from "./sandbox-spawn-env.js";
+import {
+  createOutputCapture,
+  processGroupAlive,
+  readStream,
+  signalSubprocessGroup,
+  type Subprocess,
+} from "./subprocess-io.js";
+import {
+  buildTesthostArgv,
+  buildTesthostEnv,
+  createRemoteHeavyLegRunner,
+  interpretTesthostExit,
+  type RemoteHeavyClass,
+  type RemoteHeavyExecutor,
+  remoteHeavyExecutorFor,
+  type RemoteHeavyLeg,
+  type RemoteHeavyRunRequest,
+  type RemoteHeavyRunResult,
+  type ResolvedRemoteHeavyConfig,
+} from "./testhost-executor.js";
 
-function basename(token: string): string {
-  const idx = Math.max(token.lastIndexOf("/"), token.lastIndexOf("\\"));
-  return idx >= 0 ? token.slice(idx + 1) : token;
-}
-
-function isDashCFlag(token: string | undefined): boolean {
-  return token !== undefined && token.length >= 2 && token.startsWith("-") && token.endsWith("c");
-}
-
-function splitScript(script: string): string[][] {
-  return script
-    .replaceAll(/&&|\|\||[;|\n\r]/g, "\n")
-    .split("\n")
-    .map((seg) => seg.split(/\s+/).filter(Boolean))
-    .filter((seg) => seg.length > 0);
-}
-
-const SCRIPT_CLASS = new Map<string, HeavyCommandClass>([
-  ["lint", "lint"],
-  ["typecheck", "typecheck"],
-  ["type-check", "typecheck"],
-  ["tsc", "typecheck"],
-  ["check", "typecheck"],
-  ["test", "test"],
-  ["build", "build"],
-]);
-
-function mapScriptName(script: string | undefined): HeavyCommandClass | null {
-  if (script === undefined) return null;
-  return SCRIPT_CLASS.get(script.split(":")[0] ?? "") ?? null;
-}
-
-/** Advances past one leading wrapper token pair; returns -1 when none matches. */
-function stripStep(tokens: readonly string[], i: number): number {
-  const t = tokens[i] ?? "";
-  if (ASSIGNMENT_RE.test(t) || SINGLE_WRAPPERS.has(t)) return i + 1;
-  if (t === "timeout") {
-    const next = tokens[i + 1];
-    return next !== undefined && DURATION_RE.test(next) ? i + 2 : i + 1;
-  }
-  const next = tokens[i + 1];
-  if (next !== undefined && (TWO_TOKEN_WRAPPERS.get(t)?.has(next) ?? false)) return i + 2;
-  return -1;
-}
-
-function skipWrappers(tokens: readonly string[]): number {
-  let i = 0;
-  for (;;) {
-    const next = stripStep(tokens, i);
-    if (next < 0) return i;
-    i = next;
-  }
-}
-
-function matchBunOrNpm(head: string, rest: string[]): HeavyCommandClass | null {
-  if (head !== "bun" && head !== "npm") return null;
-  if (rest[1] === "test") return "test";
-  return rest[1] === "run" ? mapScriptName(rest[2]) : null;
-}
-
-function matchPackageRunner(head: string, rest: string[]): HeavyCommandClass | null {
-  if (head !== "pnpm" && head !== "yarn") return null;
-  const sub = rest[1];
-  if (sub === undefined) return null;
-  return mapScriptName(sub === "run" ? rest[2] : sub);
-}
-
-function matchRunner(head: string, rest: string[]): HeavyCommandClass | null {
-  return matchBunOrNpm(head, rest) ?? matchPackageRunner(head, rest);
-}
-
-function classifySegment(tokens: readonly string[]): HeavyCommandClass | null {
-  const start = skipWrappers(tokens);
-  const rest = tokens.slice(start);
-  if (rest.length === 0 || rest.some((tok) => INFO_FLAGS.has(tok))) return null;
-  const head = basename(rest[0] ?? "");
-  return DIRECT_CLASS.get(head) ?? matchRunner(head, rest);
-}
-
-function segmentsOf(argv: readonly string[]): readonly (readonly string[])[] {
-  const first = argv[0];
-  if (first === undefined || !SHELL_BASENAMES.has(basename(first)) || !isDashCFlag(argv[1])) {
-    return [argv];
-  }
-  return splitScript(argv[2] ?? "");
-}
-
-/**
- * Classify a spawn argv as a heavy repo command (lint / typecheck / test /
- * build) or null. Pure: no I/O. Shell `-c` scripts are split into segments on
- * `&&`, `||`, `;`, `|` and newlines; the first heavy segment wins.
- */
-export function classifyHeavyCommand(argv: readonly string[]): HeavyCommandClass | null {
-  for (const seg of segmentsOf(argv)) {
-    const jobClass = classifySegment(seg);
-    if (jobClass !== null) return jobClass;
-  }
-  return null;
-}
+export { analyzeHeavyCommand, classifyHeavyCommand, isProjectBuildTypecheck };
+export type { HeavyCommandAnalysis, HeavyCommandClass };
 
 export interface SpawnSandboxedOpts {
   argv: string[];
@@ -146,6 +71,27 @@ export interface SpawnSandboxedOpts {
    * instead of driving the host into a global OOM (penumbra#250).
    */
   heavyJobGate?: HeavyJobGate;
+  /** Worktree jail root used as testhost-run's --worktree when remote heavy execution is configured. */
+  worktreeRoot?: string;
+  /** Hot-reloading remote executor config getter; null keeps the local heavy-job path. */
+  remoteHeavy?: () => ResolvedRemoteHeavyConfig | null;
+  remoteShadow?: ShadowHeavyRunner;
+  remotePreparation?: ShadowPreparation;
+  remoteLog?: Pick<Logger, "info" | "warn">;
+  spawn?: typeof Bun.spawn;
+  remoteRepo?: string;
+  /** jobs.jsonl tag for a remote terminal check. */
+  remoteTag?: string;
+  /**
+   * #713: the dispatcher's isolation requirement for this dispatch. "t1_required"
+   * arms must-block enforcement: a sandbox refusal retries within the attempt's
+   * wall clock and then blocks, never falling back to the host.
+   */
+  isolationRequirement?: IsolationRequirement | undefined;
+  /** #713: terminal-path audit sink for sandbox.refused / sandbox.blocked events. */
+  isolationEvents?: IsolationEmit | undefined;
+  /** #713: fake-clock seam for the isolation retry loop (tests only). */
+  isolationRetryTiming?: { nowMs: () => number; sleepMs: (ms: number) => Promise<void> };
 }
 
 export const SANDBOX_EXEC_PATH = "/usr/bin/sandbox-exec";
@@ -190,138 +136,121 @@ export function wrapSandboxExecArgv(
   return [SANDBOX_EXEC_PATH, "-p", profile, ...argv];
 }
 
+/**
+ * Where a check ran: `testhost` (the testhost-run client on the test host), `cell`
+ * (the cell sandbox client), or `local` (the local heavy path). Distinct from the
+ * configured remote-heavy mode (`backend`: `testhost` | `llamactl` | `shadow`);
+ * `remoteHeavyExecutorFor` is the only mapping between the two vocabularies.
+ */
+export type SpawnSandboxedExecutor = RemoteHeavyExecutor | "local";
+
 export interface SpawnSandboxedResult {
   exitCode: number;
   signal: NodeJS.Signals | null;
   output: string;
+  stderr?: string;
   truncated: boolean;
   durationMs: number;
   argv: string[];
   envKeys: string[];
   /** "resource": SIGKILLed by something other than Penumbra — a scope MemoryMax or host OOM kill. */
   killReason?: "timeout" | "output_overflow" | "cancelled" | "resource";
+  /**
+   * Where the check ran: the testhost-run client (`testhost`), the cell sandbox
+   * client (`cell`), or the local path (`local`). Names the executor, not the
+   * configured remote-heavy mode (`backend`); present whenever a command ran or
+   * was attempted, absent only when it never started (e.g. a setsid refusal).
+   */
+  executor?: SpawnSandboxedExecutor;
+  /**
+   * Why an executed check ran on `local`: a remote verdict reason (`defer:...`,
+   * `spawn_failed`, ...), `cancelled` for an aborted remote attempt, or a local
+   * routing reason (`remote_disabled`, `not_heavy`, ...).
+   */
+  executorFallbackReason?: string;
+  /** #713: additive block marker; present only when must-block enforcement fired. */
+  isolationState?: IsolationState;
+  /** #713: the routing or refusal reason the block carries. */
+  isolationBlockReason?: string;
 }
 
-type Subprocess = ReturnType<typeof Bun.spawn>;
+export {
+  buildSandboxEnv,
+  computeSandboxEnvKeys,
+  isExecutableMissingError,
+} from "./sandbox-spawn-env.js";
 
-const BASE_ENV_KEYS = ["PATH", "HOME", "CI", "TERM"] as const;
-const PASS_THROUGH_ENV_KEYS = ["LANG", "LC_ALL"] as const;
+const KILL_ESCALATION_MS = 2000;
 
-function isExecutableMissingError(err: unknown): boolean {
-  if (typeof err !== "object" || err === null) return false;
-  const code = (err as { code?: unknown }).code;
-  if (code === "ENOENT") return true;
-  const message = (err as { message?: unknown }).message;
-  if (typeof message !== "string") return false;
-  return /Executable not found/i.test(message);
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function buildSandboxEnv(opts: SpawnSandboxedOpts): Record<string, string> {
-  const env: Record<string, string> = {
-    PATH: opts.path ?? "/usr/bin:/bin",
-    HOME: opts.cwd,
-    CI: "true",
-    TERM: "dumb",
-  };
-  for (const key of PASS_THROUGH_ENV_KEYS) {
-    const v = process.env[key];
-    if (v !== undefined) env[key] = v;
-  }
-  for (const [k, v] of Object.entries(opts.envOverride ?? {})) env[k] = v;
-  return env;
-}
-
-/**
- * Returns the env var names the sandbox will expose to a child, matching
- * buildSandboxEnv's shape without the values. Kept in lockstep with
- * buildSandboxEnv via shared BASE_ENV_KEYS / PASS_THROUGH_ENV_KEYS constants so
- * security-audit events cannot silently drift from the real spawn env.
- */
-export function computeSandboxEnvKeys(envOverride?: Record<string, string>): string[] {
-  const keys = new Set<string>(BASE_ENV_KEYS);
-  for (const key of PASS_THROUGH_ENV_KEYS) {
-    if (process.env[key] !== undefined) keys.add(key);
-  }
-  for (const key of Object.keys(envOverride ?? {})) keys.add(key);
-  return [...keys];
-}
-
-function killProc(proc: Subprocess): ReturnType<typeof setTimeout> | undefined {
-  const kill = (signal: NodeJS.Signals): void => {
-    const pid = proc.pid;
-    if (pid && process.platform !== "win32") {
-      try {
-        process.kill(-pid, signal);
-        return;
-      } catch {
-        /* process group may already be gone */
-      }
-    }
-    try {
-      proc.kill(signal);
-    } catch {
-      /* signal delivery may race with natural exit */
-    }
-  };
-
-  kill("SIGTERM");
-  return setTimeout(() => {
-    kill("SIGKILL");
-  }, 2000);
-}
-
-function clearKillEscalation(handle: ReturnType<typeof setTimeout> | undefined): void {
-  if (handle) clearTimeout(handle);
-}
-
-function replaceKillEscalation(
-  current: ReturnType<typeof setTimeout> | undefined,
-  proc: Subprocess,
-): ReturnType<typeof setTimeout> | undefined {
-  clearKillEscalation(current);
-  return killProc(proc);
-}
-
-async function readStream(
-  s: ReadableStream<Uint8Array> | null,
-  ingest: (c: string) => void,
-): Promise<void> {
-  if (!s) return;
-  const reader = s.getReader();
-  const dec = new TextDecoder();
+function killProcessGroup(pid: number, signal: NodeJS.Signals): void {
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      ingest(dec.decode(value, { stream: true }));
-    }
-    const tail = dec.decode();
-    if (tail) ingest(tail);
-  } finally {
-    try {
-      reader.releaseLock();
-    } catch {
-      /* releaseLock may throw if stream already finalized */
-    }
+    process.kill(-pid, signal);
+  } catch {
+    /* the process group may already be gone */
   }
 }
 
-export async function spawnSandboxed(opts: SpawnSandboxedOpts): Promise<SpawnSandboxedResult> {
-  const innerArgv = opts.argv;
-  const env = buildSandboxEnv(opts);
-  // sandbox-exec (macOS) runs inside the memory scope (Linux); the two never
-  // coexist on one host today, but the order keeps the cap outermost.
-  const argv = wrapResourceScopeArgv(
-    opts.sandboxProfile !== undefined
-      ? wrapSandboxExecArgv(innerArgv, opts.sandboxProfile)
-      : innerArgv,
-    { label: "terminal", childEnv: env },
-  );
-  const envKeys = Object.keys(env);
+async function terminateProcessGroup(pid: number): Promise<void> {
+  killProcessGroup(pid, "SIGTERM");
+  const escalation = setTimeout(() => {
+    killProcessGroup(pid, "SIGKILL");
+  }, 5000);
+  const deadline = Date.now() + 5400;
+  while (processGroupAlive(pid) && Date.now() < deadline) {
+    await delay(100);
+  }
+  clearTimeout(escalation);
+}
 
-  const jobClass = opts.heavyJobGate ? classifyHeavyCommand(innerArgv) : null;
+interface RunSpawnedControl {
+  timeoutMs?: number;
+  holdUntilGroupExits?: boolean;
+}
+
+interface SandboxSpawnContext {
+  innerArgv: string[];
+  argv: string[];
+  env: Record<string, string>;
+  envKeys: string[];
+  analysis: HeavyCommandAnalysis | null;
+}
+
+type SpawnKillReason = NonNullable<SpawnSandboxedResult["killReason"]>;
+
+interface SpawnTerminationState {
+  killReason?: SpawnKillReason;
+}
+
+interface SpawnTerminationHooks {
+  /** Stop waiting on the output pipes (called after the group SIGKILL). */
+  forceKill?: () => void;
+  /** True while stdout/stderr are still being read. */
+  pipesOpen?: () => boolean;
+}
+
+interface SpawnTerminationControls {
+  outputOverflow: () => void;
+  cleanup: () => void;
+}
+
+type SpawnedProcessOutcome = { ok: true; proc: Subprocess } | { ok: false };
+
+async function runLocalHeavySpawn(
+  opts: SpawnSandboxedOpts,
+  argv: string[],
+  env: Record<string, string>,
+  envKeys: string[],
+  analysis: HeavyCommandAnalysis | null,
+): Promise<SpawnSandboxedResult> {
+  const jobClass = analysis?.jobClass ?? null;
   if (!opts.heavyJobGate || jobClass === null) {
-    return await runSpawned(opts, argv, env, envKeys);
+    return await runSpawned(opts, argv, env, envKeys, {
+      holdUntilGroupExits: analysis?.background === true,
+    });
   }
 
   const entry = await opts.heavyJobGate.enter(`terminal-${jobClass}`, opts.signal);
@@ -338,9 +267,474 @@ export async function spawnSandboxed(opts: SpawnSandboxedOpts): Promise<SpawnSan
     };
   }
   try {
-    return await runSpawned(opts, argv, env, envKeys);
+    return await runSpawned(opts, argv, env, envKeys, {
+      holdUntilGroupExits: analysis?.background === true,
+    });
   } finally {
     await entry.release();
+  }
+}
+
+function prepareSandboxSpawn(opts: SpawnSandboxedOpts): SandboxSpawnContext {
+  const innerArgv = opts.argv;
+  const env = buildSandboxEnv(opts);
+  // sandbox-exec (macOS) runs inside the memory scope (Linux); the two never
+  // coexist on one host today, but the order keeps the cap outermost.
+  const argv = wrapResourceScopeArgv(
+    opts.sandboxProfile !== undefined
+      ? wrapSandboxExecArgv(innerArgv, opts.sandboxProfile)
+      : innerArgv,
+    { label: "terminal", childEnv: env },
+  );
+  return {
+    innerArgv,
+    argv,
+    env,
+    envKeys: Object.keys(env),
+    analysis: analyzeHeavyCommand(innerArgv),
+  };
+}
+
+function newSessionRefusal(context: SandboxSpawnContext): SpawnSandboxedResult | null {
+  if (context.analysis?.newSession !== true) return null;
+  return {
+    exitCode: 1,
+    signal: null,
+    output: `penumbra: ${context.analysis.jobClass} command refused: setsid detaches it from the heavy-job gate; run it in the foreground\n`,
+    truncated: false,
+    durationMs: 0,
+    argv: context.argv,
+    envKeys: context.envKeys,
+  };
+}
+
+function remoteTesthostEnv(opts: SpawnSandboxedOpts, sandboxPath: string): Record<string, string> {
+  return buildTesthostEnv(
+    { ...Bun.env, ...(opts.envOverride ?? {}) },
+    { path: sandboxPath, home: homedir() },
+  );
+}
+
+function terminalRemoteVerdict(
+  result: SpawnSandboxedResult,
+  jobClass: RemoteHeavyClass,
+): ReturnType<typeof interpretTesthostExit> {
+  if (result.killReason === "timeout") return { ran: true, timedOut: true };
+  if (result.killReason === "cancelled" || result.killReason === "output_overflow") {
+    return { ran: true, timedOut: false };
+  }
+  if (result.exitCode < 0 || result.signal !== null) {
+    return { ran: false, reason: "client_signaled" };
+  }
+  return interpretTesthostExit(result.exitCode, result.output, jobClass, result.stderr ?? "");
+}
+
+type TerminalVerdict = ReturnType<typeof terminalRemoteVerdict>;
+
+function terminalExitCode(
+  result: SpawnSandboxedResult,
+  verdict: Extract<TerminalVerdict, { ran: true }>,
+): number {
+  return verdict.timedOut ? 124 : result.killReason === "cancelled" ? 130 : result.exitCode;
+}
+
+function terminalEvidence(result: SpawnSandboxedResult, verdict: TerminalVerdict): ShadowResult {
+  const { durationMs, truncated } = result;
+  if (truncated) return { ran: false, skipReason: "output_truncated", durationMs, truncated };
+  if (!verdict.ran) return { ...verdict, durationMs };
+  return {
+    ...verdict,
+    exitCode: terminalExitCode(result, verdict),
+    stdout: "",
+    stderr: result.stderr ?? "",
+    combinedOutput: result.output,
+    durationMs,
+  };
+}
+
+interface TerminalRemoteResult {
+  result: SpawnSandboxedResult;
+  verdict: TerminalVerdict;
+}
+
+function remoteTerminalLeg(
+  opts: SpawnSandboxedOpts,
+  attempt: RemoteAttempt,
+): (req: RemoteHeavyRunRequest, leg?: RemoteHeavyLeg) => Promise<TerminalRemoteResult> {
+  const env = remoteTesthostEnv(opts, attempt.sandboxPath);
+  return createRemoteHeavyLegRunner(
+    () => attempt.cfg,
+    async (cfg, req, leg) => {
+      const argv = buildTesthostArgv(cfg, req, leg);
+      const result = await runSpawned(
+        { ...opts, cwd: req.cwd, signal: req.signal },
+        argv,
+        env,
+        Object.keys(env),
+        {
+          // #713: a clamped retry launch runs no longer than the attempt's
+          // remaining wall clock, so it can never outlive the attempt's deadline.
+          timeoutMs: req.maxDurationMs ?? opts.timeoutMs + cfg.deadlineSlackMs,
+        },
+      );
+      const verdict = terminalRemoteVerdict(result, req.jobClass);
+      const evidence = terminalEvidence(result, verdict);
+      const audit: RemoteHeavyRunResult = evidence.ran
+        ? evidence
+        : {
+            ran: false,
+            reason: evidence.reason ?? evidence.skipReason ?? "client_error",
+            durationMs: result.durationMs,
+            truncated: result.truncated,
+          };
+      return { value: { result, verdict }, audit, stderr: result.stderr };
+    },
+    opts.remoteLog,
+  );
+}
+
+async function runRemoteHeavySpawn(
+  opts: SpawnSandboxedOpts,
+  context: SandboxSpawnContext,
+  attempt: RemoteAttempt,
+  preparation?: ShadowPreparation,
+): Promise<SpawnSandboxedResult> {
+  const request: RemoteHeavyRunRequest = {
+    worktreeRoot: opts.worktreeRoot ?? opts.cwd,
+    cwd: opts.cwd,
+    jobClass: attempt.jobClass,
+    timeoutMs: opts.timeoutMs,
+    outputMaxBytes: opts.outputMaxBytes,
+    tag: opts.remoteTag ?? "penumbra:terminal",
+    argv: attempt.remoteArgv,
+    signal: opts.signal,
+    repo: opts.remoteRepo,
+  };
+  const run = remoteTerminalLeg(opts, attempt);
+  const launch = (maxDurationMs?: number): Promise<TerminalRemoteResult> =>
+    run(maxDurationMs === undefined ? request : { ...request, maxDurationMs });
+  const attemptStartedAtMs = performance.now();
+  const { result: remoteResult, verdict } = await (opts.remoteShadow?.runPrimaryWithShadow(
+    attempt.cfg,
+    request,
+    launch,
+    (_cfg, req, leg: RemoteHeavyLeg) => run(req, leg),
+    ({ result, verdict: legVerdict }) => terminalEvidence(result, legVerdict),
+    preparation,
+  ) ?? launch());
+  const finishRemote = (
+    finished: SpawnSandboxedResult,
+    finishedVerdict: Extract<TerminalVerdict, { ran: true }>,
+  ): SpawnSandboxedResult => ({
+    ...finished,
+    exitCode: terminalExitCode(finished, finishedVerdict),
+    executor: remoteHeavyExecutorFor(attempt.cfg.backend),
+    killReason: finishedVerdict.timedOut ? "timeout" : finished.killReason,
+  });
+  if (!verdict.ran) {
+    return await resolveRemoteRefusal({
+      opts,
+      context,
+      attempt,
+      remoteResult,
+      refusal: verdict,
+      attemptStartedAtMs,
+      launch,
+      finishRemote,
+    });
+  }
+  return finishRemote(remoteResult, verdict);
+}
+
+interface RemoteRefusalInput {
+  opts: SpawnSandboxedOpts;
+  context: SandboxSpawnContext;
+  attempt: RemoteAttempt;
+  remoteResult: SpawnSandboxedResult;
+  refusal: Extract<TerminalVerdict, { ran: false }>;
+  attemptStartedAtMs: number;
+  launch: (maxDurationMs?: number) => Promise<TerminalRemoteResult>;
+  finishRemote: (
+    result: SpawnSandboxedResult,
+    verdict: Extract<TerminalVerdict, { ran: true }>,
+  ) => SpawnSandboxedResult;
+}
+
+function cancelledRemoteResult(finished: SpawnSandboxedResult): SpawnSandboxedResult {
+  // The attempt never produced a verdict: nothing ran remotely, so the result is
+  // labelled local with the abort as its reason.
+  return {
+    ...finished,
+    output: "",
+    truncated: false,
+    executor: "local",
+    executorFallbackReason: "cancelled",
+  };
+}
+
+/**
+ * What a refused remote attempt does next (#713). Without must-block enforcement the
+ * refusal falls through to the host (pre-existing behavior). With it, the refusal
+ * retries inside the attempt's wall clock and then blocks: a host fallback from here
+ * would defeat the isolation requirement.
+ */
+async function resolveRemoteRefusal(input: RemoteRefusalInput): Promise<SpawnSandboxedResult> {
+  const { opts, context, attempt, remoteResult, refusal, attemptStartedAtMs } = input;
+  if (opts.signal?.aborted) {
+    return cancelledRemoteResult(remoteResult);
+  }
+  if (!isolationEnforcementActive(opts.isolationRequirement, attempt.cfg.onRefusal)) {
+    const localResult = await runLocalHeavySpawn(
+      opts,
+      context.argv,
+      context.env,
+      context.envKeys,
+      context.analysis,
+    );
+    return { ...localResult, executor: "local", executorFallbackReason: refusal.reason };
+  }
+  const outcome = await runIsolationRetries<TerminalRemoteResult>({
+    reason: refusal.reason,
+    // The retry budget is the attempt's wall-clock deadline, not the
+    // per-command timeout: every launch gets timeoutMs + deadlineSlackMs, so
+    // a budget of timeoutMs alone would outlive the attempt's own deadline.
+    budgetMs: opts.timeoutMs + attempt.cfg.deadlineSlackMs,
+    nowMs:
+      opts.isolationRetryTiming?.nowMs ?? ((): number => performance.now() - attemptStartedAtMs),
+    sleepMs: opts.isolationRetryTiming?.sleepMs ?? Bun.sleep,
+    isAborted: (): boolean => opts.signal?.aborted === true,
+    emit: opts.isolationEvents,
+    retry: input.launch,
+    observe: (candidate: TerminalRemoteResult): TerminalVerdict => candidate.verdict,
+  });
+  if (outcome.kind === "ran") {
+    const ranVerdict = outcome.attempt.verdict;
+    if (ranVerdict.ran) return input.finishRemote(outcome.attempt.result, ranVerdict);
+    throw new Error("isolation retry driver returned an unrun verdict");
+  }
+  if (outcome.kind === "aborted") {
+    return cancelledRemoteResult(remoteResult);
+  }
+  return isolationBlockedResult({
+    reason: outcome.reason,
+    jobClass: attempt.jobClass,
+    state: outcome.state,
+    durationMs: performance.now() - attemptStartedAtMs,
+    argv: opts.argv,
+    envKeys: remoteResult.envKeys,
+    emit: undefined,
+  });
+}
+
+export async function spawnSandboxed(opts: SpawnSandboxedOpts): Promise<SpawnSandboxedResult> {
+  const context = prepareSandboxSpawn(opts);
+  const refusal = newSessionRefusal(context);
+  if (refusal !== null) return refusal;
+
+  const cfg = opts.remoteHeavy?.() ?? null;
+  // #713 must-block gate: under enforcement every local route except not_heavy,
+  // and every remote route that cannot satisfy the requirement, blocks instead
+  // of running the command on the host. It is decided before any remote
+  // preparation, so a blocked spawn does no snapshot work either.
+  const gateInput = {
+    enforcement: isolationEnforcementActive(opts.isolationRequirement, cfg?.onRefusal),
+    t1Required: opts.isolationRequirement === "t1_required",
+    jobClass: context.analysis?.jobClass ?? null,
+  };
+  const blocked = (reason: string): SpawnSandboxedResult =>
+    isolationBlockedResult({
+      reason,
+      jobClass: gateInput.jobClass,
+      state: "blocked_isolation",
+      durationMs: 0,
+      argv: context.argv,
+      envKeys: context.envKeys,
+      emit: opts.isolationEvents,
+    });
+  const routing = await routeRemoteHeavy(opts, context.analysis, cfg);
+  const gateBlock = isolationGateBlock({
+    ...gateInput,
+    ...(routing.kind === "remote"
+      ? { routing: { kind: "remote", backend: routing.attempt.cfg.backend } }
+      : { routing }),
+  });
+  if (gateBlock !== null) return blocked(gateBlock);
+  if (routing.kind === "local") {
+    const localResult = await runLocalHeavySpawn(
+      opts,
+      context.argv,
+      context.env,
+      context.envKeys,
+      context.analysis,
+    );
+    return { ...localResult, executor: "local", executorFallbackReason: routing.reason };
+  }
+
+  const owned =
+    opts.remotePreparation === undefined &&
+    cfg?.terminals === true &&
+    context.analysis !== null &&
+    context.analysis.jobClass !== "build" &&
+    !context.analysis.background &&
+    opts.worktreeRoot !== undefined
+      ? opts.remoteShadow?.prepare(cfg, opts.worktreeRoot, opts.signal, {
+          argv: context.argv,
+          cwd: opts.cwd,
+          worktreeRoot: opts.worktreeRoot,
+          jobClass: context.analysis.jobClass,
+          timeoutMs: opts.timeoutMs,
+          tag: opts.remoteTag ?? "penumbra:terminal",
+          repo: opts.remoteRepo,
+          outputMaxBytes: opts.outputMaxBytes,
+          signal: opts.signal,
+        })
+      : undefined;
+  try {
+    return await runRemoteHeavySpawn(
+      opts,
+      context,
+      routing.attempt,
+      opts.remotePreparation ?? owned,
+    );
+  } finally {
+    owned?.dispose();
+  }
+}
+
+function spawnProcess(
+  opts: SpawnSandboxedOpts,
+  argv: string[],
+  env: Record<string, string>,
+): SpawnedProcessOutcome {
+  try {
+    return {
+      ok: true,
+      proc: (opts.spawn ?? Bun.spawn)(argv, {
+        cwd: opts.cwd,
+        env,
+        detached: true,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      }),
+    };
+  } catch (err) {
+    if (isExecutableMissingError(err)) return { ok: false };
+    throw err;
+  }
+}
+
+function missingExecutableResult(
+  argv: string[],
+  envKeys: string[],
+  start: number,
+): SpawnSandboxedResult {
+  return {
+    exitCode: 127,
+    signal: null,
+    output: "",
+    truncated: false,
+    durationMs: Math.round(performance.now() - start),
+    argv,
+    envKeys,
+  };
+}
+
+/**
+ * Whether the spawn is still being waited on: the leader is running, or a descendant
+ * keeps the output pipes open after the leader exited. A process group that survives
+ * with closed pipes is left to holdUntilProcessGroupExits.
+ */
+function spawnStillWaited(leaderExited: boolean, hooks: SpawnTerminationHooks): boolean {
+  return !leaderExited || hooks.pipesOpen?.() === true;
+}
+
+function installSpawnTermination(
+  proc: Subprocess,
+  opts: SpawnSandboxedOpts,
+  effectiveTimeoutMs: number,
+  state: SpawnTerminationState,
+  hooks: SpawnTerminationHooks = {},
+): SpawnTerminationControls {
+  let leaderExited = proc.exitCode !== null;
+  void proc.exited.then(
+    () => {
+      leaderExited = true;
+    },
+    () => {
+      leaderExited = true;
+    },
+  );
+  let killEscalationHandle: ReturnType<typeof setTimeout> | undefined;
+  const clearEscalation = (): void => {
+    if (killEscalationHandle !== undefined) clearTimeout(killEscalationHandle);
+    killEscalationHandle = undefined;
+  };
+  // SIGKILL the whole process group and stop waiting on its pipes: a descendant that
+  // outlived the leader may hold stdout/stderr open indefinitely.
+  const forceKill = (): void => {
+    clearEscalation();
+    signalSubprocessGroup(proc, "SIGKILL");
+    hooks.forceKill?.();
+  };
+  const hasLeaderExited = (): boolean => leaderExited || proc.exitCode !== null;
+  const escalate = (): void => {
+    if (hasLeaderExited()) {
+      forceKill();
+      return;
+    }
+    signalSubprocessGroup(proc, "SIGTERM");
+    killEscalationHandle ??= setTimeout(forceKill, KILL_ESCALATION_MS);
+  };
+  const timeoutHandle = setTimeout(() => {
+    if (!spawnStillWaited(hasLeaderExited(), hooks)) return;
+    state.killReason ??= "timeout";
+    escalate();
+  }, effectiveTimeoutMs);
+  const onAbort = (): void => {
+    if (!spawnStillWaited(hasLeaderExited(), hooks)) return;
+    state.killReason ??= "cancelled";
+    escalate();
+  };
+  if (opts.signal) {
+    if (opts.signal.aborted) onAbort();
+    else opts.signal.addEventListener("abort", onAbort, { once: true });
+  }
+  return {
+    outputOverflow(): void {
+      state.killReason = "output_overflow";
+      escalate();
+    },
+    cleanup(): void {
+      clearTimeout(timeoutHandle);
+      clearEscalation();
+      if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
+    },
+  };
+}
+
+async function holdUntilProcessGroupExits(
+  proc: Subprocess,
+  start: number,
+  effectiveTimeoutMs: number,
+  signal: AbortSignal | undefined,
+  state: SpawnTerminationState,
+): Promise<void> {
+  if (!proc.pid || process.platform === "win32") return;
+  const holdDeadlineMs = start + effectiveTimeoutMs;
+  while (processGroupAlive(proc.pid)) {
+    if (signal?.aborted === true) {
+      state.killReason ??= "cancelled";
+      await terminateProcessGroup(proc.pid);
+      break;
+    }
+    const remainingMs = holdDeadlineMs - performance.now();
+    if (remainingMs <= 0) {
+      state.killReason ??= "timeout";
+      await terminateProcessGroup(proc.pid);
+      break;
+    }
+    await delay(Math.min(500, Math.max(1, remainingMs)));
   }
 }
 
@@ -349,95 +743,70 @@ async function runSpawned(
   argv: string[],
   env: Record<string, string>,
   envKeys: string[],
+  control: RunSpawnedControl = {},
 ): Promise<SpawnSandboxedResult> {
   const start = performance.now();
-  let proc: Subprocess;
-  try {
-    proc = Bun.spawn(argv, {
-      cwd: opts.cwd,
-      env,
-      detached: true,
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-  } catch (err) {
-    if (isExecutableMissingError(err)) {
-      return {
-        exitCode: 127,
-        signal: null,
-        output: "",
-        truncated: false,
-        durationMs: Math.round(performance.now() - start),
-        argv,
-        envKeys,
-      };
-    }
-    throw err;
-  }
-
-  let buf = "";
-  let truncated = false;
-  let killReason: SpawnSandboxedResult["killReason"];
-  let killEscalationHandle: ReturnType<typeof setTimeout> | undefined;
-
-  const ingest = (chunk: string): void => {
-    if (truncated) return;
-    const currentBytes = Buffer.byteLength(buf, "utf8");
-    const chunkBytes = Buffer.byteLength(chunk, "utf8");
-    if (currentBytes + chunkBytes > opts.outputMaxBytes) {
-      const remaining = opts.outputMaxBytes - currentBytes;
-      buf += chunk.slice(0, Math.max(0, remaining));
-      truncated = true;
-      killReason = "output_overflow";
-      killEscalationHandle = replaceKillEscalation(killEscalationHandle, proc);
-      return;
-    }
-    buf += chunk;
+  const spawned = spawnProcess(opts, argv, env);
+  if (!spawned.ok) return missingExecutableResult(argv, envKeys, start);
+  const proc = spawned.proc;
+  const state: SpawnTerminationState = {};
+  const effectiveTimeoutMs = control.timeoutMs ?? opts.timeoutMs;
+  const terminationHooks: SpawnTerminationHooks = {};
+  const termination = installSpawnTermination(
+    proc,
+    opts,
+    effectiveTimeoutMs,
+    state,
+    terminationHooks,
+  );
+  const capture = createOutputCapture(opts.outputMaxBytes, termination.outputOverflow);
+  const stderrCapture = createOutputCapture(opts.outputMaxBytes, () => undefined);
+  const stdoutRead = readStream(proc.stdout as ReadableStream<Uint8Array> | null, capture.ingest);
+  const stderrRead = readStream(proc.stderr as ReadableStream<Uint8Array> | null, (chunk) => {
+    capture.ingest(chunk);
+    stderrCapture.ingest(chunk);
+  });
+  const pipesDone = Promise.all([stdoutRead.done, stderrRead.done]);
+  let pipesOpen = true;
+  void pipesDone.then(
+    () => {
+      pipesOpen = false;
+    },
+    () => {
+      pipesOpen = false;
+    },
+  );
+  terminationHooks.forceKill = (): void => {
+    stdoutRead.cancel();
+    stderrRead.cancel();
   };
-
-  const timeoutHandle = setTimeout(() => {
-    if (proc.exitCode !== null) return;
-    killReason ??= "timeout";
-    killEscalationHandle = replaceKillEscalation(killEscalationHandle, proc);
-  }, opts.timeoutMs);
-
-  const onAbort = (): void => {
-    if (proc.exitCode !== null) return;
-    killReason ??= "cancelled";
-    killEscalationHandle = replaceKillEscalation(killEscalationHandle, proc);
-  };
-
-  if (opts.signal) {
-    if (opts.signal.aborted) onAbort();
-    else opts.signal.addEventListener("abort", onAbort, { once: true });
-  }
+  terminationHooks.pipesOpen = (): boolean => pipesOpen;
 
   try {
-    await Promise.all([
-      readStream(proc.stdout as ReadableStream<Uint8Array> | null, ingest),
-      readStream(proc.stderr as ReadableStream<Uint8Array> | null, ingest),
-    ]);
+    await pipesDone;
     await proc.exited;
+    if (control.holdUntilGroupExits === true) {
+      await holdUntilProcessGroupExits(proc, start, effectiveTimeoutMs, opts.signal, state);
+    }
   } finally {
-    clearTimeout(timeoutHandle);
-    clearKillEscalation(killEscalationHandle);
-    if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
+    termination.cleanup();
   }
 
   const durationMs = Math.round(performance.now() - start);
   const exitCode = proc.exitCode ?? -1;
   const sig = proc.signalCode ?? null;
+  const output = capture.snapshot();
 
   return {
     exitCode,
     signal: sig,
-    output: buf,
-    truncated,
+    output: output.output,
+    stderr: stderrCapture.snapshot().output,
+    truncated: output.truncated,
     durationMs,
     argv,
     envKeys,
-    killReason: killReason ?? resourceKillReason(proc.exitCode, sig),
+    killReason: state.killReason ?? resourceKillReason(proc.exitCode, sig),
   };
 }
 

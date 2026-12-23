@@ -1,4 +1,5 @@
 import type { loadShellConfig } from "@penumbra/agentchat/worker/shell-config";
+import type { IsolationRequirement } from "@penumbra/api-contract";
 
 import { getAgentDescriptor } from "@penumbra/agentchat";
 import {
@@ -56,6 +57,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
+import type { FleetReceiptAuthority } from "./services/fleet-request-receipts.js";
 import type { GhClient } from "./services/gh-client.js";
 
 import { resolveAgentChatConfigPath } from "./agentchat-config.js";
@@ -105,8 +107,15 @@ import {
   chainsStartRoute,
   chainStartInternal,
 } from "./routes/chains.js";
+import { contractHandshake } from "./routes/contract-handshake.js";
+import {
+  conversationEventsRoute,
+  conversationEventsStreamRoute,
+} from "./routes/conversation-events.js";
 import { conversationStreamRoute } from "./routes/conversation-stream.js";
+import { conversationTurnsRoute } from "./routes/conversation-turns.js";
 import { conversationsCancelRoute } from "./routes/conversations.js";
+import { creditPolicyRoute } from "./routes/credit-policy.js";
 import {
   curatorPatternsAddRoute,
   curatorPatternsApproveRoute,
@@ -128,6 +137,12 @@ import {
   dreamingPendingActionsRoute,
   dreamingRevertRoute,
 } from "./routes/dreaming.js";
+import {
+  createFleetReceiptReadback,
+  FLEET_RECEIPT_READBACK_PATH,
+  type FleetReceiptReadbackOptions,
+  fleetRequestReceiptRoute,
+} from "./routes/fleet-request-receipts.js";
 import {
   worktreesEditRoute,
   worktreesExecRoute,
@@ -157,6 +172,10 @@ import {
   type ResolveBuildInfoOpts,
   startBuildInfoProbe,
 } from "./routes/health.js";
+import {
+  isolationRequirementOf,
+  recordIsolationRequirement,
+} from "./routes/isolation-requirement.js";
 import { lanesCloseRoute, lanesOpenRoute, lanesRecentRoute } from "./routes/lanes.js";
 import { longLivedFederationHealthRoute } from "./routes/long-lived-federation-health.js";
 import { longLivedFederationToolsRoute } from "./routes/long-lived-federation-tools.js";
@@ -269,6 +288,7 @@ import {
 import { workerControlRoute } from "./routes/worker-control.js";
 import { workerHeartbeatRoute } from "./routes/worker-heartbeat.js";
 import { workerProbeAckRoute } from "./routes/worker-probe-ack.js";
+import { seatDeclaresReadPolicy, seatKnownInConfig } from "./routes/worker-profile-gate.js";
 import { workerReconcileOrphansRoute } from "./routes/worker-reconcile-orphans.js";
 import { workerRegisterRoute } from "./routes/worker-register.js";
 import {
@@ -332,7 +352,11 @@ import {
 import { startReconcilerSweeper } from "./sweepers/reconciler-sweep.js";
 import { createRefiningStuckRecoverySweeper } from "./sweepers/refining-stuck-recovery.js";
 import { resolveStaleAfterMs } from "./sweepers/stale-handoff-thresholds.js";
-import { startStaleHandoffSweeper } from "./sweepers/stale-handoff.js";
+import {
+  DEFAULT_MAX_ALIVE_GRACE_MS,
+  type StaleHandoffSweeperOpts,
+  startStaleHandoffSweeper,
+} from "./sweepers/stale-handoff.js";
 import { startStaleWorkerTokensSweeper } from "./sweepers/stale-worker-tokens.js";
 import { createTaskLeaseSweeper } from "./sweepers/task-leases.js";
 import { readWorkflowLastFired, startWorkflowTriggerSweeper } from "./sweepers/workflow-trigger.js";
@@ -358,6 +382,8 @@ const CLAIM_SPREAD_REOFFER_SWEEP_INTERVAL_MS = 30_000;
 
 export interface ServeOpts {
   services: Services;
+  fleetReceiptAuthority?: FleetReceiptAuthority;
+  fleetReceiptReadback?: FleetReceiptReadbackOptions;
   token: string;
   port: number;
   hostname?: string;
@@ -670,6 +696,7 @@ async function cancelChainByHandoffId(services: Services, chain_handoff_id: stri
 // per createDaemonFetchHandler invocation and passed by reference to dispatch.
 interface RouteCtx {
   services: Services;
+  fleetReceiptAuthority: FleetReceiptAuthority | undefined;
   daemonServices: DaemonServices;
   taskWriter: TaskWriter;
   taskEvents: TaskEventBus;
@@ -808,6 +835,7 @@ const ROUTES: Route[] = [
     usageSubscriptionPressureRoute(req, ctx.services),
   ),
   staticRoute("GET", "/routing/bias", (req, ctx) => routingBiasListRoute(req, ctx.services)),
+  staticRoute("GET", "/routing/credit-policy", (_req, ctx) => creditPolicyRoute(ctx.services)),
   staticRoute("POST", "/routing/bias", (req, ctx) => routingBiasSetRoute(req, ctx.services)),
   staticRoute("POST", "/routing/bias/clear", (req, ctx) =>
     routingBiasClearRoute(req, ctx.services),
@@ -938,13 +966,20 @@ const ROUTES: Route[] = [
   staticRoute("GET", "/tasks/events", (req, ctx) =>
     tasksEventsRoute(req, ctx.services, ctx.taskEvents),
   ),
-  staticRoute("GET", "/tasks", (req, ctx) => tasksListRoute(req, ctx.taskWriter)),
+  staticRoute("GET", "/tasks", (req, ctx) => tasksListRoute(req, ctx.taskWriter, ctx.services)),
   staticRoute("POST", "/tasks/lease", (req, ctx) =>
     tasksLeaseRoute(req, ctx.taskWriter, ctx.ghTaskSyncService),
   ),
   // conversation stream
   regexRoute("GET", /^\/conversations\/([^/]+)\/stream$/, (req, ctx, id) =>
     conversationStreamRoute(req, id, ctx.services),
+  ),
+  // durable conversation events (PENUMBRA_CONVERSATION_EVENTS; 404 when off)
+  regexRoute("GET", /^\/conversations\/([^/]+)\/events$/, (req, ctx, id) =>
+    conversationEventsRoute(req, id, ctx.services),
+  ),
+  regexRoute("GET", /^\/conversations\/([^/]+)\/events\/stream$/, (req, ctx, id) =>
+    conversationEventsStreamRoute(req, id, ctx.services),
   ),
   // handoff events + worker control
   staticRoute("GET", "/handoffs/events", (req, ctx) => handoffsEventsRoute(req, ctx.services)),
@@ -1035,7 +1070,12 @@ const ROUTES: Route[] = [
     handoffsApproveRoute(req, id, ctx.services),
   ),
   regexRoute("POST", /^\/handoffs\/([^/]+)\/claim$/, (req, ctx, id) =>
-    handoffsClaimRoute(req, id, ctx.daemonServices),
+    handoffsClaimRoute(req, id, ctx.daemonServices, ctx.fleetReceiptAuthority),
+  ),
+  regexRoute("POST", /^\/handoffs\/([^/]+)\/fleet-request-receipt$/, (req, ctx, id) =>
+    fleetRequestReceiptRoute(req, id, ctx.fleetReceiptAuthority, () =>
+      ctx.services.clock().getTime(),
+    ),
   ),
   regexRoute("POST", /^\/handoffs\/([^/]+)\/branch$/, (req, ctx, id) =>
     handoffsRecordBranchRoute(req, id, ctx.daemonServices),
@@ -1079,15 +1119,19 @@ const ROUTES: Route[] = [
     tasksHeartbeatRoute(req, id, ctx.taskWriter),
   ),
   regexRoute("POST", /^\/tasks\/([^/]+)\/complete$/, (req, ctx, id) =>
-    tasksCompleteRoute(req, id, ctx.taskWriter, ctx.ghTaskSyncService),
+    tasksCompleteRoute(req, id, ctx.taskWriter, ctx.ghTaskSyncService, ctx.services),
   ),
   regexRoute("POST", /^\/tasks\/([^/]+)\/fail$/, (req, ctx, id) =>
     tasksFailRoute(req, id, ctx.taskWriter, ctx.ghTaskSyncService),
   ),
-  regexRoute("GET", /^\/tasks\/([^/]+)$/, (req, ctx, id) => tasksGetRoute(req, id, ctx.taskWriter)),
+  regexRoute("GET", /^\/tasks\/([^/]+)$/, (req, ctx, id) =>
+    tasksGetRoute(req, id, ctx.taskWriter, ctx.services),
+  ),
   // permissions + mcp-events
   staticRoute("POST", "/permissions", (req, ctx) => permissionsCreateRoute(req, ctx.services)),
-  staticRoute("POST", "/mcp-events/publish", (req) => mcpEventsPublishRoute(req)),
+  staticRoute("POST", "/mcp-events/publish", (req, ctx) =>
+    mcpEventsPublishRoute(req, ctx.services),
+  ),
   staticRoute("GET", "/permissions", (req, ctx) => permissionsListRoute(req, ctx.services)),
   staticRoute("GET", "/permissions/events", (req, ctx) =>
     permissionsEventsRoute(req, ctx.services),
@@ -1125,6 +1169,9 @@ const ROUTES: Route[] = [
   staticRoute("GET", "/chains/agents", (req, ctx) => chainsListAgentsRoute(req, ctx.services)),
   regexRoute("POST", /^\/conversations\/([^/]+)\/cancel$/, (req, ctx, id) =>
     conversationsCancelRoute(req, id, ctx.services),
+  ),
+  regexRoute("POST", /^\/conversations\/([^/]+)\/turns$/, (req, ctx, id) =>
+    conversationTurnsRoute(req, decodeURIComponent(id), ctx.services),
   ),
   // plans
   staticRoute("POST", "/plans", (req, ctx) => plansRegisterRoute(req, ctx.services)),
@@ -1193,6 +1240,8 @@ async function dispatchRoute(
 // eslint-disable-next-line max-lines-per-function -- Preserve daemon request dispatch while grandfathering its pre-existing size.
 export function createDaemonFetchHandler(opts: {
   services: Services;
+  fleetReceiptAuthority?: FleetReceiptAuthority;
+  fleetReceiptReadback?: FleetReceiptReadbackOptions;
   token: string;
   taskEvents?: TaskEventBus;
   taskWriter?: TaskWriter;
@@ -1233,6 +1282,14 @@ export function createDaemonFetchHandler(opts: {
       (process.env.PENUMBRA_ALLOW_REMOTE === "1" || process.env.NODE_ENV === "test"),
   });
   const otlpRequiresAuth = !isLoopbackBindHost(resolveDaemonBindHost(opts.hostname));
+  const fleetReceiptReadback =
+    !otlpRequiresAuth && opts.fleetReceiptAuthority && opts.fleetReceiptReadback
+      ? createFleetReceiptReadback({
+          authority: opts.fleetReceiptAuthority,
+          config: opts.fleetReceiptReadback,
+          sharedDaemonToken: opts.token,
+        })
+      : undefined;
   const taskEvents = opts.taskEvents ?? new TaskEventBus();
   const taskWriter =
     opts.taskWriter ??
@@ -1240,6 +1297,7 @@ export function createDaemonFetchHandler(opts: {
       now: (): number => opts.services.clock().getTime(),
       cooldowns: opts.services.taskCooldowns?.get(),
       bus: taskEvents,
+      attributionEnabled: (): boolean => opts.services.settings.startAttribution,
       resolveAgent: (name: string): AgentDescriptor | undefined => {
         const cfg = opts.services.agentchatConfig;
         return cfg
@@ -1305,6 +1363,7 @@ export function createDaemonFetchHandler(opts: {
   })();
   const ctx: RouteCtx = {
     services: opts.services,
+    fleetReceiptAuthority: opts.fleetReceiptAuthority,
     daemonServices,
     taskWriter,
     taskEvents,
@@ -1324,6 +1383,10 @@ export function createDaemonFetchHandler(opts: {
       const originDenied = originHostGuard(req, origin);
       if (originDenied) return originDenied;
       const url = new URL(req.url);
+      if (url.pathname === FLEET_RECEIPT_READBACK_PATH)
+        return fleetReceiptReadback
+          ? await fleetReceiptReadback(req)
+          : new Response(null, { status: 404 });
       if (url.pathname === "/health") {
         return healthRoute({
           sampler: opts.lagSampler,
@@ -1333,6 +1396,12 @@ export function createDaemonFetchHandler(opts: {
           t2Promotion: daemonServices.t2PromotionStatus,
           build: readBuildInfo(),
           admissionDrain: readAdmissionDrain(opts.services.storageRoot, opts.services.clock()),
+          features: {
+            attribution: opts.services.settings.startAttribution,
+            start_idempotency: opts.services.settings.startIdempotency,
+            chain_continue: opts.services.settings.chainContinue,
+          },
+          contract: contractHandshake(opts.services.settings),
         });
       }
       // OTLP routes skip bearer auth only while the daemon is loopback-bound, so
@@ -1413,7 +1482,7 @@ function registerCronWorkers(services: Services, workers: CronWorkers): void {
   if (localSeatHealth) {
     supervisor.register({
       name: "local-seat-health",
-      intervalMs: 20_000,
+      intervalMs: 10_000,
       tick: (): Promise<void> => localSeatHealth.tick(),
     });
   }
@@ -1460,6 +1529,19 @@ function buildReactorStack(deps: ReactorStackDeps): ReactorStack {
     worktreeManager: deps.services.worktreeManager,
     log: deps.services.log,
     now: (): number => deps.services.clock().getTime(),
+    isolationRequirement: {
+      of: (plan_id): IsolationRequirement | null => isolationRequirementOf(deps.services, plan_id),
+      record: (task_id, requirement): void => {
+        recordIsolationRequirement(
+          deps.services,
+          task_id,
+          requirement,
+          deps.services.clock().toISOString(),
+        );
+      },
+    },
+    isAgenticSeat: (seat: string): boolean => seatDeclaresReadPolicy(deps.services, seat),
+    isKnownSeat: (seat: string): boolean => seatKnownInConfig(deps.services, seat),
   });
   planRuntimeSweeper.start();
   const planRuntimeUnsub = planRuntimeSweeper.subscribe(deps.taskEvents);
@@ -1471,6 +1553,8 @@ function buildReactorStack(deps: ReactorStackDeps): ReactorStack {
     chainCancel: (chain_handoff_id: string): Promise<void> =>
       cancelChainByHandoffId(deps.services, chain_handoff_id),
     chainStart: (request: ChainStartRequest) => chainStartForOrchestrate(deps.services, request),
+    isolationRequirementOf: (task_id): IsolationRequirement | null =>
+      isolationRequirementOf(deps.services, task_id),
     resolveAgent: deps.resolveAgent,
     defaults: {
       wall_clock_ms: 1_800_000,
@@ -1562,6 +1646,8 @@ function startHttpServer(args: {
   const hostname = resolveDaemonBindHost(opts.hostname);
   const fetchHandler = createDaemonFetchHandler({
     services: opts.services,
+    ...(opts.fleetReceiptAuthority ? { fleetReceiptAuthority: opts.fleetReceiptAuthority } : {}),
+    ...(opts.fleetReceiptReadback ? { fleetReceiptReadback: opts.fleetReceiptReadback } : {}),
     token: opts.token,
     orphanHandoffRecovery,
     taskEvents,
@@ -1633,6 +1719,7 @@ function setupTaskCollaborators(opts: ServeOpts): TaskCollaborators {
     bus: taskEvents,
     resolveAgent,
     maestroSessions,
+    attributionEnabled: (): boolean => opts.services.settings.startAttribution,
     onOrchestrateCancel: (chain_handoff_id: string): void => {
       void cancelChainByHandoffId(opts.services, chain_handoff_id).catch((err: unknown) => {
         console.warn("[task.cancel] chainCancel failed", err);
@@ -1742,13 +1829,66 @@ interface CronWorkerSet {
   sweeper: ReturnType<typeof createHandoffSweeperWorker>;
 }
 
-function createCronWorkerSet(opts: ServeOpts, dreamConfig: DreamConfig): CronWorkerSet {
+function staleSweepLivenessEnabled(raw: string | undefined): boolean {
+  if (raw === undefined || raw.trim() === "") return true;
+  return !["0", "false", "no"].includes(raw.trim().toLowerCase());
+}
+
+function staleSweepMaxAliveGraceMs(raw: string | undefined): number {
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_ALIVE_GRACE_MS;
+}
+
+export function createStaleHandoffSweeperOpts(
+  services: CoreServices,
+  watchdog: WatchdogService,
+  env: Record<string, string | undefined> = process.env,
+): StaleHandoffSweeperOpts {
+  return {
+    services,
+    resolveStaleAfterMs,
+    livenessCheckEnabled: staleSweepLivenessEnabled(env.PENUMBRA_STALE_SWEEP_LIVENESS_CHECK),
+    maxAliveGraceMs: staleSweepMaxAliveGraceMs(env.PENUMBRA_STALE_SWEEP_MAX_ALIVE_GRACE_MS),
+    isWorkerHeartbeatFresh: createWorkerHeartbeatFreshProbe(services, watchdog),
+  };
+}
+
+export function createWorkerHeartbeatFreshProbe(
+  services: Pick<CoreServices, "db" | "clock">,
+  watchdog: WatchdogService,
+): (workerId: string) => boolean {
+  return (workerId) => {
+    if (watchdog.hasWorker(workerId)) {
+      const staleWorkers = new Set(watchdog.getStaleWorkers(workerHeartbeatStaleMs()));
+      if (!staleWorkers.has(workerId)) return true;
+    }
+    const freshSinceMs = services.clock().getTime() - workerHeartbeatStaleMs();
+    const row = services.db
+      .query<{ worker_id: string }, [string, number]>(
+        `SELECT worker_id
+           FROM worker_tokens
+          WHERE worker_id = ?
+            AND revoked_at IS NULL
+            AND last_seen_at >= ?
+          LIMIT 1`,
+      )
+      .get(workerId, freshSinceMs);
+    return row !== null;
+  };
+}
+
+function createCronWorkerSet(
+  opts: ServeOpts,
+  dreamConfig: DreamConfig,
+  watchdog: WatchdogService,
+): CronWorkerSet {
   const promotion = createT2PromotionWorker({
     services: opts.services,
     delayHours: opts.services.settings.t2PromotionDelayHours,
     minEvents: dreamConfig.t2PromotionMinEvents ?? 5,
   });
   (opts.services as DaemonServices).t2PromotionStatus = promotion.status;
+  const isWorkerHeartbeatFresh = createWorkerHeartbeatFreshProbe(opts.services, watchdog);
   return {
     rollup: createRollupWorker({
       services: opts.services,
@@ -1769,6 +1909,7 @@ function createCronWorkerSet(opts: ServeOpts, dreamConfig: DreamConfig): CronWor
     }),
     sweeper: createHandoffSweeperWorker({
       services: opts.services,
+      isWorkerHeartbeatFresh,
     }),
   };
 }
@@ -2011,20 +2152,9 @@ function setupRecoverySweepers(args: {
     log: opts.services.log,
   });
   const heartbeatStaleMs = workerHeartbeatStaleMs();
-  const staleSweepLivenessCheckEnabled = process.env.PENUMBRA_STALE_SWEEP_LIVENESS_CHECK === "1";
-  const staleSweepMaxAliveGraceMs =
-    Number(process.env.PENUMBRA_STALE_SWEEP_MAX_ALIVE_GRACE_MS) || 30 * 60_000;
-  const stopStaleHandoffSweeper = startStaleHandoffSweeper({
-    services: opts.services,
-    resolveStaleAfterMs,
-    livenessCheckEnabled: staleSweepLivenessCheckEnabled,
-    maxAliveGraceMs: staleSweepMaxAliveGraceMs,
-    isWorkerHeartbeatFresh: (workerId: string): boolean => {
-      if (!watchdog.hasWorker(workerId)) return false;
-      const staleWorkers = new Set(watchdog.getStaleWorkers(heartbeatStaleMs));
-      return !staleWorkers.has(workerId);
-    },
-  });
+  const stopStaleHandoffSweeper = startStaleHandoffSweeper(
+    createStaleHandoffSweeperOpts(opts.services, watchdog, process.env),
+  );
   const strictModeEnv = process.env.PENUMBRA_ORPHAN_HANDOFF_STRICT_MODE;
   if (strictModeEnv !== undefined) {
     opts.services.log.warn(
@@ -2586,7 +2716,7 @@ export function serve(opts: ServeOpts): DaemonHandle {
   // Signal ownership stays with CLI/embedding callers; log-only handlers here
   // would suppress the default SIGTERM/SIGINT process termination.
   const { lagSampler, watchdog } = setupBootDiagnostics(opts, daemonServices);
-  const cronWorkers = createCronWorkerSet(opts, dreamConfig);
+  const cronWorkers = createCronWorkerSet(opts, dreamConfig, watchdog);
   const { rollup, promotion, retention, dispatchEventsRetention, sessionEventsRetention, sweeper } =
     cronWorkers;
   const efficacyJobRunner = createEfficacyJobRunnerEntry(opts);

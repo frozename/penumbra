@@ -13,6 +13,10 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import {
+  isolationRequirementOf,
+  recordIsolationRequirement,
+} from "@src/routes/isolation-requirement.js";
 import { createDaemonFetchHandler } from "@src/serve.js";
 
 try {
@@ -976,6 +980,74 @@ test("POST /maestro/sessions/adhoc falls back when scope cannot be resolved but 
     } else {
       process.env.PENUMBRA_DAEMON_REQUIRE_EXPLICIT_PROJECT_ID = previousDaemonGate;
     }
+    daemon.stop();
+  }
+});
+
+// #713: the adhoc session's chain is started on the caller's behalf, so it
+// inherits the caller's ambient isolation requirement — the dispatch the
+// caller's MCP declares — the same way /chains/start does for a worker token.
+test("POST /maestro/sessions/adhoc raises the ambient isolation requirement onto the chain and the filed task", async () => {
+  const daemon = startTestDaemon();
+  try {
+    setMaestroAgents(daemon, [{ name: "acp-fixture-worker", maestro_capable: true }]);
+    recordIsolationRequirement(
+      daemon.services,
+      "h-maestro-ambient",
+      "t1_required",
+      daemon.services.clock().toISOString(),
+    );
+    const res = await daemon.fetch("/maestro/sessions/adhoc", {
+      method: "POST",
+      headers: authHeaders(daemon.token, {
+        "content-type": "application/json",
+        "x-penumbra-handoff-id": "h-maestro-ambient",
+      }),
+      body: JSON.stringify({
+        message: "run the heavy suite under the constrained dispatch",
+        agent_id: "acp-fixture-worker",
+        wall_clock_budget_ms: 600_000,
+        cost_budget_cents: 50,
+        sub_dispatch_budget: 5,
+        project_id: "proj-alpha",
+      }),
+    });
+
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as {
+      chain_handoff_id: string;
+      session: { task_id: string };
+    };
+    expect(isolationRequirementOf(daemon.services, body.chain_handoff_id)).toBe("t1_required");
+    // #713 r15: the filed orchestrate task carries the ambient requirement too,
+    // so a later dispatch of the same task cannot run unconstrained.
+    expect(isolationRequirementOf(daemon.services, body.session.task_id)).toBe("t1_required");
+  } finally {
+    daemon.stop();
+  }
+});
+
+test("POST /maestro/sessions/adhoc with no ambient files an unconstrained task", async () => {
+  const daemon = startTestDaemon();
+  try {
+    setMaestroAgents(daemon, [{ name: "acp-fixture-worker", maestro_capable: true }]);
+    const res = await daemon.fetch("/maestro/sessions/adhoc", {
+      method: "POST",
+      headers: authHeaders(daemon.token, { "content-type": "application/json" }),
+      body: JSON.stringify({
+        message: "run the routine suite",
+        agent_id: "acp-fixture-worker",
+        wall_clock_budget_ms: 600_000,
+        cost_budget_cents: 50,
+        sub_dispatch_budget: 5,
+        project_id: "proj-alpha",
+      }),
+    });
+
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { session: { task_id: string } };
+    expect(isolationRequirementOf(daemon.services, body.session.task_id)).toBeNull();
+  } finally {
     daemon.stop();
   }
 });

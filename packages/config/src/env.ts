@@ -72,11 +72,23 @@ const SystemdSliceUnit = z
     "must be a systemd slice unit name (e.g. penumbra-jobs.slice)",
   );
 const LaunchdLabel = z.string().regex(/^[\w.-]+$/, "must be a launchd label (e.g. dev.foo.daemon)");
+const ScopedWork = z.object({
+  PENUMBRA_IMPLEMENT_DAEMON_COMMIT: z
+    .string()
+    .length(40)
+    .regex(/^[a-f0-9]{40}$/)
+    .optional(),
+  PENUMBRA_SCOPED_SEGMENTS: z.enum(["0", "1"]).optional(),
+  PENUMBRA_SCOPED_POOL_DEFER: z.enum(["0", "1"]).optional(),
+});
 const OptStr = z.string().optional();
 const ReqStr = z.string().min(1);
 const OptNonNegInt = NonNegInt.optional();
 const OptNonNegNum = NonNegNum.optional();
 const OptPosInt = PosInt.optional();
+const AgenticCancelGrace = z.object({
+  PENUMBRA_AGENTIC_CANCEL_GRACE_MS: OptPosInt,
+});
 const DEFAULT_SAKANA_SYNTH_MAX_PLAUSIBLE_PCT = 300;
 export const DEFAULT_ALIBABA_SYNTH_MAX_PLAUSIBLE_PCT = 300;
 const SakanaSynthMaxPlausiblePct = z.preprocess((v: unknown): unknown => {
@@ -94,6 +106,18 @@ const AlibabaSynthMaxPlausiblePct = z.preprocess((v: unknown): unknown => {
 
 export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
   // ── daemon ──────────────────────────────────────────────────────────
+  PENUMBRA_IMPLEMENT_DAEMON_COMMIT: {
+    schema: ScopedWork.shape.PENUMBRA_IMPLEMENT_DAEMON_COMMIT,
+    description: "Expected archive and daemon commit for scoped dispatch.",
+  },
+  PENUMBRA_SCOPED_SEGMENTS: {
+    schema: ScopedWork.shape.PENUMBRA_SCOPED_SEGMENTS,
+    description: "Use segmented context for scoped ACP turns when set to 1.",
+  },
+  PENUMBRA_SCOPED_POOL_DEFER: {
+    schema: ScopedWork.shape.PENUMBRA_SCOPED_POOL_DEFER,
+    description: "Defer scoped turns while their provider pool has a live handoff when set to 1.",
+  },
   PENUMBRA_DAEMON_HOST: {
     schema: z.string(),
     default: "127.0.0.1",
@@ -324,6 +348,11 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
     schema: OptStr,
     description: "Current handoff ID (set by dispatch).",
   },
+  PENUMBRA_ATTRIBUTION: {
+    schema: OptStr,
+    description:
+      "The current handoff's caller attribution envelope as JSON (set by dispatch beside PENUMBRA_HANDOFF_ID when the handoff has one). Informational; never used for authorization.",
+  },
   PENUMBRA_OPENCODE_MODEL: {
     schema: OptStr,
     default: "gpt-5",
@@ -424,6 +453,11 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
   PENUMBRA_CANCEL_GRACE_S: {
     schema: OptNonNegInt,
     description: "Grace period in seconds before cancelling a handoff.",
+  },
+  PENUMBRA_AGENTIC_CANCEL_GRACE_MS: {
+    schema: OptPosInt,
+    description:
+      "Milliseconds an agentic (deny_sensitive_reads) dispatch holds its provider slot after a cancel or wire-stall timeout, while the gateway finishes the abandoned upstream call. Read via getAgenticCancelGraceMs.",
   },
 
   // ── dreaming ────────────────────────────────────────────────────────
@@ -793,6 +827,30 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
     description:
       "Optional T2 transcript extractor role; defaults to PENUMBRA_JUDGE_ROLE. Does not reassign memory-efficacy classifiers or promotion ballots.",
   },
+  PENUMBRA_START_ATTRIBUTION: {
+    schema: z.enum(["0", "1"]),
+    default: "0",
+    description:
+      "Store, inherit and export the caller attribution envelope on the start routes when set to 1. At 0 the field is accepted and ignored.",
+  },
+  PENUMBRA_START_IDEMPOTENCY: {
+    schema: z.enum(["off", "shadow", "on"]),
+    default: "off",
+    description:
+      "Idempotency-Key handling on the start routes. off ignores the header; shadow stores first-use keys and records a start.idempotency_shadow dispatch event where on would have replayed or refused, but runs every request; on replays the original response for the same body and answers 409 idempotency_key_reuse for a different one.",
+  },
+  PENUMBRA_CHAIN_CONTINUE_ENABLED: {
+    schema: z.enum(["0", "1"]),
+    default: "0",
+    description:
+      "Serve POST /conversations/:id/turns when set to 1: a follow-up turn on a conversation whose handoffs are all terminal, resuming the prior ACP agent session where the agent supports session/load and otherwise replaying the earlier turns into a fresh session. At 0 the route answers 404.",
+  },
+  PENUMBRA_CONTRACT_HANDSHAKE: {
+    schema: z.enum(["0", "1"]),
+    default: "0",
+    description:
+      "Add the contract block to /health when set to 1: the API contract version and the names of the contract features the daemon has fully enabled. At 0 /health is unchanged.",
+  },
   PENUMBRA_T2_SOURCE_TRANSCRIPT: {
     schema: z.enum(["0", "1"]),
     default: "0",
@@ -984,6 +1042,11 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
     schema: OptNonNegInt,
     description: "Timeout for reconcile tests in seconds.",
   },
+  PENUMBRA_WORKER_HELD_COOLDOWN_MINUTES: {
+    schema: OptNonNegInt,
+    description:
+      "Minutes a worker credential keeps a resolved t1 handoff's isolation requirement (default 15).",
+  },
   PENUMBRA_RECONCILE_TYPECHECK_TIMEOUT_S: {
     schema: OptNonNegInt,
     description: "Timeout for typecheck in reconcile.",
@@ -1110,11 +1173,22 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
     default: 30,
     description: "Days to retain t0 observations.",
   },
+  PENUMBRA_CONVERSATION_EVENTS: {
+    schema: Bool,
+    default: false,
+    description:
+      "Resumable conversation event read: 0 (default) | 1. With 1 the daemon serves GET /conversations/:id/events (paged) and GET /conversations/:id/events/stream (SSE, Last-Event-ID) over the conversation's t0_events rows, keyed by a zero-padded rowid cursor. With 0 both routes answer 404. Read from the daemon's environment on each request; that environment is fixed at launch, so a change takes effect on restart. A malformed value fails the daemon's boot-time env check.",
+  },
   PENUMBRA_DISPATCH_EVENTS_RETENTION_DAYS: {
     schema: PosInt,
     default: 14,
     description:
       "Days to retain dispatch_events telemetry rows before the retention worker prunes them.",
+  },
+  PENUMBRA_SHADOW_PAIRS_RETENTION_DAYS: {
+    schema: PosInt,
+    default: 30,
+    description: "Days to retain daemon-owned shadow check pairs.",
   },
   PENUMBRA_T1_ROLLUP_INTERVAL_SEC: {
     schema: PosInt,
@@ -1246,13 +1320,15 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
   },
   PENUMBRA_STALE_SWEEP_LIVENESS_CHECK: {
     schema: Bool,
-    default: false,
-    description: "Require worker liveness checks before stale handoff force-resolution.",
+    default: true,
+    description:
+      "Enable worker-liveness deferral before stale handoff force-resolution (set 0, false, or no to disable).",
   },
   PENUMBRA_STALE_SWEEP_MAX_ALIVE_GRACE_MS: {
-    schema: NonNegInt,
-    default: 1_800_000,
-    description: "Maximum stale handoff grace period while the owning worker is alive.",
+    schema: PosInt,
+    default: 14_400_000,
+    description:
+      "Positive maximum stale handoff grace period while the owning worker is alive, measured from the latest daemon-recorded dispatch start.",
   },
   // ── isolated install ────────────────────────────────────────────────
   PENUMBRA_ISOLATED_INSTALL_AUTO: {
@@ -1305,6 +1381,11 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
     schema: OptNonNegNum,
     description:
       "MemAvailable floor (GiB) the worker waits for before claiming a dispatch and before each heavy reconciler stage. Unset: min(20 GiB, 20% of MemTotal), so a small host (e.g. a 16 GiB CI runner) is not starved. An explicit value is used as-is; 0 disables admission.",
+  },
+  PENUMBRA_REMOTE_HEAVY: {
+    schema: OptStr,
+    description:
+      "Forwarded to the testhost-run remote heavy-job executor (heavy_jobs.remote). '0' is a kill switch that makes testhost-run run every heavy check locally under the heavy-job lock. Unset: remote routing follows heavy_jobs.remote.",
   },
   PENUMBRA_JOB_ADMIT_WAIT_S: {
     schema: NonNegInt,
@@ -1510,6 +1591,17 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
     schema: OptStr,
     description:
       "SQLite database the penumbra-agent-gc-guard hook queries for dispatch branches (default ~/.penumbra/db.sqlite). The Codex safety hook derives it from the storage root when unset.",
+  },
+
+  PENUMBRA_TEST_PI_ACP: {
+    schema: OptStr,
+    description:
+      "Absolute path to the built Pi ACP bridge used by the offline included inference tests.",
+  },
+  PENUMBRA_TEST_PI_PACKAGE: {
+    schema: OptStr,
+    description:
+      "Optional absolute Pi SDK directory for offline tests with a separately installed bridge.",
   },
 
   // ── codex safety hook test fixtures ───────────────────────────────
@@ -1770,4 +1862,51 @@ export function getDispatchCapsuleMode(env: NodeJS.ProcessEnv = process.env): Di
     >,
   ).parse(subset);
   return parsed.PENUMBRA_DISPATCH_CAPSULE_MODE as DispatchCapsuleMode;
+}
+
+const CONVERSATION_EVENTS_KEYS = ["PENUMBRA_CONVERSATION_EVENTS"] as const;
+
+/** Conversation event read flag, parsed from only its own key (see getJobResourceEnv). */
+export function isConversationEventsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const subset: Record<string, string | undefined> = {};
+  for (const key of CONVERSATION_EVENTS_KEYS) {
+    if (key in env) subset[key] = env[key];
+  }
+  const parsed: Record<string, unknown> = EnvSchema.pick(
+    Object.fromEntries(CONVERSATION_EVENTS_KEYS.map((key) => [key, true])) as Record<
+      (typeof CONVERSATION_EVENTS_KEYS)[number],
+      true
+    >,
+  ).parse(subset);
+  return parsed.PENUMBRA_CONVERSATION_EVENTS === true;
+}
+
+export const DEFAULT_AGENTIC_CANCEL_GRACE_MS = 110_000;
+
+/**
+ * Worker-side grace for agentic (deny_sensitive_reads) dispatches: after a
+ * cancelled or wire-stall-timed-out dispatch the worker awaits the child's
+ * real exit, then holds `dispatch.end` this long, so the provider slot stays
+ * occupied while the gateway finishes the abandoned upstream call (the relay
+ * cutoff is ~100 s). Unset yields the default; a malformed value throws
+ * fail-closed, matching the seat-side agentic preload's env contract.
+ */
+export function getAgenticCancelGraceMs(env: NodeJS.ProcessEnv = process.env): number {
+  const parsed = AgenticCancelGrace.parse({
+    PENUMBRA_AGENTIC_CANCEL_GRACE_MS: env["PENUMBRA_AGENTIC_CANCEL_GRACE_MS"],
+  });
+  return parsed.PENUMBRA_AGENTIC_CANCEL_GRACE_MS ?? DEFAULT_AGENTIC_CANCEL_GRACE_MS;
+}
+
+export function getScopedWorkEnv(env: NodeJS.ProcessEnv = process.env): {
+  segments: boolean;
+  expected: string | undefined;
+  poolDefer: boolean;
+} {
+  const parsed = ScopedWork.parse(env);
+  return {
+    segments: parsed.PENUMBRA_SCOPED_SEGMENTS === "1",
+    expected: parsed.PENUMBRA_IMPLEMENT_DAEMON_COMMIT,
+    poolDefer: parsed.PENUMBRA_SCOPED_POOL_DEFER === "1",
+  };
 }

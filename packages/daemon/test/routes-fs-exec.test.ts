@@ -76,6 +76,7 @@ function fakeServices(
 ): Services {
   const services: {
     handoffReader: { get: (id: string) => { to_agent?: string } | null };
+    db: unknown;
     shellConfig?: unknown;
     shellSessionPool?: unknown;
     agentchatConfig?: ExecAgentchatConfig;
@@ -89,6 +90,11 @@ function fakeServices(
     },
     handoffReader: {
       get: (id: string) => opts.handoffs?.[id] ?? null,
+    },
+    // The #713 isolation refusal reads dispatch_events; an empty result set
+    // means "no handoff in this fixture records a requirement".
+    db: {
+      query: (): { all: () => never[] } => ({ all: (): never[] => [] }),
     },
   };
   // The session pool is constructed only when shell.enabled is true; the exec

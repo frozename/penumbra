@@ -3,8 +3,8 @@
  * CI test gate that tolerates a known, version-independent Bun NAPI-teardown
  * panic without masking real failures.
  *
- * `bun test` exits 133 ("panic(main thread): A C++ exception occurred / Bun has
- * crashed") at PROCESS TEARDOWN — AFTER printing a clean summary — via
+ * `bun test` can trap (shell exit 133) or abort (Bun 1.4.3 on macOS, shell exit
+ * 134) with "A C++ exception occurred" AFTER printing a clean summary, via
  * oven-sh/bun PR #32569: libc exit() from Bun's Global.exit runs
  * onnxruntime-node's global destructor, which throws into Bun's std::terminate
  * handler. This is not bun #30431, which was fixed by #30291 and covered a
@@ -39,6 +39,7 @@ import { StringDecoder } from "node:string_decoder";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import {
+  type BunTestReport,
   isKnownBunTeardownPanicPass,
   parseBunTestReport,
 } from "../packages/agentchat/src/worker/bun-test-output.js";
@@ -133,13 +134,27 @@ async function waitForChild(): Promise<{ code: number | null; signal: NodeJS.Sig
   }
 }
 
+function shellExitCode(code: number | null, signal: NodeJS.Signals | null): number {
+  if (code !== null) return code;
+  if (signal === "SIGTRAP") return 133;
+  if (signal === "SIGABRT") return 134;
+  return 1;
+}
+
+function isPassingTeardown(code: number, report: BunTestReport): boolean {
+  if ((code !== 133 && code !== 134) || !isKnownBunTeardownPanicPass(report)) return false;
+  const summary = /^Ran \d+ tests?\b/m.exec(report.output);
+  const panic = /^panic(?:\(main thread\))?: A C\+\+ exception occurred\b/m.exec(report.output);
+  return summary !== null && panic !== null && panic.index > summary.index;
+}
+
 const [stdout, stderr, result] = await Promise.all([
   tailAndForward(stdoutCapture, process.stdout),
   tailAndForward(stderrCapture, process.stderr),
   waitForChild(),
 ]);
 
-const code = result.code ?? 1;
+const code = shellExitCode(result.code, result.signal);
 const report = parseBunTestReport(stdout + stderr);
 const signalText = result.signal ? ` signal=${result.signal}` : "";
 const failureLine = `bun-test-gate: failing (exit ${String(code)}${signalText}; fails=${String(report.fails)} errors=${String(report.errors)} reachedSummary=${String(report.reachedSummary)} knownPanic=${String(report.knownPanic)}).`;
@@ -151,7 +166,7 @@ if (result.code === 0) {
     console.error(failureLine);
     process.exitCode = 1;
   }
-} else if (isKnownBunTeardownPanicPass(report)) {
+} else if (isPassingTeardown(code, report)) {
   console.error(
     `::warning:: bun test exited ${String(code)} via the known NAPI-teardown panic, but reported 0 failures / 0 errors across all suites — treating as pass. See scripts/bun-test-gate.ts.`,
   );

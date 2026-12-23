@@ -1,5 +1,5 @@
-import type { Logger } from "@penumbra/core";
-
+import { type Logger } from "@penumbra/core";
+import { hooklessGitEnv } from "@penumbra/core/worktree/git-hooks";
 import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -23,7 +23,7 @@ interface SpawnRunner {
   run: (
     file: string,
     args: string[],
-    options: { cwd: string; env?: Record<string, string> },
+    options: { cwd: string; env?: NodeJS.ProcessEnv },
   ) => Promise<{ stdout: string; stderr: string; code: number }>;
 }
 
@@ -141,7 +141,16 @@ export async function createDispatchPR(
     const base = normalizePRBase(args.baseBranch);
     await assertBaseOnRemote(base, args.cwd, runner);
 
-    const push = await runner.run("git", ["push", "-u", "origin", args.branch], { cwd: args.cwd });
+    // Penumbra's own host-side git never runs repository hooks: pushing the
+    // agent-owned branch must not execute repo hook code (pre-push, etc.).
+    const push = await runner.run("git", ["push", "-u", "origin", args.branch], {
+      cwd: args.cwd,
+      // hooklessGitEnv() IS the env base: it copies process.env itself and drops
+      // the inherited GIT_CONFIG_PARAMETERS; spreading process.env beside it
+      // would put that variable back (git applies it after the GIT_CONFIG_*
+      // fence entries).
+      env: hooklessGitEnv(),
+    });
     if (push.code !== 0) {
       throw new Error(`git push failed (${String(push.code)}): ${push.stderr.slice(0, 500)}`);
     }

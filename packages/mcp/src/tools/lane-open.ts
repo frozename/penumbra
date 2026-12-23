@@ -3,11 +3,7 @@ import { TaskClassSchema } from "@penumbra/core";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 
-import {
-  type DaemonClient,
-  daemonRequestSignal,
-  DEFAULT_DAEMON_REQUEST_TIMEOUT_MS,
-} from "../daemon-client.js";
+import { type DaemonClient, DEFAULT_DAEMON_REQUEST_TIMEOUT_MS } from "../daemon-client.js";
 
 export const LaneOpenInputShape = {
   implementer_handoff_id: z.string().min(1),
@@ -33,17 +29,11 @@ export function laneOpenHandler(
 }
 
 async function postToDaemon(daemon: DaemonClient, path: string, body: unknown): Promise<unknown> {
-  const { baseUrl, token } = (
-    daemon as unknown as { resolve: () => { baseUrl: string; token: string } }
-  ).resolve();
-  const res = await fetch(`${baseUrl}${path}`, {
+  const res = await daemon.fetchDaemon(path, {
     method: "POST",
-    headers: {
-      authorization: `Bearer ${token}`,
-      "content-type": "application/json",
-    },
+    headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
-    signal: daemonRequestSignal(DEFAULT_DAEMON_REQUEST_TIMEOUT_MS),
+    timeoutMs: DEFAULT_DAEMON_REQUEST_TIMEOUT_MS,
   });
   if (!res.ok) throw await daemonHttpError(path, res);
   return await res.json();

@@ -85,6 +85,7 @@ export type WorkflowCtx<TArgs = Record<string, unknown>> = {
     head_sha: string;
     branch_name: string;
     base_ref: string;
+    base_scope?: "task" | "stack" | "fallback";
     base_fallback: boolean;
     base_attempted_ref: string;
     base_fallback_reason: "unresolvable" | "rejected_ref" | "chain_limit" | null;

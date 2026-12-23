@@ -85,7 +85,13 @@ To run the credential checks locally, install Gitleaks 8.30.1 and run:
 bash scripts/test-secret-scan.sh
 gitleaks git . --log-opts=--all --config=.gitleaks.toml --redact=100 \
   --ignore-gitleaks-allow --gitleaks-ignore-path=/dev/null --no-banner
-bun audit
+```
+
+To run the dependency audit locally, use the same ignore as the `security`
+workflow:
+
+```bash
+bun audit --ignore=GHSA-fc5q-39xc-vjpf
 ```
 
 The exceptions in `.gitleaks.toml` pair exact known checksums or synthetic test

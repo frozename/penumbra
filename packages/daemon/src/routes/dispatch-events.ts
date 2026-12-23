@@ -12,8 +12,11 @@ import {
 } from "@penumbra/api-contract";
 import { z } from "zod";
 
+import { getPrincipal } from "../auth.js";
 import { json } from "./_helpers.js";
 import { sseIteratorStream } from "./_sse.js";
+import { CONTINUATION_EVENT_KIND } from "./conversation-continuation.js";
+import { ISOLATION_REQUIREMENT_EVENT_KIND } from "./isolation-requirement.js";
 
 // Every DispatchEventKind the POST route accepts and records. DERIVED from the
 // api-contract schema (the single source of truth), with an explicit heartbeat
@@ -47,6 +50,123 @@ const BatchSchema = z.object({
   events: z.array(EventSchema).min(1).max(50),
 });
 
+// #713: the sandbox markers are the only channel by which a dispatch reports
+// that required isolation could not be met, and they drive the sub-state the
+// status route reports. Only the worker that holds the dispatch (or the daemon
+// itself) may post them: a marker is checked against the handoff's own claim,
+// not against a worker_id the caller picks.
+const ISOLATION_EVENT_KINDS: ReadonlySet<DispatchEventKind> = new Set<DispatchEventKind>([
+  "sandbox.refused",
+  "sandbox.blocked",
+]);
+
+function isolationEventForbidden(): Response {
+  return json(
+    {
+      error: {
+        code: "isolation_event_forbidden",
+        message: "sandbox events require the credential of the worker that holds the handoff",
+      },
+    },
+    403,
+  );
+}
+
+function isolationEventAuthError(
+  events: DispatchEventInput[],
+  req: Request,
+  services: Services,
+): Response | null {
+  const principal = getPrincipal(req);
+  for (const event of events) {
+    if (!ISOLATION_EVENT_KINDS.has(event.kind)) continue;
+    if (principal === null) return isolationEventForbidden();
+    if (principal.kind === "shared") return null;
+    if (services.handoffReader.get(event.handoff_id)?.worker_id === principal.worker_id) continue;
+    return isolationEventForbidden();
+  }
+  return null;
+}
+
+// #713: the isolation requirement is dispatcher intent. Only the daemon's
+// chain start/hop/child paths write it, and they record it beside the row
+// directly — never through this route. Refuse the kind from every principal so
+// no client-supplied ts can reorder or dilute the resolved requirement.
+const DAEMON_ONLY_EVENT_KINDS: ReadonlySet<DispatchEventKind> = new Set<DispatchEventKind>([
+  ISOLATION_REQUIREMENT_EVENT_KIND,
+]);
+
+function daemonOnlyEventForbidden(): Response {
+  return json(
+    {
+      error: {
+        code: "isolation_requirement_forbidden",
+        message:
+          "the dispatch.isolation_requirement event is written only by the daemon's chain start/hop/child paths",
+      },
+    },
+    403,
+  );
+}
+
+// The continuation plan is written only by the follow-up turn route, beside
+// the row it creates.
+function continuationEventForbidden(): Response {
+  return json(
+    {
+      error: {
+        code: "continuation_event_forbidden",
+        message:
+          "the dispatch.continuation event is written only by the daemon's follow-up turn route",
+      },
+    },
+    403,
+  );
+}
+
+// Defence in depth while follow-up turns are enabled: a worker credential may
+// post acp.session.start only for a handoff it holds, under its own worker id.
+// The guard that matters is on the read side (the plan counts only the holder's
+// own event); these are refused one by one so the rest of the batch is kept.
+function unboundSessionEventIndices(
+  events: DispatchEventInput[],
+  req: Request,
+  services: Services,
+): number[] {
+  if (!services.settings.chainContinue) return [];
+  const principal = getPrincipal(req);
+  if (principal?.kind === "shared") return [];
+  return events.flatMap((event, index) => {
+    if (event.kind !== "acp.session.start") return [];
+    const bound =
+      principal !== null &&
+      event.worker_id === principal.worker_id &&
+      services.handoffReader.get(event.handoff_id)?.worker_id === principal.worker_id;
+    return bound ? [] : [index];
+  });
+}
+
+function recordPermitted(
+  events: DispatchEventInput[],
+  refused: number[],
+  services: Services,
+): Response {
+  const kept = events.filter((_, index) => !refused.includes(index));
+  if (kept.length > 0) services.dispatchEventLog.recordBatch(kept);
+  services.log.warn(
+    {
+      event: "dispatch_events.session_start_refused",
+      handoff_ids: [...new Set(refused.map((index) => events[index]?.handoff_id))],
+      refused: refused.length,
+    },
+    "acp.session.start events refused: not posted by the worker that holds the handoff",
+  );
+  return json({
+    recorded: kept.length,
+    refused: refused.map((index) => ({ index, code: "session_event_forbidden" })),
+  });
+}
+
 export async function dispatchEventsPostRoute(req: Request, services: Services): Promise<Response> {
   let body: unknown;
   try {
@@ -59,8 +179,19 @@ export async function dispatchEventsPostRoute(req: Request, services: Services):
     return json({ error: "invalid_payload", issues: parsed.error.issues }, 400);
   }
 
-  services.dispatchEventLog.recordBatch(parsed.data.events as DispatchEventInput[]);
-  return json({ recorded: parsed.data.events.length });
+  const events = parsed.data.events as DispatchEventInput[];
+  if (events.some((event) => DAEMON_ONLY_EVENT_KINDS.has(event.kind))) {
+    return daemonOnlyEventForbidden();
+  }
+  if (events.some((event) => event.kind === CONTINUATION_EVENT_KIND)) {
+    return continuationEventForbidden();
+  }
+  const denied = isolationEventAuthError(events, req, services);
+  if (denied !== null) return denied;
+  const refused = unboundSessionEventIndices(events, req, services);
+  if (refused.length > 0) return recordPermitted(events, refused, services);
+  services.dispatchEventLog.recordBatch(events);
+  return json({ recorded: events.length });
 }
 
 export function dispatchEventsGetRoute(req: Request, services: Services): Response {
@@ -69,6 +200,7 @@ export function dispatchEventsGetRoute(req: Request, services: Services): Respon
   if (!handoff_id) return json({ error: "missing_handoff_id" }, 400);
 
   const events = services.dispatchEventLog.listByHandoff(handoff_id).map((row) => ({
+    id: row.id,
     handoff_id: row.handoff_id,
     worker_id: row.worker_id,
     source: row.source,
@@ -82,12 +214,17 @@ export function dispatchEventsGetRoute(req: Request, services: Services): Respon
 const StreamQuerySchema = z
   .object({
     since: z.coerce.number().int().nonnegative().optional(),
+    after_id: z.coerce.number().int().nonnegative().optional(),
     handoff_id: z.string().min(1).optional(),
     source: z.enum(["worker", "daemon"]).optional(),
   })
   .strict();
+type StreamQuery = z.infer<typeof StreamQuerySchema>;
+
+const REPLAY_LIMIT = 200;
 
 interface DispatchEventDbRow {
+  id: number;
   handoff_id: string;
   worker_id: string | null;
   source: "worker" | "daemon";
@@ -112,6 +249,7 @@ function parseStreamKindFilter(raw: string | null): Set<DispatchEventKind> | Res
 
 function hydrateRow(row: DispatchEventDbRow): DispatchEvent {
   return {
+    id: row.id,
     handoff_id: row.handoff_id,
     worker_id: row.worker_id,
     source: row.source,
@@ -121,10 +259,60 @@ function hydrateRow(row: DispatchEventDbRow): DispatchEvent {
   };
 }
 
+// The filters run in SQL so the LIMIT counts matching rows only: filtering
+// after the LIMIT dropped matches that sat behind 200 unrelated rows (#717).
+function replayDispatchEvents(
+  services: Services,
+  query: StreamQuery,
+  kindFilter: Set<DispatchEventKind> | null,
+): DispatchEvent[] {
+  const where: string[] = [];
+  const params: (string | number)[] = [];
+  if (query.since !== undefined) {
+    where.push("ts >= ?");
+    params.push(new Date(query.since).toISOString());
+  }
+  if (query.after_id !== undefined) {
+    where.push("id > ?");
+    params.push(query.after_id);
+  }
+  if (query.handoff_id) {
+    where.push("handoff_id = ?");
+    params.push(query.handoff_id);
+  }
+  if (query.source) {
+    where.push("source = ?");
+    params.push(query.source);
+  }
+  if (kindFilter) {
+    where.push(`kind IN (${[...kindFilter].map(() => "?").join(", ")})`);
+    params.push(...kindFilter);
+  }
+  // An id cursor replays in id order, so the last frame's id is a gap-free
+  // resume point; worker-supplied ts can run against insertion order.
+  const order = query.after_id === undefined ? "ts ASC, id ASC" : "id ASC";
+  return services.db
+    .query<DispatchEventDbRow, (string | number)[]>(
+      `SELECT id, handoff_id, worker_id, source, kind, ts, meta_json
+       FROM dispatch_events
+       WHERE ${where.join(" AND ")}
+       ORDER BY ${order}
+       LIMIT ${String(REPLAY_LIMIT)}`,
+    )
+    .all(...params)
+    .map(hydrateRow);
+}
+
+function formatFrame(event: DispatchEvent): string {
+  const idField = event.id === undefined ? "" : `id: ${String(event.id)}\n`;
+  return `${idField}data: ${JSON.stringify(event)}\n\n`;
+}
+
 export function dispatchEventsStreamRoute(req: Request, services: Services): Response {
   const url = new URL(req.url);
   const query = StreamQuerySchema.safeParse({
     since: url.searchParams.get("since") ?? undefined,
+    after_id: url.searchParams.get("after_id") ?? undefined,
     handoff_id: url.searchParams.get("handoff_id") ?? undefined,
     source: url.searchParams.get("source") ?? undefined,
   });
@@ -140,26 +328,13 @@ export function dispatchEventsStreamRoute(req: Request, services: Services): Res
     return true;
   };
 
-  const since = query.data.since;
+  const replays = query.data.since !== undefined || query.data.after_id !== undefined;
   return sseIteratorStream({
     subscribe: () => services.dispatchEvents.subscribe(predicate),
-    replay:
-      since === undefined
-        ? undefined
-        : (): Iterable<DispatchEvent> => {
-            const sinceIso = new Date(since).toISOString();
-            return services.db
-              .query<DispatchEventDbRow, [string]>(
-                `SELECT handoff_id, worker_id, source, kind, ts, meta_json
-                 FROM dispatch_events
-                 WHERE ts >= ?
-                 ORDER BY ts ASC, id ASC
-                 LIMIT 200`,
-              )
-              .all(sinceIso)
-              .map(hydrateRow)
-              .filter(predicate);
-          },
+    replay: replays
+      ? (): DispatchEvent[] => replayDispatchEvents(services, query.data, kindFilter)
+      : undefined,
+    format: formatFrame,
   });
 }
 

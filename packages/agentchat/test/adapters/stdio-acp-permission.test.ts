@@ -6,6 +6,8 @@ import { StdioAcpPermissionContext } from "@src/adapters/stdio-acp-permission.js
 import type { StdioAcpHandle } from "@src/adapters/stdio-acp-server.js";
 import { StdioAcpAdapter } from "@src/adapters/stdio-acp.js";
 import type { DispatchInput } from "@src/sdk/adapter.js";
+import { createPermissionCallback } from "@src/worker/permission-callback.js";
+import type { PermissionDaemonClient } from "@src/worker/permission-daemon-client.js";
 
 interface JsonRpcMessage {
   id?: number;
@@ -82,7 +84,9 @@ class FakeJsonRpcChild {
 function makeInput(
   requestPermission: NonNullable<DispatchInput["requestPermission"]>,
   signal: AbortSignal = new AbortController().signal,
-  extra?: Partial<Pick<DispatchInput, "trust_mode" | "permission_profile">>,
+  extra?: Partial<
+    Pick<DispatchInput, "trust_mode" | "permission_profile" | "deny_sensitive_reads">
+  >,
 ): DispatchInput {
   return {
     prompt: "run the focused test",
@@ -108,6 +112,8 @@ interface PermissionScenario {
   updates?: Record<string, unknown>[];
   trust_mode?: DispatchInput["trust_mode"];
   permission_profile?: DispatchInput["permission_profile"];
+  deny_sensitive_reads?: boolean;
+  requestPermissionImpl?: NonNullable<DispatchInput["requestPermission"]>;
 }
 
 const DEFAULT_OPTIONS: PermissionOption[] = [
@@ -155,8 +161,9 @@ async function runPermissionScenario(scenario: PermissionScenario = {}): Promise
   requestPermission: ReturnType<typeof vi.fn<NonNullable<DispatchInput["requestPermission"]>>>;
 }> {
   const child = new FakeJsonRpcChild();
-  const requestPermission = vi.fn<NonNullable<DispatchInput["requestPermission"]>>(() =>
-    Promise.resolve(scenario.decision ?? "approve"),
+  const requestPermission = vi.fn<NonNullable<DispatchInput["requestPermission"]>>(
+    scenario.requestPermissionImpl ??
+      ((): Promise<"approve" | "reject"> => Promise.resolve(scenario.decision ?? "approve")),
   );
   const { dispatch, promptId } = await beginDispatch(
     child,
@@ -164,6 +171,9 @@ async function runPermissionScenario(scenario: PermissionScenario = {}): Promise
       ...(scenario.trust_mode !== undefined ? { trust_mode: scenario.trust_mode } : {}),
       ...(scenario.permission_profile !== undefined
         ? { permission_profile: scenario.permission_profile }
+        : {}),
+      ...(scenario.deny_sensitive_reads !== undefined
+        ? { deny_sensitive_reads: scenario.deny_sensitive_reads }
         : {}),
     }),
   );
@@ -838,5 +848,205 @@ describe("StdioAcpAdapter permission_profile gate", () => {
       dispatchId: "conversation-1",
     });
     expect(result.permissionResponse.result).toEqual(ALLOW_ONCE_RESULT);
+  });
+});
+
+describe("StdioAcpAdapter Pi tool identity normalization", () => {
+  const READ_UPDATE = {
+    sessionUpdate: "tool_call",
+    toolCallId: "tool-1",
+    title: "read",
+    input: { path: "src/x.ts" },
+  };
+  const EDIT_UPDATE = {
+    sessionUpdate: "tool_call",
+    toolCallId: "tool-1",
+    title: "edit",
+    input: { path: "src/x.ts", content: "mutated" },
+  };
+
+  test("agentic seat: pi 'read' reaches requestPermission under the ACP identity", async () => {
+    const result = await runPermissionScenario({
+      trust_mode: "config",
+      deny_sensitive_reads: true,
+      updates: [READ_UPDATE],
+      toolCall: { toolCallId: "tool-1" },
+    });
+
+    expect(result.requestPermission).toHaveBeenCalledTimes(1);
+    expect(result.requestPermission).toHaveBeenCalledWith({
+      toolName: "fs.read_text_file",
+      rawInput: { path: "src/x.ts" },
+      dispatchId: "conversation-1",
+      canonicalDelegatedFs: true,
+    });
+    expect(result.permissionResponse.result).toEqual(ALLOW_ONCE_RESULT);
+  });
+
+  test("agentic seat: pi 'edit' reaches requestPermission under the fs.write_text_file identity", async () => {
+    const result = await runPermissionScenario({
+      trust_mode: "config",
+      deny_sensitive_reads: true,
+      updates: [EDIT_UPDATE],
+      toolCall: { toolCallId: "tool-1" },
+      decision: "reject",
+    });
+
+    expect(result.requestPermission).toHaveBeenCalledWith({
+      toolName: "fs.write_text_file",
+      rawInput: { path: "src/x.ts", content: "mutated" },
+      dispatchId: "conversation-1",
+      canonicalDelegatedFs: true,
+    });
+  });
+
+  test("non-agentic seat: pi 'edit' still goes to the permission round-trip under the Pi identity", async () => {
+    const result = await runPermissionScenario({
+      trust_mode: "config",
+      updates: [EDIT_UPDATE],
+      toolCall: { toolCallId: "tool-1" },
+      decision: "reject",
+    });
+
+    expect(result.requestPermission).toHaveBeenCalledTimes(1);
+    expect(result.requestPermission).toHaveBeenCalledWith({
+      toolName: "edit",
+      rawInput: { path: "src/x.ts", content: "mutated" },
+      dispatchId: "conversation-1",
+    });
+  });
+
+  test("non-agentic seat: pi 'read' keeps the Pi identity in the permission round-trip", async () => {
+    const result = await runPermissionScenario({
+      trust_mode: "config",
+      updates: [READ_UPDATE],
+      toolCall: { toolCallId: "tool-1" },
+    });
+
+    expect(result.requestPermission).toHaveBeenCalledWith({
+      toolName: "read",
+      rawInput: { path: "src/x.ts" },
+      dispatchId: "conversation-1",
+    });
+  });
+
+  test("non-agentic seat: profile deny still wins over trust_mode all for pi 'edit'", async () => {
+    const result = await runPermissionScenario({
+      trust_mode: "all",
+      permission_profile: "review_readonly",
+      updates: [EDIT_UPDATE],
+      toolCall: { toolCallId: "tool-1" },
+    });
+
+    expect(result.requestPermission).not.toHaveBeenCalled();
+    expect(result.permissionResponse.result).toEqual({
+      outcome: { outcome: "selected", optionId: "reject_once" },
+    });
+  });
+});
+
+describe("StdioAcpAdapter seat allowlist on canonical fs identities (trust config)", () => {
+  const READ_UPDATE = {
+    sessionUpdate: "tool_call",
+    toolCallId: "tool-1",
+    title: "read",
+    input: { path: "src/x.ts" },
+  };
+  const EDIT_UPDATE = {
+    sessionUpdate: "tool_call",
+    toolCallId: "tool-1",
+    title: "edit",
+    input: { path: "src/x.ts", content: "mutated" },
+  };
+  const TERMINAL_UPDATE = {
+    sessionUpdate: "tool_call",
+    toolCallId: "tool-1",
+    title: "terminal/create",
+    input: { command: "git status" },
+  };
+
+  function callbackWithDaemon(allowedTools: readonly string[]): {
+    callback: NonNullable<DispatchInput["requestPermission"]>;
+    daemonRequest: ReturnType<typeof vi.fn<PermissionDaemonClient["requestPermission"]>>;
+  } {
+    const daemonRequest = vi.fn<PermissionDaemonClient["requestPermission"]>(() =>
+      Promise.resolve({ decision: "reject", remember: null, reason: null }),
+    );
+    const callback = createPermissionCallback({
+      trustMode: "config",
+      allowedTools,
+      handoffId: "h",
+      conversationId: "conversation-1",
+      agentName: "agentic-seat",
+      ttlSeconds: 300,
+      daemonClient: { requestPermission: daemonRequest },
+      perDispatchAllowlist: new Set<string>(),
+    });
+    return { callback, daemonRequest };
+  }
+
+  test("agentic seat: pi 'read' auto-approves via allowed_tools fs.read_text_file without the daemon", async () => {
+    const { callback, daemonRequest } = callbackWithDaemon(["fs.read_text_file"]);
+    const result = await runPermissionScenario({
+      trust_mode: "config",
+      deny_sensitive_reads: true,
+      updates: [READ_UPDATE],
+      requestPermissionImpl: callback,
+    });
+
+    expect(daemonRequest).not.toHaveBeenCalled();
+    expect(result.permissionResponse.result).toEqual(ALLOW_ONCE_RESULT);
+  });
+
+  test("agentic seat: pi 'edit' auto-approves via allowed_tools fs.write_text_file without the daemon", async () => {
+    const { callback, daemonRequest } = callbackWithDaemon(["fs.write_text_file"]);
+    const result = await runPermissionScenario({
+      trust_mode: "config",
+      deny_sensitive_reads: true,
+      updates: [EDIT_UPDATE],
+      requestPermissionImpl: callback,
+    });
+
+    expect(daemonRequest).not.toHaveBeenCalled();
+    expect(result.permissionResponse.result).toEqual(ALLOW_ONCE_RESULT);
+  });
+
+  test("agentic seat: a tool not in allowed_tools still goes to the daemon", async () => {
+    const { callback, daemonRequest } = callbackWithDaemon([
+      "fs.read_text_file",
+      "fs.write_text_file",
+    ]);
+    const result = await runPermissionScenario({
+      trust_mode: "config",
+      deny_sensitive_reads: true,
+      updates: [TERMINAL_UPDATE],
+      requestPermissionImpl: callback,
+    });
+
+    expect(daemonRequest).toHaveBeenCalledTimes(1);
+    expect(daemonRequest.mock.calls[0]?.[0].tool_name).toBe("terminal/create");
+    expect(result.permissionResponse.result).toEqual({
+      outcome: { outcome: "selected", optionId: "reject_once" },
+    });
+  });
+
+  test("non-agentic seat: pi 'read' and 'edit' gain no auto-approval from canonical entries", async () => {
+    for (const update of [READ_UPDATE, EDIT_UPDATE]) {
+      const { callback, daemonRequest } = callbackWithDaemon([
+        "fs.read_text_file",
+        "fs.write_text_file",
+      ]);
+      const result = await runPermissionScenario({
+        trust_mode: "config",
+        updates: [update],
+        requestPermissionImpl: callback,
+      });
+
+      expect(daemonRequest).toHaveBeenCalledTimes(1);
+      expect(daemonRequest.mock.calls[0]?.[0].tool_name).toBe(update.title);
+      expect(result.permissionResponse.result).toEqual({
+        outcome: { outcome: "selected", optionId: "reject_once" },
+      });
+    }
   });
 });

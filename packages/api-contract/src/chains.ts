@@ -1,7 +1,8 @@
 import { z } from "zod";
 
 import { AgentTaskTypeSchema } from "./agent-performance.js";
-import { HandoffStatusSchema } from "./handoffs.js";
+import { AttributionIdSchema, AttributionSchema } from "./attribution.js";
+import { HandoffStatusSchema, IsolationRequirementSchema } from "./handoffs.js";
 import { TaskClassSchema } from "./lanes.js";
 import { PermissionProfileSchema } from "./permissions.js";
 import { SafeProjectIdSchema } from "./project-id.js";
@@ -12,6 +13,8 @@ export const ChainsListQuerySchema = z
     project_id: z.string().min(1).optional(),
     limit: z.coerce.number().int().positive().max(500).optional(),
     offset: z.coerce.number().int().nonnegative().optional(),
+    "attribution.session": AttributionIdSchema.optional(),
+    "attribution.run": AttributionIdSchema.optional(),
   })
   .strict();
 export type ChainsListQuery = z.infer<typeof ChainsListQuerySchema>;
@@ -29,6 +32,7 @@ export const ChainSummarySchema = z
     worktree_root: z.string().nullable().optional(),
     to_agent: z.string().nullable(),
     to_role: z.string().nullable(),
+    attribution: AttributionSchema.nullable().optional(),
   })
   .loose();
 export type ChainSummary = z.infer<typeof ChainSummarySchema>;
@@ -184,6 +188,9 @@ export const ChainStartRequestSchema = z.object({
   task_class: TaskClassSchema.optional(),
   tool_free: z.boolean().optional(),
   isolated_install: z.boolean().optional(),
+  // #713: set by the dispatcher; propagated to every follow-on hop and never
+  // lowerable by a child request.
+  isolation_requirement: IsolationRequirementSchema.optional(),
   permission_profile: PermissionProfileSchema.optional(),
   /**
    * Absolute cwd of the dispatching caller (MCP server cwd, workflow project
@@ -199,6 +206,7 @@ export const ChainStartRequestSchema = z.object({
    * 'workflow' + a workflow_run_id bound to the scratch's owner marker.
    */
   cwd_override: z.string().min(1).optional(),
+  attribution: AttributionSchema.optional(),
 });
 export type ChainStartRequest = z.infer<typeof ChainStartRequestSchema>;
 
@@ -231,6 +239,9 @@ export const ChainStartResponseSchema = z
     routing_warning: ChainRoutingWarningSchema.optional(),
     routing_advisory: ChainRoutingAdvisorySchema.optional(),
     permission_profile: PermissionProfileSchema.nullable().optional(),
+    attribution: AttributionSchema.nullable().optional(),
+    // #715: set on a replay of an earlier start that carried the same Idempotency-Key.
+    idempotent: z.boolean().optional(),
   })
   .loose();
 export type ChainStartResponse = z.infer<typeof ChainStartResponseSchema>;

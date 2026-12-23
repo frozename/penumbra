@@ -111,8 +111,7 @@ export {
   type WindowCaps,
 } from "./maestro/check-pressure-cap.js";
 export { type MaestroPromptBounds, synthesizeMaestroPrompt } from "./maestro/prompt.js";
-export { BoundsAxis, MaestroSessionRecord, MaestroTerminationReason } from "./maestro/schema.js";
-export type { BoundsConsumed } from "./maestro/schema.js";
+export * from "./maestro/schema.js";
 export {
   createSubscriptionPressureCache,
   type SubscriptionPressureCache,
@@ -137,6 +136,11 @@ export { parseOtlpLogs } from "./otlp/parse.js";
 export { parseOtlpLogsProtobuf } from "./otlp/protobuf.js";
 export type { ParsedLogRecord } from "./otlp/types.js";
 export * from "./permissions/review-readonly.js";
+export * from "./permissions/shell-wait-detector.js";
+export {
+  shellArgvMayWriteFiles,
+  shellCommandMayWriteFiles,
+} from "./permissions/shell-write-detector.js";
 export { PidRegistry } from "./pid/registry.js";
 export { derivePlanId } from "./plans/plan-id.js";
 export {
@@ -596,6 +600,7 @@ export {
 export { type Clock, systemClock } from "./utils/clock.js";
 export { safeParseJSON } from "./utils/json.js";
 export { systemUuid, type Uuid } from "./utils/uuid.js";
+export * from "./worker-heartbeat-stale.js";
 export { EXECUTE_OUTCOMES, type ExecuteOutcome, FAILURE_OUTCOMES } from "./workflows/outcomes.js";
 export type {
   BuildRegistryOpts,
@@ -619,12 +624,7 @@ export {
   resolveHandoffBranchName,
   slugifyBranchSegment,
 } from "./worktree/branch-name.js";
-export {
-  selectWorktreeGcCandidates,
-  type SelectWorktreeGcCandidatesOpts,
-  type WorktreeGcCandidate,
-  type WorktreeGcCandidateReason,
-} from "./worktree/gc-candidates.js";
+export * from "./worktree/gc-candidates.js";
 export {
   classifyGitHooks,
   type WorktreeGitHooks,

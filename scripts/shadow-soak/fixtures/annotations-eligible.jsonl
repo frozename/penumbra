@@ -1,0 +1,5 @@
+{"format":"penumbra.shadow-soak.annotations","version":1,"since":"2026-01-05T00:00:00Z"}
+{"type":"mismatch","leaseId":"lease-0042","at":"2026-01-06T09:15:00Z","host":{"exitStatus":1,"resultDigest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"shadow":{"exitStatus":0,"resultDigest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"explained":false}
+{"type":"retirement","leaseId":"lease-0090","at":"2026-01-07T03:40:00Z","reason":"workspace cleanup could not be proven","explained":true,"explanation":"node restarted during the window and retired the lease on recovery"}
+{"type":"mismatch","leaseId":"lease-0117","at":"2026-01-08T14:02:30Z","host":{"exitStatus":0,"resultDigest":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},"shadow":{"exitStatus":0,"resultDigest":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"},"explained":true,"explanation":"test output includes the wall-clock time"}
+{"type":"summary","until":"2026-01-12T00:00:00Z","shadowLeases":200}

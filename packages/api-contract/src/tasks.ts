@@ -1,5 +1,8 @@
 import { z } from "zod";
 
+import { AttributionIdSchema, AttributionSchema } from "./attribution.js";
+import { IsolationRequirementSchema } from "./handoffs.js";
+
 // Mirrors core's TaskStatusSchema (packages/core/src/tasks/schema.ts) — the
 // daemon returns these values verbatim (no API-boundary translation). Kept in
 // lockstep so the (currently dormant) console validates against reality.
@@ -25,6 +28,8 @@ export const TasksListQuerySchema = z
     origin: z.string().min(1).optional(),
     limit: z.coerce.number().int().positive().max(500).optional(),
     offset: z.coerce.number().int().nonnegative().optional(),
+    "attribution.session": AttributionIdSchema.optional(),
+    "attribution.run": AttributionIdSchema.optional(),
   })
   .strict();
 export type TasksListQuery = z.infer<typeof TasksListQuerySchema>;
@@ -39,6 +44,7 @@ export const TaskRowSchema = z
     origin: z.string().nullable().optional(),
     parent_task_id: z.string().nullable().optional(),
     created_at: z.union([z.string(), z.number()]).nullable().optional(),
+    attribution: AttributionSchema.nullable().optional(),
   })
   .loose();
 export type TaskRow = z.infer<typeof TaskRowSchema>;
@@ -118,11 +124,24 @@ export const FileTaskInputSchema = z
     requires_review: z.boolean().optional(),
     parent_task_id: z.string().optional(),
     origin: z.string().optional(),
+    // #713: raise-only carry for a caller that knows the filing must meet an
+    // isolation requirement but has no handoff header to declare it with (the
+    // workflow task sink). The daemon merges it strongest-wins with the
+    // ambient and source-draft requirements; it can never lower one.
+    isolation_requirement_raise: IsolationRequirementSchema.optional(),
     created_by_kind: z.enum(["human", "workflow", "agent"]),
     created_by_id: z.string(),
   })
   .strict();
 export type FileTaskInput = z.infer<typeof FileTaskInputSchema>;
+
+// The POST /tasks body: the filing input plus the caller's attribution
+// envelope, which the daemon stores beside the row. FileTaskInputSchema stays
+// attribution-free, so the MCP task_file tool surface is unchanged.
+export const FileTaskRequestSchema = FileTaskInputSchema.extend({
+  attribution: AttributionSchema.optional(),
+});
+export type FileTaskRequest = z.infer<typeof FileTaskRequestSchema>;
 
 export const CompleteTaskInputSchema = z
   .object({
@@ -158,7 +177,13 @@ export const CancelTaskInputSchema = z
   .strict();
 export type CancelTaskInput = z.infer<typeof CancelTaskInputSchema>;
 
-export const TaskCreateResponseSchema = z.object({ task_id: z.string() }).loose();
+export const TaskCreateResponseSchema = z
+  .object({
+    task_id: z.string(),
+    // #715: set on a replay of an earlier filing that carried the same Idempotency-Key.
+    idempotent: z.boolean().optional(),
+  })
+  .loose();
 export type TaskCreateResponse = z.infer<typeof TaskCreateResponseSchema>;
 
 export const TaskCancelResponseSchema = z.object({ status: z.literal("cancelled") }).loose();

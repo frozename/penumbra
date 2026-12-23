@@ -154,6 +154,10 @@ export class StdioAcpClient {
     this.requestHandlers.set(method, handler);
   }
 
+  offRequest(method: string): void {
+    this.requestHandlers.delete(method);
+  }
+
   private attachNewlineReader(): void {
     const rl = createInterface({
       input: this.options.stdout,

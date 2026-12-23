@@ -12,13 +12,34 @@ export interface HandoffSweeperOpts {
   services: Services;
   pendingTtlMs?: number;
   dispatchedTtlMs?: number;
+  /** Returns true when the claiming worker's heartbeat is fresh. Missing or throwing probes fail closed. */
+  isWorkerHeartbeatFresh?: (workerId: string) => boolean;
 }
 
 export interface HandoffSweeperWorker {
   tick(): Promise<void>;
 }
 
-type CandidateRow = { handoff_id: string; ts: string; chain_task_type: string | null };
+type CandidateRow = {
+  handoff_id: string;
+  ts: string;
+  chain_task_type: string | null;
+  conversation_id: string;
+  worker_id: string | null;
+};
+
+function hasFreshWorkerHeartbeat(opts: HandoffSweeperOpts, row: CandidateRow): boolean {
+  if (!row.worker_id) return false;
+  try {
+    return opts.isWorkerHeartbeatFresh?.(row.worker_id) === true;
+  } catch (err) {
+    opts.services.log.warn(
+      { handoff_id: row.handoff_id, worker_id: row.worker_id, err: String(err) },
+      "handoff sweeper liveness probe failed; proceeding fail-closed",
+    );
+    return false;
+  }
+}
 
 function parseEnvInt(value: string | undefined): number | null {
   if (!value) return null;
@@ -62,13 +83,14 @@ export function createHandoffSweeperWorker(opts: HandoffSweeperOpts): HandoffSwe
           .query<
             CandidateRow,
             [string]
-          >(`SELECT handoff_id, ts, chain_task_type FROM handoffs WHERE status = 'dispatched' AND ts < ?`)
+          >(`SELECT handoff_id, ts, chain_task_type, conversation_id, worker_id FROM handoffs WHERE status = 'dispatched' AND ts < ?`)
           .all(sqlCutoff);
 
         const toExpire: {
           handoff_id: string;
           ttlMs: number;
           chain_task_type: string | null;
+          conversation_id: string;
         }[] = [];
         for (const row of candidates) {
           const effectiveTtlMs =
@@ -77,18 +99,19 @@ export function createHandoffSweeperWorker(opts: HandoffSweeperOpts): HandoffSwe
 
           // Not old enough by per-row TTL — skip.
           if (row.ts >= threshold) continue;
+          if (hasFreshWorkerHeartbeat(opts, row)) continue;
 
           toExpire.push({
             handoff_id: row.handoff_id,
             ttlMs: effectiveTtlMs,
             chain_task_type: row.chain_task_type,
+            conversation_id: row.conversation_id,
           });
         }
 
         const expireDispatched = opts.services.db.transaction(() => {
-          if (toExpire.length === 0) return 0;
-          let changes = 0;
-          for (const { handoff_id, ttlMs, chain_task_type } of toExpire) {
+          const expired: { handoff_id: string; conversation_id: string }[] = [];
+          for (const { handoff_id, ttlMs, chain_task_type, conversation_id } of toExpire) {
             const suffix = chain_task_type ? ` (task_type=${chain_task_type})` : "";
             const threshold = new Date(now.getTime() - ttlMs).toISOString();
             if (
@@ -98,13 +121,29 @@ export function createHandoffSweeperWorker(opts: HandoffSweeperOpts): HandoffSwe
                 activitySinceIso: threshold,
               })
             ) {
-              changes += 1;
+              expired.push({ handoff_id, conversation_id });
             }
           }
-          return changes;
+          return expired;
         });
 
-        const count = expirePending() + expireDispatched();
+        const expiredDispatched = expireDispatched();
+        for (const expired of expiredDispatched) {
+          try {
+            opts.services.workerControl.emit({
+              type: "cancel",
+              conversation_id: expired.conversation_id,
+              handoff_id: expired.handoff_id,
+            });
+          } catch (emitErr) {
+            opts.services.log.warn(
+              { handoff_id: expired.handoff_id, err: String(emitErr) },
+              "handoff sweeper cancel emit failed",
+            );
+          }
+        }
+
+        const count = expirePending() + expiredDispatched.length;
         if (count > 0) {
           opts.services.log.info({ count }, "handoff sweeper: marked stuck handoffs as expired");
         }

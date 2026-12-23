@@ -1,4 +1,5 @@
 import { resolveProjectId, type Services } from "@penumbra/core";
+import { hooklessGitEnv } from "@penumbra/core/worktree/git-hooks";
 import { execFile as execFileCb } from "node:child_process";
 import { promisify } from "node:util";
 
@@ -42,18 +43,24 @@ export async function workspaceRoute(_req: Request, services: Services): Promise
   const projectId = resolveProjectIdOrNull(repoRoot);
 
   const [branch, dirty] = await Promise.all([
-    execFile("git", ["-C", repoRoot, "rev-parse", "--abbrev-ref", "HEAD"])
+    execFile("git", ["-C", repoRoot, "rev-parse", "--abbrev-ref", "HEAD"], {
+      env: hooklessGitEnv(),
+    })
       .then((r) => r.stdout.trim() || null)
       .catch(() => null),
-    execFile("git", [
-      "-C",
-      repoRoot,
-      "status",
-      "--porcelain",
-      "--untracked-files=no",
-      "--",
-      ...STATUS_EXCLUDE_PATHS,
-    ])
+    execFile(
+      "git",
+      [
+        "-C",
+        repoRoot,
+        "status",
+        "--porcelain",
+        "--untracked-files=no",
+        "--",
+        ...STATUS_EXCLUDE_PATHS,
+      ],
+      { env: hooklessGitEnv() },
+    )
       .then((r) => r.stdout.split("\n").filter((line) => line.trim().length > 0).length)
       .catch(() => null),
   ]);

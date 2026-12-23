@@ -85,6 +85,35 @@ function permissionOptions(value: unknown): PermissionOption[] {
   );
 }
 
+// Pi-side tools carry different identities than the ACP/delegated names the
+// seat allowlist (options.allowed_tools) is written in. Normalize at the
+// boundary so profile evaluation and the permission round-trip run under one
+// identity instead of failing the allowlist match on a cosmetic difference.
+const PI_TOOL_IDENTITY_ALIASES: ReadonlyMap<string, string> = new Map([
+  ["read", "fs.read_text_file"],
+  ["write", "fs.write_text_file"],
+  ["edit", "fs.write_text_file"],
+]);
+
+export function canonicalToolIdentity(toolName: string): string {
+  return PI_TOOL_IDENTITY_ALIASES.get(toolName.trim().toLowerCase()) ?? toolName;
+}
+
+// The alias is only valid on agentic seats (deny_sensitive_reads), where the
+// Pi tool namespace is the expected surface. Applying it to legacy seats
+// would let a canonical-name allowlist entry auto-approve 'write'/'edit'
+// without the operator round-trip, so those keep their raw Pi identity.
+function seatToolIdentity(input: DispatchInput, toolName: string): string {
+  return input.deny_sensitive_reads === true ? canonicalToolIdentity(toolName) : toolName;
+}
+
+// Agentic seats only: marks the call so an exact fs.read_text_file /
+// fs.write_text_file allowed_tools entry can approve the canonicalized Pi
+// read/write/edit (see matchCanonicalDelegatedFs). Legacy seats get no marker.
+function agenticDelegatedFsMarker(input: DispatchInput): { canonicalDelegatedFs?: true } {
+  return input.deny_sensitive_reads === true ? { canonicalDelegatedFs: true } : {};
+}
+
 function isBypassOptionId(optionId: unknown): boolean {
   // eslint-disable-next-line regexp/no-unused-capturing-group -- Preserve the established trust-all policy expression.
   return typeof optionId === "string" && /^(switch_)?bypass$/i.test(optionId);
@@ -326,7 +355,7 @@ function resolveProfileGate(
   }
   const profileDecision = evaluateProfileToolCall(
     profile,
-    permissionContext.toolName,
+    seatToolIdentity(input, permissionContext.toolName),
     permissionContext.rawInput,
   );
   if (profileDecision.decision === "deny") {
@@ -377,17 +406,22 @@ async function resolvePermissionOutcome(
   const permissionContext = resolvedContext ?? context.resolve(request);
   if (permissionContext === null) return cancelledOutcome();
 
+  const canonicalName = seatToolIdentity(input, permissionContext.toolName);
   let decision: "approve" | "reject" = "approve";
   try {
     decision = await input.requestPermission({
-      toolName: permissionContext.toolName,
+      toolName: canonicalName,
       rawInput: permissionContext.rawInput,
       dispatchId: input.handoff_id ?? input.conversation.id,
+      ...agenticDelegatedFsMarker(input),
     });
   } catch (err) {
     console.warn("stdio-acp: permission request failed; rejecting", {
-      toolName: permissionContext.toolName,
+      toolName: canonicalName,
       err: String(err),
+      // Original bridge identity kept for triage only; the gate decision runs
+      // on the canonical name.
+      bridgeToolName: permissionContext.toolName,
     });
     decision = "reject";
   }

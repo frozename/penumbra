@@ -43,6 +43,7 @@ export function hopFields(result: FanoutTaskResult | null): HopFields {
 export type CheckVerifyStatus = "skipped" | "passed" | "failed" | "unavailable" | "not_run";
 
 export type RoundRecord = {
+  checkpoint?: CandidateRef["checkpoint"];
   round: number;
   agent: string;
   dispatch_ok: boolean;
@@ -142,7 +143,7 @@ export type CandidateRoundRecordOpts = {
 
 export function candidateRoundRecord(opts: CandidateRoundRecordOpts): RoundRecord {
   const { round, agent, result, candidate, ...over } = opts;
-  return makeRoundRecord({
+  const record = makeRoundRecord({
     round,
     agent,
     result,
@@ -151,4 +152,6 @@ export function candidateRoundRecord(opts: CandidateRoundRecordOpts): RoundRecor
     dispatchOk: true,
     ...over,
   });
+  if (candidate.checkpoint) record.checkpoint = candidate.checkpoint;
+  return record;
 }

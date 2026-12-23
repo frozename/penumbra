@@ -209,11 +209,11 @@ function scrubbedGitEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-// spawnSync leaves stdout null when git itself cannot be spawned; callers must
-// treat that as "no git available" rather than dereferencing it.
+// Bun 1.4.3 can omit stdout entirely when git cannot be spawned.
 function runGitSync(pkgDir: string, args: string[]): { code: number; stdout: Buffer | null } {
   const res = spawnSync("git", ["-C", pkgDir, ...args], { env: scrubbedGitEnv() });
-  return { code: res.status ?? -1, stdout: res.stdout };
+  const code = res.status ?? -1;
+  return { code, stdout: code === 0 ? res.stdout : null };
 }
 
 function isGitWorkTree(dir: string): boolean {

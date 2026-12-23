@@ -96,7 +96,10 @@ function readPendingTaskDrafts(db: Database, projectId: string | null | undefine
        SELECT
          event_type,
          ROW_NUMBER() OVER (
-           PARTITION BY json_extract(payload_json, '$.draft_id')
+           -- Case-insensitive: z.uuid() accepts uppercase, so the same
+           -- draft can be written under either form; partitioning on the
+           -- raw expression splits one draft's events across identities.
+           PARTITION BY lower(json_extract(payload_json, '$.draft_id'))
            ORDER BY ingest_ts DESC, ts DESC, event_id DESC
          ) AS rn
        FROM t0_events

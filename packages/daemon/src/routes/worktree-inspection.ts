@@ -1,5 +1,6 @@
 import type { Services, WorktreeHandle } from "@penumbra/core";
 
+import { hooklessGitEnv } from "@penumbra/core/worktree/git-hooks";
 import { execFile as execFileCb } from "node:child_process";
 import { realpath } from "node:fs/promises";
 import { promisify } from "node:util";
@@ -27,6 +28,7 @@ export type WorktreeInspection = {
   head_sha: string;
   branch_name: string;
   base_ref: string;
+  base_scope: "task" | "stack" | "fallback";
   base_fallback: boolean;
   base_attempted_ref: string;
   base_fallback_reason: "unresolvable" | "rejected_ref" | "chain_limit" | null;
@@ -43,7 +45,7 @@ export type WorktreeInspection = {
  * deadline error that hit after that snapshot passed its identity checks.
  * `verified` is always false: the post-diff recheck did not complete, so the
  * worktree may have moved since these values were read.
- * The four base fields are present together and only once the base resolved;
+ * The base fields are present together and only once the base resolved;
  * a deadline during base resolution returns none of them.
  */
 export type WorktreeInspectionPartial = {
@@ -51,6 +53,7 @@ export type WorktreeInspectionPartial = {
   branch_name: string;
   dirty: boolean;
   base_ref?: string;
+  base_scope?: WorktreeInspection["base_scope"];
   base_fallback?: boolean;
   base_attempted_ref?: string;
   base_fallback_reason?: "unresolvable" | "rejected_ref" | "chain_limit" | null;
@@ -106,7 +109,15 @@ function boundInspectionBudget(
 }
 
 const defaultRunGit: WorktreeInspectionCommandRunner = async (args, opts) => {
-  return await execFile("git", [...args], { ...opts, encoding: "utf8" });
+  // Inspection runs `git status` inside the agent worktree, which refreshes a
+  // stale index and can fire post-index-change, so the default env carries
+  // the hook fence; optional locks are skipped to not block on a concurrent
+  // agent write.
+  return await execFile("git", [...args], {
+    ...opts,
+    encoding: "utf8",
+    env: { ...hooklessGitEnv(), GIT_OPTIONAL_LOCKS: "0" },
+  });
 };
 
 class InspectionDeadlineError extends Error {
@@ -152,6 +163,11 @@ function projectMatchesExpected(actual: string | null, expected: string | undefi
 const INSPECTION_BASE_REF_RE = /^[\w.][\w./+@-]{0,199}$/;
 const MAX_BASE_CHAIN = 16;
 
+type InspectionBaseFields = Pick<
+  WorktreeInspection,
+  "base_ref" | "base_scope" | "base_fallback" | "base_attempted_ref" | "base_fallback_reason"
+>;
+
 type InspectionGit = {
   run: (args: readonly string[]) => Promise<string>;
   budgetSpent: () => boolean;
@@ -189,6 +205,15 @@ function rootInspectionBase(
     ref = owner.branch_base ?? "main";
   }
   return { ref, exhausted: true };
+}
+
+function inspectionScope(
+  baseRef: string,
+  taskBase: string,
+  fallback: InspectionFallbackReason | null,
+): WorktreeInspection["base_scope"] {
+  if (fallback !== null) return "fallback";
+  return baseRef === taskBase ? "task" : "stack";
 }
 
 function isInspectableRef(ref: string): boolean {
@@ -374,7 +399,7 @@ function caughtInspectionFailure(
   err: unknown,
   message: string,
   before: GitSnapshot | undefined,
-  base: ResolvedInspectionBase | undefined,
+  base: InspectionBaseFields | undefined,
 ): WorktreeInspectionResult {
   if (!(err instanceof InspectionDeadlineError) || before === undefined) {
     return inspectionFailure(message);
@@ -383,14 +408,7 @@ function caughtInspectionFailure(
     head_sha: before.headSha,
     branch_name: before.branchName,
     dirty: before.status.trim().length > 0,
-    ...(base === undefined
-      ? {}
-      : {
-          base_ref: base.baseRef,
-          base_fallback: base.fallbackReason !== null,
-          base_attempted_ref: base.attemptedRef,
-          base_fallback_reason: base.fallbackReason,
-        }),
+    ...base,
     verified: false,
   };
   return { ok: false, code: "inspection_failed", message, partial };
@@ -438,7 +456,7 @@ export async function inspectWorktreeForHandoff(
   let phase: InspectionPhase = "snapshot";
   let lastStep: string | undefined;
   let verifiedBefore: GitSnapshot | undefined;
-  let resolvedBase: ResolvedInspectionBase | undefined;
+  let resolvedBase: InspectionBaseFields | undefined;
 
   const remainingMs = (): number => {
     const localRemaining = inspectionBudgetMs - (Date.now() - startedAt);
@@ -515,7 +533,13 @@ export async function inspectWorktreeForHandoff(
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(baseSha)) {
       return inspectionFailure(`${baseRef} is not a full Git object id`);
     }
-    resolvedBase = { baseRef, baseSha, attemptedRef, fallbackReason };
+    resolvedBase = {
+      base_ref: baseRef,
+      base_scope: inspectionScope(baseRef, refreshedHandoff.branch_base ?? "main", fallbackReason),
+      base_fallback: fallbackReason !== null,
+      base_attempted_ref: attemptedRef,
+      base_fallback_reason: fallbackReason,
+    };
     const comparisonRange = `${baseSha}..${before.headSha}`;
     phase = "diff";
     const diff = await captureGitOutput([
@@ -558,10 +582,7 @@ export async function inspectWorktreeForHandoff(
         branch_log: boundedLog.value,
         head_sha: before.headSha,
         branch_name: before.branchName,
-        base_ref: baseRef,
-        base_fallback: fallbackReason !== null,
-        base_attempted_ref: attemptedRef,
-        base_fallback_reason: fallbackReason,
+        ...resolvedBase,
         dirty: before.status.trim().length > 0,
         truncation: {
           diff_against_main: diffTruncated,

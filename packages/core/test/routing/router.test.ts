@@ -144,6 +144,22 @@ const ALIASES: ModelAliasMap = {
   "quality-seat": { aa_creator: "openai", aa_slug: "quality-model", reasoning_level: "high" },
   "fast-seat": { aa_creator: "google", aa_slug: "fast-model" },
 };
+const QWEN4_OFF_SEAT = "local-qwen4-35b-a3b-off-http";
+const QWEN4_XHIGH_SEAT = "local-qwen4-35b-a3b-xhigh-http";
+const QWEN4_AA_CREATOR = "qwen";
+const QWEN4_AA_SLUG = "qwen4-35b-a3b";
+const QWEN4_ALIASES: ModelAliasMap = {
+  [QWEN4_OFF_SEAT]: {
+    aa_creator: QWEN4_AA_CREATOR,
+    aa_slug: QWEN4_AA_SLUG,
+    reasoning_level: "off",
+  },
+  [QWEN4_XHIGH_SEAT]: {
+    aa_creator: QWEN4_AA_CREATOR,
+    aa_slug: QWEN4_AA_SLUG,
+    reasoning_level: "xhigh",
+  },
+};
 
 function profile(overrides: Partial<TaskProfile> = {}): TaskProfile {
   return {
@@ -340,6 +356,51 @@ describe("routing decide orchestrator", () => {
       decision.factors.find((factor) => factor.name === "quality-seat.aa_prior")?.rawValue,
     ).toBeGreaterThan(1);
   });
+
+  test.each([
+    [QWEN4_OFF_SEAT, QWEN4_XHIGH_SEAT, "off"],
+    [QWEN4_XHIGH_SEAT, QWEN4_OFF_SEAT, "xhigh"],
+  ] as const)(
+    "selecting %s surfaces its alias reasoning_level as selected.reasoningLevel",
+    (selectedSeat, unhealthySeat, reasoningLevel) => {
+      seed(QWEN4_OFF_SEAT);
+      seed(QWEN4_XHIGH_SEAT);
+
+      const decision = decide(
+        baseInput({
+          agentRegistry: [QWEN4_OFF_SEAT, QWEN4_XHIGH_SEAT],
+          agentchatConfig: {
+            role_routing: {
+              headroom_weighting: true,
+              latency_weighting: false,
+            },
+            agents: [QWEN4_OFF_SEAT, QWEN4_XHIGH_SEAT].map((name) => ({
+              name,
+              roles: [ROLE],
+              pricing_mode: "api" as const,
+              api_provider: QWEN4_AA_CREATOR,
+            })),
+          },
+          aliasMap: QWEN4_ALIASES,
+          aaSnapshot: {
+            snapshot: snapshot([
+              aaModel(QWEN4_AA_CREATOR, QWEN4_AA_SLUG, {
+                evaluations: { artificial_analysis_intelligence_index: 80 },
+                median_output_tokens_per_second: 100,
+              }),
+            ]),
+            stale: false,
+            ageSeconds: 0,
+          },
+          unhealthyAgents: new Set([unhealthySeat]),
+        }),
+        dependencies(),
+      );
+
+      expect(decision.selected?.agent).toBe(selectedSeat);
+      expect(decision.selected?.reasoningLevel).toBe(reasoningLevel);
+    },
+  );
 
   test("ranked-first keeps an unsampled registry-first candidate from bypassing the priors-scored rank", () => {
     db.run("DELETE FROM agent_performance");

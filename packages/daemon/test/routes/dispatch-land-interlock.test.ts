@@ -143,12 +143,21 @@ const mockGh: DispatchLandDeps["gh"] = {
 
 const mockNow = (): Date => new Date("2026-05-08T00:04:00.000Z");
 
+// Agentic lands prepend the hook fence to merge/commit argv; these handoffs
+// carry no claim event and their seat is absent from config, so the route
+// fails closed as agentic. Strip the fence so each mock keys on the real
+// subcommand and the injected latch/throw still fires.
+function subArgs(args: string[]): string[] {
+  return args[0] === "-c" && args[1] === "core.hooksPath=/dev/null" ? args.slice(2) : args;
+}
+
 function successRunGit(handoffId: string): RunGitFn {
   let revParseCount = 0;
   return (args: string[]): Promise<GitResult> => {
-    if (args[0] === "log")
+    const cmd = subArgs(args);
+    if (cmd[0] === "log")
       return Promise.resolve({ code: 0, stdout: `feat: ${handoffId}\n`, stderr: "" });
-    if (args[0] === "rev-parse") {
+    if (cmd[0] === "rev-parse") {
       revParseCount += 1;
       return Promise.resolve({
         code: 0,
@@ -156,7 +165,7 @@ function successRunGit(handoffId: string): RunGitFn {
         stderr: "",
       });
     }
-    if (args[0] === "merge" || args[0] === "checkout" || args[0] === "commit")
+    if (cmd[0] === "merge" || cmd[0] === "checkout" || cmd[0] === "commit")
       return Promise.resolve({ code: 0, stdout: "", stderr: "" });
     return Promise.resolve({ code: 0, stdout: "", stderr: "" });
   };
@@ -195,10 +204,11 @@ describe("dispatch-land lifecycle interlock", () => {
     const makeRunGit = (handoffId: string): RunGitFn => {
       let revParseCount = 0;
       return (args): Promise<GitResult> => {
-        gitCallLog.push({ handoff: handoffId, args: [...args] });
-        if (args[0] === "log")
+        const cmd = subArgs(args);
+        gitCallLog.push({ handoff: handoffId, args: [...cmd] });
+        if (cmd[0] === "log")
           return Promise.resolve({ code: 0, stdout: `feat: ${handoffId}\n`, stderr: "" });
-        if (args[0] === "rev-parse") {
+        if (cmd[0] === "rev-parse") {
           revParseCount += 1;
           return Promise.resolve({
             code: 0,
@@ -284,12 +294,13 @@ describe("dispatch-land lifecycle interlock", () => {
 
     let revParseCount = 0;
     const blockingRunGit: RunGitFn = async (args): Promise<GitResult> => {
-      if (args[0] === "log") return { code: 0, stdout: "feat: land-1\n", stderr: "" };
-      if (args[0] === "rev-parse") {
+      const cmd = subArgs(args);
+      if (cmd[0] === "log") return { code: 0, stdout: "feat: land-1\n", stderr: "" };
+      if (cmd[0] === "rev-parse") {
         revParseCount += 1;
         return { code: 0, stdout: revParseCount === 1 ? "before\n" : "after\n", stderr: "" };
       }
-      if (args[0] === "merge" && args[1] === "--ff-only") {
+      if (cmd[0] === "merge" && cmd[1] === "--ff-only") {
         checkoutWaiting = true;
         await latch;
         return { code: 0, stdout: "", stderr: "" };
@@ -362,10 +373,11 @@ describe("dispatch-land lifecycle interlock", () => {
 
     // First land throws during merge
     const throwingRunGit: RunGitFn = (args): Promise<GitResult> => {
-      if (args[0] === "log")
+      const cmd = subArgs(args);
+      if (cmd[0] === "log")
         return Promise.resolve({ code: 0, stdout: "feat: throw-1\n", stderr: "" });
-      if (args[0] === "rev-parse") return Promise.resolve({ code: 0, stdout: "sha\n", stderr: "" });
-      if (args[0] === "merge") throw new Error("simulated git crash mid-merge");
+      if (cmd[0] === "rev-parse") return Promise.resolve({ code: 0, stdout: "sha\n", stderr: "" });
+      if (cmd[0] === "merge") throw new Error("simulated git crash mid-merge");
       return Promise.resolve({ code: 0, stdout: "", stderr: "" });
     };
 
@@ -425,12 +437,13 @@ describe("dispatch-land lifecycle interlock", () => {
 
     let revParseCount = 0;
     const blockingRunGit: RunGitFn = async (args): Promise<GitResult> => {
-      if (args[0] === "log") return { code: 0, stdout: "feat: idem\n", stderr: "" };
-      if (args[0] === "rev-parse") {
+      const cmd = subArgs(args);
+      if (cmd[0] === "log") return { code: 0, stdout: "feat: idem\n", stderr: "" };
+      if (cmd[0] === "rev-parse") {
         revParseCount += 1;
         return { code: 0, stdout: revParseCount === 1 ? "before\n" : "after\n", stderr: "" };
       }
-      if (args[0] === "merge" && args[1] === "--ff-only") {
+      if (cmd[0] === "merge" && cmd[1] === "--ff-only") {
         mergeWaiting = true;
         await mergeLatch;
         return { code: 0, stdout: "", stderr: "" };

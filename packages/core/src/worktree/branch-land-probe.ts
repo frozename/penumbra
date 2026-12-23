@@ -1,4 +1,4 @@
-import type { WorktreeCommandRunner } from "./manager.js";
+import type { WorktreeCommandRunner, WorktreeCommandRunnerOptions } from "./manager.js";
 
 interface CommandError {
   code?: number | string | null;
@@ -18,6 +18,20 @@ function extractStderr(err: unknown): string {
   return "";
 }
 
+// A child killed by its own timeout: execFile reports killed/signal and no
+// exit code. Callers on a bounded path treat this as "unlanded" so the
+// branch survives instead of being lost to a wedged git process.
+function isTimeoutKill(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  const e = err as { killed?: boolean; code?: number | string | null; signal?: string | null };
+  if (e.killed === true) return true;
+  return (e.signal === "SIGTERM" || e.signal === "SIGKILL") && e.code === null;
+}
+
+function probeOpts(cwd: string, timeoutMs?: number): WorktreeCommandRunnerOptions {
+  return { cwd, ...(timeoutMs !== undefined ? { timeout: timeoutMs } : {}) };
+}
+
 // Shared land-status probes used by branch cleanup guards. The primitive checks
 // stay conservative: unexpected exits rethrow or return "error" so callers can
 // preserve branches fail-closed.
@@ -28,11 +42,17 @@ export async function isAncestorOf(
   repoDir: string,
   candidateRef: string,
   baseRef: string,
+  timeoutMs?: number,
 ): Promise<boolean> {
   try {
-    await runner("git", ["merge-base", "--is-ancestor", candidateRef, baseRef], { cwd: repoDir });
+    await runner(
+      "git",
+      ["merge-base", "--is-ancestor", candidateRef, baseRef],
+      probeOpts(repoDir, timeoutMs),
+    );
     return true;
   } catch (err) {
+    if (isTimeoutKill(err)) throw err;
     const code = extractExitCode(err);
     if (code === 1) return false;
     throw new Error(
@@ -46,10 +66,13 @@ export async function isThreeDotDiffEmpty(
   repoDir: string,
   candidateRef: string,
   baseRef: string,
+  timeoutMs?: number,
 ): Promise<boolean> {
-  const { stdout } = await runner("git", ["diff", "--stat", `${baseRef}...${candidateRef}`], {
-    cwd: repoDir,
-  });
+  const { stdout } = await runner(
+    "git",
+    ["diff", "--stat", `${baseRef}...${candidateRef}`],
+    probeOpts(repoDir, timeoutMs),
+  );
   return stdout.trim().length === 0;
 }
 
@@ -64,22 +87,24 @@ async function classifyWithLegacyMergeTree(
   repoDir: string,
   baseRef: string,
   candidateRef: string,
+  timeoutMs?: number,
 ): Promise<BranchLandStatus> {
   try {
     const { stdout: mergeBase } = await runner(
       "git",
       ["merge-base", baseRef, candidateRef],
-      { cwd: repoDir },
+      probeOpts(repoDir, timeoutMs),
     );
     const resolvedMergeBase = mergeBase.trim();
     if (resolvedMergeBase.length === 0) return "error";
     const { stdout } = await runner(
       "git",
       ["merge-tree", resolvedMergeBase, baseRef, candidateRef],
-      { cwd: repoDir },
+      probeOpts(repoDir, timeoutMs),
     );
     return stdout.trim().length === 0 ? "landed" : "unlanded";
-  } catch {
+  } catch (err) {
+    if (isTimeoutKill(err)) throw err;
     return "error";
   }
 }
@@ -89,28 +114,37 @@ export async function classifyBranchByContent(
   repoDir: string,
   baseRef: string,
   candidateRef: string,
+  timeoutMs?: number,
 ): Promise<BranchLandStatus> {
   // Squash lands create a new commit, so the branch tip is not an ancestor of
   // main even when its tree is already present. merge-tree lets us compare the
   // in-memory merge result without touching the working tree.
   let baseTree: string;
   try {
-    const { stdout } = await runner("git", ["rev-parse", `${baseRef}^{tree}`], { cwd: repoDir });
+    const { stdout } = await runner(
+      "git",
+      ["rev-parse", `${baseRef}^{tree}`],
+      probeOpts(repoDir, timeoutMs),
+    );
     baseTree = stdout.trim();
-  } catch {
+  } catch (err) {
+    if (isTimeoutKill(err)) throw err;
     return "error";
   }
 
   try {
-    const { stdout } = await runner("git", ["merge-tree", "--write-tree", baseRef, candidateRef], {
-      cwd: repoDir,
-    });
+    const { stdout } = await runner(
+      "git",
+      ["merge-tree", "--write-tree", baseRef, candidateRef],
+      probeOpts(repoDir, timeoutMs),
+    );
     return stdout.trim() === baseTree ? "landed" : "unlanded";
   } catch (err) {
+    if (isTimeoutKill(err)) throw err;
     const code = extractExitCode(err);
     if (code === 1) return "unlanded";
     if (!isUnsupportedMergeTreeWriteTreeError(err)) return "error";
-    return await classifyWithLegacyMergeTree(runner, repoDir, baseRef, candidateRef);
+    return await classifyWithLegacyMergeTree(runner, repoDir, baseRef, candidateRef, timeoutMs);
   }
 }
 
@@ -119,16 +153,20 @@ export async function classifyBranchLandStatus(
   repoDir: string,
   candidateRef: string,
   baseRef: string,
+  timeoutMs?: number,
 ): Promise<BranchLandStatus> {
   try {
-    if (await isAncestorOf(runner, repoDir, candidateRef, baseRef)) {
+    if (await isAncestorOf(runner, repoDir, candidateRef, baseRef, timeoutMs)) {
       return "landed";
     }
-    if (await isThreeDotDiffEmpty(runner, repoDir, candidateRef, baseRef)) {
+    if (await isThreeDotDiffEmpty(runner, repoDir, candidateRef, baseRef, timeoutMs)) {
       return "landed";
     }
-    return await classifyBranchByContent(runner, repoDir, baseRef, candidateRef);
-  } catch {
+    return await classifyBranchByContent(runner, repoDir, baseRef, candidateRef, timeoutMs);
+  } catch (err) {
+    // A probe killed by its own timeout means "could not prove it landed":
+    // report unlanded so bounded callers preserve the branch fail-closed.
+    if (timeoutMs !== undefined && isTimeoutKill(err)) return "unlanded";
     return "error";
   }
 }

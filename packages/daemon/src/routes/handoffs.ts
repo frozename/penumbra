@@ -3,6 +3,7 @@ import {
   type HandoffCompletionEvidence,
   HandoffCompletionEvidenceSchema,
   HandoffFailRequestSchema,
+  type IsolationRequirement,
   POST_IMPLEMENTATION_REVIEW_RESOLVER,
 } from "@penumbra/api-contract";
 import {
@@ -19,15 +20,23 @@ import {
 import { z } from "zod";
 
 import type { DaemonServices } from "../serve.js";
+import type {
+  FleetReceiptAuthority,
+  FleetReceiptPrincipal,
+} from "../services/fleet-request-receipts.js";
 import type { ExtraWorkerConfig } from "../workers/config.js";
 
 import { getPrincipal, requireWorkerPrincipalMatch } from "../auth.js";
 import { maybeTeardownLongLivedTick } from "../long-lived/teardown.js";
+import { priorAttemptEvidence } from "../services/prior-attempt-evidence.js";
 import {
+  type CapacityGroupConcurrencyDecision,
   countProviderInFlight,
   type ProviderConcurrencyDecision,
+  recordCapacityGroupCapRefusal,
   recordProviderCapRefusal,
   recordSeatCapRefusal,
+  resolveCapacityGroupDecision,
   resolveProviderConcurrencyDecision,
   resolveSeatConcurrencyDecision,
   type SeatConcurrencyDecision,
@@ -38,13 +47,36 @@ import { admissionDrainGuardUnlessContinuation } from "./admission-drain.js";
 import { enforceRecursionDepthGuard, getNearestAgents } from "./chains.js";
 import { claimCancelRequestedResponse, completeCancelFallback } from "./handoffs-cancel.js";
 import {
+  ambientStarterRequirement,
+  type IsolationRequirementResolution,
+  isolationStateOf,
+  raisedByAmbient,
+  recordIsolationRequirement,
+  recordSessionContentProvenance,
+  resolveIsolationRequirementForServices,
+} from "./isolation-requirement.js";
+import {
   resolveSingleRoute,
   RouterHardConstraintExhaustedError,
   RoutingBiasExhaustedError,
 } from "./role-routing.js";
 import {
+  type AttributionListFilter,
+  attributionListFilterFields,
+  chainHop,
+  presentHandoff,
+  presentHandoffs,
+  readAttributionListFilter,
+  resolveHandoffAttribution,
+} from "./start-attribution.js";
+import {
+  agenticSeatLiveWorkerGateResponse,
+  agenticSeatPredicate,
+  handoffSeatRequiresDenySensitive,
   profiledLiveWorkerGateResponse,
+  scopedSeatGate,
   workerCanClaimProject,
+  workerTokenMetadataDeclaresAgentic,
   workerTokenMetadataDeclaresProfile,
   workerTokenMetadataDeclaresScratch,
 } from "./worker-profile-gate.js";
@@ -112,6 +144,10 @@ function workerDeclaresProfileEnforcement(
 // declared scratch support.
 function workerDeclaresScratchSupport(services: Services, token_hash: string): boolean {
   return workerTokenMetadataDeclaresScratch(presentingTokenMetadata(services, token_hash));
+}
+
+function workerDeclaresAgenticEnforcement(services: Services, token_hash: string): boolean {
+  return workerTokenMetadataDeclaresAgentic(presentingTokenMetadata(services, token_hash));
 }
 
 // A chain hop inherits the parent's permission profile unless the hop names
@@ -422,6 +458,46 @@ function enforceSeatConcurrencyCap(
   return { decision };
 }
 
+function groupConcurrencyCapResponse(
+  services: DaemonServices,
+  handoff_id: string,
+  worker_id: string,
+  decision: CapacityGroupConcurrencyDecision,
+  path: "precheck" | "cas_loss",
+): Response {
+  // Same retryable-status constraint as providerConcurrencyCapResponse.
+  recordCapacityGroupCapRefusal(services, { handoff_id, worker_id, decision, path });
+  return json(
+    {
+      error: {
+        code: "capacity_group_concurrency_cap",
+        message: `handoff ${handoff_id} targets capacity group ${decision.group}; the capacity group is at its in-flight dispatch cap`,
+      },
+      group: decision.group,
+      max_in_flight: decision.max_in_flight,
+      in_flight_count: decision.in_flight_count,
+    },
+    429,
+  );
+}
+
+function enforceCapacityGroupConcurrencyCap(
+  services: DaemonServices,
+  handoff: { to_agent: string },
+  handoff_id: string,
+  worker_id: string,
+): { decision: CapacityGroupConcurrencyDecision | null; response?: Response } {
+  const decision = resolveCapacityGroupDecision(services, handoff);
+  if (!decision) return { decision: null };
+  if (decision.in_flight_count >= decision.max_in_flight) {
+    return {
+      decision,
+      response: groupConcurrencyCapResponse(services, handoff_id, worker_id, decision, "precheck"),
+    };
+  }
+  return { decision };
+}
+
 function enforceClaimCaps(
   services: DaemonServices,
   handoff: { to_agent: string },
@@ -431,6 +507,7 @@ function enforceClaimCaps(
   response?: Response;
   providerDecision: ProviderConcurrencyDecision | null;
   seatDecision: SeatConcurrencyDecision | null;
+  groupDecision: CapacityGroupConcurrencyDecision | null;
 } {
   const providerCap = enforceProviderConcurrencyCap(services, handoff, handoff_id, worker_id);
   if (providerCap.response) {
@@ -438,18 +515,30 @@ function enforceClaimCaps(
       response: providerCap.response,
       providerDecision: providerCap.decision,
       seatDecision: null,
+      groupDecision: null,
     };
   }
   const seatCap = enforceSeatConcurrencyCap(services, handoff, handoff_id, worker_id);
+  if (seatCap.response) {
+    return {
+      response: seatCap.response,
+      providerDecision: providerCap.decision,
+      seatDecision: seatCap.decision,
+      groupDecision: null,
+    };
+  }
+  const groupCap = enforceCapacityGroupConcurrencyCap(services, handoff, handoff_id, worker_id);
   return {
-    response: seatCap.response,
+    response: groupCap.response,
     providerDecision: providerCap.decision,
     seatDecision: seatCap.decision,
+    groupDecision: groupCap.decision,
   };
 }
 
 function resolveCreateRoute(
   input: {
+    project_id?: string | null;
     to_role?: string | null;
     message: string;
     chain_task_type?: Parameters<typeof resolveSingleRoute>[3] | null;
@@ -467,7 +556,10 @@ function resolveCreateRoute(
           // Hints only when the profile applies: passing an object at all
           // engages the model task router (mode !== off), which must stay
           // byte-identical to legacy routing for unprofiled hops.
-          effectiveProfile === null ? undefined : { permission_profile: effectiveProfile },
+          effectiveProfile === null
+            ? undefined
+            : { permission_profile: effectiveProfile, projectId: input.project_id ?? undefined },
+          input.project_id ?? undefined,
         )
       : null;
     return { route, response: null };
@@ -527,6 +619,22 @@ function cwdOverrideGateResponse(
   return scratchBoundaryGateResponse(data, services);
 }
 
+function createGates(
+  data: {
+    isolation_requirement?: IsolationRequirement | null;
+    parent_handoff_id?: string | null;
+    conversation_id: string;
+  },
+  services: Services,
+): IsolationRequirementResolution & { response: Response | null } {
+  const parentResponse = validateParentHandoff(data, services);
+  if (parentResponse) {
+    return { requirement: null, errorResponse: parentResponse, response: parentResponse };
+  }
+  const isolation = resolveIsolationRequirementForServices(data, services);
+  return { ...isolation, response: isolation.errorResponse };
+}
+
 export async function handoffsCreateRoute(req: Request, services: Services): Promise<Response> {
   const raw = await safeJson(req);
   if (raw === null)
@@ -552,8 +660,13 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
   const draining = admissionDrainGuardUnlessContinuation(services, parsed.data.parent_handoff_id);
   if (draining) return draining;
 
-  const parentResponse = validateParentHandoff(parsed.data, services);
-  if (parentResponse) return parentResponse;
+  const gates = createGates(parsed.data, services);
+  if (gates.response) return gates.response;
+  // #713: consistent with /chains/start, the starter's ambient requirement
+  // raises the resolved requirement strongest-wins — a worker may not open an
+  // unconstrained sibling of a dispatch it holds, and neither may an MCP
+  // server running inside one via an undeclared header-less request.
+  const requirement = raisedByAmbient(gates.requirement, ambientStarterRequirement(req, services));
 
   const depthResponse = enforceRecursionDepthGuard(parsed.data, services);
   if (depthResponse) return depthResponse;
@@ -569,15 +682,21 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
   );
   if (routeResponse) return routeResponse;
   const routedAgent = route?.agent ?? parsed.data.to;
+  const scopedResponse = scopedSeatGate(services, routedAgent, parsed.data.project_id);
+  if (scopedResponse) return scopedResponse;
   const routedRole = route?.role ?? parsed.data.to_role ?? null;
   const routingTaskType = route?.taskType ?? parsed.data.chain_task_type ?? null;
 
-  const profileGateResponse = profiledDispatchGateResponse(
-    services,
-    routedAgent,
-    effectiveProfile,
-    parsed.data.project_id ?? null,
-  );
+  // read_policy seats additionally need a live worker that declared agentic
+  // enforcement: the health probe only proves model discovery, and the claim
+  // gate would refuse every candidate later.
+  const profileGateResponse =
+    profiledDispatchGateResponse(
+      services,
+      routedAgent,
+      effectiveProfile,
+      parsed.data.project_id ?? null,
+    ) ?? agenticSeatLiveWorkerGateResponse(services, routedAgent, parsed.data.project_id ?? null);
   if (profileGateResponse) return profileGateResponse;
 
   const cwdOverrideResponse = cwdOverrideGateResponse(parsed.data, services);
@@ -654,6 +773,16 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
       payload_summary: parsed.data.message.slice(0, 240),
     });
 
+    // #713: record the requirement before the row write so every surface that
+    // resolves the handoff — including one reached through a later emit — sees
+    // the same event the daemon wrote beside it.
+    recordIsolationRequirement(services, handoff_id, requirement, ts);
+    // #713 r16: the hop's conversation id is caller-supplied and names the
+    // session its content lands under; a t1 hop stamps that session's
+    // provenance like a t1 chain start does.
+    if (requirement === "t1_required") {
+      recordSessionContentProvenance(services, parsed.data.conversation_id, ts);
+    }
     services.handoffWriter.create({
       handoff_id,
       ts,
@@ -673,6 +802,12 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
       permission_profile: effectiveProfile,
       caller_cwd: resolveEffectiveCallerCwd(parsed.data, services),
       cwd_override: null,
+      // #714: hops only inherit; no caller (worker or shared) sets one here.
+      attribution: resolveHandoffAttribution(
+        services,
+        chainHop(parsed.data, parsed.data.conversation_id),
+        null,
+      ),
     });
   })();
 
@@ -867,6 +1002,7 @@ function handoffsListPendingWithStatus(
   project_id: string | null | undefined,
   services: DaemonServices,
   agentParam: string | null,
+  attributionFilter: AttributionListFilter,
 ): Response {
   const parsed = parseStatusListParam(statusParam);
   if (parsed.error) return parsed.error;
@@ -885,17 +1021,22 @@ function handoffsListPendingWithStatus(
       conversation_id: conv,
       project_id,
       to_agent: agentParam ?? undefined,
+      ...attributionListFilterFields(attributionFilter),
     });
     return json({ done });
   }
-  const handoffs = services.handoffReader
-    .listByStatus({
-      statuses: statuses as HandoffStatus[],
-      conversation_id: conv,
-      project_id,
-      to_agent: agentParam ?? undefined,
-    })
-    .map(coerceHandoffBooleans);
+  const handoffs = presentHandoffs(
+    services,
+    services.handoffReader
+      .listByStatus({
+        statuses: statuses as HandoffStatus[],
+        conversation_id: conv,
+        project_id,
+        to_agent: agentParam ?? undefined,
+      })
+      .map(coerceHandoffBooleans),
+    attributionFilter,
+  );
   return json({ handoffs });
 }
 
@@ -909,6 +1050,8 @@ export function handoffsListPendingRoute(req: Request, services: DaemonServices)
   const agentParam = url.searchParams.get("agent");
   const scopeError = validateProjectScopeQuery(projectIdParam, projectScopeParam);
   if (scopeError) return scopeError;
+  const attribution = readAttributionListFilter(url);
+  if (!attribution.ok) return attribution.response;
 
   if (agentParam === "") {
     return json({ error: { code: "validation_error", message: "agent must be non-empty" } }, 400);
@@ -932,6 +1075,7 @@ export function handoffsListPendingRoute(req: Request, services: DaemonServices)
       project_id,
       services,
       agentParam,
+      attribution.filter,
     );
   }
 
@@ -945,7 +1089,11 @@ export function handoffsListPendingRoute(req: Request, services: DaemonServices)
     to_agent: agentParam ?? undefined,
     project_id,
   };
-  const handoffs = services.handoffReader.listPending(pendingOpts).map(coerceHandoffBooleans);
+  const handoffs = presentHandoffs(
+    services,
+    services.handoffReader.listPending(pendingOpts).map(coerceHandoffBooleans),
+    attribution.filter,
+  );
   return json({ handoffs });
 }
 
@@ -965,7 +1113,7 @@ export function handoffsLatestRoute(req: Request, services: Services): Response 
       404,
     );
   }
-  return json({ handoff });
+  return json({ handoff: presentHandoff(services, handoff) });
 }
 
 export async function handoffsApproveRoute(
@@ -1077,6 +1225,7 @@ function recordClaimDispatchEvent(
   services: DaemonServices,
   handoff_id: string,
   worker_id: string,
+  posture: boolean,
 ): void {
   const claimedRoot = services.db
     .query<
@@ -1104,8 +1253,73 @@ function recordClaimDispatchEvent(
     meta: {
       root_handoff_id: claimedRoot.root_handoff_id ?? handoff_id,
       per_root_top3: perRootTop3,
+      // The posture the claim gate computed, persisted so land and fan-in
+      // staging keep the classification after the seat's config entry
+      // disappears. 1 = deny_sensitive required, 0 = explicitly plain.
+      agentic_posture: posture ? 1 : 0,
     },
   });
+}
+
+function isClaimableCasLossRow(after: HandoffRow | null): boolean {
+  return after?.status === "approved" || after?.status === "redirected";
+}
+
+function providerCapCasLossResponse(
+  services: DaemonServices,
+  handoff_id: string,
+  worker_id: string,
+  decision: ProviderConcurrencyDecision | null,
+  after: HandoffRow | null,
+): Response | null {
+  if (!decision || !isClaimableCasLossRow(after)) return null;
+  const in_flight_count = countProviderInFlight(services, decision.providerSeatNames);
+  if (in_flight_count < decision.max_in_flight) return null;
+  return providerConcurrencyCapResponse(
+    services,
+    handoff_id,
+    worker_id,
+    { ...decision, in_flight_count },
+    "cas_loss",
+  );
+}
+
+function seatCapCasLossResponse(
+  services: DaemonServices,
+  handoff_id: string,
+  worker_id: string,
+  decision: SeatConcurrencyDecision | null,
+  after: HandoffRow | null,
+): Response | null {
+  if (!decision || !isClaimableCasLossRow(after)) return null;
+  const in_flight_count = countProviderInFlight(services, [decision.seat]);
+  if (in_flight_count < decision.max_in_flight) return null;
+  return seatConcurrencyCapResponse(
+    services,
+    handoff_id,
+    worker_id,
+    { ...decision, in_flight_count },
+    "cas_loss",
+  );
+}
+
+function groupCapCasLossResponse(
+  services: DaemonServices,
+  handoff_id: string,
+  worker_id: string,
+  decision: CapacityGroupConcurrencyDecision | null,
+  after: HandoffRow | null,
+): Response | null {
+  if (!decision || !isClaimableCasLossRow(after)) return null;
+  const in_flight_count = countProviderInFlight(services, decision.memberSeatNames);
+  if (in_flight_count < decision.max_in_flight) return null;
+  return groupConcurrencyCapResponse(
+    services,
+    handoff_id,
+    worker_id,
+    { ...decision, in_flight_count },
+    "cas_loss",
+  );
 }
 
 function buildClaimConflictResponse(
@@ -1115,41 +1329,22 @@ function buildClaimConflictResponse(
   spreadDecision: ClaimSpreadDecision | null,
   providerDecision: ProviderConcurrencyDecision | null,
   seatDecision: SeatConcurrencyDecision | null,
+  groupDecision: CapacityGroupConcurrencyDecision | null,
 ): Response {
   const after = services.handoffReader.get(handoff_id);
   if (
     spreadDecision &&
-    after &&
-    (after.status === "approved" || after.status === "redirected") &&
+    isClaimableCasLossRow(after) &&
     countWorkflowGroupClaimsForWorker(services, spreadDecision.workflow_run_id, worker_id) >=
       spreadDecision.max_per_worker
   ) {
     return claimSpreadCapResponse(handoff_id, spreadDecision);
   }
-  if (providerDecision && after && (after.status === "approved" || after.status === "redirected")) {
-    const in_flight_count = countProviderInFlight(services, providerDecision.providerSeatNames);
-    if (in_flight_count >= providerDecision.max_in_flight) {
-      return providerConcurrencyCapResponse(
-        services,
-        handoff_id,
-        worker_id,
-        { ...providerDecision, in_flight_count },
-        "cas_loss",
-      );
-    }
-  }
-  if (seatDecision && after && (after.status === "approved" || after.status === "redirected")) {
-    const in_flight_count = countProviderInFlight(services, [seatDecision.seat]);
-    if (in_flight_count >= seatDecision.max_in_flight) {
-      return seatConcurrencyCapResponse(
-        services,
-        handoff_id,
-        worker_id,
-        { ...seatDecision, in_flight_count },
-        "cas_loss",
-      );
-    }
-  }
+  const capResponse =
+    providerCapCasLossResponse(services, handoff_id, worker_id, providerDecision, after) ??
+    seatCapCasLossResponse(services, handoff_id, worker_id, seatDecision, after) ??
+    groupCapCasLossResponse(services, handoff_id, worker_id, groupDecision, after);
+  if (capResponse) return capResponse;
   return json(
     {
       error: {
@@ -1167,10 +1362,19 @@ function buildClaimConflictResponse(
 // unclaimed rather than run unconstrained.
 function claimCapabilityGateResponse(
   services: DaemonServices,
-  cur: { permission_profile?: PermissionProfile | null; cwd_override?: string | null },
+  cur: Pick<
+    HandoffRow,
+    "to_agent" | "redirected_to" | "project_id" | "permission_profile" | "cwd_override"
+  >,
   workerId: string,
   tokenHash: string,
 ): Response | null {
+  const scopedResponse = scopedSeatGate(
+    services,
+    cur.redirected_to ?? cur.to_agent,
+    cur.project_id,
+  );
+  if (scopedResponse) return scopedResponse;
   if (
     cur.permission_profile !== null &&
     cur.permission_profile !== undefined &&
@@ -1204,6 +1408,21 @@ function claimCapabilityGateResponse(
       403,
     );
   }
+  if (
+    handoffSeatRequiresDenySensitive(agenticSeatPredicate(services), cur) &&
+    !workerDeclaresAgenticEnforcement(services, tokenHash)
+  ) {
+    return json(
+      {
+        error: {
+          code: "read_policy_unenforceable",
+          message: `worker '${workerId}' does not declare agentic enforcement (read_policy seat)`,
+          worker_id: workerId,
+        },
+      },
+      403,
+    );
+  }
   return null;
 }
 
@@ -1217,14 +1436,17 @@ function supportsCompletionEvidence(services: Services, handoff: HandoffRow): bo
   );
 }
 
-function claimResponse(services: Services, handoff: HandoffRow, acceptsAttempt: boolean): Response {
-  return json({
-    handoff_id: handoff.handoff_id,
-    status: "dispatched",
-    ...(acceptsAttempt && supportsCompletionEvidence(services, handoff)
-      ? { dispatch_attempt: handoff.dispatch_attempts + 1 }
-      : {}),
-  });
+// The attempt a worker must echo back in its completion evidence. Only sent to
+// a worker that asked for it, and only for handoffs whose completion can feed
+// the post-implementation review flow.
+function claimedAttemptField(
+  services: Services,
+  handoff: HandoffRow,
+  acceptsAttempt: boolean,
+): { dispatch_attempt?: number } {
+  return acceptsAttempt && supportsCompletionEvidence(services, handoff)
+    ? { dispatch_attempt: handoff.dispatch_attempts + 1 }
+    : {};
 }
 
 function claimCompatibilityResponse(
@@ -1240,10 +1462,26 @@ function claimCompatibilityResponse(
   return claimCapabilityGateResponse(services, row, workerId, tokenHash);
 }
 
+function noteFleetReceiptClaim(
+  services: DaemonServices,
+  authority: FleetReceiptAuthority | undefined,
+  principal: FleetReceiptPrincipal,
+  handoff_id: string,
+  attempt: number,
+): void {
+  try {
+    authority?.noteClaim(principal, handoff_id, attempt);
+  } catch {
+    // Receipt evidence cannot change the outcome of a committed dispatch claim.
+    services.log.warn({ handoff_id }, "failed to record fleet receipt claim");
+  }
+}
+
 export async function handoffsClaimRoute(
   req: Request,
   handoff_id: string,
   services: DaemonServices,
+  fleetReceiptAuthority?: FleetReceiptAuthority,
 ): Promise<Response> {
   const raw = await safeJson(req);
   if (raw === null)
@@ -1324,14 +1562,17 @@ export async function handoffsClaimRoute(
 
   const caps = enforceClaimCaps(services, cur, handoff_id, body.data.worker_id);
   if (caps.response) return caps.response;
-  const { providerDecision, seatDecision } = caps;
+  const { providerDecision, seatDecision, groupDecision } = caps;
 
+  const posture = handoffSeatRequiresDenySensitive(agenticSeatPredicate(services), cur);
   const won = services.handoffWriter.claimDispatch(handoff_id, body.data.worker_id, {
     workflow_run_id: spreadDecision?.workflow_run_id,
     maxWorkflowSiblingsPerWorker: spreadDecision?.max_per_worker,
     providerSeatNames: providerDecision?.providerSeatNames,
     maxProviderInFlight: providerDecision?.max_in_flight,
     maxSeatInFlight: seatDecision?.max_in_flight,
+    groupSeatNames: groupDecision?.memberSeatNames,
+    maxGroupInFlight: groupDecision?.max_in_flight,
   });
   if (!won) {
     return (
@@ -1343,12 +1584,54 @@ export async function handoffsClaimRoute(
         spreadDecision,
         providerDecision,
         seatDecision,
+        groupDecision,
       )
     );
   }
 
-  recordClaimDispatchEvent(services, handoff_id, body.data.worker_id);
-  return claimResponse(services, cur, body.data.completion_evidence === true);
+  recordClaimDispatchEvent(services, handoff_id, body.data.worker_id, posture);
+  noteFleetReceiptClaim(
+    services,
+    fleetReceiptAuthority,
+    { workerId: principal.worker_id, tokenHash: principal.token_hash },
+    handoff_id,
+    cur.dispatch_attempts + 1,
+  );
+  return json({
+    ...claimedResponseBody(services, handoff_id, cur.dispatch_attempts, posture),
+    ...claimedAttemptField(services, cur, body.data.completion_evidence === true),
+  });
+}
+
+// The claim response also states the seat's required read policy, so the
+// worker enforces the daemon's decision instead of its own (possibly stale)
+// local config: a worker that does not declare the policy fails the dispatch
+// closed rather than running the seat un-fenced. The same posture is persisted
+// on the handoff at claim time for land and fan-in staging to read back.
+function claimedResponseBody(
+  services: DaemonServices,
+  handoff_id: string,
+  priorAttempts: number,
+  requiresDenySensitive: boolean,
+): {
+  handoff_id: string;
+  status: "dispatched";
+  prior_attempt_dead?: boolean;
+  seat_read_policy?: "deny_sensitive";
+} {
+  if (priorAttempts === 0) {
+    return requiresDenySensitive
+      ? { handoff_id, status: "dispatched", seat_read_policy: "deny_sensitive" }
+      : { handoff_id, status: "dispatched" };
+  }
+  // A re-claim may adopt the prior attempt's worktree only with this proof.
+  const evidence = priorAttemptEvidence(services, handoff_id, workerHeartbeatStaleMs());
+  return {
+    handoff_id,
+    status: "dispatched",
+    prior_attempt_dead: evidence.dead,
+    ...(requiresDenySensitive ? { seat_read_policy: "deny_sensitive" as const } : {}),
+  };
 }
 
 export async function handoffsRecordBranchRoute(
@@ -1592,7 +1875,10 @@ export function handoffsGetRoute(_req: Request, handoff_id: string, services: Se
   if (!handoff) {
     return json({ error: { code: "not_found", message: `handoff ${handoff_id} not found` } }, 404);
   }
-  return json({ handoff });
+  // #713: the requirement and sub-state are not columns, so the row is
+  // completed from its dispatch events here — the same fields the list route
+  // and the SSE stream attach, through the same helper.
+  return json({ handoff: presentHandoff(services, handoff) });
 }
 
 export function handoffsStatusRoute(
@@ -1621,6 +1907,9 @@ export function handoffsStatusRoute(
       ? (row.resolution_reason.split("\n")[0]?.slice(0, 200) ?? null)
       : null;
   const reliability = buildDispatchAuditReportForHandoff(services, row);
+  // #713: additive and unset for almost every dispatch, so it is omitted rather
+  // than sent as null: the lean status shape stays byte-identical for the rest.
+  const isolationState = isolationStateOf(services, handoff_id, row.status);
 
   return json({
     handoff_id,
@@ -1631,6 +1920,7 @@ export function handoffsStatusRoute(
     started_at,
     resolved_at,
     latency_seconds,
+    ...(isolationState === null ? {} : { isolation_state: isolationState }),
     reliability: {
       status: reliability.status,
       trustworthy: reliability.trustworthy,
@@ -1638,6 +1928,56 @@ export function handoffsStatusRoute(
       summary: reliability.summary,
     },
   });
+}
+
+/**
+ * A re-claim of a requeued handoff failed because the prior attempt's
+ * worktree is still in use (or the prior attempt was not proven dead). If
+ * that prior attempt's session is still reporting, the requeue was a false
+ * positive: give the dispatch back to the worker that held the prior attempt
+ * (the `from_worker_id` of the latest `worker.recovery.requeued`) instead of
+ * failing work that is still running. Only activity reported after the
+ * requeue counts as live, and the reclaimer itself is never the target.
+ */
+function readoptLivePriorAttempt(
+  services: Services,
+  handoff_id: string,
+  reason: string,
+  reclaimerWorkerId: string | undefined,
+  ts: string,
+): boolean {
+  if (reclaimerWorkerId === undefined) return false;
+  if (!reason.includes("worktree_in_use_by_prior_attempt")) return false;
+  const evidence = priorAttemptEvidence(services, handoff_id, workerHeartbeatStaleMs());
+  if (evidence.prior_worker_id === null || evidence.last_activity_ts === null) return false;
+  // Never hand the dispatch back to the worker that is re-claiming it: when
+  // a seat restarted under the same worker id, that worker is not running the
+  // prior attempt, and the row would sit dispatched with nothing recovering it.
+  if (evidence.prior_worker_id === reclaimerWorkerId) return false;
+  const priorWorkerId = evidence.prior_worker_id;
+  const won = services.handoffWriter.readoptDispatchedByPriorWorker(
+    handoff_id,
+    reclaimerWorkerId,
+    priorWorkerId,
+  );
+  if (!won) return false;
+  services.dispatchEventLog.record({
+    handoff_id,
+    worker_id: priorWorkerId,
+    source: "daemon",
+    kind: "watchdog.readopted_live_prior_attempt",
+    ts,
+    meta: {
+      prior_worker_id: priorWorkerId,
+      reclaim_worker_id: reclaimerWorkerId,
+      prior_last_activity_ts: evidence.last_activity_ts,
+    },
+  });
+  services.log.warn(
+    { handoff_id, prior_worker_id: priorWorkerId, reclaim_worker_id: reclaimerWorkerId },
+    "re-claim found the prior attempt still live; handed the dispatch back to it",
+  );
+  return true;
 }
 
 export async function handoffsFailRoute(
@@ -1686,6 +2026,15 @@ export async function handoffsFailRoute(
   }
 
   const ts = services.clock().toISOString();
+  const readopted = readoptLivePriorAttempt(
+    services,
+    handoff_id,
+    body.data.reason,
+    expected_worker_id,
+    ts,
+  );
+  if (readopted) return json({ handoff_id, status: "dispatched" });
+
   const won = services.handoffWriter.markFailed(handoff_id, {
     reason: body.data.reason,
     ts,

@@ -167,24 +167,24 @@ describe("makeCliSpawnAdapter", () => {
   test("dispatch applies the transform to the spawned stdout", async () => {
     const adapter = makeCliSpawnAdapter(
       "codex-cli",
-      { command: "sh", args: ["-c", "printf hello"] },
+      { command: "cat" },
       [],
       (t) => t.toUpperCase(),
       null,
     );
-    const out = await adapter.dispatch(makeInput());
+    const out = await adapter.dispatch(makeInput({ prompt: "hello" }));
     expect(out.text).toBe("HELLO");
   });
 
   test("dispatchStream yields raw lowercase deltas and a transformed done text", async () => {
     const adapter = makeCliSpawnAdapter(
       "codex-cli",
-      { command: "sh", args: ["-c", "printf hello"] },
+      { command: "cat" },
       [],
       (t) => t.toUpperCase(),
       null,
     );
-    const events = await collect(adapter.dispatchStream!(makeInput()));
+    const events = await collect(adapter.dispatchStream!(makeInput({ prompt: "hello" })));
     const deltas = events.filter(
       (e): e is Extract<DispatchEvent, { type: "delta" }> => e.type === "delta",
     );

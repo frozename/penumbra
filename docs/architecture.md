@@ -163,11 +163,27 @@ Penumbra speaks to heterogeneous agents through a single adapter interface in `p
 
 The adapter abstraction is what lets the dispatch lifecycle (handoff row → worktree → events → land) be identical regardless of which agent ran the work: the daemon and core machinery never know whether the agent was a local Qwen behind `openai-compat-http` or Claude over `claude-cli`. The live fleet roster (which concrete agents exist, their tags, timeouts, and routing metadata) is configuration, not code — it lives in `~/.config/penumbra/agents.yaml` and `routing.yaml`, as described in [`AGENTS.md`](../AGENTS.md#cross-agent-doc-center).
 
+### Remote OpenCode providers on stdio-acp seats
+
+A quiet ACP subprocess can still emit worker heartbeats while its connection to a remote model is dead. For OpenCode 1.18.26, set a read deadline in the existing provider's `options` in the OpenCode configuration loaded by the seat. Keep its other options, including the endpoint. For example, this fragment allows three minutes per pending SSE read.
+
+```json
+{
+  "chunkTimeout": 180000
+}
+```
+
+Choose a value above the longest expected gap between chunks, including the first read after headers during cold starts, and below the seat's `requestTimeoutMs`. [OpenCode 1.18.26's provider implementation](https://github.com/anomalyco/opencode/blob/v1.18.26/packages/opencode/src/provider/provider.ts) aborts a stalled read with `SSE read timed out`. Any chunk, including a keepalive, can satisfy the read. The timer starts only after an event-stream response arrives. The separate `headerTimeout` bounds the wait for headers and `timeout` bounds the entire request, including healthy streaming. All three values are in milliseconds.
+
+OpenCode may retry a failed stream inside one ACP turn. With OpenCode 1.18.26 and a loopback test provider, a 400 ms read deadline closed four stalled HTTP streams in 401–463 ms each. New requests continued for more than 16 seconds without a terminal ACP response. Streams sending a chunk every 120 ms completed in about a second. Treat this setting as a limit on an individual read. Keep a separate worker inactivity deadline and distinguish HTTP attempts from worker retries when inspecting logs.
+
+Before rollout, use a disposable provider fixture that sends headers and one SSE chunk, then holds the stream open. Check that the read fails at the configured deadline and that a stream with shorter gaps can run longer than that deadline. Check the worker timeline for `agent.turn_retry` if the worker retries. Its redacted error class reflects the error received over ACP. A worker-detected no-wire stall gets at most one retry. A provider timeout can surface as a different error class. The handoff claim count does not count these attempts.
+
 ## Background layer: sweepers and reactors
 
 The daemon runs a set of periodic background workers via the core supervisor. The reliability-relevant ones (`packages/daemon/src/sweepers`):
 
-- **`stale-handoff` sweeper** — event-aware. Per-task-class threshold (e.g. `debug_diagnose`/`review_adversarial` 45 min, `implement_substantial` 90 min, `smoke_test` 10 min; default 30 min) **and** ≥ 5 min idle since the last `dispatch_events` row → force-fail with `reason: stale_force_resolve`. A session that is still emitting events is never force-killed. A force-fail sends the worker a cancel (a best-effort live cancel, sent like `POST /conversations/:id/cancel`), but the provider slot stays held while the session drains. An opt-in liveness deferral (`PENUMBRA_STALE_SWEEP_LIVENESS_CHECK=1`, bounded by `PENUMBRA_STALE_SWEEP_MAX_ALIVE_GRACE_MS`) also exists. Both are described in [`AGENTS.md`](../AGENTS.md) under "Dispatch reliability".
+- **`stale-handoff` sweeper** — event-aware. Per-task-class threshold (e.g. `debug_diagnose`/`review_adversarial` 45 min, `implement_substantial` 90 min, `smoke_test` 10 min; default 30 min) **and** ≥ 5 min idle since the last `dispatch_events` row → force-fail with `reason: stale_force_resolve`. The age is measured from daemon-recorded dispatch-start evidence rather than handoff creation, so queue time does not consume the running budget. Before the liveness hard bound, a session that is still emitting events is not force-killed. A force-fail sends the worker a cancel (a best-effort live cancel, sent like `POST /conversations/:id/cancel`), but the provider slot stays held while the session drains. Liveness deferral is on by default (`PENUMBRA_STALE_SWEEP_LIVENESS_CHECK`; set `0`, `false`, or `no` to disable) and is hard-bounded by `PENUMBRA_STALE_SWEEP_MAX_ALIVE_GRACE_MS` (default 4 h). Both are described in [`AGENTS.md`](../AGENTS.md) under "Dispatch reliability".
 - **`handoff-sweeper`** — TTL-based, also event-aware. A `dispatched` handoff past its task-class TTL with no events in the window is marked `expired`. Streaming dispatches survive wall-clock-only thresholds.
 - **`worktree-gc`** — every 30 min, removes worktrees whose handoff has been terminal for > 2 h, emitting `worktree.gc` events for forensics. Tunable via `PENUMBRA_WORKTREE_GC_INTERVAL_MS` / `PENUMBRA_WORKTREE_GC_GRACE_MS`. (The `dispatch_land` success path also tears down inline.)
 - **`reconciler-sweep`** — every 30 min, closes GitHub PRs whose handoff terminated.

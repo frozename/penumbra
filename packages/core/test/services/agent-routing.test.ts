@@ -1,10 +1,18 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, spyOn, test } from "bun:test";
 
-import { loadSqliteVec, migrate, resolveBiasEffect, routeAgent } from "@src/index.js";
+import {
+  isUnderCooldown,
+  loadSqliteVec,
+  migrate,
+  readSubscriptionPressure,
+  resolveBiasEffect,
+  routeAgent,
+} from "@src/index.js";
 import type { RoutingBias } from "@src/readers/routing-bias.js";
 import type { AgentRankOutput } from "@src/schemas/agent-performance.js";
 import type { RouteAgentInput, RouteAgentOutput } from "@src/services/agent-routing.js";
+import { SUCCESS_OUTCOME_VALUES } from "@src/services/agent-routing.js";
 import { AgentPerformanceWriter } from "@src/writers/agent-performance.js";
 
 if (process.platform === "darwin") {
@@ -1120,6 +1128,153 @@ describe("routeAgent", () => {
     });
   });
 
+  describe("quota cooldown routing (#298)", () => {
+    test("a two-hour-old future-reset cooldown excludes google until the reset passes", () => {
+      const observedAt = new Date(NOW.getTime() - 2 * 60 * 60 * 1000).toISOString();
+      db.prepare(
+        `
+        INSERT INTO t0_events (
+          event_id, ts, ingest_ts, source, user_id, machine_id,
+          event_type, lane, provider, payload_json
+        ) VALUES (?, ?, ?, 'agentchat', 'u', 'm', 'rate-limit-snapshot', 'cli-subscription', ?, ?)
+      `,
+      ).run(
+        "google-quota-cooldown",
+        observedAt,
+        observedAt,
+        "google",
+        JSON.stringify({
+          window_label: "quota",
+          model: null,
+          used_pct: 100,
+          resets_at: NOW.getTime() / 1000 + 5 * 60 * 60,
+          source_kind: "cooldown",
+        }),
+      );
+
+      const agentchatConfig = {
+        agents: [
+          {
+            name: "gemini-flash",
+            roles: ["reviewer"],
+            pricing_mode: "subscription",
+            subscription_provider: "google",
+          },
+          { name: "codex", roles: ["reviewer"], api_provider: "openai" },
+        ],
+      };
+      const routeFor = (now: Date): RouteAgentOutput =>
+        routeAgent({
+          db,
+          detail: "single",
+          role: "reviewer",
+          message: "Implementation Plan",
+          agentchatConfig,
+          roleExplorationPolicy: "ranked-first",
+          applyPressure: readSubscriptionPressure(db, { now: () => now }),
+          now,
+        });
+
+      const control = routeAgent({
+        db,
+        detail: "single",
+        role: "reviewer",
+        message: "Implementation Plan",
+        agentchatConfig,
+        roleExplorationPolicy: "ranked-first",
+        now: NOW,
+      });
+      expect(control.detail).toBe("single");
+      if (control.detail !== "single") return;
+      expect(control.route?.agent).toBe("gemini-flash");
+
+      const beforeReset = routeFor(NOW);
+      expect(beforeReset.detail).toBe("single");
+      if (beforeReset.detail !== "single") return;
+      expect(beforeReset.route?.agent).toBe("codex");
+
+      const afterResetAt = new Date(NOW.getTime() + 6 * 60 * 60 * 1000);
+      const afterReset = routeFor(afterResetAt);
+      expect(afterReset.detail).toBe("single");
+      if (afterReset.detail !== "single") return;
+      expect(afterReset.route?.agent).toBe("gemini-flash");
+    });
+
+    // A stale (resets_at null, aged out) or expired (resets_at in the past)
+    // cooldown is listed in warnings, so buildPressureExcludedKeys excludes it
+    // and the cooldown must fail open, exactly like soft pressure does.
+    const cooldownPressure = (
+      resetsAt: number | null,
+      code: "stale_snapshot" | "expired_window" | null,
+    ): NonNullable<RouteAgentInput["applyPressure"]> => ({
+      snapshots: [
+        {
+          provider: "google",
+          window_label: "quota",
+          model: null,
+          used_pct: 100,
+          resets_at: resetsAt,
+          observed_at: new Date(NOW.getTime() - 2 * 60 * 60 * 1000).toISOString(),
+          source_kind: "cooldown",
+        },
+      ],
+      warnings: code
+        ? [{ code, provider: "google", window_label: "quota", model: null, age_seconds: 7200 }]
+        : [],
+    });
+    const failOpenCases = [
+      { label: "stale (resets_at null)", resetsAt: null, code: "stale_snapshot" as const },
+      {
+        label: "expired (resets_at in the past)",
+        resetsAt: NOW.getTime() / 1000 - 60,
+        code: "expired_window" as const,
+      },
+    ];
+
+    test("an unflagged cooldown snapshot is under cooldown (control)", () => {
+      expect(isUnderCooldown("google", cooldownPressure(null, null))).toBe(true);
+    });
+
+    for (const { label, resetsAt, code } of failOpenCases) {
+      test(`a ${label} cooldown fails open in isUnderCooldown`, () => {
+        expect(isUnderCooldown("google", cooldownPressure(resetsAt, code))).toBe(false);
+      });
+
+      test(`a ${label} cooldown keeps the no-pressure chooseSingle order`, () => {
+        const agentchatConfig = {
+          agents: [
+            {
+              name: "gemini-flash",
+              roles: ["reviewer"],
+              pricing_mode: "subscription" as const,
+              subscription_provider: "google",
+            },
+            { name: "codex", roles: ["reviewer"], api_provider: "openai" },
+          ],
+        };
+        const routeWith = (applyPressure?: RouteAgentInput["applyPressure"]): RouteAgentOutput =>
+          routeAgent({
+            db,
+            detail: "single",
+            role: "reviewer",
+            message: "Implementation Plan",
+            agentchatConfig,
+            roleExplorationPolicy: "ranked-first",
+            ...(applyPressure ? { applyPressure } : {}),
+            now: NOW,
+          });
+
+        const control = routeWith();
+        const pressured = routeWith(cooldownPressure(resetsAt, code));
+        expect(control.detail).toBe("single");
+        expect(pressured.detail).toBe("single");
+        if (control.detail !== "single" || pressured.detail !== "single") return;
+        expect(control.route?.agent).toBe("gemini-flash");
+        expect(pressured.route).toEqual(control.route);
+      });
+    }
+  });
+
   test("stale >=90% snapshot does NOT exclude the provider's candidate (fail-open in routeAgent single)", () => {
     // Defect regression: a stale 100% snapshot for provider 'sakana' must
     // NOT hard-exclude sakana-backed agents. The scorer keys stale snapshots
@@ -1450,6 +1605,152 @@ describe("routeAgent", () => {
     expect(summaryAgent.gate_verdict_coverage).toBeCloseTo(1.0, 6);
     expect(summaryAgent.success_rate).toBeCloseTo(rankAgent.success_rate, 6);
     expect(summaryAgent.gate_verdict_coverage).toBeCloseTo(rankAgent.gate_verdict_coverage, 6);
+  });
+
+  test("cancelled reconciliation scores like a neutral outcome in rank and summary", () => {
+    const writer = new AgentPerformanceWriter(db);
+    for (const outcome of ["cancelled", "no_changes"] as const) {
+      writer.upsert({
+        performance_id: `neutral-${outcome}`,
+        handoff_id: `h-${outcome}`,
+        conversation_id: `c-${outcome}`,
+        agent_name: outcome,
+        outcome,
+        ts: "2026-04-30T12:00:00Z",
+        project_id: "proj",
+        task_type: "implement_substantial",
+        rounds: 1,
+        smoke_pass: "n/a",
+        reviewer_findings: 0,
+        maestro_score: null,
+        cost_usd: null,
+        tokens_used: null,
+        latency_ms: 1000,
+        source: "manual_seed",
+        notes: null,
+        metadata_json: "{}",
+      });
+    }
+    const rank = routeAgent({
+      db,
+      detail: "rank",
+      taskType: "implement_substantial",
+      includeNeutral: true,
+      now: NOW,
+    });
+    const cancelled = findCandidate(rank, "cancelled");
+    const unchanged = findCandidate(rank, "no_changes");
+    expect(cancelled.score).toBeCloseTo(unchanged.score, 8);
+    expect(cancelled.failures).toBe(0);
+    expect(cancelled.neutral).toBe(1);
+    const summary = routeAgent({
+      db,
+      detail: "summary",
+      taskType: "implement_substantial",
+      includeNeutral: false,
+      now: NOW,
+    });
+    if (summary.detail !== "summary") throw new Error("expected summary");
+    expect(summary.recommendations.find((row) => row.agent_name === "cancelled")).toBeUndefined();
+  });
+
+  test("red_confirmed is a successful outcome", () => {
+    // Kills removing red_confirmed from SUCCESS_OUTCOME_VALUES.
+    expect(SUCCESS_OUTCOME_VALUES).toContain("red_confirmed");
+  });
+
+  test("red_confirmed receives the same in-memory outcome score as merged", () => {
+    // Kills removing the red_confirmed case from rowOutcomeScore.
+    const writer = new AgentPerformanceWriter(db);
+    const baseRow = {
+      project_id: "proj",
+      task_type: "implement_substantial" as const,
+      rounds: 1,
+      smoke_pass: "y" as const,
+      reviewer_findings: 0,
+      maestro_score: null,
+      cost_usd: null,
+      tokens_used: null,
+      latency_ms: 1000,
+      source: "manual_seed" as const,
+      notes: null,
+      metadata_json: "{}",
+    };
+    for (const [agentName, outcome] of [
+      ["red-score", "red_confirmed"],
+      ["merged-score", "merged"],
+    ] as const) {
+      writer.upsert({
+        ...baseRow,
+        performance_id: `${agentName}-row`,
+        ts: "2026-04-30T10:00:00Z",
+        handoff_id: `${agentName}-handoff`,
+        conversation_id: `${agentName}-conversation`,
+        agent_name: agentName,
+        outcome,
+      });
+    }
+
+    const out = routeAgent({
+      db,
+      detail: "rank",
+      taskType: "implement_substantial",
+      since: "2026-04-29T00:00:00Z",
+      agentRegistry: ["red-score", "merged-score"],
+      now: NOW,
+    });
+
+    expect(findCandidate(out, "red-score").score).toBe(findCandidate(out, "merged-score").score);
+  });
+
+  test("SQL summary counts red_confirmed as a success like in-memory rank", () => {
+    // Kills removing red_confirmed from SUCCESS_OUTCOME_VALUES used by SQL.
+    const writer = new AgentPerformanceWriter(db);
+    writer.upsert({
+      performance_id: "red-confirmed-sql",
+      ts: "2026-04-30T10:00:00Z",
+      handoff_id: "red-confirmed-sql-handoff",
+      conversation_id: "red-confirmed-sql-conversation",
+      project_id: "proj",
+      agent_name: "red-confirmed-sql-agent",
+      task_type: "implement_substantial",
+      outcome: "red_confirmed",
+      rounds: 1,
+      smoke_pass: "y",
+      reviewer_findings: 0,
+      maestro_score: null,
+      cost_usd: null,
+      tokens_used: null,
+      latency_ms: 1000,
+      source: "manual_seed",
+      notes: null,
+      metadata_json: "{}",
+    });
+
+    const rankOut = routeAgent({
+      db,
+      detail: "rank",
+      taskType: "implement_substantial",
+      since: "2026-04-29T00:00:00Z",
+      agentRegistry: ["red-confirmed-sql-agent"],
+      now: NOW,
+    });
+    const summaryOut = routeAgent({
+      db,
+      detail: "summary",
+      taskType: "implement_substantial",
+      windowDays: 30,
+      agentRegistry: ["red-confirmed-sql-agent"],
+      now: NOW,
+    });
+    if (summaryOut.detail !== "summary") throw new Error("expected summary");
+
+    const summaryAgent = summaryOut.recommendations.find(
+      (candidate) => candidate.agent_name === "red-confirmed-sql-agent",
+    );
+    expect(summaryAgent).toBeDefined();
+    expect(summaryAgent?.success_rate).toBe(1);
+    expect(findCandidate(rankOut, "red-confirmed-sql-agent").success_rate).toBe(1);
   });
 
   test("environment-failure rows do not count as routing failures or success-rate samples", () => {

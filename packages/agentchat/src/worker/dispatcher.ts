@@ -33,10 +33,27 @@ export interface DispatcherHandoff {
   isolated_install?: boolean | null;
   chain_task_type?: string | null;
   resolved_by?: string | null;
+  /** From the claim response on a re-claim; see WorkerDispatcherDeps.claim. */
+  prior_attempt_dead?: boolean | null;
+  /** The seat's required read policy from the claim response; see
+   *  WorkerDispatcherDeps.claim. The worker enforces it fail-closed. */
+  seat_read_policy?: "deny_sensitive" | null;
 }
 
 export interface WorkerDispatcherDeps<H extends DispatcherHandoff = DispatcherHandoff> {
-  claim: (handoff_id: string) => Promise<{ status: string; dispatch_attempt?: number }>;
+  /**
+   * `prior_attempt_dead` is set on a re-claim of a requeued handoff: the
+   * daemon's proof that the prior attempt is gone, required before the
+   * worktree manager adopts that attempt's worktree.
+   */
+  claim: (handoff_id: string) => Promise<{
+    status: string;
+    prior_attempt_dead?: boolean;
+    /** The seat's required read policy, per the daemon's claim gate. */
+    seat_read_policy?: "deny_sensitive";
+    /** The claimed dispatch attempt, echoed back in completion evidence. */
+    dispatch_attempt?: number;
+  }>;
   dispatch: (
     handoff: H,
     onChunk: (delta: string) => void,
@@ -229,6 +246,14 @@ const POST_TURN_PROGRESS_TIMEOUT_MS = 5_000;
 const PROGRESS_BUFFER_MAX_BYTES = 16_384;
 const PROGRESS_BUFFER_MAX_CHUNKS = 64;
 const PROGRESS_BUFFER_TRUNCATION_MARKER = "[... truncated progress ...]\n";
+
+// #261: fail root worktree turns that end with no tool calls and no worktree change.
+const NO_PROGRESS_ERROR = "no_progress: turn ended with no tool calls and no worktree change";
+const TEXT_ONLY_TASK_TYPES: ReadonlySet<string> = new Set([
+  "smoke_test",
+  "health_check",
+  "plan_refine",
+]);
 
 function defaultDelay(ms: number): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -447,15 +472,65 @@ function emitClaimRetryEvent(
   });
 }
 
+interface ClaimOutcome {
+  ok: true;
+  priorAttemptDead?: boolean;
+  seatReadPolicy?: "deny_sensitive";
+  attempt?: number;
+}
+
+// The claim response contract only knows 'deny_sensitive'. A present but
+// unrecognized value means the daemon's fence cannot be verified; the caller
+// fails the dispatch closed instead of running un-fenced.
+function unrecognizedReadPolicy(claimed: { seat_read_policy?: "deny_sensitive" }): string | null {
+  const policy: unknown = claimed.seat_read_policy;
+  if (policy === undefined || policy === "deny_sensitive") return null;
+  if (typeof policy === "string") return policy;
+  return "non-string value";
+}
+
+async function failClaimClosedOnUnknownReadPolicy(
+  deps: WorkerDispatcherDeps,
+  handoff: DispatcherHandoff,
+  policy: string,
+): Promise<void> {
+  const reason = `unrecognized seat_read_policy in claim response: ${policy}`;
+  deps.log.warn({ handoff_id: handoff.handoff_id, seat_read_policy: policy }, reason);
+  try {
+    await deps.markFailed(handoff.handoff_id, reason);
+  } catch (err: unknown) {
+    deps.log.debug(
+      { handoff_id: handoff.handoff_id, err: String(err) },
+      "markFailed after unrecognized seat_read_policy also failed; marking retryable",
+    );
+    deps.onClaimRetryable?.(handoff.handoff_id);
+  }
+}
+
 async function attemptClaim(
   deps: WorkerDispatcherDeps,
   handoff: DispatcherHandoff,
   claimRetryState: Map<string, ClaimRetryEntry>,
-): Promise<{ ok: true; attempt?: number } | { ok: false }> {
+): Promise<ClaimOutcome | { ok: false }> {
   try {
-    const { dispatch_attempt } = await deps.claim(handoff.handoff_id);
+    const claimed = await deps.claim(handoff.handoff_id);
     claimRetryState.delete(handoff.handoff_id);
-    return { ok: true, attempt: dispatch_attempt };
+    const attempt = claimed.dispatch_attempt;
+    const unrecognized = unrecognizedReadPolicy(claimed);
+    if (unrecognized !== null) {
+      await failClaimClosedOnUnknownReadPolicy(deps, handoff, unrecognized);
+      return { ok: false };
+    }
+    return {
+      ok: true,
+      ...(typeof claimed.prior_attempt_dead === "boolean"
+        ? { priorAttemptDead: claimed.prior_attempt_dead }
+        : {}),
+      ...(claimed.seat_read_policy === "deny_sensitive"
+        ? { seatReadPolicy: claimed.seat_read_policy }
+        : {}),
+      ...(attempt !== undefined && Number.isSafeInteger(attempt) && attempt > 0 ? { attempt } : {}),
+    };
   } catch (err: unknown) {
     const status = err instanceof PenumbraHttpError ? err.status : null;
     const isTerminal = status !== null && isTerminalHttpStatus(status);
@@ -814,6 +889,30 @@ function finalTextOf(result: DispatchHandoffResult | null): string | null {
   return typeof result?.text === "string" ? result.text : null;
 }
 
+// #261: fail root worktree turns that end with no tool calls and no worktree change.
+// Scope: root hop (hop_idx === 0), worktree dispatch (use_worktree === true),
+// an adapter that reports tool_calls in meta. Text-only exemptions:
+// smoke_test, health_check, plan_refine. Note: review_adversarial and
+// debug_diagnose are NOT exempt — #261 was a review that ran no commands.
+// Known limitation: an untyped text-only worktree answer with zero tools on
+// opencode-acp is failed; later hops are never relabelled.
+function isNoProgressTurn(handoff: DispatcherHandoff, ctx: DispatchLifecycleContext): boolean {
+  const snap = snapshotOrNull(ctx.snapshot);
+  // Exempt task types skip the no-progress check entirely.
+  if (TEXT_ONLY_TASK_TYPES.has(handoff.chain_task_type ?? "")) {
+    return false;
+  }
+  if (
+    ctx.outcome.status !== "ok" ||
+    handoff.use_worktree !== true ||
+    (handoff.hop_idx ?? 0) !== 0 ||
+    ctx.outcome.result?.meta?.tool_calls !== 0
+  ) {
+    return false;
+  }
+  return snap.worktreeChanged === false && snap.dirty !== true && snap.committed !== true;
+}
+
 async function handleHopCompletion(
   deps: WorkerDispatcherDeps,
   handoff: DispatcherHandoff,
@@ -823,17 +922,26 @@ async function handleHopCompletion(
   if (!result.terminatedReason) {
     return;
   }
-  const reason = reasonForTerminated(result.terminatedReason);
-  await postTurnProgress(deps, handoff.handoff_id, {
-    type: "chain-end",
-    chain_id: handoff.conversation_id,
-    reason,
-    ...(result.terminalError ? { error: result.terminalError } : {}),
-  });
   // Capture the worktree snapshot here so it's available to onChainEnd hooks.
   // Memoised — the finally block reuses the same value when emitting
   // dispatch.end so the probe runs at most once per dispatch.
   await captureSnapshotOnce(deps, handoff, ctx.snapshot);
+  let reason = reasonForTerminated(result.terminatedReason);
+  if (reason === "completed" && isNoProgressTurn(handoff, ctx)) {
+    ctx.outcome.status = "error";
+    ctx.outcome.errorText = NO_PROGRESS_ERROR;
+    reason = "error";
+  }
+  await postTurnProgress(deps, handoff.handoff_id, {
+    type: "chain-end",
+    chain_id: handoff.conversation_id,
+    reason,
+    ...(reason === "error" && ctx.outcome.errorText
+      ? { error: ctx.outcome.errorText }
+      : result.terminalError
+        ? { error: result.terminalError }
+        : {}),
+  });
   // onChainEnd sees the pre-autocommit state (the trigger that caused the
   // recovery). dispatch.end meta later reflects the post-autocommit state
   // because the finally block re-reads ctx.snapshot, which maybeAutocommit
@@ -1338,7 +1446,17 @@ async function handleOne(state: DispatcherState, handoff: DispatcherHandoff): Pr
       },
     };
     state.currentProgress = ctx.progress;
-    await runDispatchLifecycle(state.deps, handoff, ctx);
+    await runDispatchLifecycle(
+      state.deps,
+      {
+        ...handoff,
+        ...(claim.priorAttemptDead === undefined
+          ? {}
+          : { prior_attempt_dead: claim.priorAttemptDead }),
+        ...(claim.seatReadPolicy === undefined ? {} : { seat_read_policy: claim.seatReadPolicy }),
+      },
+      ctx,
+    );
   } finally {
     state.currentProgress = null;
     state.activeAborts.delete(handoff.conversation_id);

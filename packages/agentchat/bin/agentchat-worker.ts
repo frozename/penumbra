@@ -55,6 +55,7 @@ import { runWorkerBoot } from "../src/worker-boot.js";
 import { resolveWorkerId } from "../src/worker-id.js";
 import {
   autocommitOnChainEnd,
+  autocommitRequiresAgentic,
   type AutocommitResult,
 } from "../src/worker/autocommit-on-chain-end.js";
 import {
@@ -69,12 +70,24 @@ import {
   WORKER_CODE_STALENESS_CHECK_INTERVAL_MS,
 } from "../src/worker/code-staleness.js";
 import { handleAgentchatReload } from "../src/worker/config-reload.js";
+import { dispatchTurnContext } from "../src/worker/continuation-replay.js";
 import { runWorkerControlListener } from "../src/worker/control-listener.js";
-import { type DiscordNotificationEvent, renderDiscordEvent } from "../src/worker/discord-events.js";
+import {
+  type DiscordNotificationEvent,
+  mergeResultDiscordStatus,
+  renderDiscordEvent,
+} from "../src/worker/discord-events.js";
 import { postToDiscord } from "../src/worker/discord-notifier.js";
 import { createDiscordRateLimiter } from "../src/worker/discord-rate-limit.js";
+import { buildDispatchExecutorOptions } from "../src/worker/dispatch-executor.js";
 import { buildDispatchHandoffInput } from "../src/worker/dispatch-handoff-input.js";
-import { assertProfileDispatchSeat } from "../src/worker/dispatch-profile-gate.js";
+import {
+  assertAgenticDispatchIsolation,
+  assertAgenticTrustPosture,
+  assertDaemonRequiredReadPolicy,
+  assertProfileDispatchSeat,
+  assertSeatReadPolicySupported,
+} from "../src/worker/dispatch-profile-gate.js";
 import { createWorkerDispatcher } from "../src/worker/dispatcher.js";
 import { DispatchEventQueue } from "../src/worker/event-queue.js";
 import { startEventSource } from "../src/worker/event-source.js";
@@ -100,14 +113,16 @@ import {
 } from "../src/worker/permission-event-source.js";
 import { createPrewarmLoop, type PrewarmLoop } from "../src/worker/prewarm-loop.js";
 import { computePrewarmTargets, type PrewarmTarget } from "../src/worker/prewarm-targets.js";
-import { resolveDispatchCwd } from "../src/worker/project-cwd.js";
+import { resolveDispatchCwdWithReload } from "../src/worker/project-cwd.js";
 import { WorkerProjectRegistry } from "../src/worker/project-registry.js";
 import { RecallEnricher } from "../src/worker/recall-enricher.js";
-import { resolveSandboxConfig } from "../src/worker/sandbox-config.js";
+import { createAgentchatWorkerRemoteHeavy } from "../src/worker/remote-heavy-wiring.js";
 import {
   resolveScratchDispatch,
   type ScratchDispatchResolution,
 } from "../src/worker/scratch-dispatch.js";
+import { cleanStaleShadowSnapshots } from "../src/worker/shadow-snapshot.js";
+import { shardPilotSummary } from "../src/worker/shard-pilot-evidence.js";
 import { createWorkerShutdown } from "../src/worker/shutdown.js";
 import {
   buildRetryPayloadOrNull,
@@ -247,6 +262,11 @@ const workerMetadata = {
   // cwd_override rows to workers that never declared this.
   supports_scratch_worktrees: true,
   supports_completion_evidence: true,
+  // This build implements the delegated sensitive-read gate (read_policy
+  // seats): worktree isolation, git-metadata write fence, and the calibrated
+  // content scanner. The daemon claim gate keeps read_policy seats away from
+  // workers that never declared it.
+  agentic_enforcement: true,
 };
 const workerBoot = await runWorkerBoot({
   client,
@@ -262,7 +282,11 @@ const eventQueue = new DispatchEventQueue({
 const settings = SettingsDefaults.build({ env: process.env, input: {} });
 // Memory-capped job scopes + admission (penumbra#250): probe systemd-run once
 // before any job spawns, and gate claims / heavy reconciler stages on memory.
-const jobResources = await setupWorkerJobResources(log);
+const jobResources = await setupWorkerJobResources(log, {
+  onTimeout: (event) => {
+    eventQueue.enqueue({ ...event, worker_id: workerId });
+  },
+});
 const projectRegistry = new WorkerProjectRegistry(undefined, (msg) => {
   log.warn({ worker_id: workerId }, msg);
 });
@@ -455,26 +479,6 @@ async function maybePostDiscordChainEnd(handoff: HandoffRow, reason: string): Pr
       "discord chain-end notification failed",
     );
   }
-}
-
-const MERGE_STATUS_MAP = {
-  verified: "verified",
-  pr_opened: "pr_opened",
-  pr_creation_failed: "pr_creation_failed",
-  typecheck_failed: "typecheck_failed",
-} as const;
-
-function mergeResultDiscordStatus(
-  status: MergeResult["status"],
-): "verified" | "pr_opened" | "pr_creation_failed" | "typecheck_failed" | "test_failed" {
-  return (
-    (
-      MERGE_STATUS_MAP as Record<
-        string,
-        "verified" | "pr_opened" | "pr_creation_failed" | "typecheck_failed"
-      >
-    )[status] ?? "test_failed"
-  );
 }
 
 async function maybePostDiscordMergeResult(handoffId: string, result: MergeResult): Promise<void> {
@@ -1093,6 +1097,42 @@ const thoughtAnalyzerDeps: ThoughtAnalyzerDeps = {
   },
 };
 
+const workerRemoteHeavy = createAgentchatWorkerRemoteHeavy(() => config.heavy_jobs, {
+  log,
+  channel: {
+    available: (signal) => client.probeShadowPairs(workerId, signal),
+    record: (pair, signal) => client.postShadowPair(workerId, pair, signal),
+  },
+  emitShardPilot: (record) =>
+    client
+      .observe({
+        ts: new Date().toISOString(),
+        source: "agentchat",
+        source_detail: "merge-reconciler",
+        project_id: record.project_id,
+        user_id: "local-user",
+        machine_id: systemUuid(),
+        session_id: record.handoff_id,
+        event_type: "reconciler.shard_pilot",
+        lane: "local",
+        provider: null,
+        model: null,
+        tokens_in: null,
+        tokens_out: null,
+        cost_usd: null,
+        latency_ms: null,
+        request_id: null,
+        payload_json: record,
+        payload_summary: shardPilotSummary(record),
+      })
+      .then(() => undefined),
+});
+void cleanStaleShadowSnapshots().catch((err: unknown) => {
+  log.warn({ err: String(err) }, "shadow snapshot janitor failed");
+});
+const reconciles = new Set<Promise<unknown>>();
+const reconcileAbort = new AbortController();
+
 const reconcileWorktree = createMergeReconciler({
   worktreeManager,
   postProgress: (id: string, payload: Record<string, unknown>): Promise<void> =>
@@ -1110,6 +1150,8 @@ const reconcileWorktree = createMergeReconciler({
     projectId === undefined ? undefined : projectRegistry.get(projectId)?.package_manager,
   settings,
   heavyStageGate: jobResources.heavyStageGate,
+  remoteHeavyRunner: workerRemoteHeavy.reconcilerRunner,
+  shardPilot: workerRemoteHeavy.shardPilot,
   emitVerdict: (verdict) =>
     client
       .observe({
@@ -1172,18 +1214,6 @@ const reconcileWorktree = createMergeReconciler({
   },
 });
 
-function summarizeAuditPayload(eventType: string, payload: unknown): string {
-  const typed = payload as Record<string, unknown> | null;
-  if (!typed || typeof typed !== "object") {
-    return eventType;
-  }
-  const path = typeof typed.path === "string" ? typed.path : null;
-  const terminalId = typeof typed.terminal_id === "string" ? typed.terminal_id : null;
-  const reason = typeof typed.reason === "string" ? typed.reason : null;
-  const detail = path ?? terminalId ?? reason;
-  return detail ? `${eventType}: ${detail}` : eventType;
-}
-
 function buildDispatchExecutor(
   handoff: HandoffRow,
   agentOptions: AgentOptions,
@@ -1191,34 +1221,24 @@ function buildDispatchExecutor(
   requestPermission: ReturnType<typeof createPermissionCallback>,
   sandboxDenyRoots?: readonly string[],
 ): WriteToolsExecutor {
-  const sandboxConfig = resolveSandboxConfig(agentOptions);
-  return new WriteToolsExecutor({
-    worktreeRoot,
-    sandboxDenyRoots,
-    permissionCallback: requestPermission,
-    auditEmitter: {
-      emit: async (eventType, payload): Promise<void> => {
-        await client.observe({
-          ts: new Date().toISOString(),
-          source: "agentchat",
-          event_type: eventType,
-          lane: "cli-subscription",
-          project_id: handoff.project_id ?? null,
-          user_id: handoff.to_agent,
-          machine_id: "local",
-          session_id: handoff.conversation_id,
-          payload_json: payload,
-          payload_summary: summarizeAuditPayload(eventType, payload).slice(0, 240),
-        });
+  return new WriteToolsExecutor(
+    buildDispatchExecutorOptions(
+      handoff,
+      agentOptions,
+      worktreeRoot,
+      requestPermission,
+      sandboxDenyRoots,
+      {
+        workerId,
+        log,
+        observeAudit: (event) => client.observe(event),
+        postDispatchEvents: (events) => client.postDispatchEvents(events),
+        heavyJobGate: jobResources.heavyStageGate,
+        remoteHeavy: workerRemoteHeavy.terminalConfig,
+        remoteShadow: workerRemoteHeavy.shadow,
       },
-    },
-    sandboxConfig,
-    logger: log,
-    handoffId: handoff.handoff_id,
-    dispatchId: handoff.handoff_id,
-    permissionProfile: handoff.permission_profile ?? null,
-    heavyJobGate: jobResources.heavyStageGate,
-  });
+    ),
+  );
 }
 
 async function maybeApplyRecallEnrichment(
@@ -1373,6 +1393,17 @@ async function setUpDispatchWorktree(
       : {}),
   };
   const dispatchRoot = result.handle?.path ?? dispatchCwd;
+  const seat = scopedConfig.agents.find((a) => a.name === handoff.to_agent);
+  if (seat?.read_policy === "deny_sensitive") {
+    assertAgenticDispatchIsolation({
+      agentName: seat.name,
+      read_policy: seat.read_policy,
+      useWorktree: handoff.use_worktree,
+      hasWorktreeHandle: result.handle !== null,
+      dispatchRoot,
+      projectRoot: worktreeManager.projectRootFor(handoff.project_id ?? undefined),
+    });
+  }
   // Layer B deny set for profiled dispatches: the effective dispatch root
   // (worktree or project root), the caller's original cwd, the project root,
   // the fleet worktree base (sibling dispatches' worktrees), and the worker's
@@ -1400,8 +1431,20 @@ async function setUpDispatchWorktree(
   return { overrideConfig, dispatchedHandoff, executor, sandboxDenyRoots };
 }
 
+function assertClaimReadPolicy(
+  agentName: string,
+  seatReadPolicy: string | undefined,
+  daemonRequiredReadPolicy: "deny_sensitive" | null | undefined,
+): void {
+  assertDaemonRequiredReadPolicy({
+    agentName,
+    seatReadPolicy: seatReadPolicy === "deny_sensitive" ? "deny_sensitive" : undefined,
+    daemonRequiredReadPolicy: daemonRequiredReadPolicy ?? null,
+  });
+}
+
 async function runDispatch(
-  handoff: HandoffRow & { hop_idx?: number },
+  handoff: HandoffRow & { hop_idx?: number; seat_read_policy?: "deny_sensitive" | null },
   onChunk: (delta: string) => void,
   signal: AbortSignal,
 ): Promise<import("../src/cli/dispatch-handoff.js").DispatchHandoffResult> {
@@ -1410,36 +1453,40 @@ async function runDispatch(
   // termination OR an unhandled throw from anything in the chain — we MUST
   // ensure the row leaves 'dispatched' (completed on success, or failed on
   // exhausted adapter retries) so it doesn't get stuck until manual recovery.
-  const dispatchCwd = resolveDispatchCwd({
+  const agentCfg = config.agents.find((a) => a.name === handoff.to_agent);
+  const agentOptions = agentCfg?.options ?? {};
+  const permissionProfile = handoff.permission_profile ?? null;
+  // Final fail-closed check after the daemon claim gate: a stale claim or a
+  // config reload must never run a profiled handoff on a non-enforcing seat.
+  const contextMode = assertProfileDispatchSeat({
+    projectId: handoff.project_id,
+    agentName: handoff.to_agent,
+    permissionProfile,
+    seat: agentCfg,
+  });
+  if (agentCfg !== undefined) {
+    assertSeatReadPolicySupported(agentCfg);
+    assertAgenticTrustPosture(agentCfg, handoff.chain_trust_mode ?? defaultTrust);
+  }
+  // The claim-required read policy fails closed before any worktree setup or prompt.
+  assertClaimReadPolicy(handoff.to_agent, agentCfg?.read_policy, handoff.seat_read_policy);
+  const dispatchCwd = await resolveDispatchCwdWithReload({
     project_id: handoff.project_id ?? undefined,
     defaultCwd: process.cwd(),
     projectRegistry,
   });
   const scopedConfig = applyAgentCwdOverride(config, handoff.to_agent, dispatchCwd);
   const transcript = await loadConversationTranscript(handoff.conversation_id);
-  // Drop the current handoff's row by handoff_id — dispatchHandoff re-adds it via the wrapper.
-  const transcriptForBuild = transcript
-    .filter((t) => t.handoff_id !== handoff.handoff_id)
-    .map((t) => ({ agent: t.agent, text: t.text }));
   // Count prior hops: non-user entries in the full transcript (each represents one completed
   // hop's output; the current handoff's row counts because it carries the previous hop's reply).
   const hopsSoFar = transcript.filter((t) => t.agent !== "user").length;
   // Enrich handoff for dispatcher progress reporting
   handoff.hop_idx = hopsSoFar;
 
-  const projectContext = loadProjectContext(handoff.project_id);
+  const projectContext =
+    contextMode === "explicit-only" ? undefined : loadProjectContext(handoff.project_id);
   const trustMode = handoff.chain_trust_mode ?? defaultTrust;
   const maxHops = handoff.chain_max_hops ?? defaultMaxHops;
-  const agentCfg = config.agents.find((a) => a.name === handoff.to_agent);
-  const agentOptions = agentCfg?.options ?? {};
-  const permissionProfile = handoff.permission_profile ?? null;
-  // Final fail-closed check after the daemon claim gate: a stale claim or a
-  // config reload must never run a profiled handoff on a non-enforcing seat.
-  assertProfileDispatchSeat({
-    agentName: handoff.to_agent,
-    permissionProfile,
-    seat: agentCfg,
-  });
   // Orchestrate-maestro dispatches get the task-board resolution tools
   // (task.get/complete/fail) injected so the worker can self-complete its
   // task; no-op for every other dispatch kind. Mirrored into overrideConfig
@@ -1486,18 +1533,18 @@ async function runDispatch(
     throw err;
   }
 
-  const dispatchedHandoff = await maybeApplyRecallEnrichment(
-    agentCfg,
-    handoff,
-    setup.dispatchedHandoff,
-  );
+  const dispatchedHandoff =
+    contextMode === "explicit-only"
+      ? setup.dispatchedHandoff
+      : await maybeApplyRecallEnrichment(agentCfg, handoff, setup.dispatchedHandoff);
 
   try {
+    const turnContext = await dispatchTurnContext(client, handoff, contextMode, transcript);
     return await dispatchHandoff({
       handoff: buildDispatchHandoffInput(handoff, dispatchedHandoff),
+      ...turnContext,
       config: setup.overrideConfig,
       conversation: { id: handoff.conversation_id, project_id: handoff.project_id ?? null },
-      transcript: transcriptForBuild,
       transcriptBudget,
       hopsSoFar,
       maxHops,
@@ -1506,6 +1553,7 @@ async function runDispatch(
       projectContext,
       executor: setup.executor,
       sandboxDenyRoots: setup.sandboxDenyRoots,
+      daemonRequiredReadPolicy: handoff.seat_read_policy ?? null,
       observe: (e: Record<string, unknown>) => client.observe(e),
       createHandoff: (body: Parameters<typeof client.createHandoff>[0]) =>
         client.createHandoff(body),
@@ -1578,12 +1626,16 @@ const dispatcher = createWorkerDispatcher({
     await client.markFailed(id, reason, workerId);
   },
   autocommitOnChainEnd: async (rawHandoff): Promise<AutocommitResult | undefined> => {
-    const handoff = rawHandoff as HandoffRow;
+    const handoff = rawHandoff as HandoffRow & { seat_read_policy?: "deny_sensitive" | null };
     const wt = worktreeManager.getWorktree(handoff.handoff_id);
     if (!wt) {
       return;
     }
-    return await autocommitOnChainEnd(handoff, wt, { log });
+    const seat = config.agents.find((agent) => agent.name === handoff.to_agent);
+    return await autocommitOnChainEnd(handoff, wt, {
+      log,
+      agentic: autocommitRequiresAgentic(seat?.read_policy, handoff.seat_read_policy),
+    });
   },
   onChainEnd: (
     handoff,
@@ -1607,18 +1659,26 @@ const dispatcher = createWorkerDispatcher({
     );
     if (reason === "completed") {
       // Trigger the merge reconciler asynchronously without blocking completion
-      void reconcileWorktree(typedHandoff.handoff_id).catch((err: unknown) => {
+      const reconciliation = reconcileWorktree(
+        typedHandoff.handoff_id,
+        reconcileAbort.signal,
+      ).catch((err: unknown) => {
         log.error(
           { handoff_id: typedHandoff.handoff_id, err: String(err) },
           "worktree reconciliation failed",
         );
       });
+      reconciles.add(reconciliation);
+      void reconciliation.finally(() => reconciles.delete(reconciliation));
     }
   },
   onClaimRetryable: (id) => eventSourceRef?.forget(id),
   reportTerminal: (report) => terminalOutbox.reportTerminal(report),
   dispatch: async (rawHandoff, onChunk, signal) => {
-    const handoff = rawHandoff as HandoffRow & { hop_idx?: number };
+    const handoff = rawHandoff as HandoffRow & {
+      hop_idx?: number;
+      seat_read_policy?: "deny_sensitive" | null;
+    };
     return await runDispatch(handoff, onChunk, signal);
   },
 });
@@ -1803,7 +1863,18 @@ function warnIfWorkerCodeStale(): void {
 const heartbeatLoop = startHeartbeatLoop({
   emitHeartbeat: (signal) => {
     warnIfWorkerCodeStale();
-    return emitHeartbeat({ client, workerId, signal, onEvent });
+    // Fire-and-forget: the re-check reads /proc/meminfo, and the 15 s cadence
+    // must not wait on it. Send the most recent completed sample.
+    void jobResources.recheckAdmissionFloor();
+    return emitHeartbeat({
+      client: {
+        postHeartbeat: (id, abort) =>
+          client.postHeartbeat(id, abort, jobResources.admissionStatus()),
+      },
+      workerId,
+      signal,
+      onEvent,
+    });
   },
   reregisterWorker: () => client.reregisterWorker(),
   exit: (code) => process.exit(code),
@@ -1811,6 +1882,7 @@ const heartbeatLoop = startHeartbeatLoop({
   // recovered daemon sees replayed reports quickly. Never awaited — a slow
   // drain must not delay the 15 s cadence.
   onHealthy: () => {
+    void workerRemoteHeavy.refreshShadowStorage();
     void workerBoot.drainOutbox().catch((err: unknown) => {
       log.warn({ err: String(err) }, "onHealthy outbox drain failed");
     });
@@ -1843,6 +1915,7 @@ void runWorkerControlListener({
       loadConfig: () => {
         const previous = config;
         config = loadConfigPathOrDir(configPath);
+        void workerRemoteHeavy.refreshShadowStorage();
         return { previous, next: config };
       },
       // #296: analyzer pools and analyze.* take effect on reload; capture
@@ -1876,6 +1949,13 @@ const shutdown = createWorkerShutdown({
   controlAbort,
   heartbeatLoop,
   prewarmAbort,
+  reconcileAbort,
+  closeShadows: async () => {
+    await Promise.all([workerRemoteHeavy.shadow.close(), workerRemoteHeavy.closePilot()]);
+  },
+  reconcileIdle: async () => {
+    await Promise.allSettled([...reconciles]);
+  },
   prewarmLoop,
   getPrewarmLoop: () => prewarmLoop,
   usagePoller,

@@ -25,6 +25,7 @@ interface ObservedPayload {
   bytes_total?: number;
   used?: number;
   size?: number;
+  cumulative_used?: number;
   currency?: string | null;
   source_kind?: string;
   raw_cost?: unknown;
@@ -36,6 +37,9 @@ interface ObservedPayload {
   model?: string | null;
   raw?: string;
   failure_kind?: string;
+  window_label?: string;
+  used_pct?: number;
+  resets_at?: number | null;
 }
 
 interface ObservedEvent {
@@ -402,6 +406,84 @@ describe("CapturePort — capacity_error", () => {
   });
 });
 
+describe("CapturePort — quota_exhausted (#298)", () => {
+  function makeQuotaPort(observed: ObservedEvent[]): CapturePort {
+    return new CapturePort({
+      observe: (e: ObservedEvent): Promise<{ event_id: string }> => {
+        observed.push(e);
+        return Promise.resolve({ event_id: "eid" });
+      },
+      chainId: "conv-quota",
+      handoffId: "h-quota",
+      projectId: "project-1",
+      agentName: "agy",
+      provider: "google",
+      model: "gemini-3-flash",
+      lane: "cli-subscription",
+    });
+  }
+
+  it("emits a cooldown rate-limit snapshot for an agy RESOURCE_EXHAUSTED exit", async () => {
+    const observed: ObservedEvent[] = [];
+    const port = makeQuotaPort(observed);
+    const raw = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"retryable":true}';
+
+    port.emit({
+      kind: "quota_exhausted",
+      provider: "google",
+      model: "gemini-3-flash",
+      resets_at: 1_790_000_000,
+      raw,
+    } as unknown as NotificationEvent);
+    await port.flush();
+
+    expect(observed).toHaveLength(1);
+    const event = observed[0]!;
+    expect(event.event_type).toBe("rate-limit-snapshot");
+    expect(event.provider).toBe("google");
+    expect(event.model).toBe("gemini-3-flash");
+    expect(event.payload_json).toEqual({
+      handoff_id: "h-quota",
+      window_label: "quota",
+      model: "gemini-3-flash",
+      used_pct: 100,
+      resets_at: 1_790_000_000,
+      raw,
+      source_kind: "cooldown",
+    });
+  });
+
+  it("falls back to the port model and carries a null resets_at", async () => {
+    const observed: ObservedEvent[] = [];
+    const port = makeQuotaPort(observed);
+    const raw = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"retryable":true}';
+
+    port.emit({
+      kind: "quota_exhausted",
+      provider: "google",
+      model: null,
+      resets_at: null,
+      raw,
+    } as unknown as NotificationEvent);
+    await port.flush();
+
+    expect(observed).toHaveLength(1);
+    const event = observed[0]!;
+    expect(event.event_type).toBe("rate-limit-snapshot");
+    expect(event.provider).toBe("google");
+    expect(event.model).toBe("gemini-3-flash");
+    expect(event.payload_json).toEqual({
+      handoff_id: "h-quota",
+      window_label: "quota",
+      model: "gemini-3-flash",
+      used_pct: 100,
+      resets_at: null,
+      raw,
+      source_kind: "cooldown",
+    });
+  });
+});
+
 describe("CapturePort — usage_update", () => {
   it("emits a usage-update row when usage_update arrives with USD cost", async () => {
     const observed: ObservedEvent[] = [];
@@ -433,6 +515,29 @@ describe("CapturePort — usage_update", () => {
     expect(event.payload_json?.size).toBe(200000);
     expect(event.payload_json?.currency).toBe("USD");
     expect(event.payload_json?.source_kind).toBe("acp-wire");
+  });
+
+  it("stores cumulative_used in payload_json when the bridge supplies it", async () => {
+    const observed: ObservedEvent[] = [];
+    const port = new CapturePort({
+      observe: (e: ObservedEvent): Promise<{ event_id: string }> => {
+        observed.push(e);
+        return Promise.resolve({ event_id: "eid" });
+      },
+      chainId: "conv-cumulative",
+      handoffId: "h-cumulative",
+      projectId: null,
+      agentName: "x",
+      provider: null,
+      model: null,
+      lane: "cli-subscription",
+    });
+
+    port.emit({ kind: "usage_update", used: 100, size: 100000, cumulative_used: 9876 });
+    await port.flush();
+
+    expect(observed).toHaveLength(1);
+    expect(observed[0]!.payload_json?.cumulative_used).toBe(9876);
   });
 
   it("emits a usage-update row with cost_usd=null when currency is not USD", async () => {

@@ -106,6 +106,30 @@ function writeBias(
   });
 }
 
+function writeDispatchedHandoff(db: Database, redirectedTo: string): void {
+  db.prepare(
+    `INSERT INTO handoffs (handoff_id, ts, conversation_id, from_agent, to_agent, message, status, redirected_to)
+     VALUES (?, ?, 'existing-conv', 'caller', 'gemini', 'ongoing', 'dispatched', ?)`,
+  ).run(`dispatched-${redirectedTo}`, NOW, redirectedTo);
+}
+
+function codingSeat(
+  name: string,
+  capacityGroup?: { id: string; max_in_flight: number },
+): {
+  name: string;
+  roles: string[];
+  adapter: string;
+  capacity_group?: { id: string; max_in_flight: number };
+} {
+  return {
+    name,
+    roles: ["executor"],
+    adapter: "stdio-acp",
+    ...(capacityGroup === undefined ? {} : { capacity_group: capacityGroup }),
+  };
+}
+
 function routing(): AgentRoutingConfig {
   return {
     agents: [
@@ -554,6 +578,96 @@ describe("resolveSingleRoute — model task router modes", () => {
     });
   });
 
+  test("mode:'auto' treats a saturated capacity group as unavailable for every member seat", () => {
+    const db = freshDb();
+    const seats = [
+      codingSeat("group-a", { id: "local-g", max_in_flight: 1 }),
+      codingSeat("group-b", { id: "local-g", max_in_flight: 1 }),
+      codingSeat("ungrouped"),
+    ];
+    const svc = services(db, {
+      agents: seats,
+      default_roles: { executor: "group-a" },
+      role_exploration_policy: "ranked-first",
+    });
+    svc.agentRegistry = seats.map((seat) => seat.name);
+    svc.agentchatConfig = { agents: seats };
+    svc.taskRouterConfig = TaskRouterConfigSchema.parse({
+      mode: "auto",
+      coding_seat_preferences: {
+        default: { implement_substantial: ["group-a", "group-b", "ungrouped"] },
+      },
+    });
+    svc.modelAliasMap = {};
+    writeDispatchedHandoff(db, "group-a");
+
+    const sink: RouterDecisionSink = { decision: null };
+    const route = resolveSingleRoute(
+      svc,
+      "executor",
+      "Implement the change",
+      "implement_substantial",
+      {
+        codingSeatTaskType: "implement_substantial",
+        decisionSink: sink,
+      },
+    );
+
+    expect(route).toEqual({
+      agent: "ungrouped",
+      role: "executor",
+      taskType: "implement_substantial",
+    });
+    expect(sink.decision?.factors).toContainEqual({
+      name: "coding_seat_unavailable",
+      rawValue: "group-b",
+      source: "harness",
+    });
+  });
+
+  test("mode:'auto' keeps an ungrouped uncapped seat available when it has in-flight work", () => {
+    const db = freshDb();
+    const seats = [codingSeat("uncapped"), codingSeat("alternate")];
+    const svc = services(db, {
+      agents: seats,
+      default_roles: { executor: "uncapped" },
+      role_exploration_policy: "ranked-first",
+    });
+    svc.agentRegistry = seats.map((seat) => seat.name);
+    svc.agentchatConfig = { agents: seats };
+    svc.taskRouterConfig = TaskRouterConfigSchema.parse({
+      mode: "auto",
+      coding_seat_preferences: {
+        default: { implement_substantial: ["uncapped", "alternate"] },
+      },
+    });
+    svc.modelAliasMap = {};
+    writeDispatchedHandoff(db, "uncapped");
+
+    const sink: RouterDecisionSink = { decision: null };
+    const route = resolveSingleRoute(
+      svc,
+      "executor",
+      "Implement the change",
+      "implement_substantial",
+      {
+        codingSeatTaskType: "implement_substantial",
+        decisionSink: sink,
+      },
+    );
+
+    expect(route).toEqual({
+      agent: "uncapped",
+      role: "executor",
+      taskType: "implement_substantial",
+    });
+    expect(sink.decision?.factors).not.toContainEqual({
+      name: "coding_seat_unavailable",
+      rawValue: "uncapped",
+      source: "harness",
+    });
+  });
+
   test("mode:'auto' throws a legible hard-constraint error instead of silently falling back", () => {
     const db = freshDb();
     writePerf(db, "alpha");
@@ -765,4 +879,49 @@ describe("resolveSingleRoute — model task router modes", () => {
       expect(alternative.reasons).toContain("routing_bias_exclude");
     }
   });
+});
+
+test("role routing respects project eligibility before ranking", () => {
+  const db = freshDb();
+  try {
+    writePerf(db, "alpha");
+    writePerf(db, "beta");
+    const cfg = routing();
+    cfg.agents = cfg.agents.map((agent) => ({
+      ...agent,
+      allowed_project_ids: agent.name === "alpha" ? ["cell"] : [],
+    }));
+    const svc = services(db, cfg);
+    const pick = (projectId?: string): ReturnType<typeof resolveSingleRoute> =>
+      resolveSingleRoute(svc, "reviewer", "review", "review_adversarial", { projectId });
+    expect(pick()).toBeNull();
+    expect(pick("other")).toBeNull();
+    expect(pick("cell")?.agent).toBe("alpha");
+    svc.taskRouterConfig = routerConfig("auto");
+    expect(pick("other")).toBeNull();
+    expect(pick("cell")?.agent).toBe("alpha");
+  } finally {
+    db.close();
+  }
+});
+
+test("auto exploration cannot substitute outsiders for an exclusively project-scoped role", () => {
+  const db = freshDb();
+  try {
+    writePerf(db, "beta");
+    const cfg = routing();
+    cfg.agents = cfg.agents.map((agent) =>
+      agent.name === "alpha"
+        ? { ...agent, roles: ["limited-review"], allowed_project_ids: ["cell"] }
+        : agent,
+    );
+    const svc = services(db, cfg);
+    svc.taskRouterConfig = routerConfig("auto");
+    const pick = (projectId: string): ReturnType<typeof resolveSingleRoute> =>
+      resolveSingleRoute(svc, "limited-review", "review", "review_adversarial", { projectId });
+    expect(pick("not-allowed")).toBeNull();
+    expect(pick("cell")?.agent).toBe("alpha");
+  } finally {
+    db.close();
+  }
 });

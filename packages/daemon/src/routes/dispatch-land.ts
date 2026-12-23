@@ -7,6 +7,7 @@ import {
   resolveHandoffBranchName,
   stampAgentPerformanceGateOutcomeForHandoff,
 } from "@penumbra/core";
+import { hooklessGitEnv } from "@penumbra/core/worktree/git-hooks";
 import { spawn } from "node:child_process";
 
 import { getPrincipal } from "../auth.js";
@@ -20,7 +21,14 @@ import {
   landConcurrentPrsFinder,
   type LandConcurrentPrsWarning,
 } from "./dispatch-land-concurrent-prs.js";
+import { dispatchLandIsolationRefusal } from "./isolation-requirement.js";
 import { memoryVerifyAuthorizeRoute } from "./memory-verify.js";
+import {
+  agenticSeatPredicate,
+  claimedAgenticPosture,
+  handoffAgenticPosture,
+  seatKnownInConfig,
+} from "./worker-profile-gate.js";
 
 interface GitExecResult {
   code: number;
@@ -228,44 +236,55 @@ function evictTerminalDispatchLandTasks(opts: {
   runDispatchLandCapacitySweep(maxSize);
 }
 
-// Test-only handle: exposes the module-scoped Map and eviction routine so
-// regression tests can exercise the policy without standing up real lands.
+// Test-only handle: exposes the module-scoped Map, the eviction routine and
+// the squash-merge/commit steps so regression tests can exercise the policy
+// without standing up real lands.
 export const __dispatchLandInternalsForTest = {
   tasks: dispatchLandTasks,
   evict: evictTerminalDispatchLandTasks,
   TTL_MS: DISPATCH_LAND_TERMINAL_TTL_MS,
   MAX_SIZE: DISPATCH_LAND_TASKS_MAX,
+  performLandSquashMerge,
+  performLandSquashCommit,
 };
+
+// The production land runner: every git invocation fences repository hooks
+// via the environment, so a landing never runs hook scripts shipped by the
+// target repository, agentic seat or plain seat alike.
+export function hooklessRunGit(repoDir: string): DispatchLandDeps["runGit"] {
+  return (args, opts) =>
+    new Promise((resolve, reject) => {
+      const cwd = opts?.cwd ?? repoDir;
+      const proc = spawn("git", ["-C", cwd, ...args], {
+        shell: false,
+        env: hooklessGitEnv(),
+      });
+      let stdout = "";
+      let stderr = "";
+      proc.stdout.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString();
+      });
+      proc.stderr.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString();
+      });
+      proc.on("error", reject);
+      if (opts?.stdin !== undefined) {
+        proc.stdin.write(opts.stdin);
+      }
+      proc.stdin.end();
+      proc.on("close", (code) => {
+        resolve({
+          code: code ?? -1,
+          stdout,
+          stderr,
+        });
+      });
+    });
+}
 
 function createDefaultDeps(services: Services, repoDir: string): DispatchLandDeps {
   return {
-    runGit: (args, opts) =>
-      new Promise((resolve, reject) => {
-        const cwd = opts?.cwd ?? repoDir;
-        const proc = spawn("git", ["-C", cwd, ...args], {
-          shell: false,
-        });
-        let stdout = "";
-        let stderr = "";
-        proc.stdout.on("data", (chunk: Buffer) => {
-          stdout += chunk.toString();
-        });
-        proc.stderr.on("data", (chunk: Buffer) => {
-          stderr += chunk.toString();
-        });
-        proc.on("error", reject);
-        if (opts?.stdin !== undefined) {
-          proc.stdin.write(opts.stdin);
-        }
-        proc.stdin.end();
-        proc.on("close", (code) => {
-          resolve({
-            code: code ?? -1,
-            stdout,
-            stderr,
-          });
-        });
-      }),
+    runGit: hooklessRunGit(repoDir),
     gh: createGhCliClient({ repoDir }),
     now: services.clock,
     findConcurrentPrs: landConcurrentPrsFinder({ cwd: repoDir }),
@@ -593,6 +612,11 @@ export async function dispatchLandRoute(
     return json({ error: { code: "invalid_params", issues: parsed.error.issues } }, 400);
   }
 
+  // #713 r15: a caller under a t1 ambient can never land, force or not — the
+  // merged branch would be loaded by every later unconstrained dispatch.
+  const isolationRefusal = dispatchLandIsolationRefusal(req, services);
+  if (isolationRefusal) return isolationRefusal;
+
   const { handoff_id, commit_message, mode, delete_branch, force, reject_if_held } = parsed.data;
   const now = deps?.now ?? services.clock;
   const handoff = services.handoffReader.get(handoff_id);
@@ -727,11 +751,24 @@ async function resolveLandCommitMessage(
   return { message: result.stdout.trim() };
 }
 
+// Every landing runs hookless: the default runGit factory fences
+// core.hooksPath=/dev/null via the environment for agentic and plain seats
+// alike. Hook configs embedded in package.json (lint-staged, husky v4,
+// simple-git-hooks) are invisible to the path fence, and executing them
+// during landing would run unreviewed code on the host checkout. Agentic
+// branches (deny_sensitive seats) additionally pass the argv prefix and
+// --no-verify as defense in depth.
+const HOOKLESS_GIT_PREFIX = ["-c", "core.hooksPath=/dev/null"] as const;
+
 async function performLandSquashMerge(
   deps: DispatchLandDeps,
   branch: string,
+  agentic: boolean,
 ): Promise<DispatchLandFailure | null> {
-  const merge = await deps.runGit(["merge", "--squash", branch]);
+  const mergeArgs: string[] = agentic
+    ? [...HOOKLESS_GIT_PREFIX, "merge", "--squash", "--no-verify", branch]
+    : ["merge", "--squash", branch];
+  const merge = await deps.runGit(mergeArgs);
   if (merge.code === 0) return null;
   const conflicts = await deps.runGit(["diff", "--name-only", "--diff-filter=U"]);
   const files = conflicts.stdout
@@ -779,12 +816,16 @@ async function performLandSquashMerge(
 async function performLandSquashCommit(
   deps: DispatchLandDeps,
   resolvedCommitMessage: string,
+  agentic: boolean,
 ): Promise<{ already_landed: boolean } | DispatchLandFailure> {
   const stagedChanges = await deps.runGit(["diff", "--cached", "--quiet"]);
   if (stagedChanges.code === 0) {
     return { already_landed: true };
   }
-  const commit = await deps.runGit(["commit", "-F", "-"], { stdin: resolvedCommitMessage });
+  const commitArgs: string[] = agentic
+    ? [...HOOKLESS_GIT_PREFIX, "commit", "--no-verify", "-F", "-"]
+    : ["commit", "-F", "-"];
+  const commit = await deps.runGit(commitArgs, { stdin: resolvedCommitMessage });
   if (commit.code === 0) {
     return { already_landed: false };
   }
@@ -828,25 +869,30 @@ async function performLandSquashFlow(
   deps: DispatchLandDeps,
   branch: string,
   resolvedCommitMessage: string,
+  agentic: boolean,
 ): Promise<{ already_landed: boolean } | DispatchLandFailure> {
   const dirtyFailure = await verifyCleanBeforeLand(deps);
   if (dirtyFailure) return dirtyFailure;
   const checkoutFailure = await performLandCheckoutMain(deps);
   if (checkoutFailure) return checkoutFailure;
-  const mergeFailure = await performLandSquashMerge(deps, branch);
+  const mergeFailure = await performLandSquashMerge(deps, branch, agentic);
   if (mergeFailure) return mergeFailure;
-  return await performLandSquashCommit(deps, resolvedCommitMessage);
+  return await performLandSquashCommit(deps, resolvedCommitMessage, agentic);
 }
 
 async function performLandFfFlow(
   deps: DispatchLandDeps,
   branch: string,
+  agentic: boolean,
 ): Promise<DispatchLandFailure | null> {
   const dirtyFailure = await verifyCleanBeforeLand(deps);
   if (dirtyFailure) return dirtyFailure;
   const checkoutFailure = await performLandCheckoutMain(deps);
   if (checkoutFailure) return checkoutFailure;
-  const merge = await deps.runGit(["merge", "--ff-only", branch]);
+  const mergeArgs: string[] = agentic
+    ? [...HOOKLESS_GIT_PREFIX, "merge", "--ff-only", "--no-verify", branch]
+    : ["merge", "--ff-only", branch];
+  const merge = await deps.runGit(mergeArgs);
   if (merge.code !== 0) {
     return {
       status: 500,
@@ -1172,6 +1218,7 @@ async function performLandGitOps(
   branch: string,
   mode: LandMode,
   resolvedCommitMessage: string,
+  agentic: boolean,
 ): Promise<PerformLandGitOpsResult | DispatchLandFailure> {
   if (mode === "gh") {
     return await performLandGhGitOps(deps, branch, resolvedCommitMessage);
@@ -1182,11 +1229,11 @@ async function performLandGitOps(
 
   let already_landed = false;
   if (mode === "squash") {
-    const squash = await performLandSquashFlow(deps, branch, resolvedCommitMessage);
+    const squash = await performLandSquashFlow(deps, branch, resolvedCommitMessage, agentic);
     if ("error" in squash) return squash;
     already_landed = squash.already_landed;
   } else {
-    const ff = await performLandFfFlow(deps, branch);
+    const ff = await performLandFfFlow(deps, branch, agentic);
     if (ff) return ff;
   }
 
@@ -1387,6 +1434,16 @@ async function executeLand(input: {
   }
 
   const branch = resolveHandoffBranchName(handoff);
+  // Either seat decides the hook policy (the claim gate's rule): a handoff
+  // FROM an agentic seat lands hook-less even when redirected to a plain seat.
+  // A seat that left the config falls back to the posture persisted on the
+  // claim event; an absent persisted posture fails closed as agentic.
+  const agentic = handoffAgenticPosture(
+    agenticSeatPredicate(services),
+    (seat: string): boolean => seatKnownInConfig(services, seat),
+    handoff,
+    claimedAgenticPosture(services, handoff_id),
+  );
   const messageResult = await resolveLandCommitMessage(deps, branch, commit_message);
   if ("error" in messageResult) return messageResult;
   const resolvedCommitMessage = messageResult.message;
@@ -1407,7 +1464,7 @@ async function executeLand(input: {
   const releaseLock = await lifecycleLock.acquire(handoff_id);
   let gitOpsOutcome: PerformLandGitOpsResult | DispatchLandFailure;
   try {
-    gitOpsOutcome = await performLandGitOps(deps, branch, mode, resolvedCommitMessage);
+    gitOpsOutcome = await performLandGitOps(deps, branch, mode, resolvedCommitMessage, agentic);
   } finally {
     const held_ms = Date.now() - lockAcquiredAt;
     releaseLock();

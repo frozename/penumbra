@@ -31,7 +31,8 @@ describe("createWorkerWorktreeManager", () => {
   });
 
   afterEach(() => {
-    process.env.PENUMBRA_PROJECTS_YAML = originalEnv;
+    if (originalEnv === undefined) delete process.env["PENUMBRA_PROJECTS_YAML"];
+    else process.env["PENUMBRA_PROJECTS_YAML"] = originalEnv;
     fs.rmSync(tempRoot, { recursive: true, force: true });
     fs.rmSync(registryRoot, { recursive: true, force: true });
   });

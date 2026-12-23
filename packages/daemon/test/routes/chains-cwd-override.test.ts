@@ -453,6 +453,99 @@ describe("handoffs create + claim cwd_override gating", () => {
     expect(claimed.status).toBe(200);
   });
 
+  test("read_policy seats are claimed only by workers declaring agentic enforcement", async () => {
+    const wtPath = await makeScratch(RUN_ID);
+    const fetchHandler = createDaemonFetchHandler({ services, token: SHARED_TOKEN });
+    // Live enforcing worker so the creation-time profile gate admits the row.
+    seedScratchCapableWorker("w-seed");
+    const started = await chainStartFromInput(scratchStart(wtPath), services, {
+      allowCwdOverride: true,
+    });
+    const startedBody = (await started.json()) as ChainBody;
+    const handoffId = startedBody.handoff_id!;
+
+    // The seat declares read_policy: deny_sensitive at claim time.
+    const codex = services.agentchatConfig?.agents?.find((a) => a.name === "codex");
+    codex!.read_policy = "deny_sensitive";
+
+    // Worker with profile + scratch capability but WITHOUT agentic enforcement
+    // is refused by the capability handshake.
+    const { worker_token: plainToken } = await registerWorkerForTest({
+      baseUrl: "http://x",
+      sharedBearer: SHARED_TOKEN,
+      worker_id: "w-noagentic",
+      metadata: {
+        supports_scratch_worktrees: true,
+        enforces_permission_profiles: ["review_readonly"],
+      },
+      fetcher: makeFetcher(fetchHandler),
+    });
+    const denied = await fetchHandler(
+      new Request(`http://x/handoffs/${handoffId}/claim`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${plainToken}` },
+        body: JSON.stringify({ worker_id: "w-noagentic" }),
+      }),
+    );
+    expect(denied.status).toBe(403);
+    const deniedBody = (await denied.json()) as ChainBody;
+    expect(deniedBody.error?.code).toBe("read_policy_unenforceable");
+
+    // Worker declaring the enforcement capability claims.
+    const { worker_token: agenticToken } = await registerWorkerForTest({
+      baseUrl: "http://x",
+      sharedBearer: SHARED_TOKEN,
+      worker_id: "w-agentic",
+      metadata: {
+        supports_scratch_worktrees: true,
+        enforces_permission_profiles: ["review_readonly"],
+        agentic_enforcement: true,
+      },
+      fetcher: makeFetcher(fetchHandler),
+    });
+    const claimed = await fetchHandler(
+      new Request(`http://x/handoffs/${handoffId}/claim`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${agenticToken}` },
+        body: JSON.stringify({ worker_id: "w-agentic" }),
+      }),
+    );
+    expect(claimed.status).toBe(200);
+  });
+
+  test("read_policy seats are refused at creation while no live worker declares agentic enforcement", async () => {
+    const wtPath = await makeScratch("run-scratch-g1");
+    // The seat declares read_policy before creation, so the creation-time
+    // enforcement gate runs.
+    const codex = services.agentchatConfig?.agents?.find((a) => a.name === "codex");
+    codex!.read_policy = "deny_sensitive";
+    // A scratch-capable worker that never declared agentic enforcement cannot
+    // satisfy the gate.
+    seedScratchCapableWorker("w-noagentic");
+
+    const denied = await chainStartFromInput(
+      scratchStart(wtPath, { workflow_run_id: "run-scratch-g1" }),
+      services,
+      { allowCwdOverride: true },
+    );
+    expect(denied.status).toBe(503);
+    const deniedBody = (await denied.json()) as ChainBody;
+    expect(deniedBody.error?.code).toBe("read_policy_unenforceable");
+
+    // A live worker that declared agentic enforcement admits the row.
+    seedWorker("w-agentic", {
+      supports_scratch_worktrees: true,
+      enforces_permission_profiles: ["review_readonly"],
+      agentic_enforcement: true,
+    });
+    const started = await chainStartFromInput(
+      scratchStart(wtPath, { workflow_run_id: "run-scratch-g1" }),
+      services,
+      { allowCwdOverride: true },
+    );
+    expect(started.status).toBe(200);
+  });
+
   async function startScratchHandoff(): Promise<{ fetchHandler: typeof fetch; handoffId: string }> {
     const wtPath = await makeScratch(RUN_ID);
     seedScratchCapableWorker();

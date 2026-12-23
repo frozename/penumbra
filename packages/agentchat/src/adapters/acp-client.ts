@@ -69,6 +69,19 @@ function buildMessageRequest(
   };
 }
 
+// Some OpenCode versions broadcast workspace events despite the sessionID query.
+function belongsToSession(event: unknown, sessionId: string): boolean {
+  if (!event || typeof event !== "object" || !("properties" in event)) return true;
+  const props = event.properties as {
+    sessionID?: unknown;
+    part?: { sessionID?: unknown };
+    info?: { sessionID?: unknown };
+  } | null;
+  return [props?.sessionID, props?.part?.sessionID, props?.info?.sessionID].every(
+    (id) => id === undefined || id === sessionId,
+  );
+}
+
 function parseSseChunk(chunk: string): AcpEvent[] {
   const events: AcpEvent[] = [];
   for (const line of chunk.split("\n")) {
@@ -273,7 +286,9 @@ export class AcpClient {
         buffer += decoder.decode(value, { stream: true });
         const { events, remaining } = drainSseBoundaries(buffer);
         buffer = remaining;
-        for (const event of events) yield event;
+        for (const event of events) {
+          if (belongsToSession(event, sessionId)) yield event;
+        }
       }
     } finally {
       reader.releaseLock();

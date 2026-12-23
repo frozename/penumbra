@@ -1,21 +1,35 @@
 import type { AgentChatConfig, LongLivedConfigWithPrecomputedAllowlist } from "../config/types.js";
 import type { Mention } from "../mention/parser.js";
 import type { Resolution } from "../mention/resolver.js";
-import type { Adapter, DispatchInput, DispatchOutput } from "../sdk/adapter.js";
+import type { Adapter, DispatchEvent, DispatchInput, DispatchOutput } from "../sdk/adapter.js";
 import type { WriteToolsExecutor } from "../worker/write-tools-executor.js";
 
 import { shutdownAllAcpWarmPools } from "../adapters/acp-warm-pool-registry.js";
+import { QuotaExhaustedError } from "../adapters/cli-spawn.js";
 import { buildAdapter } from "../adapters/registry.js";
 import { classifierDeclineMetaFromUnknown } from "../classifier-decline.js";
 import { parseMentions } from "../mention/parser.js";
 import { resolveMention } from "../mention/resolver.js";
+import { withGenericContinuation } from "../sdk/continuation.js";
 import { ensureDispatchStream } from "../sdk/stream-wrapper.js";
 import { CapturePort } from "../worker/capture-port.js";
+import {
+  createDispatchGuard,
+  type DispatchGuard,
+  type DispatchGuardError,
+} from "../worker/dispatch-guard.js";
+import {
+  assertAgenticSettleRule,
+  assertAgenticTrustPosture,
+  assertDaemonRequiredReadPolicy,
+  assertSeatReadPolicySupported,
+} from "../worker/dispatch-profile-gate.js";
 import {
   buildMaestroRedactorFromEnv,
   type MaestroOutputRedactor,
 } from "../worker/maestro-output-redactor.js";
 import { normalizeAdapterOptions } from "./adapter-options.js";
+import { normalizeStructuralDispatchErrorMessage } from "./structural-dispatch-errors.js";
 
 const MAESTRO_RESPONSE_BLOCKED_SENTINEL = "[maestro response withheld by output policy]";
 
@@ -52,9 +66,20 @@ export interface ChatTurnInput {
   permission_profile?: DispatchInput["permission_profile"];
   /** Worker-computed Layer B deny roots accompanying permission_profile. */
   sandbox_deny_roots?: DispatchInput["sandbox_deny_roots"];
+  /** Plumbed from the handoff row's caller attribution envelope (#714). */
+  attribution?: DispatchInput["attribution"];
+  continuation?: DispatchInput["continuation"];
+  /** The read policy the daemon's claim response requires for this seat.
+   *  Enforcement is daemon-driven: a seat that does not declare it is
+   *  refused before any prompt, and the required fence is forced onto the
+   *  dispatch input rather than read solely from local config. */
+  daemon_required_read_policy?: "deny_sensitive" | null;
   eventContext?: DispatchInput["eventContext"];
   onEvent?: DispatchInput["onEvent"];
   signal?: AbortSignal;
+  /** Shared per-handoff guard. Ownership stays with the caller so bounds and
+   *  failure counters survive in-worker turn retries. */
+  dispatchGuard?: DispatchGuard;
   buildAdapterOverride?: (
     kind: string,
     opts: Record<string, unknown>,
@@ -123,6 +148,7 @@ function buildDispatchInput(
   input: ChatTurnInput,
   cfg: AgentCfg,
   promptText: string,
+  signal: AbortSignal,
 ): DispatchInput {
   return {
     prompt: promptText,
@@ -134,16 +160,141 @@ function buildDispatchInput(
       tick_id: input.long_lived_identity?.long_lived_tick_id ?? null,
       mcp_tool_allowlist: cfg.long_lived_config?.mcp_allowlist ?? null,
     },
-    signal: input.signal ?? new AbortController().signal,
+    signal,
     requestPermission: input.requestPermission,
     trust_mode: input.trust_mode,
     permission_profile: input.permission_profile,
     sandbox_deny_roots: input.sandbox_deny_roots,
+    deny_sensitive_reads:
+      cfg.read_policy === "deny_sensitive" || input.daemon_required_read_policy === "deny_sensitive"
+        ? true
+        : undefined,
     handoff_id: input.handoff_id,
+    attribution: input.attribution,
+    continuation: input.continuation,
     executor: input.executor,
     eventContext: input.eventContext,
     onEvent: input.onEvent,
   };
+}
+
+function quotaResetsAtSeconds(resetsAt: string | null): number | null {
+  if (resetsAt === null) return null;
+  const seconds = Math.floor(Date.parse(resetsAt) / 1000);
+  return Number.isFinite(seconds) ? seconds : null;
+}
+
+// #298: a quota exit means the provider refuses this model until its reset, not just
+// right now, so it lands as a cooldown snapshot rather than only an error response.
+function emitQuotaCooldown(capturePort: CapturePort, err: unknown): void {
+  if (!(err instanceof QuotaExhaustedError)) return;
+  capturePort.emit({
+    kind: "quota_exhausted",
+    provider: err.quota.provider,
+    model: err.quota.model,
+    resets_at: quotaResetsAtSeconds(err.quota.resetsAt),
+    raw: err.quota.raw,
+  });
+}
+
+interface DispatchStreamAccumulation {
+  outText: string;
+  outMeta: DispatchOutput["meta"] | undefined;
+}
+
+function currentGuardError(guard: DispatchGuard): DispatchGuardError | null {
+  return guard.error;
+}
+
+function applyDispatchStreamEvent(
+  accumulation: DispatchStreamAccumulation,
+  ev: DispatchEvent,
+  onChunk: ((delta: string) => void) | undefined,
+): void {
+  if (ev.type === "delta") {
+    accumulation.outText += ev.text;
+    onChunk?.(ev.text);
+    return;
+  }
+  if (ev.type !== "done") return;
+  // 'done' carries the authoritative final text + meta. Trust it over the
+  // accumulated deltas in case the adapter sent a final-shaped result
+  // (e.g. one-shot adapters yield delta+done where delta == result.text).
+  accumulation.outText = ev.result.text;
+  accumulation.outMeta = ev.result.meta;
+}
+
+// On a guard trip the stream is torn down before the guard error is thrown.
+// An agentic dispatch's adapter finally holds the cancel grace, so its
+// teardown must be awaited: dispatch.end and the provider-slot release may
+// only land after the hold finished. Non-agentic teardown stays fire-and-
+// forget so a non-agentic seat is never delayed.
+async function tearDownGuardedStream(
+  iterator: AsyncIterator<DispatchEvent>,
+  agentic: boolean,
+): Promise<void> {
+  if (agentic) {
+    await iterator.return?.().catch(() => undefined);
+    return;
+  }
+  void iterator.return?.().catch(() => undefined);
+}
+
+async function consumeGuardedDispatchStream(
+  adapter: Adapter,
+  dispatchInput: DispatchInput,
+  onChunk: ((delta: string) => void) | undefined,
+  guard: DispatchGuard,
+  accumulation: DispatchStreamAccumulation,
+): Promise<void> {
+  const iterator = ensureDispatchStream(adapter, dispatchInput)[Symbol.asyncIterator]();
+  type GuardStep = { kind: "guard"; error: DispatchGuardError } | { kind: "released" };
+  let resolveGuardStep: ((step: GuardStep) => void) | null = null;
+  const onGuardAbort = (): void => {
+    const error = currentGuardError(guard);
+    if (error !== null) resolveGuardStep?.({ kind: "guard", error });
+  };
+  guard.signal.addEventListener("abort", onGuardAbort);
+  try {
+    for (;;) {
+      const existingGuardError = currentGuardError(guard);
+      if (existingGuardError !== null) throw existingGuardError;
+      const nextPromise = iterator.next();
+      let settleGuardStep!: (step: GuardStep) => void;
+      const guardStep = new Promise<GuardStep>((resolve) => {
+        settleGuardStep = resolve;
+        resolveGuardStep = resolve;
+        const error = currentGuardError(guard);
+        if (error !== null) resolve({ kind: "guard", error });
+      });
+      let step: GuardStep | { kind: "next"; result: IteratorResult<DispatchEvent> };
+      try {
+        step = await Promise.race([
+          nextPromise.then((result) => ({ kind: "next" as const, result })),
+          guardStep,
+        ]);
+      } finally {
+        settleGuardStep({ kind: "released" });
+        resolveGuardStep = null;
+      }
+      if (step.kind === "guard") {
+        void nextPromise.catch(() => undefined);
+        await tearDownGuardedStream(iterator, dispatchInput.deny_sensitive_reads === true);
+        throw step.error;
+      }
+      if (step.kind === "released") throw new Error("guard race released before stream completion");
+      if (step.result.done) {
+        guard.endTurn();
+        break;
+      }
+      applyDispatchStreamEvent(accumulation, step.result.value, onChunk);
+      // tool_call / tool_result / tool_error are reserved; v1 adapters do not emit them.
+    }
+    const terminalGuardError = currentGuardError(guard);
+    if (terminalGuardError !== null) throw terminalGuardError;
+  } finally {
+    guard.signal.removeEventListener("abort", onGuardAbort);
+  }
 }
 
 async function runAdapterDispatch(
@@ -151,37 +302,36 @@ async function runAdapterDispatch(
   dispatchInput: DispatchInput,
   onChunk: ((delta: string) => void) | undefined,
   capturePort: CapturePort,
+  guard: DispatchGuard,
+  disposeGuard: boolean,
 ): Promise<DispatchOutcome> {
-  let outText = "";
-  let outMeta: DispatchOutput["meta"] | undefined;
+  const accumulation: DispatchStreamAccumulation = { outText: "", outMeta: undefined };
   let dispatchError: { message: string } | undefined;
   let dispatchErrorMeta: DispatchOutput["meta"] | undefined;
   try {
     try {
-      for await (const ev of ensureDispatchStream(adapter, dispatchInput)) {
-        if (ev.type === "delta") {
-          outText += ev.text;
-          onChunk?.(ev.text);
-        } else if (ev.type === "done") {
-          // 'done' carries the authoritative final text + meta. Trust it over the
-          // accumulated deltas in case the adapter sent a final-shaped result
-          // (e.g. one-shot adapters yield delta+done where delta == result.text).
-          outText = ev.result.text;
-          outMeta = ev.result.meta;
-        }
-        // tool_call / tool_result / tool_error are reserved; v1 adapters do not emit them.
-      }
+      await consumeGuardedDispatchStream(adapter, dispatchInput, onChunk, guard, accumulation);
     } catch (err) {
-      dispatchError = { message: err instanceof Error ? err.message : String(err) };
+      emitQuotaCooldown(capturePort, err);
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      dispatchError = {
+        message: guard.error?.message ?? normalizeStructuralDispatchErrorMessage(rawMessage),
+      };
       const classifierDecline = classifierDeclineMetaFromUnknown(err);
       if (classifierDecline) dispatchErrorMeta = classifierDecline;
     }
   } finally {
+    if (disposeGuard) guard.dispose();
     await capturePort.close();
     const stats = capturePort.getStats();
     console.error(`capture-port stats: sent=${String(stats.sent)} failed=${String(stats.failed)}`);
   }
-  return { outText, outMeta, dispatchError, dispatchErrorMeta };
+  return {
+    outText: accumulation.outText,
+    outMeta: accumulation.outMeta,
+    dispatchError,
+    dispatchErrorMeta,
+  };
 }
 
 function applyMaestroRedaction(
@@ -302,6 +452,22 @@ function resolveNextMention(
 export async function runChatTurn(input: ChatTurnInput): Promise<ChatTurnResult> {
   const cfg = input.config.agents.find((a) => a.name === input.initialAgent);
   if (!cfg) throw new Error(`agent not found in config: ${input.initialAgent}`);
+  // Fail closed before any spawn: a seat declaring read_policy must run on an
+  // adapter that implements it, and never under trust_mode=all. A daemon-
+  // required read policy the local config does not declare fails the dispatch
+  // before the prompt is observed.
+  assertSeatReadPolicySupported(cfg);
+  assertAgenticTrustPosture(cfg, input.trust_mode);
+  assertDaemonRequiredReadPolicy({
+    agentName: cfg.name,
+    seatReadPolicy: cfg.read_policy,
+    daemonRequiredReadPolicy: input.daemon_required_read_policy ?? null,
+  });
+  assertAgenticSettleRule({
+    seat: cfg,
+    daemonRequiredReadPolicy: input.daemon_required_read_policy ?? null,
+    inheritedEnv: process.env,
+  });
 
   const promptText = input.prompt ?? input.userMessage;
   const promptEvent = await observePrompt(input, promptText);
@@ -327,6 +493,9 @@ export async function runChatTurn(input: ChatTurnInput): Promise<ChatTurnResult>
     env: process.env,
     knownAgents,
   });
+  const ownsDispatchGuard = input.dispatchGuard === undefined;
+  const dispatchGuard =
+    input.dispatchGuard ?? createDispatchGuard(input.signal ?? new AbortController().signal, cfg);
   const capturePort = new CapturePort({
     observe: input.observe,
     chainId: input.conversation.id,
@@ -338,6 +507,9 @@ export async function runChatTurn(input: ChatTurnInput): Promise<ChatTurnResult>
     lane: "cli-subscription",
     triggeredByEventId: promptEvent.event_id,
     maestroRedactor,
+    onNotification: (event): void => {
+      dispatchGuard.observe(event);
+    },
   });
 
   const adapter = (input.buildAdapterOverride ?? buildAdapter)(cfg.adapter, {
@@ -346,8 +518,18 @@ export async function runChatTurn(input: ChatTurnInput): Promise<ChatTurnResult>
     capturePort,
   });
 
-  const dispatchInput = buildDispatchInput(input, cfg, promptText);
-  const outcome = await runAdapterDispatch(adapter, dispatchInput, input.onChunk, capturePort);
+  const dispatchInput = withGenericContinuation(
+    adapter,
+    buildDispatchInput(input, cfg, promptText, dispatchGuard.signal),
+  );
+  const outcome = await runAdapterDispatch(
+    adapter,
+    dispatchInput,
+    input.onChunk,
+    capturePort,
+    dispatchGuard,
+    ownsDispatchGuard,
+  );
   void outcome.outMeta; // observed via raw_response in v1; reserved for future direct surfacing
 
   // Maestro output redaction on the final agent-response. The capture-port

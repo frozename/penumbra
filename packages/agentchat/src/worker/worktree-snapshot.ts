@@ -4,6 +4,7 @@ import type {
   WorktreeHandle,
 } from "@penumbra/core";
 
+import { hooklessGitEnv } from "@penumbra/core/worktree/git-hooks";
 import { execFile as execFileCb } from "node:child_process";
 import { promisify } from "node:util";
 
@@ -27,7 +28,9 @@ export interface WorktreeSnapshot {
 }
 
 export interface WorktreeSnapshotDeps {
-  getWorktree: (handoffId: string) => Pick<WorktreeHandle, "branchName" | "path"> | null;
+  getWorktree: (
+    handoffId: string,
+  ) => Pick<WorktreeHandle, "branchName" | "path" | "dispatchBaseline"> | null;
   runner?: WorktreeCommandRunner;
   env?: NodeJS.ProcessEnv;
 }
@@ -74,7 +77,10 @@ export async function getWorktreeSnapshot(
   const wt = deps.getWorktree(handoffId);
   if (!wt) return { worktreeChanged: null, dirty: null, committed: null };
   const runner = deps.runner ?? defaultRunner;
-  const env = deps.env ?? process.env;
+  // git status in the agent worktree refreshes a stale index and can fire
+  // post-index-change, so the default env carries the hook fence; the optional
+  // locks are skipped because a concurrent agent write must not block us.
+  const env = deps.env ?? { ...hooklessGitEnv(), GIT_OPTIONAL_LOCKS: "0" };
   // Mirrors WorktreeManager.branchNameForWorktree's drift rule: the branch HEAD
   // is attached to wins, detached HEAD keeps the stored name. The daemon's
   // onBranchNameDrift rewrites handoffs.branch_name to the attached branch, and
@@ -96,6 +102,10 @@ export async function getWorktreeSnapshot(
   ]);
   const dirty = status.trim().length > 0;
   const committed = countLines(reflog) > 1;
-  const commitIntegrity = await probeCommitIntegrity(wt.path, branchName, { runner, env });
+  const commitIntegrity = await probeCommitIntegrity(wt.path, branchName, {
+    runner,
+    env,
+    baseline: wt.dispatchBaseline ?? null,
+  });
   return { worktreeChanged: dirty || committed, dirty, committed, commitIntegrity };
 }

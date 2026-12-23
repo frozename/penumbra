@@ -1,3 +1,4 @@
+import type { IsolationRequirement } from "@penumbra/api-contract";
 import type {
   AgentChatConfigLike,
   Registry,
@@ -45,6 +46,15 @@ import { json } from "./_helpers.js";
 import { admissionDrainGuard } from "./admission-drain.js";
 import { chainStartFromInput } from "./chains.js";
 import { conversationsCancelRoute } from "./conversations.js";
+import {
+  ambientHandoffIdFromRequest,
+  ambientStarterRequirement,
+  DRAFT_REQUIREMENT_ID_PREFIX,
+  recordIsolationRequirement,
+  sessionContentRequirement,
+  strongestIsolationRequirement,
+  withAmbientIsolationRequirement,
+} from "./isolation-requirement.js";
 import { lookupSessionStart } from "./sessions.js";
 import { inspectWorktreeForHandoff, type WorktreeInspection } from "./worktree-inspection.js";
 const SESSION_START_FALLBACK_MS = 8 * 60 * 60 * 1000;
@@ -254,11 +264,13 @@ function fileTaskDraftObservation(
       extractor_version: string;
       filtered_by: string[];
     };
+    ambientIsolationRequirement?: IsolationRequirement;
   },
 ): Promise<void> {
   const machineId = services.machineId.get();
+  const draftId = services.uuid();
   const maybePayload: Record<string, unknown> = {
-    draft_id: services.uuid(),
+    draft_id: draftId,
     prompt: input.prompt,
     affects_projects: input.affects_projects,
     evidence: input.evidence,
@@ -305,7 +317,24 @@ function fileTaskDraftObservation(
     payload_summary: input.prompt.slice(0, 240),
     origin: "unknown" as const,
   };
-  services.t0Writer.write(event);
+  // #713 r9: the trigger caller's ambient requirement rides onto the fresh
+  // draft under the namespaced draft key, matching the observations route.
+  // #713 r16: the draft and its stamp commit together, so a failed stamp
+  // never leaves an unstamped draft behind.
+  const writeDraft = (): void => {
+    services.t0Writer.write(event);
+    if (input.ambientIsolationRequirement === "t1_required") {
+      recordIsolationRequirement(
+        services,
+        DRAFT_REQUIREMENT_ID_PREFIX + draftId,
+        "t1_required",
+        services.clock().toISOString(),
+      );
+    }
+  };
+  const db = (services as { db?: Services["db"] }).db;
+  if (db === undefined) writeDraft();
+  else db.transaction(writeDraft)();
   return Promise.resolve();
 }
 
@@ -326,13 +355,18 @@ function buildEventReader(
   const db = (services as { db?: Services["db"] }).db;
   if (!db) return undefined;
   return (sessionId: string): T0EventRow[] => {
+    // #713 r15: the window bounds and orders by the server-assigned ingest_ts,
+    // never the caller-supplied ts. A planted event could otherwise hold its
+    // place in the window indefinitely (ts far in the future) or crowd the
+    // scan cap with events dated far in the past; ingest_ts is written by the
+    // daemon at normalize time and indexed.
     const rows = db
       .query(
         `SELECT source, event_type, payload_json
            FROM t0_events
-          WHERE session_id = ? AND ts >= ?
+          WHERE session_id = ? AND ingest_ts >= ?
             AND (source_detail IS NULL OR source_detail NOT LIKE 'workflow:%')
-          ORDER BY ts ASC, event_id ASC
+          ORDER BY ingest_ts ASC, event_id ASC
           LIMIT ?`,
       )
       .all(sessionId, timeCutoff, maxEvents + 1) as T0EventRow[];
@@ -363,6 +397,7 @@ async function fileOneStumbleDraft(
     extractor_version: string;
     filtered_by: string[];
   },
+  ambientIsolationRequirement?: IsolationRequirement,
 ): Promise<void> {
   try {
     await filer(services, {
@@ -372,6 +407,7 @@ async function fileOneStumbleDraft(
       affects_projects: candidate.affects_projects,
       evidence: candidate.evidence,
       provenance,
+      ...(ambientIsolationRequirement !== undefined ? { ambientIsolationRequirement } : {}),
     });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -389,10 +425,13 @@ export async function fileSessionSummarizeStumbles(opts: {
   extractor?: typeof extractStumblesFromSession;
   filer?: typeof fileTaskDraftObservation;
   eventReader?: ExtractStumblesInput["dispatch_events_query"];
+  ambientIsolationRequirement?: IsolationRequirement;
 }): Promise<void> {
   const extractor = opts.extractor ?? extractStumblesFromSession;
   const filer = opts.filer ?? fileTaskDraftObservation;
-  const now = Date.now();
+  // #713 r15: the window is anchored on the server clock, the same clock that
+  // stamps ingest_ts, so caller-supplied ts values never widen it.
+  const now = opts.services.clock().getTime();
   const timeCutoff = new Date(now - EVENT_TIME_WINDOW_MS_DEFAULT).toISOString();
   const maxEvents = MAX_EVENTS_SCANNED_DEFAULT;
 
@@ -431,6 +470,25 @@ export async function fileSessionSummarizeStumbles(opts: {
       filtered_by: ["source_allowlist", "type_allowlist", "time_window"],
     };
 
+    // #713 r15: the drafts' requirement keys off the content's provenance,
+    // merged strongest-wins with the trigger caller's ambient. Observations
+    // written under a t1 ambient record a session provenance stamp at the
+    // observations boundary, so a constrained caller planting text into this
+    // session escalates these drafts instead of the summary filing them
+    // unconstrained. The db guard mirrors buildEventReader: Services mocks
+    // in tests may carry no db handle.
+    const db = (opts.services as { db?: Services["db"] }).db;
+    // #713 r16: sessionContentRequirement also merges every handoff whose
+    // conversation_id is this session, so writers that record no stamp (the
+    // worker's captured agent responses, chains from before the stamp) still
+    // escalate.
+    const contentProvenance =
+      db === undefined ? null : sessionContentRequirement(opts.services, opts.sessionId);
+    const ambientRequirement = strongestIsolationRequirement(
+      opts.ambientIsolationRequirement ?? null,
+      contentProvenance,
+    );
+
     for (const candidate of capped) {
       await fileOneStumbleDraft(
         filer,
@@ -439,6 +497,7 @@ export async function fileSessionSummarizeStumbles(opts: {
         opts.project,
         candidate,
         provenance,
+        ambientRequirement ?? undefined,
       );
     }
   } catch (err: unknown) {
@@ -636,6 +695,36 @@ function attachRunPersistHandlers(
     });
 }
 
+interface AmbientExecOpts {
+  ambientIsolationRequirement?: IsolationRequirement;
+  ambientHandoffId?: string;
+}
+
+/**
+ * #713: the ambient isolation raise for a run/trigger started on a caller's
+ * behalf, as the exec-opts spread fragment. "none" is not worth carrying: it
+ * constrains nothing. The declared ambient handoff id rides along so the
+ * run's task sinks can re-declare it toward the daemon task-file route.
+ */
+function ambientRequirementExecOpts(req: Request, services: Services): AmbientExecOpts {
+  const ambient = ambientStarterRequirement(req, services);
+  const handoffId = ambientHandoffIdFromRequest(req);
+  return {
+    ...(ambient === null || ambient === "none" ? {} : { ambientIsolationRequirement: ambient }),
+    ...(handoffId === undefined ? {} : { ambientHandoffId: handoffId }),
+  };
+}
+
+/** The conditional-spread fragment that carries the ambient opts downward. */
+function ambientExecOpts(opts: AmbientExecOpts): AmbientExecOpts {
+  return {
+    ...(opts.ambientIsolationRequirement === undefined
+      ? {}
+      : { ambientIsolationRequirement: opts.ambientIsolationRequirement }),
+    ...(opts.ambientHandoffId === undefined ? {} : { ambientHandoffId: opts.ambientHandoffId }),
+  };
+}
+
 type WorkflowExecOpts = {
   entry: NonNullable<ReturnType<Registry["getEntry"]>>;
   services: Services;
@@ -656,6 +745,14 @@ type WorkflowExecOpts = {
     workflowRunId: string | null;
   };
   observationCtx?: { sessionId?: string | null; projectId?: string | null };
+  /**
+   * #713: the isolation requirement the run's starter is under. Raised onto
+   * every chain the workflow context starts, strongest-wins, so a constrained
+   * dispatch cannot spawn an unconstrained child through a workflow.
+   */
+  ambientIsolationRequirement?: IsolationRequirement;
+  /** #713: the run starter's declared ambient handoff, carried onto task sinks. */
+  ambientHandoffId?: string;
 };
 
 type WorkflowExecutionResult = Awaited<ReturnType<typeof executeWorkflow>>;
@@ -732,6 +829,8 @@ function buildWorkflowRunExecOpts(opts: {
   templateCtx: TemplateVarContext;
   agentRegistry: { listAgents: () => { name: string }[] } | undefined;
   workflowRunId: string | null;
+  ambientIsolationRequirement?: IsolationRequirement;
+  ambientHandoffId?: string;
 }): WorkflowExecOpts {
   return {
     entry: opts.prepared.entry,
@@ -744,6 +843,7 @@ function buildWorkflowRunExecOpts(opts: {
     templateCtx: opts.templateCtx,
     agentRegistry: opts.agentRegistry,
     workflowRunId: opts.workflowRunId,
+    ...ambientExecOpts(opts),
     sessionId: "daemon-direct",
     progressIdentity: {
       project: opts.project,
@@ -805,7 +905,10 @@ type DaemonWorkflowCtx = WorkflowCtx & {
 function buildDaemonTsWorkflowCtx(opts: WorkflowExecOpts): DaemonWorkflowCtx {
   const chainStart = (input: ChainStartRequest): Promise<Response> | Response =>
     chainStartFromInput(
-      { ...input, workflow_run_id: opts.workflowRunId ?? undefined },
+      {
+        ...withAmbientIsolationRequirement(input, opts.ambientIsolationRequirement ?? null),
+        workflow_run_id: opts.workflowRunId ?? undefined,
+      },
       opts.services,
       { applyMaestroBudgetGate: true, allowCwdOverride: true },
     );
@@ -935,6 +1038,7 @@ function startWorkflowExecution(
     repoRoot,
     observationCtx,
     templateCtx,
+    ...ambientExecOpts(opts),
   });
 }
 
@@ -992,6 +1096,7 @@ export async function workflowsRunRoute(req: Request, services: Services): Promi
       templateCtx,
       agentRegistry,
       workflowRunId,
+      ...ambientRequirementExecOpts(req, services),
     });
     const bundle = await composeWorkflowBundle(execOpts);
     const runPromise = startWorkflowExecution(execOpts, bundle);
@@ -1561,6 +1666,8 @@ async function executeMatchedTriggerSpec(opts: {
   bootPickupRecorded: { value: boolean };
   workflowRunId?: string | null;
   retainRun?: boolean;
+  ambientIsolationRequirement?: IsolationRequirement;
+  ambientHandoffId?: string;
 }): Promise<Response | undefined> {
   const {
     spec,
@@ -1639,6 +1746,7 @@ async function executeMatchedTriggerSpec(opts: {
       templateCtx,
       agentRegistry,
       workflowRunId,
+      ...ambientExecOpts(opts),
       sessionId: "hook-trigger",
       progressIdentity: {
         project,
@@ -1729,6 +1837,8 @@ async function runAllMatchedTriggerSpecs(opts: {
   services: Services;
   additionalContextParts: string[];
   bootPickupRecorded: { value: boolean };
+  ambientIsolationRequirement?: IsolationRequirement;
+  ambientHandoffId?: string;
 }): Promise<Response | undefined> {
   // session-handoff must publish the skeleton before session-handoff-draft reads it.
   for (const spec of [...opts.matched].sort((a, b) => a.name.localeCompare(b.name))) {
@@ -1746,6 +1856,7 @@ async function runAllMatchedTriggerSpecs(opts: {
       services: opts.services,
       additionalContextParts: opts.additionalContextParts,
       bootPickupRecorded: opts.bootPickupRecorded,
+      ...ambientExecOpts(opts),
     });
     if (earlyResponse) return earlyResponse;
   }
@@ -1834,6 +1945,8 @@ function launchDetachedTriggerRuns(opts: {
   repoRoot: string;
   services: Services;
   continuityKey: string | null;
+  ambientIsolationRequirement?: IsolationRequirement;
+  ambientHandoffId?: string;
 }): void {
   const task = async (): Promise<void> => {
     const bootPickupRecorded = { value: false };
@@ -1855,6 +1968,7 @@ function launchDetachedTriggerRuns(opts: {
           bootPickupRecorded,
           workflowRunId: run.workflowRunId,
           retainRun: true,
+          ...ambientExecOpts(opts),
         });
       }
     } finally {
@@ -1930,6 +2044,9 @@ export async function workflowsTriggerRoute(req: Request, services: Services): P
 
   const additionalContextParts: string[] = [];
   const bootPickupRecorded = { value: false };
+  // #713: matched workflows start chains on the trigger's behalf, so they
+  // inherit the trigger caller's ambient isolation requirement.
+  const ambientOpts = ambientRequirementExecOpts(req, services);
   const earlyResponse = await runAllMatchedTriggerSpecs({
     reg,
     matched: inline,
@@ -1942,6 +2059,7 @@ export async function workflowsTriggerRoute(req: Request, services: Services): P
     services,
     additionalContextParts,
     bootPickupRecorded,
+    ...ambientOpts,
   });
   if (earlyResponse) return earlyResponse;
 
@@ -1950,6 +2068,9 @@ export async function workflowsTriggerRoute(req: Request, services: Services): P
       services,
       sessionId: sessionIdFromBody,
       project,
+      ...(ambientOpts.ambientIsolationRequirement !== undefined
+        ? { ambientIsolationRequirement: ambientOpts.ambientIsolationRequirement }
+        : {}),
     });
   }
 
@@ -1994,6 +2115,7 @@ export async function workflowsTriggerRoute(req: Request, services: Services): P
         repoRoot,
         services,
         continuityKey: continuity.key,
+        ...ambientOpts,
       });
     }
   }

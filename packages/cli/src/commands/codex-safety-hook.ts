@@ -156,6 +156,28 @@ function killOwnedProcessTree(child: { pid: number; kill(signal: NodeJS.Signals)
   }
 }
 
+export async function sendGuardInput(
+  child: {
+    stdin: {
+      write: (input: string) => number | Promise<number>;
+      end: () => number | Promise<number>;
+    };
+    exited: Promise<number>;
+  },
+  input: string,
+): Promise<void> {
+  try {
+    await child.stdin.write(input);
+    await child.stdin.end();
+  } catch (error) {
+    // Bash can exit before the write completes. Prefer a runner failure's
+    // exit code, but never accept a verdict after incomplete input.
+    if (!isRecord(error) || error.code !== "EPIPE") throw error;
+    const code = await child.exited;
+    if (code === 0 || code === 2) throw error;
+  }
+}
+
 export async function runCodexSafetyHook(opts: RunCodexSafetyHookOptions): Promise<number> {
   if (!isAbsolute(opts.guardPath) || !isAbsolute(opts.sentinelPath)) {
     return invalidConfiguration(
@@ -187,8 +209,7 @@ export async function runCodexSafetyHook(opts: RunCodexSafetyHookOptions): Promi
       abort();
     }, GUARD_TIMEOUT_MS);
     try {
-      await child.stdin.write(JSON.stringify(normalizeCodexGuardInput(semantic)));
-      await child.stdin.end();
+      await sendGuardInput(child, JSON.stringify(normalizeCodexGuardInput(semantic)));
       const [exitCode, stdoutText, stderrText] = await Promise.all([exited, stdout, stderr]);
       if (state.timedOut) {
         return invalidConfiguration("penumbra codex-safety: managed guard timed out");

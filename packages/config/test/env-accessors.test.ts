@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 
 import {
+  DEFAULT_AGENTIC_CANCEL_GRACE_MS,
+  getAgenticCancelGraceMs,
   getDispatchCapsuleMode,
   getJobResourceEnv,
   getMcpResponseBudgetTokens,
@@ -132,6 +134,35 @@ describe("getJobResourceEnv", () => {
   test("PENUMBRA_JOB_SLICE unset or whitespace-only yields no slice", () => {
     expect(getJobResourceEnv({}).slice).toBeUndefined();
     expect(getJobResourceEnv({ PENUMBRA_JOB_SLICE: "   " }).slice).toBeUndefined();
+  });
+});
+
+describe("getAgenticCancelGraceMs", () => {
+  test("empty env returns the documented default", () => {
+    expect(getAgenticCancelGraceMs({})).toBe(DEFAULT_AGENTIC_CANCEL_GRACE_MS);
+    expect(DEFAULT_AGENTIC_CANCEL_GRACE_MS).toBe(110_000);
+  });
+
+  test("a positive override is coerced from a string", () => {
+    expect(getAgenticCancelGraceMs({ PENUMBRA_AGENTIC_CANCEL_GRACE_MS: "250" })).toBe(250);
+  });
+
+  test.each(["0", "-1", "1.5", "abc", ""])(
+    "rejects malformed grace value %j with the key name",
+    (value) => {
+      expect(() => getAgenticCancelGraceMs({ PENUMBRA_AGENTIC_CANCEL_GRACE_MS: value })).toThrow(
+        /PENUMBRA_AGENTIC_CANCEL_GRACE_MS/,
+      );
+    },
+  );
+
+  test("unrelated malformed keys do not break grace parsing", () => {
+    expect(
+      getAgenticCancelGraceMs({
+        PENUMBRA_JOB_MEMORY_MAX: "not-a-size",
+        PENUMBRA_MCP_RESPONSE_BUDGET_TOKENS: "0",
+      }),
+    ).toBe(DEFAULT_AGENTIC_CANCEL_GRACE_MS);
   });
 });
 

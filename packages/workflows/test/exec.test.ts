@@ -473,3 +473,49 @@ test("captureCtx wires capture and writes t0 + workflow_stats rows", async () =>
   expect(stats.samples).toBe(1);
   expect(stats.successes).toBe(1);
 });
+
+// #713: executeWorkflow must forward the run's ambient isolation context onto
+// the task sink so the daemon task-file route can inherit the requirement.
+test("ambient isolation context reaches the task sink's task-file POST", async () => {
+  const realFetch = globalThis.fetch;
+  const tmp = mkdtempSync(join(tmpdir(), "exec-"));
+  try {
+    writeFileSync(join(tmp, "port"), "54321");
+    writeFileSync(join(tmp, "token"), "test-token");
+    let capturedHeaders: Record<string, string> | null = null;
+    globalThis.fetch = ((
+      _input: Parameters<typeof globalThis.fetch>[0],
+      init?: Parameters<typeof globalThis.fetch>[1],
+    ) => {
+      capturedHeaders = init?.headers as Record<string, string> | null;
+      return Promise.resolve(
+        new Response(JSON.stringify({ task_id: "task-1" }), {
+          status: 201,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    }) as typeof globalThis.fetch;
+
+    const spec: WorkflowSpec = {
+      name: "task-ambient",
+      description: "t",
+      triggers: [{ kind: "manual" }],
+      recall: [],
+      output: [{ kind: "task", prompt: "do thing" }],
+      run: { kind: "markdown-template", template: "body" },
+    };
+    const result = await executeWorkflow({
+      spec,
+      bundle: { byKey: {}, warnings: [], estimatedTokens: 0 },
+      storageRoot: tmp,
+      ambientHandoffId: "h-ambient",
+      ambientIsolationRequirement: "t1_required",
+    });
+    expect(result.outcome).toBe("success");
+    const headers = capturedHeaders as Record<string, string> | null;
+    expect(headers?.["x-penumbra-handoff-id"]).toBe("h-ambient");
+  } finally {
+    globalThis.fetch = realFetch;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

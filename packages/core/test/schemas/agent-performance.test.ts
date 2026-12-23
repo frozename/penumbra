@@ -101,6 +101,18 @@ describe("agent performance schemas", () => {
     expect(mapMergeStatusToAgentOutcome("verified")).toBe("completed_with_output");
   });
 
+  it("records red_confirmed as a first-class reconciler outcome", () => {
+    expect(MergeResultStatusSchema.safeParse("red_confirmed").success).toBe(true);
+    expect(
+      AgentPerformanceCaptureFromReconcilerSchema.safeParse({
+        handoff_id: "h1",
+        result: { status: "red_confirmed" },
+      }).success,
+    ).toBe(true);
+    expect(mapMergeStatusToAgentOutcome("red_confirmed")).toBe("red_confirmed");
+    expect(AgentOutcomeSchema.safeParse("red_confirmed").success).toBe(true);
+  });
+
   it("supports legacy ledger outcome signals", () => {
     expect(AgentOutcomeSchema.parse("merged_with_concerns")).toBe("merged_with_concerns");
     expect(AgentOutcomeSchema.parse("bypassed")).toBe("bypassed");

@@ -87,6 +87,36 @@ reviewer:
     });
   });
 
+  test("loads qwen4 seats sharing one AA model with distinct reasoning levels", () => {
+    const dir = makeTempDir();
+    writeUtf8(
+      join(dir, "model-aliases.yaml"),
+      `
+local-qwen4-35b-a3b-off-http:
+  aa_creator: qwen
+  aa_slug: qwen4-35b-a3b
+  reasoning_level: off
+local-qwen4-35b-a3b-xhigh-http:
+  aa_creator: qwen
+  aa_slug: qwen4-35b-a3b
+  reasoning_level: xhigh
+`,
+    );
+
+    expect(loadModelAliasMapFromDir(dir)).toEqual({
+      "local-qwen4-35b-a3b-off-http": {
+        aa_creator: "qwen",
+        aa_slug: "qwen4-35b-a3b",
+        reasoning_level: "off",
+      },
+      "local-qwen4-35b-a3b-xhigh-http": {
+        aa_creator: "qwen",
+        aa_slug: "qwen4-35b-a3b",
+        reasoning_level: "xhigh",
+      },
+    });
+  });
+
   test("prefixes YAML parse errors with the alias path and preserves the cause", () => {
     const dir = makeTempDir();
     const filePath = join(dir, "model-aliases.yaml");

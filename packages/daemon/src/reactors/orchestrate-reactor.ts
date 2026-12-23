@@ -1,3 +1,4 @@
+import type { IsolationRequirement } from "@penumbra/api-contract";
 import type {
   AgentDescriptor,
   ChainStartRequest,
@@ -38,6 +39,7 @@ export interface CreateOrchestrateReactorOpts {
   routeAgent?: typeof routeAgent;
   now?: () => number;
   log?: Pick<Logger, "warn">;
+  isolationRequirementOf?: (task_id: string) => IsolationRequirement | null;
 }
 
 interface SpawnedRow {
@@ -230,6 +232,7 @@ async function handleFiled(
     defaults: opts.defaults,
     routeAgent: opts.routeAgent ?? routeAgent,
     now: nowFn,
+    isolationRequirementOf: opts.isolationRequirementOf,
   });
   if (result.status === "short_circuited") {
     if (

@@ -2,19 +2,28 @@ import {
   type AgentRoutingConfig,
   type AgentTaskType,
   decide,
+  type FleetPolicySnapshot,
   type HarnessContext,
   inferAgentTaskTypeForRole,
+  isUnderCooldown,
   type PermissionProfile,
   profileTaskDeterministic,
   readRoutingBiases,
   readSubscriptionPressure,
+  resolveProvider,
   type RoleRoute,
   routeAgent,
   type RouterAaSnapshot,
   type RoutingBias,
   type RoutingDecision,
+  seatAllowsProject,
   type Services,
 } from "@penumbra/core";
+
+import { listCappedGroups } from "../services/provider-concurrency.js";
+import { withCapacityGroupOccupancy } from "./capacity-group-occupancy.js";
+import { expiringCreditForRoute, withExpiringCreditAnnotation } from "./credit-policy.js";
+import { readFleetPolicySnapshot } from "./fleet-evidence-reader.js";
 
 /**
  * Shared read for user-driven routing biases ("usage steering"). Degrades to
@@ -29,6 +38,34 @@ export function readActiveRoutingBiases(services: Services): RoutingBias[] | und
   } catch {
     return undefined;
   }
+}
+
+/**
+ * #298: the legacy null-route refill takes the first strict role holder. A
+ * holder whose provider is under an active quota cooldown would only fail
+ * again, so the refill skips it; when every holder is cooled the refill
+ * returns null and the caller fails closed. A pressure read error, or no
+ * cooldown at all, keeps the legacy roleAgents[0] pick byte-identical.
+ */
+export function firstAgentOutsideCooldown(
+  services: Services,
+  agentsInOrder: string[],
+): string | null {
+  const first = agentsInOrder[0] ?? null;
+  let pressure: ReturnType<typeof readSubscriptionPressure>;
+  try {
+    pressure = readSubscriptionPressure(services.db, { now: services.clock });
+  } catch {
+    return first;
+  }
+  const agents = services.agentRouting?.agents ?? [];
+  return (
+    agentsInOrder.find((name) => {
+      const agent = agents.find((candidate) => candidate.name === name);
+      const provider = agent ? resolveProvider(agent) : null;
+      return provider === null || !isUnderCooldown(provider, pressure);
+    }) ?? null
+  );
 }
 
 type AgentRoutingWithRoleRouting = AgentRoutingConfig & {
@@ -80,6 +117,7 @@ export interface RouterDecisionSink {
  * computes promptChars/role/availableAgents from its existing parameters.
  */
 export interface RouterRoutingHints {
+  codingSeatTaskType?: AgentTaskType;
   taskClass?: string;
   projectId?: string;
   dispatchKind?: string;
@@ -92,6 +130,9 @@ export interface RouterRoutingHints {
   // Forwarded to routeAgent's permission-profile hard filter; absent keeps
   // the handoff chain-hop caller (handoffs.ts) byte-identical.
   permission_profile?: PermissionProfile;
+  // prefer_expiring_credit: the caller withholds every credit boost on this
+  // route for the given reason, so the route ranks as with the policy off.
+  expiringCreditWithheld?: string;
   // Populated as a side effect when the router computes a decision. Needed
   // because chain_start mints handoff_id AFTER routing resolves (chains.ts
   // :1531 vs :1542), so the caller can't get a decisionId-bearing return
@@ -132,6 +173,58 @@ function readRouterAaSnapshot(services: Services): RouterAaSnapshot | undefined 
   };
 }
 
+function unavailableCodingSeats(
+  services: Services,
+  preferred: readonly string[],
+  sharedTags: readonly string[],
+): ReadonlySet<string> {
+  if (preferred.length === 0) return new Set();
+  const seats = services.agentchatConfig?.agents ?? [];
+  const preferredSeats = seats.filter((seat) => preferred.includes(seat.name));
+  if (preferredSeats.length === 0) return new Set();
+
+  const rows = services.db
+    .query<{ seat: string; count: number }, []>(
+      `SELECT COALESCE(redirected_to, to_agent) AS seat, COUNT(*) AS count
+       FROM handoffs WHERE status = 'dispatched' GROUP BY 1`,
+    )
+    .all();
+  const inFlight = new Map(rows.map((row) => [row.seat, row.count]));
+  const activeSeats = seats.filter((seat) => inFlight.has(seat.name));
+  const capacityGroups = new Map(
+    listCappedGroups(services).map((group) => [group.group, group.seatNames]),
+  );
+  const unavailable = preferredSeats.filter((seat) => {
+    if (seat.max_in_flight !== undefined && (inFlight.get(seat.name) ?? 0) >= seat.max_in_flight) {
+      return true;
+    }
+    if (seat.capacity_group !== undefined) {
+      const memberNames = capacityGroups.get(seat.capacity_group.id) ?? [seat.name];
+      const groupInFlight = memberNames.reduce(
+        (total, memberName) => total + (inFlight.get(memberName) ?? 0),
+        0,
+      );
+      if (groupInFlight >= seat.capacity_group.max_in_flight) return true;
+    }
+    return sharedTags.some(
+      (tag) =>
+        seat.tags?.includes(tag) &&
+        activeSeats.some((active) => active.name !== seat.name && active.tags?.includes(tag)),
+    );
+  });
+  return new Set(unavailable.map((seat) => seat.name));
+}
+
+function expectedFleetModel(services: Services, name: string): string | undefined {
+  const agent = services.agentchatConfig?.agents?.find((entry) => entry.name === name);
+  const model = agent?.options?.model;
+  const binding = services.taskRouterConfig?.experimental_fleet?.seat_bindings?.[name];
+  if (binding) {
+    return model === binding.dispatch_model ? binding.model : undefined;
+  }
+  return agent?.adapter === "openai-compat-http" && typeof model === "string" ? model : undefined;
+}
+
 function computeRouterDecision(opts: {
   services: Services;
   mode: "recommend" | "shadow" | "auto";
@@ -157,6 +250,7 @@ function computeRouterDecision(opts: {
       taskClass: hints?.taskClass,
     });
     const aaSnapshot = readRouterAaSnapshot(services);
+    const snapshotPath = routerConfig.experimental_fleet?.snapshot_path;
     return decide(
       {
         mode,
@@ -164,6 +258,7 @@ function computeRouterDecision(opts: {
         role,
         message,
         taskType,
+        codingSeatTaskType: hints?.codingSeatTaskType,
         taskProfile,
         harnessContext,
         routerConfig,
@@ -175,7 +270,15 @@ function computeRouterDecision(opts: {
         applyPressure: opts.pressure,
         unhealthyAgents: opts.unhealthyAgents,
       },
-      { now: () => services.clock() },
+      {
+        now: () => services.clock(),
+        unavailableCodingSeats: (agents) =>
+          unavailableCodingSeats(services, agents, routerConfig.coding_seat_shared_tags ?? []),
+        fleetPolicySnapshot: snapshotPath
+          ? (): FleetPolicySnapshot | undefined => readFleetPolicySnapshot(snapshotPath)
+          : undefined,
+        expectedFleetModel: (name) => expectedFleetModel(services, name),
+      },
     );
   } catch (err) {
     // Degrade to legacy routing on any router failure (bad snapshot, config
@@ -220,6 +323,7 @@ export function resolveSingleRoute(
   message: string,
   taskType?: AgentTaskType,
   hints?: RouterRoutingHints,
+  projectId = hints?.projectId,
 ): RoleRoute | null {
   const agentRouting = services.agentRouting;
   if (!agentRouting) return null;
@@ -240,17 +344,38 @@ export function resolveSingleRoute(
   } catch {
     // degrade gracefully
   }
+  // The automatic router can explore non-holders. An exclusively scoped
+  // role must retain its boundary even when every holder is unavailable.
+  const holders = agentRouting.agents.filter((agent) => agent.roles.includes(role));
+  const closedRole =
+    holders.length > 0 && holders.every((agent) => agent.allowed_project_ids !== undefined);
+  const agents = (closedRole ? holders : agentRouting.agents).filter((agent) =>
+    seatAllowsProject(agent.allowed_project_ids, projectId),
+  );
+  if (agents.length === 0) return null;
+  const credit = expiringCreditForRoute(
+    services,
+    {
+      role,
+      taskType: resolvedTaskType,
+      candidates: agents.map((agent) => agent.name),
+      localOnly: hints?.localOnly,
+      withheldReason: hints?.expiringCreditWithheld,
+    },
+    activeBiases,
+  );
+  const routingBiases = credit === null ? activeBiases : credit.biases;
   const agentchatConfig = {
     // agentRouting.agents already carries adapter via
     // loadAgentRoutingFromConfig, so the scorer can apply the tool-free
     // penalty for callers that set tool_free:true on RouteAgentInput.
-    agents: agentRouting.agents,
+    agents,
     role_routing: agentRoutingWithRoleRouting.role_routing,
   };
 
   const mode = services.taskRouterConfig?.mode ?? "off";
   if (mode !== "off" && hints !== undefined) {
-    const decision = computeRouterDecision({
+    const rawDecision = computeRouterDecision({
       services,
       mode,
       role,
@@ -259,9 +384,13 @@ export function resolveSingleRoute(
       hints,
       agentchatConfig,
       pressure,
-      activeBiases,
+      activeBiases: routingBiases,
       unhealthyAgents,
     });
+    const decision =
+      rawDecision === null
+        ? null
+        : withExpiringCreditAnnotation(withCapacityGroupOccupancy(services, rawDecision), credit);
     if (decision) {
       if (hints.decisionSink) hints.decisionSink.decision = decision;
       if (mode === "auto") {
@@ -270,7 +399,9 @@ export function resolveSingleRoute(
             throw new RouterHardConstraintExhaustedError(decision);
           }
         } else {
-          return { agent: decision.selected.agent, role, taskType: resolvedTaskType };
+          const selected = decision.selected.agent;
+          if (closedRole && !agents.some((agent) => agent.name === selected)) return null;
+          return { agent: selected, role, taskType: resolvedTaskType };
         }
       }
       // recommend/shadow: the decision is recorded above; routing itself
@@ -290,7 +421,7 @@ export function resolveSingleRoute(
     roleExplorationPolicy: agentRouting.role_exploration_policy,
     defaultRoles: agentRouting.default_roles,
     applyPressure: pressure,
-    activeBiases,
+    activeBiases: routingBiases,
     unhealthyAgents,
     tool_free: hints?.tool_free,
     permission_profile: hints?.permission_profile,
@@ -300,5 +431,6 @@ export function resolveSingleRoute(
   if (out.exhaustedReason === "bias_excluded") {
     throw new RoutingBiasExhaustedError(role, resolvedTaskType);
   }
+  if (closedRole && !agents.some((agent) => agent.name === out.route?.agent)) return null;
   return out.route;
 }

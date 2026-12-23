@@ -39,3 +39,24 @@ targetRules = ["generic-api-key"]
 condition = "AND"
 paths = ['''(^|/)docs/superpowers/plans/2026-05-24-antigravity-acp-bridge-plan\.md$''']
 regexes = ['''^GOCSPX-AntigravitySecretForTest12345$''']
+
+[[allowlists]]
+description = "Literal synthetic Idempotency-Key used by the ad hoc start idempotency route test"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(^|/)packages/daemon/test/routes/maestro-adhoc-idempotency\.test\.ts$''']
+regexes = ['''^adhoc-7b1f0c2e94a34d68b5c3$''']
+
+[[allowlists]]
+description = "Literal synthetic Idempotency-Key used by the start-key claim store test"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(^|/)packages/core/test/idempotency/start-keys\.test\.ts$''']
+regexes = ['''^key-0123456789abcdef$''']
+
+[[allowlists]]
+description = "Literal synthetic Idempotency-Key used by the conversation turns route test"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(^|/)packages/daemon/test/routes/conversation-turns\.test\.ts$''']
+regexes = ['''^turn-5d2c9a7e41b04f8e$''']
