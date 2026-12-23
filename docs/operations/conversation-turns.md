@@ -27,10 +27,19 @@ Idempotency-Key: <optional, see PENUMBRA_START_IDEMPOTENCY>
   the conversation's latest lane.
 - The turn gets a new worktree. When the prior turn used one and its branch
   still exists in the daemon's checkout, the new worktree is cut from that
-  branch (`branch_base`). When git reports the branch missing (for example
-  after the branch was merged and deleted), the project's default base is used.
-  Any other probe failure keeps the prior branch, because the worker that
-  builds the worktree may see a different checkout.
+  branch (`branch_base`). Any probe failure other than git reporting the
+  branch missing keeps the prior branch, because the worker that builds the
+  worktree may see a different checkout. When git reports the branch missing:
+  - the project's default base is used if that base already holds the prior
+    work: `dispatch_land` recorded a `dispatch.landed` event for the prior
+    handoff or its branch, or worktree-gc reaped the branch as landed (both
+    delete a branch only once its commits are in the base);
+  - the default base is also used if the prior turn never started
+    (`last_dispatch_started_at` is unset), since it built nothing;
+  - otherwise the turn is refused with `409 prior_branch_missing`, because
+    the conversation's work went with the branch. Start a new chain in the
+    conversation (`POST /chains/start` with its `conversation_id`) to go on
+    without it.
 - The answer is `201` with the chain start body plus a `continuation`
   summary:
 
@@ -61,14 +70,16 @@ Idempotency-Key: <optional, see PENUMBRA_START_IDEMPOTENCY>
   | 409 | `conversation_active` | A handoff in the conversation is pending, approved, redirected or dispatched (`active_handoff_id` names it). Steer that turn instead. |
   | 409 | `conversation_not_continuable` | The latest handoff is a long-lived tick, workflow, analyzer or orchestrate dispatch. |
   | 409 | `resume_unsupported` | `resume` is `require` and the prior session cannot be resumed (`reason` says why). |
+  | 409 | `prior_branch_missing` | The prior turn's branch is gone and its work never landed (`branch_name` names it). |
 
   The chain start's own refusals (seat gates, routing, budget, live worker)
   apply unchanged. One turn per conversation is admitted at a time in a daemon,
   so two concurrent follow-ups cannot both start.
 - `Idempotency-Key` is honoured under `PENUMBRA_START_IDEMPOTENCY` in the
-  chain start key namespace. A replay answers `200` with the original body and
-  `"idempotent": true`; the same key on `POST /chains/start` and on this route
-  answers `409 idempotency_key_reuse`.
+  chain start key namespace. The request hash covers the conversation id as
+  well as the body. A replay answers `200` with the original body and
+  `"idempotent": true`. The same key on `POST /chains/start`, or on this route
+  for another conversation, answers `409 idempotency_key_reuse`.
 
 ### The plan
 
@@ -90,22 +101,43 @@ The plan is the daemon-only `dispatch.continuation` event, written in the same
 transaction as the new handoff. Every handoff read surface (`GET /handoffs`,
 `GET /handoffs/:id`, `GET /handoffs/latest`, the handoff SSE stream) presents
 it as `continuation` on that row. `POST /dispatch/events` refuses the kind from
-every principal with `403 continuation_event_forbidden`. While the flag is on,
-an `acp.session.start` event posted with a worker token must name a handoff that
-worker holds, or the batch gets `403 session_event_forbidden`.
+every principal with `403 continuation_event_forbidden`.
+
+The guard on the session a turn resumes is the read side: the plan counts only
+an `acp.session.start` event whose `worker_id` is the worker that held the
+prior handoff. Workers post dispatch events with the shared token, so that is
+the path that matters. As defence in depth, while the flag is on, an
+`acp.session.start` event posted with a per-worker token must be for a handoff
+that worker holds, under its own `worker_id`. Each event that is not is left
+out on its own: the rest of the batch is recorded, the answer is `200` with
+`refused: [{ "index": <n>, "code": "session_event_forbidden" }]`, and the
+daemon logs `dispatch_events.session_start_refused`.
 
 Dispatch events are pruned after `PENUMBRA_DISPATCH_EVENTS_RETENTION_DAYS`
 (14 by default). A conversation whose last turn is older than that has no
-recorded session and replays (`no_agent_session`).
+recorded session and replays (`no_agent_session`). The landing evidence ages
+out too: worktree-gc's `worktree.gc` event with the dispatch events, and the
+`dispatch.landed` event with the t0 events of an ended session
+(`PENUMBRA_T0_RETENTION_DAYS`, 30 by default). Past both, a missing branch is
+refused with `prior_branch_missing` like one that never landed.
 
 ### What the worker does
 
 The claiming worker builds the replay from the conversation: the user's
 messages as sent (the `user-prompt` events) and every agent response, oldest
-first, the turn itself excluded. The newest turns are kept within 24,000
-characters (one turn is clipped at 8,000), and the count of the turns left out
-is passed on. A follow-up turn takes no transcript of earlier handoffs. A
-scoped seat (`allowed_project_ids`) gets no earlier turns, only their count.
+first, the turn itself excluded. Each earlier turn first passes the recall
+prompt-injection scan (the same rules the recall enricher applies); a turn
+that trips a rule, or that the scan cannot read, is left out whole and
+counted. The newest remaining turns are kept within 24,000 characters (one
+turn is clipped at 8,000), and the count of the turns left out is passed on.
+A follow-up turn takes no transcript of earlier handoffs. A scoped seat
+(`allowed_project_ids`) gets no earlier turns, only their count.
+
+If the earlier turns cannot be read (`/chains/messages` or `/chains/responses`
+fails), a turn planned to `resume`, and a scoped seat, run on with the replay
+marked unavailable; should such a turn end up replaying, the fresh session is
+told its earlier turns could not be read. A turn planned to `replay` fails
+instead of running without them.
 
 - stdio ACP agents: when the plan is `resume` and the agent advertised
   `agentCapabilities.loadSession` at `initialize`, the adapter sends
@@ -118,8 +150,10 @@ scoped seat (`allowed_project_ids`) gets no earlier turns, only their count.
   `adapter_without_session_load` for a `resume` plan.
 - Each outcome is an `acp.session.continue` event: `resumed` (with
   `session_id`), `replayed` (with `reason`, `replayed_turns`,
-  `omitted_turns`) or `refused`. Under `require`, a turn that cannot resume
-  fails with a `resume_unsupported:` error and is not retried.
+  `omitted_turns`, `scanned_out_turns`, and `replay_unavailable: true` when
+  the earlier turns could not be read) or `refused`. Under `require`, a turn
+  that cannot resume fails with a `resume_unsupported:` error and is not
+  retried.
 - Every `acp.session.start` event now carries `load_session`, which is what a
   later turn reads.
 - The new worktree is a different directory from the prior turn's. An agent
@@ -183,7 +217,8 @@ Once a worker has claimed the turn:
 ```bash
 sqlite3 "file:$DB?mode=ro" "
 SELECT handoff_id, json_extract(meta_json, '\$.outcome'),
-       json_extract(meta_json, '\$.reason'), ts
+       json_extract(meta_json, '\$.reason'),
+       json_extract(meta_json, '\$.scanned_out_turns'), ts
 FROM dispatch_events
 WHERE kind = 'acp.session.continue'
 ORDER BY ts DESC LIMIT 10;"
