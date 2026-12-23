@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { DEFAULT_SANDBOX_CONFIG } from "@src/worker/sandbox-config.js";
+import { SandboxUnavailableError } from "@src/worker/sandbox-spawn.js";
 import type { WriteToolsExecutor } from "@src/worker/write-tools-executor.js";
 
 import { withSandboxedExecutor } from "../helpers/sandbox-fixtures.js";
@@ -209,34 +210,97 @@ describe.skipIf(process.platform !== "darwin")(
       );
     });
 
-    test("write_confined remains the default: reads and network stay open, writes stay confined", async () => {
+    test("explicit write_confined keeps reads and network open and confines writes", async () => {
       await withOutsideRoot(async (outsideRoot) => {
         const canary = join(outsideRoot, "canary.txt");
         const outsideWrite = join(outsideRoot, "outside-write");
         await writeFile(canary, "canary", "utf8");
         await withTcpListener(async (port) => {
-          await withSandboxedExecutor(async ({ executor, worktreeRoot }) => {
-            const read = await runTerminal(executor, ["cat", canary]);
-            expect(read.exitCode).toBe(0);
-            expect(read.output).toContain("canary");
+          await withSandboxedExecutor(
+            async ({ executor, worktreeRoot }) => {
+              const read = await runTerminal(executor, ["cat", canary]);
+              expect(read.exitCode).toBe(0);
+              expect(read.output).toContain("canary");
 
-            const network = await runTerminal(executor, ["nc", "-z", "127.0.0.1", String(port)]);
-            expect(network.exitCode).toBe(0);
+              const network = await runTerminal(executor, ["nc", "-z", "127.0.0.1", String(port)]);
+              expect(network.exitCode).toBe(0);
 
-            const inside = await runTerminal(executor, ["bash", "-c", "echo yes > inside-write"]);
-            expect(inside.exitCode).toBe(0);
-            expect(await readFile(join(worktreeRoot, "inside-write"), "utf8")).toBe("yes\n");
+              const inside = await runTerminal(executor, ["bash", "-c", "echo yes > inside-write"]);
+              expect(inside.exitCode).toBe(0);
+              expect(await readFile(join(worktreeRoot, "inside-write"), "utf8")).toBe("yes\n");
 
-            const outside = await runTerminal(executor, [
-              "bash",
-              "-c",
-              `echo nope > ${shellQuote(outsideWrite)}`,
-            ]);
-            expect(outside.exitCode).not.toBe(0);
-            expect(await pathExists(outsideWrite)).toBe(false);
-          });
+              const outside = await runTerminal(executor, [
+                "bash",
+                "-c",
+                `echo nope > ${shellQuote(outsideWrite)}`,
+              ]);
+              expect(outside.exitCode).not.toBe(0);
+              expect(await pathExists(outsideWrite)).toBe(false);
+            },
+            { sandboxConfigOverrides: { terminalSandbox: "write_confined" } },
+          );
         });
       });
     });
   },
 );
+
+describe("terminal_sandbox unset keeps the unsandboxed and deny-roots-only terminals", () => {
+  test("an unprofiled dispatch without terminal_sandbox can write outside the worktree", async () => {
+    await withOutsideRoot(async (outsideRoot) => {
+      const target = join(outsideRoot, "unsandboxed-write");
+      await withSandboxedExecutor(async ({ executor }) => {
+        const result = await runTerminal(executor, [
+          "bash",
+          "-c",
+          `echo yes > ${shellQuote(target)}`,
+        ]);
+        expect(result.exitCode).toBe(0);
+        expect(await readFile(target, "utf8")).toBe("yes\n");
+      });
+    });
+  });
+
+  test.skipIf(process.platform !== "darwin")(
+    "a profiled dispatch without terminal_sandbox denies only its deny roots",
+    async () => {
+      await withOutsideRoot(async (outsideRoot) => {
+        const target = join(outsideRoot, "outside-deny-roots");
+        await withSandboxedExecutor(
+          async ({ executor, worktreeRoot }) => {
+            const outside = await runTerminal(executor, [
+              "bash",
+              "-c",
+              `echo yes > ${shellQuote(target)}`,
+            ]);
+            expect(outside.exitCode).toBe(0);
+            expect(await readFile(target, "utf8")).toBe("yes\n");
+
+            const inside = await runTerminal(executor, ["bash", "-c", "echo no > denied-marker"]);
+            expect(inside.exitCode).not.toBe(0);
+            expect(await pathExists(join(worktreeRoot, "denied-marker"))).toBe(false);
+          },
+          { permissionProfile: "review_readonly" },
+        );
+      });
+    },
+  );
+
+  test.skipIf(process.platform === "darwin")(
+    "an explicit write_confined fails closed where sandbox-exec is unavailable",
+    async () => {
+      await withSandboxedExecutor(
+        async ({ executor }) => {
+          let caught: unknown;
+          try {
+            await executor.terminalCreate({ argv: ["bash", "-c", "echo hi"] }, CTX);
+          } catch (err) {
+            caught = err;
+          }
+          expect(caught).toBeInstanceOf(SandboxUnavailableError);
+        },
+        { sandboxConfigOverrides: { terminalSandbox: "write_confined" } },
+      );
+    },
+  );
+});

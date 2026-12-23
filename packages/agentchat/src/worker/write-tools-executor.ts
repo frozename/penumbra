@@ -1,7 +1,12 @@
 import type { IsolationRequirement } from "@penumbra/api-contract";
 import type { HeavyJobGate, Logger, PermissionProfile } from "@penumbra/core";
 
-import { FsPathError, resolveInsideWorktree, resolveSandboxDenyRoots } from "@penumbra/core";
+import {
+  FsPathError,
+  renderSandboxExecProfile,
+  resolveInsideWorktree,
+  resolveSandboxDenyRoots,
+} from "@penumbra/core";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import path, { dirname, isAbsolute, relative, resolve } from "node:path";
@@ -174,6 +179,7 @@ export class WriteToolsExecutor {
   private pendingReservations = 0;
   private readonly pathLocks = new Map<string, Promise<void>>();
   private disposed = false;
+  private denyRootsProfile: string | undefined;
 
   constructor(private readonly opts: WriteToolsExecutorOpts) {}
 
@@ -186,20 +192,27 @@ export class WriteToolsExecutor {
     const permissionProfileActive =
       this.opts.permissionProfile !== undefined && this.opts.permissionProfile !== null;
     const mode = this.opts.sandboxConfig.terminalSandbox;
-    if (!permissionProfileActive && mode === "write_confined" && process.platform !== "darwin") {
-      return undefined;
-    }
+    if (mode === undefined && !permissionProfileActive) return undefined;
     // Assert here (not inside spawnSandboxed) so sandbox-exec unavailability
     // rejects terminal/create itself instead of surfacing as a deferred
     // terminal failure on the first wait/output read.
     assertSandboxExecAvailable();
+    // SBPL subpath rules match resolved paths; every root (worktreeRoot under
+    // /var or any symlinked parent, plus caller/project extra roots) must be
+    // realpath'd or the deny rules silently miss.
+    const denyRoots = (): string[] =>
+      permissionProfileActive
+        ? resolveSandboxDenyRoots(this.opts.worktreeRoot, this.opts.sandboxDenyRoots)
+        : [];
+    if (mode === undefined) {
+      this.denyRootsProfile ??= renderSandboxExecProfile(denyRoots());
+      return { profile: this.denyRootsProfile, params: {}, cleanup: () => Promise.resolve() };
+    }
     return await createTerminalSandboxProfile({
       mode,
       worktreeRoot: this.opts.worktreeRoot,
       terminalPath: this.opts.sandboxConfig.path,
-      permissionDenyRoots: permissionProfileActive
-        ? resolveSandboxDenyRoots(this.opts.worktreeRoot, this.opts.sandboxDenyRoots)
-        : [],
+      permissionDenyRoots: denyRoots(),
     });
   }
 

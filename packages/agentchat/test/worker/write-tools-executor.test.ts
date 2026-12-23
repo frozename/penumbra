@@ -1404,7 +1404,7 @@ describe("WriteToolsExecutor permissionProfile sandbox wrap", () => {
     },
   );
 
-  test("unprofiled dispatch can write inside the worktree", async () => {
+  test("unprofiled dispatch spawns without the sandbox wrapper", async () => {
     await withSandboxedExecutor(async ({ executor, worktreeRoot }) => {
       const { terminal_id } = await executor.terminalCreate(
         { argv: ["bash", "-c", "echo unsandboxed > allowed-marker"] },
