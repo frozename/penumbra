@@ -41,8 +41,9 @@ async function readEvents(
     const frames = buffer.split("\n\n");
     buffer = frames.pop() ?? "";
     for (const frame of frames) {
-      if (frame.startsWith(":")) continue;
-      const event = DispatchEventSchema.parse(JSON.parse(frame.slice("data: ".length)));
+      const dataLine = frame.split("\n").find((line) => line.startsWith("data: "));
+      if (dataLine === undefined) continue;
+      const event = DispatchEventSchema.parse(JSON.parse(dataLine.slice("data: ".length)));
       if (event.handoff_id !== id || event.kind !== kinds[delivered])
         throw new Error("unexpected stream identity or order");
       delivered++;

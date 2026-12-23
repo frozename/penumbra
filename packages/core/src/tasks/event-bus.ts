@@ -1,6 +1,8 @@
 import type { TaskEventKind } from "./schema.js";
 
 export interface TaskEvent {
+  /** task_events row id; absent on events published without a row id. */
+  id?: number;
   task_id: string;
   at: number;
   kind: TaskEventKind;

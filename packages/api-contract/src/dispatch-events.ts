@@ -136,6 +136,8 @@ export type DispatchEventSource = z.infer<typeof DispatchEventSourceSchema>;
 
 export const DispatchEventSchema = z
   .object({
+    // dispatch_events row id; absent on daemons that predate it.
+    id: z.number().int().positive().optional(),
     handoff_id: z.string(),
     worker_id: z.string().nullable(),
     source: DispatchEventSourceSchema,
@@ -150,10 +152,12 @@ export const DispatchEventsListResponseSchema = z.object({
   events: z.array(DispatchEventSchema),
 });
 
-// SSE stream query — replay since (unix-ms), filter by handoff/kind/source.
+// SSE stream query — replay since (unix-ms) and/or after a row id, filter by
+// handoff/kind/source. Frames carry the row id as the SSE `id:` field.
 export const DispatchEventsStreamQuerySchema = z
   .object({
     since: z.coerce.number().int().nonnegative().optional(),
+    after_id: z.coerce.number().int().nonnegative().optional(),
     handoff_id: z.string().min(1).optional(),
     kind: z.string().min(1).optional(),
     source: DispatchEventSourceSchema.optional(),
