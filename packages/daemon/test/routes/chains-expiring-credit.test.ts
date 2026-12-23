@@ -153,7 +153,17 @@ function services(policy: "off" | "capable_roles"): Services {
   return svc;
 }
 
-async function startReview(svc: Services, projectId: string): Promise<string | null> {
+interface StartOutcome {
+  status: number;
+  code: string | null;
+  toAgent: string | null;
+}
+
+async function start(
+  svc: Services,
+  projectId: string,
+  extra: Record<string, unknown> = {},
+): Promise<StartOutcome> {
   const res = await chainsStartRoute(
     new Request("http://x/chains/start", {
       method: "POST",
@@ -163,20 +173,63 @@ async function startReview(svc: Services, projectId: string): Promise<string | n
         task_type: "review_adversarial",
         task_class: "TRIVIAL",
         project_id: projectId,
+        ...extra,
       }),
     }),
     svc,
   );
-  expect(res.status).toBe(200);
-  const body = (await res.json()) as { handoff_id: string };
-  return (
-    svc.db
-      .query<
-        { to_agent: string | null },
-        [string]
-      >("SELECT to_agent FROM handoffs WHERE handoff_id = ?")
-      .get(body.handoff_id)?.to_agent ?? null
-  );
+  const body = (await res.json()) as { handoff_id?: string; error?: { code?: string } };
+  const toAgent =
+    body.handoff_id === undefined
+      ? null
+      : (svc.db
+          .query<
+            { to_agent: string | null },
+            [string]
+          >("SELECT to_agent FROM handoffs WHERE handoff_id = ?")
+          .get(body.handoff_id)?.to_agent ?? null);
+  return { status: res.status, code: body.error?.code ?? null, toAgent };
+}
+
+async function startReview(svc: Services, projectId: string): Promise<string | null> {
+  const outcome = await start(svc, projectId);
+  expect(outcome.status).toBe(200);
+  return outcome.toAgent;
+}
+
+// A parent whose dispatch the provider's classifier declined, so the next
+// chain_start under it runs the classifier-decline fallback.
+function seedDeclinedParent(svc: Services): string {
+  const parent = "parent-classifier-declined";
+  svc.handoffWriter.createApproved({
+    handoff_id: parent,
+    ts: NOW,
+    project_id: null,
+    conversation_id: "conv-parent",
+    from: "user",
+    to: "maestro",
+    to_role: null,
+    message: "parent dispatch",
+    triggered_by_event_id: null,
+    resolved_by: "test",
+    resolved_at: NOW,
+    chain_max_hops: null,
+    chain_trust_mode: null,
+    chain_task_type: null,
+    use_worktree: null,
+    parent_handoff_id: null,
+    branch_base: null,
+  });
+  svc.db.query("UPDATE handoffs SET status = 'completed' WHERE handoff_id = ?").run(parent);
+  svc.dispatchEventLog.record({
+    handoff_id: parent,
+    worker_id: "worker-1",
+    source: "worker",
+    kind: "dispatch.end",
+    ts: NOW,
+    meta: { status: "error", classifier_declined: true, decline_reason: "provider_safety_refusal" },
+  });
+  return parent;
 }
 
 describe("POST /chains/start with prefer_expiring_credit", () => {
@@ -197,5 +250,38 @@ describe("POST /chains/start with prefer_expiring_credit", () => {
     expect(await startReview(svc, "proj")).toBe(INCLUDED);
     expect(await startReview(svc, "proj")).toBe("alpha");
     expect(await startReview(svc, "proj")).toBe("alpha");
+  });
+});
+
+describe("classifier-decline fallback with prefer_expiring_credit", () => {
+  test("outside the seat's allowlist the fallback outcome is the same with the policy on or off", async () => {
+    const outcomes: StartOutcome[] = [];
+    for (const policy of ["off", "capable_roles"] as const) {
+      const svc = services(policy);
+      outcomes.push(await start(svc, "elsewhere", { parent_handoff_id: seedDeclinedParent(svc) }));
+    }
+    expect(outcomes[0]).toEqual({ status: 200, code: null, toAgent: "alpha" });
+    expect(outcomes[1]).toEqual(outcomes[0]);
+  });
+
+  test("the scoped-fallback guard still refuses to move a credit-steered route off its scoped seat", async () => {
+    const svc = services("capable_roles");
+    const outcome = await start(svc, "proj", { parent_handoff_id: seedDeclinedParent(svc) });
+    expect(outcome).toEqual({ status: 503, code: "scoped_fallback_denied", toAgent: null });
+  });
+
+  test("an exact scoped-seat dispatch is refused the same way with the policy on or off", async () => {
+    const outcomes: StartOutcome[] = [];
+    for (const policy of ["off", "capable_roles"] as const) {
+      const svc = services(policy);
+      outcomes.push(
+        await start(svc, "proj", {
+          initial_agent: INCLUDED,
+          parent_handoff_id: seedDeclinedParent(svc),
+        }),
+      );
+    }
+    expect(outcomes[0]).toEqual({ status: 503, code: "scoped_fallback_denied", toAgent: null });
+    expect(outcomes[1]).toEqual(outcomes[0]);
   });
 });
