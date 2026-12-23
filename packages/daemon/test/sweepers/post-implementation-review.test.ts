@@ -429,6 +429,46 @@ test("branch movement invalidates a real reviewer receipt and the lane becomes r
   expect(getLane(db, LANE_ID)).toMatchObject({ gate_status: "review_debt", reviewer_handoff: id });
 });
 
+function commitOnBranch(fixture: Fixture, content: string): string {
+  const { repo } = fixture;
+  git(repo, "switch", "-q", BRANCH);
+  writeFileSync(join(repo, "module.txt"), content);
+  git(repo, "commit", "-qam", "Follow-up");
+  const sha = git(repo, "rev-parse", "HEAD");
+  git(repo, "switch", "-q", "main");
+  return sha;
+}
+
+test("an attested base that only the implementation branch reaches is not reviewed", async () => {
+  const fixture = setup(REVIEWER);
+  fixture.base = fixture.head;
+  fixture.head = commitOnBranch(fixture, "second implementation step\n");
+  await completeImplementation(fixture);
+  await runReviewTick(fixture);
+  expect(getLane(fixture.db, LANE_ID)?.reviewer_handoff).toBeNull();
+  expect(
+    fixture.db
+      .query("SELECT handoff_id FROM handoffs WHERE chain_task_type='review_adversarial'")
+      .all(),
+  ).toEqual([]);
+});
+
+test("the attested base is checked against the dispatch's own branch_base", async () => {
+  const fixture = setup(REVIEWER);
+  const { db, repo } = fixture;
+  git(repo, "switch", "-q", "--orphan", "unrelated");
+  writeFileSync(join(repo, "other.txt"), "unrelated history\n");
+  git(repo, "add", "other.txt");
+  git(repo, "commit", "-qm", "Unrelated root");
+  await completeImplementation(fixture);
+  await runReviewTick(fixture);
+  expect(getLane(db, LANE_ID)?.reviewer_handoff).toBeNull();
+
+  db.run("UPDATE handoffs SET branch_base='main' WHERE handoff_id=?", [IMPLEMENTER_HANDOFF]);
+  await runReviewTick(fixture);
+  expect(getLane(db, LANE_ID)?.reviewer_handoff).toBeTruthy();
+});
+
 test("project opt-out leaves the legacy claim and shared completion shapes unchanged", async () => {
   const fixture = setup();
   await completeImplementation(fixture, false);
