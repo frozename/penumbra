@@ -324,6 +324,18 @@ export class PenumbraClient {
     }
     return await this.get(url);
   }
+  async getChainMessages(
+    conversation_id: string,
+    opts: { types: string[]; tail: true; limit: number },
+  ): Promise<{ events: { event_id: string; ts: string; event_type: string; payload: unknown }[] }> {
+    const params = new URLSearchParams({
+      conversation_id,
+      types: opts.types.join(","),
+      tail: "true",
+      limit: String(opts.limit),
+    });
+    return await this.get(`/chains/messages?${params.toString()}`);
+  }
   async getDispatchTimeline(handoff_id: string): Promise<{ events: unknown[] }> {
     return await this.get(`/dispatch/events?handoff_id=${encodeURIComponent(handoff_id)}`);
   }

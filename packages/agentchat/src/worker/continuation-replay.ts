@@ -1,0 +1,142 @@
+import type { HandoffContinuation } from "@penumbra/api-contract";
+
+import type { DispatchContinuation, ReplayContext, ReplayTurn } from "../sdk/continuation.js";
+
+/**
+ * WP-016: the earlier turns a follow-up turn replays when the prior agent
+ * session cannot be resumed — the user's messages as they were sent (the t0
+ * user-prompt events, not the handoff messages, which can carry injected
+ * recall) and every agent response, verbatim and oldest first. Built by the
+ * claiming worker at dispatch time: the conversation is idle while the turn
+ * is open, so everything recorded except the turn itself is earlier.
+ */
+
+export const REPLAY_TURNS_MAX = 200;
+export const REPLAY_TEXT_BUDGET = 24_000;
+export const REPLAY_TURN_TEXT_MAX = 8_000;
+
+export interface ReplayPromptEvent {
+  event_id: string;
+  ts: string;
+  payload: unknown;
+}
+
+export interface ReplayResponseEvent {
+  ts: string;
+  agent: string;
+  text: string;
+  error?: unknown;
+  handoff_id?: string | null;
+}
+
+interface TimedTurn extends ReplayTurn {
+  ts: string;
+  order: number;
+}
+
+function promptText(payload: unknown): string | null {
+  if (typeof payload !== "object" || payload === null) return null;
+  const prompt = (payload as { prompt?: unknown }).prompt;
+  return typeof prompt === "string" && prompt.trim().length > 0 ? prompt : null;
+}
+
+function clip(text: string): string {
+  if (text.length <= REPLAY_TURN_TEXT_MAX) return text;
+  const dropped = text.length - REPLAY_TURN_TEXT_MAX;
+  return `${text.slice(0, REPLAY_TURN_TEXT_MAX)}\n[${String(dropped)} more characters left out]`;
+}
+
+function collectTurns(args: {
+  prompts: readonly ReplayPromptEvent[];
+  responses: readonly ReplayResponseEvent[];
+  current: { handoff_id: string; triggered_by_event_id: string | null };
+}): TimedTurn[] {
+  const turns: TimedTurn[] = [];
+  for (const event of args.prompts) {
+    const text =
+      event.event_id === args.current.triggered_by_event_id ? null : promptText(event.payload);
+    if (text !== null) turns.push({ ts: event.ts, order: 0, speaker: "user", text });
+  }
+  for (const response of args.responses) {
+    const usable =
+      response.handoff_id !== args.current.handoff_id &&
+      response.error === undefined &&
+      response.text.trim().length > 0;
+    if (usable)
+      turns.push({ ts: response.ts, order: 1, speaker: response.agent, text: response.text });
+  }
+  return turns.sort((a, b) => {
+    if (a.ts === b.ts) return a.order - b.order;
+    return a.ts < b.ts ? -1 : 1;
+  });
+}
+
+// The newest turns that fit the budget; the newest one always does, clipped.
+function keepNewest(turns: readonly TimedTurn[], maxTurns: number): ReplayTurn[] {
+  const kept: ReplayTurn[] = [];
+  let used = 0;
+  for (const turn of [...turns].reverse()) {
+    if (kept.length >= maxTurns) break;
+    const text = clip(turn.text);
+    if (kept.length > 0 && used + text.length > REPLAY_TEXT_BUDGET) break;
+    used += text.length;
+    kept.unshift({ speaker: turn.speaker, text });
+  }
+  return kept;
+}
+
+export function buildReplay(args: {
+  prompts: readonly ReplayPromptEvent[];
+  responses: readonly ReplayResponseEvent[];
+  current: { handoff_id: string; triggered_by_event_id: string | null };
+  maxTurns?: number;
+}): ReplayContext {
+  const turns = collectTurns(args);
+  const kept = keepNewest(turns, args.maxTurns ?? REPLAY_TURNS_MAX);
+  return { turns: kept, omitted_turns: turns.length - kept.length };
+}
+
+export interface ContinuationReplayClient {
+  getChainMessages(
+    conversation_id: string,
+    opts: { types: string[]; tail: true; limit: number },
+  ): Promise<{ events: ReplayPromptEvent[] }>;
+  getChainResponses(
+    conversation_id: string,
+    which: "all",
+  ): Promise<{ responses: ReplayResponseEvent[] }>;
+}
+
+/**
+ * The dispatch-side continuation for a claimed handoff, or undefined when the
+ * row is not a follow-up turn. A scoped seat (explicit-only context) gets no
+ * earlier turns, only their count, because it never receives ambient context.
+ */
+export async function loadDispatchContinuation(
+  client: ContinuationReplayClient,
+  handoff: {
+    handoff_id: string;
+    conversation_id: string;
+    triggered_by_event_id: string | null;
+    continuation?: HandoffContinuation | null;
+  },
+  contextMode: "explicit-only" | "ambient",
+): Promise<DispatchContinuation | undefined> {
+  const continuation = handoff.continuation;
+  if (continuation === undefined || continuation === null) return undefined;
+  const [messages, responses] = await Promise.all([
+    client.getChainMessages(handoff.conversation_id, {
+      types: ["user-prompt"],
+      tail: true,
+      limit: 500,
+    }),
+    client.getChainResponses(handoff.conversation_id, "all"),
+  ]);
+  const replay = buildReplay({
+    prompts: messages.events,
+    responses: responses.responses,
+    current: handoff,
+    ...(contextMode === "explicit-only" ? { maxTurns: 0 } : {}),
+  });
+  return { ...continuation, replay };
+}
