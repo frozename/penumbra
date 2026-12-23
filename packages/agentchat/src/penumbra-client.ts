@@ -1,4 +1,8 @@
-import type { IsolationRequirement, WorkerAdmission } from "@penumbra/api-contract";
+import type {
+  HandoffCompletionEvidence,
+  IsolationRequirement,
+  WorkerAdmission,
+} from "@penumbra/api-contract";
 import type {
   ApprovePermissionRequest,
   CreatePermissionRequest,
@@ -380,8 +384,9 @@ export class PenumbraClient {
     prior_attempt_dead?: boolean;
     /** The seat's required read policy, when the claimed seat declares one. */
     seat_read_policy?: "deny_sensitive";
+    dispatch_attempt?: number;
   }> {
-    return await this.postWorker(`/handoffs/${id}/claim`, { worker_id });
+    return await this.postWorker(`/handoffs/${id}/claim`, { worker_id, completion_evidence: true });
   }
   async fleetRequestReceipt(
     handoff: string,
@@ -426,9 +431,13 @@ export class PenumbraClient {
   async completeHandoff(
     id: string,
     worker_id?: string,
-    init?: { signal?: AbortSignal },
+    init?: { signal?: AbortSignal; evidence?: HandoffCompletionEvidence },
   ): Promise<{ handoff_id: string; status: string }> {
-    return await this.postWorker(`/handoffs/${id}/complete`, { worker_id }, init);
+    return await this.postWorker(
+      `/handoffs/${id}/complete`,
+      { worker_id, evidence: init?.evidence },
+      init,
+    );
   }
   async markFailed(
     id: string,

@@ -261,6 +261,7 @@ const workerMetadata = {
   // Scratch-worktree dispatches (P6 review lane): the claim gate refuses
   // cwd_override rows to workers that never declared this.
   supports_scratch_worktrees: true,
+  supports_completion_evidence: true,
   // This build implements the delegated sensitive-read gate (read_policy
   // seats): worktree isolation, git-metadata write fence, and the calibrated
   // content scanner. The daemon claim gate keeps read_policy seats away from
