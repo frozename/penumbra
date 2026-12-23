@@ -82,9 +82,11 @@ Idempotency-Key: <optional, see PENUMBRA_START_IDEMPOTENCY>
   for another conversation, answers `409 idempotency_key_reuse`. When the
   daemon stopped before it stored the response, the replay is rebuilt from
   the new handoff: its `continuation` from the turn's `dispatch.continuation`
-  event and the handoff's `branch_base`. Once dispatch-events retention has
-  pruned that event, the rebuilt replay has no `continuation` and the daemon
-  logs `start_idempotency.replay_without_continuation`.
+  event and the handoff's `branch_base`. Dispatch-events retention never
+  prunes that event, so the rebuild is complete for as long as the key
+  exists. Only a turn whose event was pruned before that exemption (by an
+  older daemon) is rebuilt without `continuation`; the daemon then logs
+  `start_idempotency.replay_without_continuation`.
 
 ### The plan
 
@@ -119,7 +121,9 @@ out on its own: the rest of the batch is recorded, the answer is `200` with
 daemon logs `dispatch_events.session_start_refused`.
 
 Dispatch events are pruned after `PENUMBRA_DISPATCH_EVENTS_RETENTION_DAYS`
-(14 by default). A conversation whose last turn is older than that has no
+(14 by default). The `dispatch.continuation` plan is exempt: the daemon writes
+one per follow-up turn and the worker reads it off the handoff whenever the
+turn is claimed. A conversation whose last turn is older than the window has no
 recorded session and replays (`no_agent_session`). The landing evidence ages
 out too: worktree-gc's `worktree.gc` event with the dispatch events, and the
 `dispatch.landed` event with the t0 events of an ended session

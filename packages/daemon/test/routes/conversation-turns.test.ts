@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { probeBranch } from "@src/routes/chains-branch-precheck.js";
 import { chainStartFromInput } from "@src/routes/chains.js";
 import { continuationsFor } from "@src/routes/conversation-continuation.js";
+import { createDispatchEventsRetentionWorker } from "@src/workers/dispatch-events-retention.js";
 
 import {
   type AttributionDaemon,
@@ -330,7 +331,40 @@ describe("POST /conversations/:id/turns", () => {
     expect(handoffCount(d, prior.conversation_id)).toBe(2);
   });
 
-  test("a rebuilt replay whose continuation event was pruned answers without one and logs it", async () => {
+  test("a rebuilt replay keeps its continuation once dispatch-events retention has passed the turn", async () => {
+    const d = open({ ...ON, PENUMBRA_START_IDEMPOTENCY: "on" });
+    const prior = await startPrior(d);
+    finish(d, prior.handoff_id);
+    const headers = { "Idempotency-Key": KEY };
+    const first = await turn(d, prior.conversation_id, { message: "m" }, { headers });
+    expect(first.status).toBe(201);
+    const handoffId = first.body.handoff_id as string;
+    // The daemon stopped after the chain start committed and before it stored
+    // the response, and the retry comes after the retention window.
+    d.services.db
+      .query("UPDATE handoffs SET idempotency_response_json = NULL WHERE handoff_id = ?")
+      .run(handoffId);
+    const aged = new Date(d.services.clock().getTime() - 40 * 24 * 60 * 60 * 1000).toISOString();
+    d.services.db.query("UPDATE dispatch_events SET ts = ?").run(aged);
+    await createDispatchEventsRetentionWorker({ services: d.services, retentionDays: 1 }).tick();
+    const warn = spyOn(d.services.log, "warn");
+    try {
+      const again = await turn(d, prior.conversation_id, { message: "m" }, { headers });
+      expect(again.status).toBe(200);
+      expect(again.body).toMatchObject({ handoff_id: handoffId, idempotent: true });
+      expect(again.body.continuation).toEqual(first.body.continuation);
+      expect(warn.mock.calls.map(([fields]) => fields)).not.toContainEqual(
+        expect.objectContaining({ event: "start_idempotency.replay_without_continuation" }),
+      );
+    } finally {
+      warn.mockRestore();
+    }
+    expect(handoffCount(d, prior.conversation_id)).toBe(2);
+  });
+
+  // A row whose dispatch.continuation event was pruned before the event was
+  // exempt from retention has no plan left to rebuild.
+  test("a rebuilt replay whose continuation event is gone answers without one and logs it", async () => {
     const d = open({ ...ON, PENUMBRA_START_IDEMPOTENCY: "on" });
     const prior = await startPrior(d);
     finish(d, prior.handoff_id);

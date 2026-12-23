@@ -120,8 +120,9 @@ function adhocReplayBody(
 
 // A turn's continuation is rebuilt the way startTurn built it: the plan from
 // the dispatch.continuation event written in the chain start transaction, the
-// base from the handoff's branch_base. Retention can prune that event; the
-// replay then answers without one rather than invent a plan, and says so.
+// base from the handoff's branch_base. Retention never prunes that event, so
+// the plan lasts as long as the key. A row whose event was pruned before that
+// exemption answers without one rather than invent a plan, and says so.
 function withRebuiltContinuation(
   services: IdempotencyServices,
   handoffId: string,
