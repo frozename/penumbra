@@ -285,6 +285,20 @@ describe("POST /conversations/:id/turns", () => {
     expect(handoffCount(d, prior.conversation_id)).toBe(2);
   });
 
+  test("an Idempotency-Key used on another conversation is a reuse, not a replay", async () => {
+    const d = open({ ...ON, PENUMBRA_START_IDEMPOTENCY: "on" });
+    const a = await startPrior(d);
+    finish(d, a.handoff_id);
+    const b = await startPrior(d);
+    finish(d, b.handoff_id);
+    const headers = { "Idempotency-Key": KEY };
+    expect((await turn(d, a.conversation_id, { message: "go on" }, { headers })).status).toBe(201);
+    const onB = await turn(d, b.conversation_id, { message: "go on" }, { headers });
+    expect(onB.status).toBe(409);
+    expect(errorCode(onB.body)).toBe("idempotency_key_reuse");
+    expect(handoffCount(d, b.conversation_id)).toBe(1);
+  });
+
   test("cuts the new worktree from the default base when the prior branch is gone", async () => {
     const d = open();
     const repo = d.services.worktreeManager.mainRepoDir;

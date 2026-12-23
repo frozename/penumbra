@@ -239,8 +239,11 @@ export async function conversationTurnsRoute(
   if (raw === null) {
     return errorResponse(400, "invalid_json", "request body was not valid JSON");
   }
+  // The key namespace is shared by every conversation, so the hash covers the
+  // conversation as well as the body.
+  const hashed = { conversation_id, body: raw };
   return await oneTurnAtATime(services.db, conversation_id, () =>
-    startIdempotently(req, services, "conversations.turns", raw, (claim) =>
+    startIdempotently(req, services, "conversations.turns", hashed, (claim) =>
       startTurn(req, conversation_id, raw, services, claim),
     ),
   );
