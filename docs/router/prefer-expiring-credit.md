@@ -65,16 +65,21 @@ A seat in an eligible pool is boosted only when all of the following hold:
 - it is among the candidates the route admitted after project scope and closed-role filtering;
 - for an editing route (role `executor` or `implementer`, or task type `implement_small`, `implement_substantial`, `docs_mechanical`, `debug_diagnose` or `smoke_test`), it can write files: `options.fsWriteTextFile` is `true` and its adapter is not text-only;
 - the request is not local-only;
+- the request is not a retry under a parent handoff that the provider's classifier declined;
 - new work would not queue behind work already running (see below).
 
 The boost reaches the scorer as an agent boost bias, the same mechanism as `routing_bias_set`. Scores remain clamped to the usual range. Like a manual boost, it only changes the order of seats that already have ranked local history.
 
 ### Work already running or queued
 
-The snapshot shows a hold only after the publisher next runs, so several routes made within seconds of each other would all read the same unheld pool. Penumbra therefore also counts its own work, the same way the claim gate counts it: dispatched handoffs and live-terminal handoffs, plus handoffs already approved or redirected to a seat but not yet claimed. A boost is withheld when:
+The snapshot shows a hold only after the publisher next runs, so several routes made within seconds of each other would all read the same unheld pool. Penumbra therefore also counts its own work, the same way the claim gate counts it: dispatched handoffs and live-terminal handoffs, plus handoffs already approved or redirected to a seat but not yet claimed.
+
+A chain start writes its handoff a short while after it routes. So that chain starts issued in parallel, such as a fan-out, still see each other, each one holds an in-process reservation on its routed seat from routing until the start returns, whether it succeeds or is refused. Reservations count like queued handoffs. A reservation that is never released lapses after five minutes, and a daemon restart clears them all. A parallel fan-out therefore sends at most one start to a boosted seat.
+
+A boost is withheld when:
 
 - any seat of the pool has such work, which Penumbra treats like a reported hold; or
-- a concurrency cap over the seat (its `capacity_group`, its own `max_in_flight`, or its provider's `max_in_flight` in quotas) is already full, counting queued work, even when a seat outside the pool fills it.
+- a concurrency cap over the seat (its `capacity_group`, its own `max_in_flight`, or its provider's `max_in_flight` in quotas) is already full, counting queued and starting work, even when a seat outside the pool fills it.
 
 A withheld boost is not an exclusion. The seat is still ranked on its own history; it simply gets no credit preference until the work ends.
 
@@ -84,9 +89,10 @@ A withheld boost is not an exclusion. The seat is still ranked on its own histor
 2. Set `mode: capable_roles` and list the pools and seats.
 3. Run `daemon_reload_config`.
 4. Call `GET /routing/credit-policy`. Continue only when `status.state` is `fresh` and each pool shows a reason other than `credit_status_unknown`.
-5. Clear the hand-set boost biases that the response lists under `hand_set_boosts`, using `routing_bias_clear`. While both exist they multiply on the same seat, and a hand-set boost does not end at the admission cutoff.
+5. Save the hand-set boosts before you clear them. For each entry under `hand_set_boosts`, record its `agent`, `weight` and `expires_at`, and keep the matching `routing_bias_list` entry for its `reason`. Rollback needs this record.
+6. Clear those biases with `routing_bias_clear`, by `bias_id`. While both exist they multiply on the same seat, and a hand-set boost does not end at the admission cutoff.
 
-Keep the hand-set biases until step 4 passes. While the status is unknown the policy adds no boost, so clearing them earlier removes the only preference in place. If the publisher later stops, the policy goes quiet again and the hand-set biases are not restored.
+Keep the hand-set biases until step 4 passes. While the status is unknown the policy adds no boost, so clearing them earlier removes the only preference in place. If the publisher later stops, the policy goes quiet again and the hand-set biases are not restored; recreate them from the step 5 record as in Rollback.
 
 A new `routing.yaml` key needs a daemon built from a source revision that knows it. Rebuild scoped daemons from the same revision before enabling the block there.
 
@@ -94,16 +100,20 @@ A new `routing.yaml` key needs a daemon built from a source revision that knows 
 
 `GET /routing/credit-policy` returns the evaluated view. It reports `mode`, whether the policy is `active`, the snapshot freshness and, for each pool, the reason, boost, cutoff, projection and per-seat eligibility. Seats that cannot be boosted carry `excluded_reason` `unknown_seat`, `paid_seat` or `no_capable_role`. `hand_set_boosts` lists active agent-scoped boost biases on pool seats, each with its pool, weight and expiry. Provider-scoped biases are not listed. The route returns `mode: off`, no pools and no hand-set boosts when the policy is disabled. The view is per pool; it does not show per-route withholding for running work.
 
-When the task router records a routing decision, a boosted route adds a `<seat>.expiring_credit` factor, a reason on each boosted alternative and an explanation naming the pool, boost and cutoff. A boost withheld for running or queued work adds a `<seat>.expiring_credit_withheld` factor and alternative reason that name the pool and the count or cap. When a pool's credit is unknown and one of its seats could have been boosted on this route, the decision carries a `credit_status_unknown` factor naming the cause (`missing`, `invalid`, `stale`, `future_dated` or `pool_not_reported`) and those pools. Routes that no pool seat could take carry no credit factors. With the task router off, no routing decision row is written. Use `GET /routing/credit-policy` instead.
+When the task router records a routing decision, a boosted route adds a `<seat>.expiring_credit` factor, a reason on each boosted alternative and an explanation naming the pool, boost and cutoff. A withheld boost adds a `<seat>.expiring_credit_withheld` factor and alternative reason that name the pool and why: the count of running, queued or starting work, the full cap, or a classifier-declined parent. When a pool's credit is unknown and one of its seats could have been boosted on this route, the decision carries a `credit_status_unknown` factor naming the cause (`missing`, `invalid`, `stale`, `future_dated` or `pool_not_reported`) and those pools. Routes that no pool seat could take carry no credit factors. With the task router off, no routing decision row is written. Use `GET /routing/credit-policy` instead.
 
 ## Limitations
 
 - Seats without ranked local history for the role gain nothing from the boost.
 - Chain-start fallback selection after a failed first attempt is not boosted. The fallback still never picks a seat outside its project allowlist.
-- When a boost puts the first route on a project-scoped seat and a classifier-decline fallback would move it to another seat, chain start refuses with `scoped_fallback_denied`, as it does for any route on a scoped seat.
+- A retry under a parent the provider's classifier declined is routed without any boost, exactly as with the policy off. Otherwise a boost could put it on a project-scoped seat that the decline fallback must then leave, and chain start would refuse it with `scoped_fallback_denied`. An exact dispatch to a scoped seat is still refused that way, with the policy on or off.
+- Slot reservations live in the daemon process and cover chain starts only. A handoff created as a chain hop is written in the same step as its route, so it needs none; it counts once it is approved.
 - The policy does not write the snapshot, and no publisher ships yet. A stale or missing snapshot turns the policy into a no-op.
 - The policy does not clear hand-set biases itself. It lists them under `hand_set_boosts`.
 
 ## Rollback
 
-Set `mode: off` or remove the `prefer_expiring_credit` block, then run `daemon_reload_config`. Routing returns to its previous behaviour immediately. No stored state needs cleanup.
+1. Set `mode: off` or remove the `prefer_expiring_credit` block, then run `daemon_reload_config`. The policy stops adding boosts immediately.
+2. If you cleared hand-set boosts in step 6 of "Turning it on", recreate them from the step 5 record. For each one, call `routing_bias_set` with `scope: agent`, `value` set to the recorded agent, `mode: boost`, the recorded `weight` and `reason`, and the recorded `expires_at` if it is still in the future (otherwise a new expiry or `ttl_seconds`). Until you do, the included seats have no preference at all.
+
+The policy writes no stored state, so nothing else needs cleanup.
