@@ -89,6 +89,12 @@ export {
   resolveOperatorConfigPath,
 } from "./files/operator-paths.js";
 export {
+  CREDIT_POOL_ID_RE,
+  MAX_EXPIRING_CREDIT_BOOST,
+  type PreferExpiringCreditConfig,
+  PreferExpiringCreditConfigSchema,
+} from "./files/prefer-expiring-credit.js";
+export {
   loadProviderSourcesFromDir,
   type ProviderBinding,
   ProviderBindingCarriersSchema,
