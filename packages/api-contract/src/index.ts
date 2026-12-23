@@ -4,6 +4,7 @@ export * from "./agent-performance.js";
 export * from "./attribution.js";
 export * from "./chains.js";
 export * from "./conversation-events.js";
+export * from "./credit-policy.js";
 export * from "./dispatch-audit.js";
 export * from "./dispatch-events.js";
 export * from "./dispatch-land.js";
