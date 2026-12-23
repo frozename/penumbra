@@ -44,9 +44,9 @@ async function readTrimmed(path: string): Promise<string | undefined> {
   );
 }
 
+/** Both paths must be canonical: realpath already folds case aliases on case-insensitive volumes. */
 export function covers(root: string, path: string): boolean {
-  // Also guard against case aliases of HOME on case-insensitive volumes.
-  const rel = relative(root.toLowerCase(), path.toLowerCase());
+  const rel = relative(root, path);
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
@@ -91,6 +91,8 @@ function toolchainRootFor(
 ): string | undefined {
   if (dir === "/usr/sbin" || runtimeRoots.some((root) => covers(root, dir))) return undefined;
   if (covers(dir, home)) return undefined;
+  // A bin dir under HOME is granted alone: parents such as ~/.cargo or ~/.local hold credentials.
+  if (covers(home, dir)) return dir;
   const prefix = ["bin", "sbin"].includes(basename(dir)) ? dirname(dir) : dir;
   return covers(prefix, home) ? dir : prefix;
 }

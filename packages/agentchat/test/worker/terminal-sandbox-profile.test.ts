@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -12,6 +12,31 @@ import {
 } from "@src/worker/terminal-sandbox.js";
 
 import { withLinkedGitWorktree } from "../helpers/git-worktree-fixture.js";
+
+async function isDirectory(path: string): Promise<boolean> {
+  return await stat(path).then(
+    (entry) => entry.isDirectory(),
+    () => false,
+  );
+}
+
+async function toolchainParamsFor(
+  worktreeRoot: string,
+  homeDir: string,
+  pathEntries: readonly string[],
+): Promise<string[]> {
+  const spec = await createTerminalSandboxProfile({
+    mode: "read_confined",
+    worktreeRoot,
+    terminalPath: [...pathEntries, "/usr/bin", "/bin"].join(":"),
+    homeDir,
+    tmpDir: fixtureRoot,
+  });
+  await spec.cleanup();
+  return Object.entries(spec.params)
+    .filter(([key]) => key.startsWith("TOOLCHAIN_ROOT_"))
+    .map(([, value]) => value);
+}
 
 async function createTerminalSandboxProfile(
   opts: TerminalSandboxTemplateOpts,
@@ -145,27 +170,60 @@ describe("createTerminalSandboxProfile", () => {
     const worktreeRoot = join(fixtureRoot, "worktree-home-guard");
     const homeDir = join(fixtureRoot, "fake-home");
     const homeBin = join(homeDir, "bin");
-    const bunBin = join(homeDir, ".bun", "bin");
     await mkdir(worktreeRoot, { recursive: true });
     await mkdir(homeBin, { recursive: true });
-    await mkdir(bunBin, { recursive: true });
 
-    const spec = await createTerminalSandboxProfile({
-      mode: "read_confined",
-      worktreeRoot,
-      terminalPath: `${homeBin}:${bunBin}:/usr/bin`,
-      homeDir,
-      tmpDir: fixtureRoot,
-    });
-    try {
-      const toolchainParams = Object.entries(spec.params)
-        .filter(([key]) => key.startsWith("TOOLCHAIN_ROOT_"))
-        .map(([, value]) => value);
-      expect(toolchainParams).toEqual([await realpath(homeBin), dirname(await realpath(bunBin))]);
-      expect(toolchainParams).not.toContain(await realpath(homeDir));
-    } finally {
-      await spec.cleanup();
+    const params = await toolchainParamsFor(worktreeRoot, homeDir, [homeBin, homeDir]);
+    expect(params).toEqual([await realpath(homeBin)]);
+    expect(params).not.toContain(await realpath(homeDir));
+  });
+
+  test("a bin directory under the home directory is granted alone, never its credential-holding parent", async () => {
+    const worktreeRoot = join(fixtureRoot, "worktree-home-bins");
+    const homeDir = join(fixtureRoot, "fake-home-bins");
+    const cargoBin = join(homeDir, ".cargo", "bin");
+    const localBin = join(homeDir, ".local", "bin");
+    const bunBin = join(homeDir, ".bun", "bin");
+    await mkdir(worktreeRoot, { recursive: true });
+    for (const dir of [cargoBin, localBin, bunBin]) await mkdir(dir, { recursive: true });
+    await writeFile(join(homeDir, ".cargo", "credentials.toml"), "token", "utf8");
+    await mkdir(join(homeDir, ".local", "share"), { recursive: true });
+
+    const params = await toolchainParamsFor(worktreeRoot, homeDir, [cargoBin, localBin, bunBin]);
+    expect(params).toEqual([
+      await realpath(cargoBin),
+      await realpath(localBin),
+      await realpath(bunBin),
+    ]);
+    for (const parent of [".cargo", ".local", ".bun"]) {
+      expect(params).not.toContain(await realpath(join(homeDir, parent)));
     }
+  });
+
+  test("a bin directory outside the home directory grants its toolchain prefix", async () => {
+    const worktreeRoot = join(fixtureRoot, "worktree-prefix");
+    const homeDir = join(fixtureRoot, "fake-home-prefix");
+    const toolchainBin = join(fixtureRoot, "opt-toolchain", "bin");
+    await mkdir(worktreeRoot, { recursive: true });
+    await mkdir(homeDir, { recursive: true });
+    await mkdir(toolchainBin, { recursive: true });
+
+    const params = await toolchainParamsFor(worktreeRoot, homeDir, [toolchainBin]);
+    expect(params).toEqual([dirname(await realpath(toolchainBin))]);
+  });
+
+  test("the home check compares canonical paths case-exactly", async () => {
+    const caseRoot = await realpath(await mkdtemp(join(fixtureRoot, "case-")));
+    await mkdir(join(caseRoot, "Home"));
+    // On a case-insensitive volume both spellings are one directory: nothing to tell apart.
+    if (await isDirectory(join(caseRoot, "home"))) return;
+    const otherBin = join(caseRoot, "home", "tool", "bin");
+    await mkdir(otherBin, { recursive: true });
+
+    const params = await toolchainParamsFor(join(caseRoot, "Home"), join(caseRoot, "Home"), [
+      otherBin,
+    ]);
+    expect(params).toEqual([join(caseRoot, "home", "tool")]);
   });
 
   test("permission deny roots are parameters appended to the selected terminal profile", async () => {
