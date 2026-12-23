@@ -845,6 +845,12 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
     description:
       "Serve POST /conversations/:id/turns when set to 1: a follow-up turn on a conversation whose handoffs are all terminal, resuming the prior ACP agent session where the agent supports session/load and otherwise replaying the earlier turns into a fresh session. At 0 the route answers 404.",
   },
+  PENUMBRA_CONTRACT_HANDSHAKE: {
+    schema: z.enum(["0", "1"]),
+    default: "0",
+    description:
+      "Add the contract block to /health when set to 1: the API contract version and the names of the contract features the daemon has fully enabled. At 0 /health is unchanged.",
+  },
   PENUMBRA_T2_SOURCE_TRANSCRIPT: {
     schema: z.enum(["0", "1"]),
     default: "0",

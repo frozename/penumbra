@@ -107,6 +107,7 @@ import {
   chainsStartRoute,
   chainStartInternal,
 } from "./routes/chains.js";
+import { contractHandshake } from "./routes/contract-handshake.js";
 import {
   conversationEventsRoute,
   conversationEventsStreamRoute,
@@ -1400,6 +1401,7 @@ export function createDaemonFetchHandler(opts: {
             start_idempotency: opts.services.settings.startIdempotency,
             chain_continue: opts.services.settings.chainContinue,
           },
+          contract: contractHandshake(opts.services.settings),
         });
       }
       // OTLP routes skip bearer auth only while the daemon is loopback-bound, so
