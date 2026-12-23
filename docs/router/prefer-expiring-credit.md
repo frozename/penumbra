@@ -26,7 +26,9 @@ prefer_expiring_credit:
 
 ## Status snapshot
 
-Penumbra makes no network calls for this policy. An operator job publishes the snapshot from the credit gateway's status and writes it to `status_path`, ideally with an atomic same-directory rename. The file must be a regular file of at most 64 KiB.
+Penumbra makes no network calls for this policy and holds no credit gateway credential. It reads a snapshot file that a separate status publisher writes to `status_path`, ideally with an atomic same-directory rename. The file must be a regular file of at most 64 KiB.
+
+No publisher ships with Penumbra yet. The intended publisher reads the gateway's included status through llamactl, which already holds the status credential and derives each pool's admission cutoff, and writes this file. Until a publisher runs, the snapshot is missing, every pool reads as unknown and the policy boosts nothing.
 
 ```json
 {
@@ -48,7 +50,7 @@ Penumbra makes no network calls for this policy. An operator job publishes the s
 
 Amounts are non-negative integer strings in nanos. Timestamps are UTC with a `Z` suffix. `burn_rate_nanos_per_day` is optional: it is the pool's recent spend averaged over a trailing window. Unknown keys, duplicate pool ids or more than 100 pools make the snapshot invalid.
 
-Penumbra treats the snapshot as unknown when it is missing, unreadable, invalid, older than `max_age_seconds`, or dated more than 60 seconds in the future. A configured pool that the snapshot does not report is also unknown. Unknown credit never produces a boost.
+Penumbra treats the snapshot as unknown when it is missing, unreadable, invalid, older than `max_age_seconds`, or dated more than 60 seconds in the future. A configured pool that a fresh snapshot does not report is also unknown, with the cause `pool_not_reported`. Unknown credit never produces a boost.
 
 ## How the boost is derived
 
@@ -61,31 +63,46 @@ A seat in an eligible pool is boosted only when all of the following hold:
 - it is priced as a subscription seat (`pricing_mode: subscription`);
 - it holds the requested role;
 - it is among the candidates the route admitted after project scope and closed-role filtering;
-- for an editing route (role `executor` or `implementer`, or task type `implement_small`, `implement_substantial`, `debug_diagnose` or `smoke_test`), it can write files: `options.fsWriteTextFile` is `true` and its adapter is not text-only;
-- the request is not local-only.
+- for an editing route (role `executor` or `implementer`, or task type `implement_small`, `implement_substantial`, `docs_mechanical`, `debug_diagnose` or `smoke_test`), it can write files: `options.fsWriteTextFile` is `true` and its adapter is not text-only;
+- the request is not local-only;
+- new work would not queue behind work already running (see below).
 
 The boost reaches the scorer as an agent boost bias, the same mechanism as `routing_bias_set`. Scores remain clamped to the usual range. Like a manual boost, it only changes the order of seats that already have ranked local history.
 
+### Work already running or queued
+
+The snapshot shows a hold only after the publisher next runs, so several routes made within seconds of each other would all read the same unheld pool. Penumbra therefore also counts its own work, the same way the claim gate counts it: dispatched handoffs and live-terminal handoffs, plus handoffs already approved or redirected to a seat but not yet claimed. A boost is withheld when:
+
+- any seat of the pool has such work, which Penumbra treats like a reported hold; or
+- a concurrency cap over the seat (its `capacity_group`, its own `max_in_flight`, or its provider's `max_in_flight` in quotas) is already full, counting queued work, even when a seat outside the pool fills it.
+
+A withheld boost is not an exclusion. The seat is still ranked on its own history; it simply gets no credit preference until the work ends.
+
 ## Turning it on
 
-1. Publish a fresh snapshot to `status_path`.
+1. Make sure a status publisher writes a fresh snapshot to `status_path`. Without one the policy does nothing.
 2. Set `mode: capable_roles` and list the pools and seats.
-3. Clear any hand-set boost biases that steer toward the same seats, so the two do not overlap. Use `routing_bias_list` and `routing_bias_clear`.
-4. Run `daemon_reload_config`.
+3. Run `daemon_reload_config`.
+4. Call `GET /routing/credit-policy`. Continue only when `status.state` is `fresh` and each pool shows a reason other than `credit_status_unknown`.
+5. Clear the hand-set boost biases that the response lists under `hand_set_boosts`, using `routing_bias_clear`. While both exist they multiply on the same seat, and a hand-set boost does not end at the admission cutoff.
+
+Keep the hand-set biases until step 4 passes. While the status is unknown the policy adds no boost, so clearing them earlier removes the only preference in place. If the publisher later stops, the policy goes quiet again and the hand-set biases are not restored.
 
 A new `routing.yaml` key needs a daemon built from a source revision that knows it. Rebuild scoped daemons from the same revision before enabling the block there.
 
 ## Checking that it is live
 
-`GET /routing/credit-policy` returns the evaluated view. It reports `mode`, whether the policy is `active`, the snapshot freshness and, for each pool, the reason, boost, cutoff, projection and per-seat eligibility. Seats that cannot be boosted carry `excluded_reason` `unknown_seat`, `paid_seat` or `no_capable_role`. The route returns `mode: off` when the policy is disabled.
+`GET /routing/credit-policy` returns the evaluated view. It reports `mode`, whether the policy is `active`, the snapshot freshness and, for each pool, the reason, boost, cutoff, projection and per-seat eligibility. Seats that cannot be boosted carry `excluded_reason` `unknown_seat`, `paid_seat` or `no_capable_role`. `hand_set_boosts` lists active agent-scoped boost biases on pool seats, each with its pool, weight and expiry. Provider-scoped biases are not listed. The route returns `mode: off`, no pools and no hand-set boosts when the policy is disabled. The view is per pool; it does not show per-route withholding for running work.
 
-When the task router records a routing decision, a boosted route adds a `<seat>.expiring_credit` factor, a reason on each boosted alternative and an explanation naming the pool, boost and cutoff. While any configured pool is unknown, each recorded decision carries a `credit_status_unknown` factor naming the snapshot state and those pools. With the task router off, no routing decision row is written. Use `GET /routing/credit-policy` instead.
+When the task router records a routing decision, a boosted route adds a `<seat>.expiring_credit` factor, a reason on each boosted alternative and an explanation naming the pool, boost and cutoff. A boost withheld for running or queued work adds a `<seat>.expiring_credit_withheld` factor and alternative reason that name the pool and the count or cap. When a pool's credit is unknown and one of its seats could have been boosted on this route, the decision carries a `credit_status_unknown` factor naming the cause (`missing`, `invalid`, `stale`, `future_dated` or `pool_not_reported`) and those pools. Routes that no pool seat could take carry no credit factors. With the task router off, no routing decision row is written. Use `GET /routing/credit-policy` instead.
 
 ## Limitations
 
 - Seats without ranked local history for the role gain nothing from the boost.
-- Chain-start fallback selection after a failed first attempt is not boosted.
-- The policy does not write the snapshot. A stale or missing snapshot turns the policy into a no-op.
+- Chain-start fallback selection after a failed first attempt is not boosted. The fallback still never picks a seat outside its project allowlist.
+- When a boost puts the first route on a project-scoped seat and a classifier-decline fallback would move it to another seat, chain start refuses with `scoped_fallback_denied`, as it does for any route on a scoped seat.
+- The policy does not write the snapshot, and no publisher ships yet. A stale or missing snapshot turns the policy into a no-op.
+- The policy does not clear hand-set biases itself. It lists them under `hand_set_boosts`.
 
 ## Rollback
 
