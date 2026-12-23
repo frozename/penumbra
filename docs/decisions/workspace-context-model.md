@@ -36,9 +36,12 @@ such a project without editing an operator file.
    outside the storage root, the config directory and every project. The agent never runs in the
    source, two attempts never share a directory, and no step for a non-git handoff invokes git.
 3. **The daemon decides the context and the worker re-checks it.** The daemon builds a workspace
-   context when it creates the handoff and stores it on the handoff row. The worker validates it
-   against its own configuration and computes every path itself, as it already does for scratch
-   dispatches. No path travels from a worker or an agent to the daemon as an authority.
+   context when it creates the handoff and stores it on the handoff row. The context includes the
+   reconcile level and a digest of the project's `verify` commands, never the commands. The worker
+   validates the context against its own configuration and computes every path itself, as it
+   already does for scratch dispatches. It runs `verify` commands only from its own registry, and
+   only when their digest matches. No path travels from a worker or an agent to the daemon as an
+   authority.
 4. **Only a capable worker claims a non-git handoff.** A worker declares the context version it
    implements and a digest of its workspaces root in its registration metadata. The claim gate
    leaves a non-git handoff unclaimed for any other worker, as it already does for scratch and
@@ -72,9 +75,9 @@ such a project without editing an operator file.
   are isolated from each other at the directory level.
 - WP-024 can build artifact manifests for non-git handoffs from the attempt directory and the seed
   listing, without git.
-- Each non-git attempt costs a copy of its inputs. Clones make this cheap where the file system
-  supports them; the seed limits and a free-space check bound it otherwise, and a workspace GC
-  reclaims the space.
+- Each non-git attempt costs a full copy of its inputs. The copy is read from descriptors checked
+  against the walk, so v1 does not use copy-on-write clones. The seed limits and a free-space
+  check bound the cost, and a workspace GC reclaims the space.
 - Non-git work needs at least one worker that declares support. Other workers in a mixed fleet
   keep running git work and never claim a non-git handoff.
 - A non-git dispatch starts its agent cold: the ACP warm pool is not used for attempt directories.
@@ -108,6 +111,9 @@ such a project without editing an operator file.
   caller that ignores the environment would still reach the default checkout. The MCP tool does
   use the ambient handoff to name the project, but the daemon's lineage rule is the enforcement.
   Rejected as the only control.
+- **Carry the `verify` commands in the context**, so a worker never needs its registry. Commands
+  would then travel on the wire and run on whatever the handoff row says. Rejected: the worker
+  runs only its own registry's commands, matched by digest.
 - **Carry the context on a creation-time event, as `isolation_requirement` does.** Avoids a column,
   but the package needs a schema change anyway, and an event carrier would add another kind to the
   retention exemption list. Rejected.
@@ -117,10 +123,10 @@ such a project without editing an operator file.
 Section 11 of the design note lists fourteen owner decisions as proposals: kind names, the flag
 shape, where the workspaces root lives, what the API may register, which host directories it may
 point at, seat exposure of registered projects, the default reconcile level, verdict statuses,
-entry points in v1, retention, task types, seed limits, starts from inside an attempt that name
-another project, and what a registration retry must match. This ADR stands under any of the
-proposed answers; if the owner rejects one, the design note changes and this record is amended to
-say so.
+entry points in v1, retention, task types, seed limits and the seed walk, starts from inside an
+attempt that name another project, and what a registration retry must match. This ADR stands
+under any of the proposed answers; if the owner rejects one, the design note changes and this
+record is amended to say so.
 
 ## References
 

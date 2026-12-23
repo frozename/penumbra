@@ -49,6 +49,7 @@ decision; everything else is a proposal that the implementation PRs can follow.
 | A start that names no `project_id` passes that guard; the explicit-project gate is opt-in (`PENUMBRA_DAEMON_REQUIRE_EXPLICIT_PROJECT_ID`). A hop copies only the permission profile and `caller_cwd` from its parent. The MCP server sends the ambient handoff id (`x-penumbra-handoff-id`) on every request, but the daemon reads it only for the isolation requirement (#713). The worker builds a project-less worktree from its own checkout. | `packages/daemon/src/routes/chains.ts:599`, `:1347`, `packages/daemon/src/routes/isolation-requirement.ts:434`, `packages/agentchat/src/worker/worktree-integration.ts:95` |
 | The MCP `chain_start` tool resolves a missing `project_id` from the MCP server's cwd and fails with `cwd_not_registered` when nothing matches, unless the call passes `project_id: null` or `use_worktree: false`. | `packages/mcp/src/tools/chain-start.ts:312` |
 | The claim gate keeps permission-profiled, scratch and `read_policy` handoffs away from workers that did not declare the matching capability in their registration metadata (`supports_scratch_worktrees` and the like), and the start route answers 503 when no fresh worker declares it. | `packages/daemon/src/routes/handoffs.ts:1356`, `packages/daemon/src/routes/worker-profile-gate.ts:152` |
+| The worker resolves the reconcile mode and the `verify` commands from its own copy of `projects.yaml`, not from the handoff. | `packages/agentchat/bin/agentchat-worker.ts:1142` |
 | A seat with `allowed_project_ids` serves exactly those ids; a seat without it serves every project. | `packages/core/src/permissions/project.ts:1` |
 | The task taxonomy is software-shaped (`plan_refine`, `implement_small`, ..., `unknown`) and drives stale thresholds, TTLs and routing. `task_type` columns are plain `TEXT`. | `packages/api-contract/src/agent-performance.ts:3`, `packages/core/src/db/schema.ts:383` |
 | No test dispatches against a non-git root. | none found |
@@ -61,6 +62,9 @@ Mechanisms this design reuses rather than reinvents:
   capability gate and the start-time no-capable-worker check that guard it;
 - the #713 ambient handoff declaration, which the daemon already resolves on every start, here
   used to keep a nested start in its parent's project;
+- the no-follow copy of the shadow snapshot, which opens each file with `O_NOFOLLOW`, checks the
+  opened descriptor against the walk's `lstat` stamp and copies from the descriptor
+  (`packages/agentchat/src/worker/shadow-snapshot.ts:259`);
 - the #713 must-block policy (`isolation_requirement`, `blocked_isolation`) and the job scopes and
   heavy-stage gate that every reconciler command already runs under;
 - the `/health` `features` block and the tri-state flag shape of `PENUMBRA_START_IDEMPOTENCY`;
@@ -93,9 +97,17 @@ the worker acts on.
   "source_root": "<canonical source directory>",
   "workspaces_root": "<canonical workspaces root>",
   "expected_outputs": ["summary.csv", "report.md"],
-  "seed_limits": { "max_bytes": 1073741824, "max_files": 10000 }
+  "seed_limits": { "max_bytes": 1073741824, "max_files": 10000 },
+  "reconcile": "outputs",
+  "verify_sha256": null
 }
 ```
+
+`reconcile` is the files reconcile level the daemon resolved for the project when it built the
+context (section 6.3). `verify_sha256` is the SHA-256 of the canonical JSON of `verifyArgvOf` for
+the entry (both stages) in the daemon's view of `projects.yaml`, or null when it declares none.
+The commands themselves are never carried: the worker runs only commands from its own registry,
+and only when their digest matches (section 6.3).
 
 `GET /handoffs/:id` presents it as `workspace_context` with three more fields that the daemon
 derives itself: `attempt` (the current dispatch attempt), `attempt_dir` and `ready_at` (from the
@@ -303,18 +315,25 @@ export const ProjectViewSchema = z
   })
   .loose();
 
-export const WorkspaceContextSchema = z.strictObject({
-  v: z.literal(1),
-  kind: RegistrableProjectKindSchema,
-  project_id: RegistryProjectIdSchema,
-  source_root: z.string().nullable(),
-  workspaces_root: z.string(),
-  expected_outputs: z.array(RelativeOutputPathSchema).max(32),
-  seed_limits: z.strictObject({
-    max_bytes: z.number().int().positive(),
-    max_files: z.number().int().positive(),
-  }),
-});
+export const WorkspaceContextSchema = z
+  .strictObject({
+    v: z.literal(1),
+    kind: RegistrableProjectKindSchema,
+    project_id: RegistryProjectIdSchema,
+    source_root: z.string().nullable(),
+    workspaces_root: z.string(),
+    expected_outputs: z.array(RelativeOutputPathSchema).max(32),
+    seed_limits: z.strictObject({
+      max_bytes: z.number().int().positive(),
+      max_files: z.number().int().positive(),
+    }),
+    reconcile: z.enum(["off", "outputs", "full"]),
+    verify_sha256: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/)
+      .nullable(),
+  })
+  .superRefine(fullNeedsVerifyDigest); // `full` needs a non-null verify_sha256
 ```
 
 `RelativeOutputPathSchema` is a POSIX relative path of at most 256 characters with no empty,
@@ -355,7 +374,14 @@ response and every handoff read add `workspace_context` for non-git handoffs.
   its composed registry in the same request, and `daemon_reload_config` rebuilds the same
   composition from the file and the table. The composed registry lists every entry, each marked
   dispatchable or not with its reason; consumers that iterate it and run git filter on `kind`.
-  Workers need no reload, because a non-git dispatch carries its workspace context (section 6.1).
+  Workers need no reload for any of this. A non-git dispatch carries its kind, roots, expected
+  outputs and reconcile level in its workspace context (section 3.2), so a registered project
+  never has to be found in a worker's registry. The one thing a worker still reads from its own
+  `projects.yaml` is a YAML entry's `verify` commands, which never travel on the wire. The context
+  carries their digest. A worker whose copy differs reloads once, and if it still differs, fails
+  the reconcile closed (section 6.3). A `verify` change on a YAML non-git entry therefore needs
+  only the daemon reload. A worker that still disagrees after its own reload fails visibly. It
+  never runs commands the daemon did not see.
 - **Disable.** New starts and hops answer 409 `project_not_dispatchable` (`disabled`). Handoffs
   already created keep their stored context and still run; cancel them if they should not.
 - **Audit.** Each registration, disable and enable is logged with the project id, kind and the
@@ -470,16 +496,43 @@ path. New module `packages/agentchat/src/worker/workspace-context.ts`:
 2. **Check the volume.** A missing or unreadable workspaces root fails with
    `workspace_root_unavailable` before the agent starts. Free space below the seed size plus a
    1 GiB margin fails with `workspace_disk_full`.
-3. **Seed.** Create `attempt-<n>` and `state-<n>` with mode `0700`. For `directory`, walk the
-   source with `lstat` and copy regular files and directories, using a copy-on-write clone where
-   the file system offers one and a plain copy otherwise. Symlinks, sockets, devices and FIFOs are
-   skipped, and so is any `.git` entry; none is followed. Setuid and setgid bits are dropped. The
-   walk stops at the seed limits (`workspace_seed_too_large`). `ENOSPC` during the copy fails with
-   `workspace_disk_full`. A `scratch` attempt starts empty.
-4. **Record.** Write the seed listing (path, size, mtime, mode) to `state-<n>/seed.json` and emit
-   `dispatch.workspace_ready` with the counts of seeded and skipped entries, the bytes and the
-   duration. A failure emits `dispatch.workspace_failed` with its code and fails the handoff the
-   same way a worktree creation failure does.
+3. **Seed.** Create `attempt-<n>` and `state-<n>` with mode `0700`. A `scratch` attempt starts
+   empty. For `directory`, the worker walks the source and copies directories and regular files
+   under these rules, which follow the shadow snapshot's no-follow copy:
+   - Each entry is classified by `lstat`. Symlinks, sockets, devices and FIFOs are skipped and
+     never followed, and so is any `.git` entry.
+   - An entry whose device differs from the source root's is skipped, so a mount point inside the
+     source cannot pull in another volume.
+   - A regular file with more than one hard link is skipped. Creating a hard link needs write
+     access to the directory that holds the link, not read access to the target. macOS has no
+     `protected_hardlinks`, and Linux can have it turned off. A link planted in the source could
+     therefore name a file that its planter cannot read, which the operator's user would copy and
+     an external seat could then read. This rule cannot catch a link whose other names have all
+     been removed. R3 inputs are operator-approved (section 7.4).
+   - A directory is listed only after its realpath is checked to equal the expected canonical
+     path (the canonical source root joined with the relative path), and its device and inode
+     must be the same after the listing as before. A file is opened with
+     `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`. The opened descriptor's `fstat` must show a regular file
+     whose device, inode, mode, size, modification time and change time match the walk's `lstat`.
+     The content is copied from that descriptor, never by path, and the stamp is checked again
+     after the copy. Any mismatch fails the seed with `workspace_source_changed`.
+   - Where the runtime offers descriptor-relative opens (`openat` with
+     `O_DIRECTORY | O_NOFOLLOW` from the parent directory's descriptor), the walk uses them. That
+     closes the window between a check and the read that follows it. `node:fs` has no `openat`.
+     With the stamp checks alone, an attacker who can write the source and wins several races in
+     a row could still have one file read through a swapped parent directory. Decision D12
+     proposes how to treat this residual.
+   - v1 copies the content from the checked descriptor. A copy-on-write clone by path cannot be
+     tied to that descriptor, so clones are left to a later change that can clone from one.
+   - Setuid and setgid bits are dropped. Skipped entries are counted by reason (`symlink`,
+     `special`, `git_metadata`, `other_device`, `hard_link`).
+   - The walk stops at the seed limits (`workspace_seed_too_large`). `ENOSPC` during the copy
+     fails with `workspace_disk_full`.
+4. **Record.** Write the seed listing to `state-<n>/seed.json`: path, size, mtime and mode for
+   each seeded entry, and each skipped entry with its reason. Then emit
+   `dispatch.workspace_ready` with the counts of seeded entries and of skipped entries by reason,
+   the bytes and the duration. A failure emits `dispatch.workspace_failed` with its code and
+   fails the handoff the same way a worktree creation failure does.
 5. **Run.** The agent's `cwd` and `repoRoot`, and the write-tools executor root, are the attempt
    directory. A permission-profiled dispatch also denies the source root, the storage root, the
    config directory and every other directory under the workspaces root. Occurrences of the
@@ -536,6 +589,18 @@ The default produces a verdict, as the WP-023 acceptance asks, and runs nothing,
 as `off`. This differs from the platform's API design note, which proposed `off` as the default
 for non-git kinds (decision D7).
 
+**Who decides the level.** The daemon resolves the level when it builds the workspace context and
+stores it there (section 3.2). It does not come from the worker's copy of `projects.yaml`, which
+can be older than the daemon's. The worker takes `off` and `outputs` from the context without
+consulting its registry, because neither runs a command. For `full`, the worker looks the project
+up in its own registry and runs the `verify` commands only when the digest of its entry's
+`verifyArgvOf` equals the context's `verify_sha256`. If the entry is missing or the digest
+differs, the worker reloads its registry once, as it already does for an unknown `project_id`,
+and compares again. If they still differ, no command runs and the verdict is `test_failed` with
+`verification_environment_error: true` and `verify: "config_mismatch"`. A registered project's
+context always has a null digest and a level other than `full` (decision D4), so its reconcile
+never depends on whether a worker's registry happens to know it.
+
 The verdict is a new t0 event type, `reconciler.files_verdict`, rather than a variant of
 `reconciler.verdict`, whose readers (including the `dispatch_land` gate) expect branch and sha
 fields:
@@ -565,7 +630,7 @@ need no new enum value:
 | Condition | Status |
 | --- | --- |
 | A `verify` command failed in either stage, or an expected output is missing | `test_failed`; the verdict names the stage or the missing paths |
-| A `verify` command could not run, or was killed for resources | `test_failed` with `verification_environment_error: true`, as the git `verify` stage reports it |
+| A `verify` command could not run, or was killed for resources, or the worker's `verify` commands do not match the context's digest | `test_failed` with `verification_environment_error: true`, as the git `verify` stage reports it; a digest mismatch also sets `verify: "config_mismatch"` and runs nothing |
 | `t1_required` with no isolating backend for files | The handoff ends with isolation state `blocked_isolation` (#713); no command runs on the host |
 | Nothing created, modified or deleted, and no expected outputs | `no_changes` |
 | Otherwise | `verified` |
@@ -617,8 +682,9 @@ rest and can be split into its own issue (decision D11).
   refusals apply even when a registration root contains the path.
 - **At seed time.** The worker resolves the source again and fails if it no longer matches the
   stored path, which covers a root that was replaced with a symlink after registration. The walk
-  never follows a link. A hard link inside the source is copied by content; its content was
-  already readable to whoever could write the source.
+  rules of section 6.1 step 3 then apply. No link is followed. Files with more than one hard link
+  and entries on another device are skipped. Content is copied from a descriptor that was checked
+  against the walk's `lstat`. The residual race without descriptor-relative opens is stated there.
 - **During the run.** Penumbra-mediated tools (the write-tools executor, the daemon fs and shell
   routes, permission-profile deny roots) are confined to the attempt directory. A CLI agent's own
   shell runs as the operator's user with host access, as in a git worktree today. This is why the
@@ -750,10 +816,10 @@ Every test uses temp directories, port-0 fixture servers and the fixture ACP age
 | Lineage | With `PENUMBRA_DAEMON_REQUIRE_EXPLICIT_PROJECT_ID` unset: a start with no `project_id` whose `parent_handoff_id` names a non-git handoff inherits its project and gets its own context, and so does one that carries only the `x-penumbra-handoff-id` header; naming another project (git or non-git) or `project_id: null` answers 400 `workspace_lineage_project_mismatch`; a parent and an ambient handoff with different lineage projects answer 400; a lineage project disabled since answers 409; workflow runs, tasks, plans and sessions started under a non-git ambient handoff answer 409 `project_kind_unsupported`. Across these cases no stored handoff with a non-git lineage lacks a project, and the worker's worktree manager is a spy that is never called. Git parents and git ambient handoffs behave exactly as before. |
 | MCP | `chain_start` with a non-git ambient handoff and no project sends the lineage project and does not fail with `cwd_not_registered`; with a git ambient handoff, or none, cwd resolution is unchanged. |
 | Claim gate | A worker with no `workspace_contexts`, a lower version or a different root digest gets 403 `workspace_worker_not_capable`, and the handoff stays claimable for a capable worker, which then claims it; with no fresh capable worker the start answers 503 `workspace_capable_worker_unavailable`, and `workers.yaml` hard isolation is honoured in that count; a worker started without `PENUMBRA_WORKSPACES_ROOT` declares neither field; git handoffs stay claimable by workers without the capability. |
-| Worker | Seeding copies regular files and skips symlinks, special files and `.git`; the seed limits stop the copy; simulated `ENOSPC` and a missing root fail before the agent starts with their codes; a source swapped for a symlink fails; a mismatched workspaces root fails; paths in the payload are ignored. |
+| Worker | Seeding copies regular files and skips symlinks, special files and `.git`; a file with two hard links and an entry on another device are skipped and counted by reason; the seed limits stop the copy; simulated `ENOSPC` and a missing root fail before the agent starts with their codes; a source swapped for a symlink fails; through a test hook at each step, a directory swapped for a symlink between its check and its listing and a file replaced between `lstat` and open fail with `workspace_source_changed`, and a file renamed away after open yields the original bytes, never the new file; a mismatched workspaces root fails; paths in the payload are ignored. |
 | Concurrency | Two handoffs of one project run at once and each sees only its own files; a requeued handoff runs in `attempt-2` and never in `attempt-1`. |
 | No git | The non-git dispatch, reconcile, land refusal and GC run with a `git` shim first on `PATH` that records any call and exits 1, and a `gh` shim likewise. Assert zero calls, no `.git` anywhere under the workspaces root or the source, no `branch_name` on the handoff. |
-| Files verdict | Created, modified and deleted counts; a missing expected output gives `test_failed`; `verify` pass and fail on a YAML project; `t1_required` ends `blocked_isolation` and runs nothing on the host. |
+| Files verdict | Created, modified and deleted counts; a missing expected output gives `test_failed`; `verify` pass and fail on a YAML project; `t1_required` ends `blocked_isolation` and runs nothing on the host. `off` and `outputs` are taken from the context even when the worker's registry says otherwise; `full` with a matching digest runs `verify`; a mismatched digest reloads once, then reports `config_mismatch` and runs no command (the command runner is a spy). |
 | Land | `dispatch_land` answers 409 before any git call (the route's git runner is a spy that must not be called), with and without `force`. |
 | Other routes | fs read of `../` from the attempt directory is refused; `worktree_inspect` answers 409; turns, tasks, plans and workflow runs answer 409 `project_kind_unsupported`. |
 | GC | Reaps only terminal handoffs past the grace; a symlink planted under the workspaces root is removed as a link and its target survives; does nothing while the flag is `off`. |
@@ -773,7 +839,9 @@ here:
   daemon resolves the directory from its own settings, so no path in a manifest is trusted.
 - **What was produced.** The seed listing in `state-<n>/seed.json` lets the manifest separate
   created and modified files from unchanged inputs without git. Unchanged inputs are left out;
-  deleted inputs are listed separately.
+  deleted inputs are listed separately. Entries the seed skipped (symlinks, hard-linked files,
+  other devices, `.git`) are recorded with their reasons, so a manifest can report an input as
+  never provided instead of mistaking it for a deletion.
 - **What was declared.** `expected_outputs` gives the manifest its declared entries, and the files
   verdict has already recorded which are missing, so a missing output is shown as missing, never
   invented.
@@ -802,7 +870,7 @@ Each item states a proposal. None is decided.
 | D9 | Entry points in v1. | `POST /chains/start` and hops only. Follow-up turns, board tasks, orchestrate sessions, workflow runs, plans and reviewer seeding answer 409, both for a non-git project and from inside a non-git attempt, until a later slice adds `seed_from_handoff`, the files counterpart of `branch_base`. |
 | D10 | Attempt directory retention. | 72 hours after the handoff is terminal, configurable, with the GC stopped while the flag is `off`. |
 | D11 | Task types. | Add `research`, `analysis`, `document` and `ask` with the thresholds in section 6.6, as the last slice of this package; or move them to their own issue if the owner prefers. |
-| D12 | Seed limits. | 1 GiB and 10,000 files per attempt, with symlinks, special files and `.git` entries skipped and counted. |
+| D12 | Seed limits and walk. | 1 GiB and 10,000 files per attempt. Skip and count symlinks, special files, `.git` entries, files with more than one hard link and entries on another device. Copy from descriptors checked against the walk's `lstat`. In v1, accept the residual race that only descriptor-relative opens close, because R3 inputs are operator-approved and the attacker must already be able to write the source. Before inputs come from anyone else, add an `openat` walk (through `bun:ffi` or a small native helper). The alternative is to require the `openat` walk in slice 4. |
 | D13 | Starts from inside a non-git attempt that name another project. | Refuse them in v1 (400 `workspace_lineage_project_mismatch`): an attempt's chains stay in its project. A prompt written inside an attempt can carry the private inputs to seats outside the project's `eligible_agents`, and a git child would leave work that is not traceable to the files workspace. Allowing named cross-project hops later does not break a client; refusing them after allowing them would. |
 | D14 | What a registration retry must match. | `kind`, the canonical root path and the set of `eligible_agents`. `attribution` and `display_name` are not compared, and the first caller's values are kept. The alternative is to compare `display_name` as well, which makes a relabelled retry a conflict. |
 
