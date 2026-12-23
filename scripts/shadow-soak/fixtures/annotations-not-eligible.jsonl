@@ -1,0 +1,5 @@
+{"format":"penumbra.shadow-soak.annotations","version":1,"since":"2026-01-05T00:00:00Z"}
+{"type":"mismatch","leaseId":"lease-0007","at":"2026-01-05T08:00:00Z","host":{"exitStatus":0,"resultDigest":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"},"shadow":{"exitStatus":null,"resultDigest":null},"explained":true,"explanation":"shadow lease timed out while the host check finished"}
+{"type":"retirement","leaseId":"lease-0031","at":"2026-01-06T12:00:00Z","reason":"slot reset failed","explained":false}
+{"type":"containment_failure","leaseId":"lease-0050","at":"2026-01-07T18:30:00Z","detail":"disk-fill workload wrote past its quota"}
+{"type":"summary","until":"2026-01-11T23:59:59Z","shadowLeases":200}
