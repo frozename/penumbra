@@ -19,6 +19,7 @@
     "./db/schema": "./src/db/schema.ts",
     "./db/shadow-pairs": "./src/db/shadow-pairs.ts",
     "./attribution": "./src/attribution/index.ts",
+    "./idempotency": "./src/idempotency/index.ts",
     "./dispatch/capsule": "./src/dispatch/capsule/index.ts",
     "./permissions/shell-wait-detector": "./src/permissions/shell-wait-detector.ts",
     "./tasks/ledger-bridge.js": "./src/tasks/ledger-bridge.ts",

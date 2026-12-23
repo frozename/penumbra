@@ -6,6 +6,7 @@ import type { RouteAgentFn } from "./rank-bridge.js";
 
 import { inheritTaskAttribution } from "../attribution/inherit.js";
 import { attributionFilterClauses, writeTaskAttribution } from "../attribution/store.js";
+import { type StartIdempotencyClaim, writeTaskStartKey } from "../idempotency/start-keys.js";
 import { safeParseJSON } from "../utils/json.js";
 import { type AgentRankRow, pickPreferred } from "./auction.js";
 import { type AgentDescriptor, isEligible, TIER_ORDER } from "./eligibility.js";
@@ -363,12 +364,18 @@ export class TaskWriter {
 
   file(
     input: FileTaskInput,
-    opts: { beforePublish?: (task_id: string) => void; attribution?: Attribution | null } = {},
+    opts: {
+      beforePublish?: (task_id: string) => void;
+      attribution?: Attribution | null;
+      /** #715: a duplicate key fails the filing transaction, so nothing is published. */
+      idempotency?: StartIdempotencyClaim | null;
+    } = {},
   ): { task_id: string } {
     const events: TaskEvent[] = [];
     const filed = this.db.transaction(() => {
       const created = this._fileInTransaction(input, { emittedEvents: events });
       writeTaskAttribution(this.db, created.task_id, opts.attribution ?? null);
+      writeTaskStartKey(this.db, created.task_id, opts.idempotency ?? null);
       return created;
     })();
     // #713: subscribers may read state the filer owes the new row (its
