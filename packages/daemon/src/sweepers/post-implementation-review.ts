@@ -29,6 +29,7 @@ type Candidate = {
   lane_id: string;
   implementer_handoff: string;
   branch_name: string;
+  branch_base: string | null;
   receipt: string;
 };
 
@@ -66,6 +67,27 @@ async function branchStillAtTarget(
   return branchHead?.trim() === target.head;
 }
 
+// The worker attests the diff base. It must be reachable from the ref the
+// worktree was provisioned from (branch_base, else the checkout's HEAD), so a
+// base that only the implementation branch reaches cannot narrow the review.
+async function baseOnDispatchRef(
+  cwd: string,
+  branchBase: string | null,
+  target: ReviewTarget,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const tip = (
+    await readGit(cwd, signal, [
+      "rev-parse",
+      "--verify",
+      "--end-of-options",
+      `${branchBase ?? "HEAD"}^{commit}`,
+    ])
+  )?.trim();
+  if (!tip) return false;
+  return (await readGit(cwd, signal, ["merge-base", "--is-ancestor", target.base, tip])) !== null;
+}
+
 async function readGit(cwd: string, signal: AbortSignal, args: string[]): Promise<string | null> {
   try {
     const { stdout } = await git("git", ["--no-pager", ...args], {
@@ -95,7 +117,8 @@ function outstandingCandidates(
   return services.db
     .query<Candidate, [string, string, string, string, string, number]>(
       `
-    SELECT l.lane_id, l.implementer_handoff, h.branch_name, e.meta_json AS receipt
+    SELECT l.lane_id, l.implementer_handoff, h.branch_name, h.branch_base,
+           e.meta_json AS receipt
       FROM lane_ledger l JOIN handoffs h ON h.handoff_id = l.implementer_handoff
       JOIN dispatch_events e ON e.handoff_id = h.handoff_id AND e.kind = ?
         AND e.source = 'daemon' AND e.worker_id = h.worker_id
@@ -250,7 +273,10 @@ async function dispatchReview(
   const receipt = HandoffCompletionEvidenceSchema.safeParse(parseJson(lane.receipt));
   if (!receipt.success || receipt.data.result?.kind !== "implementation") return false;
   const { target } = receipt.data.result;
-  if (!(await branchStillAtTarget(project.root_path, lane.branch_name, target, signal)))
+  if (
+    !(await branchStillAtTarget(project.root_path, lane.branch_name, target, signal)) ||
+    !(await baseOnDispatchRef(project.root_path, lane.branch_base, target, signal))
+  )
     return false;
   const diff = await readReviewDiff(project, target, signal);
   if (!diff) return false;
