@@ -1,0 +1,116 @@
+# Contract handshake and platform subset
+
+Runbook for the `/health` contract block (`PENUMBRA_CONTRACT_HANDSHAKE`) and
+the platform subset fixtures published with it. A client reads the block to
+learn which API contract version the daemon serves and which contract features
+are on, before it relies on any other route.
+
+## What it does
+
+With the flag on, `GET /health` adds one block:
+
+```json
+{
+  "contract": {
+    "version": "0.3.0",
+    "features": ["attribution", "start_idempotency"]
+  }
+}
+```
+
+- `version` is `API_CONTRACT_VERSION` from `packages/api-contract/src/index.ts`.
+- `features` lists the contract features the daemon has fully enabled, in a
+  fixed order. The names are the keys of the `/health` `features` block:
+
+  | Name | Listed while |
+  | --- | --- |
+  | `attribution` | `PENUMBRA_START_ATTRIBUTION=1` |
+  | `start_idempotency` | `PENUMBRA_START_IDEMPOTENCY=on` (not `shadow`: shadow stores keys but never replays) |
+
+  The list is open. A client ignores names it does not know, and treats a
+  name that is missing as off.
+- A daemon whose `/health` has no `contract` block (an older build, or this
+  flag off) has an unknown contract version. A client then uses only the read
+  routes it already relied on before the handshake existed.
+- `/health` stays unauthenticated. The block carries the version and feature
+  names only, never a setting value, path or credential.
+- The schemas are `HealthContractSchema`, `ContractFeatureSchema` and
+  `CONTRACT_FEATURES` in `packages/api-contract/src/health.ts`. The daemon
+  side is `packages/daemon/src/routes/contract-handshake.ts`.
+
+There is no schema migration and nothing is stored.
+
+## Flag
+
+| Value | Behaviour |
+| --- | --- |
+| `0` or unset (default) | `/health` is unchanged: no `contract` block. |
+| `1` | `/health` adds the `contract` block. |
+
+Use exactly `0` or `1`. The daemon setting reads anything else as off and logs
+`invalid PENUMBRA_CONTRACT_HANDSHAKE=<value>, using default` when it starts.
+The daemon reads the flag when it starts
+(`services.settings.contractHandshake`), so a change needs a daemon restart.
+
+## Platform subset
+
+`packages/api-contract/src/platform-subset.ts` (`PLATFORM_SUBSET`) lists the
+routes the platform adapter depends on: `/health`, `POST /chains/start`,
+`POST /tasks` and `POST /maestro/sessions/adhoc` with their `Idempotency-Key`
+replays, `GET /chains?attribution.session=`, `GET /handoffs/:id` and
+`GET /tasks/:id`. For each it names the response fields the adapter reads and
+the contract features the response needs. `packages/api-contract/fixtures/platform/`
+holds one example response per route and `manifest.json`, the same subset as
+JSON Schema, for clients that vendor the fixtures; its `README.md` explains
+the layout.
+
+CI keeps the three in step:
+
+- `packages/api-contract/test/platform-subset.test.ts`: each fixture parses
+  through its subset schema unchanged and shows every subset field and nothing
+  else; every subset field is required; the manifest matches the subset and
+  `API_CONTRACT_VERSION`.
+- `packages/daemon/test/routes/platform-subset.test.ts`: the real route
+  handlers answer every subset route with its status and shape, so removing or
+  retyping a subset field in the daemon fails CI.
+
+To change the subset on purpose, bump `API_CONTRACT_VERSION`, update the
+fixtures, and regenerate the manifest:
+
+```bash
+bun packages/api-contract/bin/write-platform-manifest.ts
+```
+
+## Activation
+
+Activation on a deployed daemon is a separate, approved step; merging does
+not activate it. The flag is independent of the schema 50 cutover, but the
+features it lists are only on after their own activation
+(`docs/operations/attribution-idempotency-events.md`).
+
+1. Set `PENUMBRA_CONTRACT_HANDSHAKE=1` in the daemon environment.
+2. A new config key means the scoped worker units are rebuilt from the daemon
+   source before they are switched (operator note for each promotion).
+3. Restart the daemon in the approved window.
+
+## How to see it is live
+
+```bash
+export ROOT="${PENUMBRA_STORAGE_ROOT:?set the storage root}"
+PORT=$(cat "$ROOT/port")
+curl -fsS "http://localhost:$PORT/health" | jq '{features, contract}'
+# {"features": {"attribution": false, "start_idempotency": "off"},
+#  "contract": {"version": "0.3.0", "features": []}}
+```
+
+`contract.features` lists `attribution` only while `features.attribution` is
+`true`, and `start_idempotency` only while `features.start_idempotency` is
+`"on"`. With the flag at `0` the `contract` key is absent.
+
+## Rollback
+
+Set `PENUMBRA_CONTRACT_HANDSHAKE=0` (or remove it) and restart the daemon.
+`/health` loses the `contract` block and clients fall back to treating the
+contract as unknown. Nothing is stored, so there is nothing to clean up.
+`packages/daemon/test/routes/health-contract.test.ts` exercises the flag unset,
+`0` and `1` on throwaway storage roots.
