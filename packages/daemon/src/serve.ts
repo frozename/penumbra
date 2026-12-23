@@ -1378,7 +1378,10 @@ export function createDaemonFetchHandler(opts: {
           t2Promotion: daemonServices.t2PromotionStatus,
           build: readBuildInfo(),
           admissionDrain: readAdmissionDrain(opts.services.storageRoot, opts.services.clock()),
-          features: { attribution: opts.services.settings.startAttribution },
+          features: {
+            attribution: opts.services.settings.startAttribution,
+            start_idempotency: opts.services.settings.startIdempotency,
+          },
         });
       }
       // OTLP routes skip bearer auth only while the daemon is loopback-bound, so

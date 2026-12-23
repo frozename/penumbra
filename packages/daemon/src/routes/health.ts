@@ -1,3 +1,4 @@
+import type { StartIdempotencyMode } from "@penumbra/api-contract";
 import type { Database } from "bun:sqlite";
 
 import { SCHEMA_VERSION } from "@penumbra/core/db/schema";
@@ -145,7 +146,7 @@ type HealthRouteOpts = {
   build?: BuildInfoSnapshot;
   admissionDrain?: AdmissionDrainState;
   /** Opt-in contract features this daemon serves (HealthFeaturesSchema). */
-  features?: { attribution: boolean };
+  features?: { attribution: boolean; start_idempotency: StartIdempotencyMode };
 };
 
 export function healthRoute(opts: HealthRouteOpts = {}): Response {

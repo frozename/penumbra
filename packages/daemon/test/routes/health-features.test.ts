@@ -10,8 +10,8 @@ afterEach(() => {
   daemon = undefined;
 });
 
-async function features(flag: boolean): Promise<unknown> {
-  daemon = startAttributionDaemon({ flag });
+async function features(flag: boolean, env: Record<string, string> = {}): Promise<unknown> {
+  daemon = startAttributionDaemon({ flag, env });
   const res = await daemon.fetch("/health");
   expect(res.status).toBe(200);
   const body = HealthResponseSchema.parse(await res.json());
@@ -19,9 +19,19 @@ async function features(flag: boolean): Promise<unknown> {
 }
 
 test("/health reports features.attribution false while PENUMBRA_START_ATTRIBUTION is unset", async () => {
-  expect(await features(false)).toEqual({ attribution: false });
+  expect(await features(false)).toEqual({ attribution: false, start_idempotency: "off" });
 });
 
 test("/health reports features.attribution true once PENUMBRA_START_ATTRIBUTION=1", async () => {
-  expect(await features(true)).toEqual({ attribution: true });
+  expect(await features(true)).toEqual({ attribution: true, start_idempotency: "off" });
+});
+
+test("/health reports features.start_idempotency as PENUMBRA_START_IDEMPOTENCY selects it", async () => {
+  for (const mode of ["shadow", "on", "off"]) {
+    daemon?.stop();
+    expect(await features(false, { PENUMBRA_START_IDEMPOTENCY: mode })).toEqual({
+      attribution: false,
+      start_idempotency: mode,
+    });
+  }
 });
