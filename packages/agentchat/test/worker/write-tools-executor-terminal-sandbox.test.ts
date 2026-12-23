@@ -4,13 +4,15 @@ import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { DEFAULT_SANDBOX_CONFIG } from "@src/worker/sandbox-config.js";
+import { DEFAULT_SANDBOX_CONFIG, type TerminalSandboxMode } from "@src/worker/sandbox-config.js";
 import { SandboxUnavailableError } from "@src/worker/sandbox-spawn.js";
 import type { WriteToolsExecutor } from "@src/worker/write-tools-executor.js";
 
+import { FIXTURE_GIT_IDENTITY, withLinkedGitWorktree } from "../helpers/git-worktree-fixture.js";
 import { withSandboxedExecutor } from "../helpers/sandbox-fixtures.js";
 
 const CTX = { toolName: "terminal.create", rawInput: {}, dispatchId: "d-test" } as const;
+const TERMINAL_SANDBOX_MODES: readonly TerminalSandboxMode[] = ["read_confined", "write_confined"];
 
 interface TerminalResult {
   exitCode: number;
@@ -155,59 +157,106 @@ describe.skipIf(process.platform !== "darwin")(
       );
     });
 
-    test("read_confined sets TMPDIR to a per-command directory and removes it", async () => {
-      await withSandboxedExecutor(
-        async ({ executor, events, worktreeRoot }) => {
-          const result = await runTerminal(executor, [
-            "bash",
-            "-c",
-            'printf %s "$TMPDIR" > seat-tmp-path && echo probe > "$TMPDIR/probe"',
-          ]);
-          expect(result.exitCode).toBe(0);
-          const spawned = events.find((event) => event.type === "terminal.spawned");
-          expect((spawned?.payload as { env_keys?: string[] } | undefined)?.env_keys).toContain(
-            "TMPDIR",
-          );
-          const seatTmp = await readFile(join(worktreeRoot, "seat-tmp-path"), "utf8");
-          expect(seatTmp.length).toBeGreaterThan(0);
-          expect(await pathExists(join(seatTmp, "probe"))).toBe(false);
-          expect(await pathExists(seatTmp)).toBe(false);
-        },
-        { sandboxConfigOverrides: { terminalSandbox: "read_confined" } },
-      );
+    for (const mode of TERMINAL_SANDBOX_MODES) {
+      test(`${mode} sets TMPDIR to a per-command directory and removes it`, async () => {
+        await withSandboxedExecutor(
+          async ({ executor, events, worktreeRoot }) => {
+            const result = await runTerminal(executor, [
+              "bash",
+              "-c",
+              'printf %s "$TMPDIR" > seat-tmp-path && echo probe > "$TMPDIR/probe"',
+            ]);
+            expect(result.exitCode).toBe(0);
+            const spawned = events.find((event) => event.type === "terminal.spawned");
+            expect((spawned?.payload as { env_keys?: string[] } | undefined)?.env_keys).toContain(
+              "TMPDIR",
+            );
+            const seatTmp = await readFile(join(worktreeRoot, "seat-tmp-path"), "utf8");
+            expect(seatTmp.length).toBeGreaterThan(0);
+            expect(await pathExists(join(seatTmp, "probe"))).toBe(false);
+            expect(await pathExists(seatTmp)).toBe(false);
+          },
+          { sandboxConfigOverrides: { terminalSandbox: mode } },
+        );
+      });
+
+      test(`${mode} keeps a heavy terminal command on the local sandbox`, async () => {
+        const toolchainDir = dirname(process.execPath);
+        await withSandboxedExecutor(
+          async ({ executor, events, worktreeRoot }) => {
+            await writeFile(
+              join(worktreeRoot, "sample.test.ts"),
+              'import { expect, test } from "bun:test";\ntest("smoke", () => expect(1).toBe(1));\n',
+              "utf8",
+            );
+            const result = await runTerminal(executor, ["bun", "test", "sample.test.ts"]);
+            expect(result.exitCode).toBe(0);
+            const exited = events.find((event) => event.type === "terminal.exited");
+            expect(exited?.payload).toMatchObject({
+              executor: "local",
+              executor_fallback_reason: `terminal_sandbox_${mode}`,
+            });
+          },
+          {
+            sandboxConfigOverrides: {
+              terminalSandbox: mode,
+              path: `${toolchainDir}:${DEFAULT_SANDBOX_CONFIG.path}`,
+            },
+            remoteHeavy: () => ({
+              terminals: true,
+              backend: "llamactl",
+              command: ["definitely-missing-remote-runner"],
+              deadlineSlackMs: 0,
+              reconciler: false,
+            }),
+          },
+        );
+      });
+    }
+
+    test("write_confined commits in a linked git worktree", async () => {
+      await withLinkedGitWorktree(async ({ mainRoot, worktreeRoot, git }) => {
+        await withSandboxedExecutor(
+          async ({ executor }) => {
+            const result = await runTerminal(executor, [
+              "bash",
+              "-c",
+              `echo change >> tracked.txt && git add tracked.txt && git ${FIXTURE_GIT_IDENTITY.join(" ")} commit -q -m change`,
+            ]);
+            expect(result.output).toBe("");
+            expect(result.exitCode).toBe(0);
+            expect(git(worktreeRoot, "log", "--format=%s").trim().split("\n")).toEqual([
+              "change",
+              "fixture",
+            ]);
+            expect(git(mainRoot, "status", "--porcelain")).toBe("");
+          },
+          { worktreeRoot, sandboxConfigOverrides: { terminalSandbox: "write_confined" } },
+        );
+      });
     });
 
-    test("read_confined keeps a heavy terminal command on the local sandbox", async () => {
-      const toolchainDir = dirname(process.execPath);
-      await withSandboxedExecutor(
-        async ({ executor, events, worktreeRoot }) => {
-          await writeFile(
-            join(worktreeRoot, "sample.test.ts"),
-            'import { expect, test } from "bun:test";\ntest("smoke", () => expect(1).toBe(1));\n',
-            "utf8",
-          );
-          const result = await runTerminal(executor, ["bun", "test", "sample.test.ts"]);
-          expect(result.exitCode).toBe(0);
-          const exited = events.find((event) => event.type === "terminal.exited");
-          expect(exited?.payload).toMatchObject({
-            executor: "local",
-            executor_fallback_reason: "terminal_sandbox_read_confined",
-          });
-        },
-        {
-          sandboxConfigOverrides: {
-            terminalSandbox: "read_confined",
-            path: `${toolchainDir}:${DEFAULT_SANDBOX_CONFIG.path}`,
+    test("write_confined keeps git hooks and config of the common dir read-only", async () => {
+      await withLinkedGitWorktree(async ({ commonDir, worktreeRoot }) => {
+        const hook = join(commonDir, "hooks", "pre-commit");
+        const configBefore = await readFile(join(commonDir, "config"), "utf8");
+        await withSandboxedExecutor(
+          async ({ executor }) => {
+            const hookWrite = await runTerminal(executor, [
+              "bash",
+              "-c",
+              `echo exit 0 > ${shellQuote(hook)}`,
+            ]);
+            expect(hookWrite.exitCode).not.toBe(0);
+            expect(await pathExists(hook)).toBe(false);
+
+            const configWrite = await runTerminal(executor, ["git", "config", "fixture.key", "1"]);
+            expect(configWrite.exitCode).not.toBe(0);
+            expect(await readFile(join(commonDir, "config"), "utf8")).toBe(configBefore);
           },
-          remoteHeavy: () => ({
-            terminals: true,
-            backend: "llamactl",
-            command: ["definitely-missing-remote-runner"],
-            deadlineSlackMs: 0,
-            reconciler: false,
-          }),
-        },
-      );
+          { worktreeRoot, sandboxConfigOverrides: { terminalSandbox: "write_confined" } },
+        );
+      });
     });
 
     test("explicit write_confined keeps reads and network open and confines writes", async () => {

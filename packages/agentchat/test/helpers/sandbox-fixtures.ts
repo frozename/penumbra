@@ -27,9 +27,11 @@ export async function withSandboxedExecutor(
     sandboxDenyRoots?: readonly string[];
     sandboxConfigOverrides?: Partial<SandboxConfig>;
     remoteHeavy?: ConstructorParameters<typeof WriteToolsExecutor>[0]["remoteHeavy"];
+    /** Caller-owned worktree root; left in place afterwards. */
+    worktreeRoot?: string;
   },
 ): Promise<void> {
-  const worktreeRoot = await mkdtemp(join(tmpdir(), "phase1d-x-"));
+  const worktreeRoot = opts?.worktreeRoot ?? (await mkdtemp(join(tmpdir(), "phase1d-x-")));
   const events: CapturedEvent[] = [];
   const decisions: PermissionDecision[] = [];
   let pendingDecision: PermissionDecision | null = null;
@@ -67,6 +69,6 @@ export async function withSandboxedExecutor(
     await fn({ executor, worktreeRoot, events, decisions, pushDecision });
   } finally {
     await executor.dispose();
-    await rm(worktreeRoot, { recursive: true, force: true });
+    if (opts?.worktreeRoot === undefined) await rm(worktreeRoot, { recursive: true, force: true });
   }
 }

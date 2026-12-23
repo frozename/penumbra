@@ -26,8 +26,10 @@ import {
   type SpawnSandboxedResult,
 } from "./sandbox-spawn.js";
 import {
-  createTerminalSandboxProfile,
+  allocateTerminalSandbox,
+  createTerminalSandboxTemplate,
   type TerminalSandboxProfileSpec,
+  type TerminalSandboxTemplate,
 } from "./terminal-sandbox.js";
 import {
   EditAmbiguousError,
@@ -180,6 +182,7 @@ export class WriteToolsExecutor {
   private readonly pathLocks = new Map<string, Promise<void>>();
   private disposed = false;
   private denyRootsProfile: string | undefined;
+  private terminalSandboxTemplate: Promise<TerminalSandboxTemplate> | undefined;
 
   constructor(private readonly opts: WriteToolsExecutorOpts) {}
 
@@ -208,12 +211,13 @@ export class WriteToolsExecutor {
       this.denyRootsProfile ??= renderSandboxExecProfile(denyRoots());
       return { profile: this.denyRootsProfile, params: {}, cleanup: () => Promise.resolve() };
     }
-    return await createTerminalSandboxProfile({
+    this.terminalSandboxTemplate ??= createTerminalSandboxTemplate({
       mode,
       worktreeRoot: this.opts.worktreeRoot,
       terminalPath: this.opts.sandboxConfig.path,
       permissionDenyRoots: denyRoots(),
     });
+    return await allocateTerminalSandbox(await this.terminalSandboxTemplate);
   }
 
   async writeTextFile(
@@ -433,10 +437,10 @@ export class WriteToolsExecutor {
             sandboxProfileParams: terminalSandbox.params,
             ...(terminalSandbox.seatTmp === undefined
               ? {}
-              : {
-                  envOverride: { TMPDIR: terminalSandbox.seatTmp },
-                  forceLocalReason: "terminal_sandbox_read_confined",
-                }),
+              : { envOverride: { TMPDIR: terminalSandbox.seatTmp } }),
+            ...(terminalSandbox.forceLocalReason === undefined
+              ? {}
+              : { forceLocalReason: terminalSandbox.forceLocalReason }),
           }),
       heavyJobGate: this.opts.heavyJobGate,
       worktreeRoot: this.opts.worktreeRoot,
@@ -478,10 +482,9 @@ export class WriteToolsExecutor {
     try {
       await this.gate(ctx);
       const cwd = await this.resolveTerminalCwd(args.cwd);
+      // A remote executor would run the command outside the selected Seatbelt profile.
       const config =
-        this.opts.sandboxConfig.terminalSandbox === "read_confined"
-          ? null
-          : this.opts.remoteHeavy?.();
+        this.opts.sandboxConfig.terminalSandbox === undefined ? this.opts.remoteHeavy?.() : null;
       const analysis =
         config?.backend === "shadow" && config.terminals ? analyzeHeavyCommand(args.argv) : null;
       if (config && analysis !== null && analysis.jobClass !== "build" && !analysis.background) {

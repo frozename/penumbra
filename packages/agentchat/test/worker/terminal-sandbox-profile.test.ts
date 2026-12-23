@@ -1,9 +1,23 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { createTerminalSandboxProfile } from "@src/worker/terminal-sandbox.js";
+import { resolveWorktreeGitDirs } from "@src/worker/terminal-sandbox-paths.js";
+import {
+  allocateTerminalSandbox,
+  createTerminalSandboxTemplate,
+  type TerminalSandboxProfileSpec,
+  type TerminalSandboxTemplateOpts,
+} from "@src/worker/terminal-sandbox.js";
+
+import { withLinkedGitWorktree } from "../helpers/git-worktree-fixture.js";
+
+async function createTerminalSandboxProfile(
+  opts: TerminalSandboxTemplateOpts,
+): Promise<TerminalSandboxProfileSpec> {
+  return await allocateTerminalSandbox(await createTerminalSandboxTemplate(opts));
+}
 
 let fixtureRoot: string;
 
@@ -55,7 +69,7 @@ describe("createTerminalSandboxProfile", () => {
     }
   });
 
-  test("write_confined keeps an allow-default profile and no per-command tmpdir", async () => {
+  test("write_confined keeps an allow-default profile with a per-command tmpdir", async () => {
     const worktreeRoot = join(fixtureRoot, "worktree-write");
     await mkdir(worktreeRoot, { recursive: true });
 
@@ -65,15 +79,66 @@ describe("createTerminalSandboxProfile", () => {
       terminalPath: "/usr/bin:/bin",
       tmpDir: fixtureRoot,
     });
+    try {
+      expect(spec.profile).toContain("(allow default)");
+      expect(spec.profile).toContain("require-not");
+      expect(spec.profile).toContain('(subpath (param "WORKTREE"))');
+      expect(spec.profile).toContain('(subpath (param "SEAT_TMP"))');
+      expect(spec.profile).not.toContain("network*");
+      expect(spec.profile).not.toContain("GIT_COMMON_DIR");
+      expect(spec.profile).not.toMatch(/"\/[^"]*"/);
+      expect(spec.params.WORKTREE).toBe(await realpath(worktreeRoot));
+      expect(spec.params.SEAT_TMP).toBe(spec.seatTmp);
+      expect(dirname(spec.seatTmp ?? "")).toBe(await realpath(fixtureRoot));
+      expect(spec.forceLocalReason).toBe("terminal_sandbox_write_confined");
+    } finally {
+      await spec.cleanup();
+    }
+  });
 
-    expect(spec.profile).toContain("(allow default)");
-    expect(spec.profile).toContain("require-not");
-    expect(spec.profile).toContain('(subpath (param "WORKTREE"))');
-    expect(spec.profile).not.toContain("network*");
-    expect(spec.profile).not.toMatch(/"\/[^"]*"/);
-    expect(spec.params.WORKTREE).toBe(await realpath(worktreeRoot));
-    expect(spec.params.SEAT_TMP).toBeUndefined();
-    expect(spec.seatTmp).toBeUndefined();
+  test("one template allocates a distinct TMPDIR per command", async () => {
+    const worktreeRoot = join(fixtureRoot, "worktree-template");
+    await mkdir(worktreeRoot, { recursive: true });
+    const template = await createTerminalSandboxTemplate({
+      mode: "read_confined",
+      worktreeRoot,
+      terminalPath: "/usr/bin:/bin",
+      tmpDir: fixtureRoot,
+    });
+    const first = await allocateTerminalSandbox(template);
+    const second = await allocateTerminalSandbox(template);
+    try {
+      expect(first.profile).toBe(second.profile);
+      expect(first.seatTmp).not.toBe(second.seatTmp);
+      expect(template.params.SEAT_TMP).toBeUndefined();
+    } finally {
+      await first.cleanup();
+      await second.cleanup();
+    }
+  });
+
+  test("write_confined grants the git common dir of a linked worktree but not its hooks or config", async () => {
+    await withLinkedGitWorktree(async ({ worktreeRoot, commonDir }) => {
+      const spec = await createTerminalSandboxProfile({
+        mode: "write_confined",
+        worktreeRoot,
+        terminalPath: "/usr/bin:/bin",
+        tmpDir: fixtureRoot,
+      });
+      try {
+        const writableRule = spec.profile.split("\n").find((line) => line.includes("require-not"));
+        expect(writableRule).toContain('(subpath (param "GIT_COMMON_DIR"))');
+        expect(spec.params.GIT_COMMON_DIR).toBe(commonDir);
+        expect(spec.params.GIT_HOOKS).toBe(join(commonDir, "hooks"));
+        expect(spec.params.GIT_CONFIG).toBe(join(commonDir, "config"));
+        expect(spec.profile).toContain(
+          '(deny file-write* (subpath (param "GIT_HOOKS")) (literal (param "GIT_CONFIG"))',
+        );
+        expect(spec.profile).not.toContain(commonDir);
+      } finally {
+        await spec.cleanup();
+      }
+    });
   });
 
   test("toolchain derivation never widens a bin directory to all of the home directory", async () => {
@@ -120,5 +185,44 @@ describe("createTerminalSandboxProfile", () => {
     expect(spec.profile).toContain('(deny file-write* (subpath (param "DENY_ROOT_0")))');
     expect(spec.params.DENY_ROOT_0).toBe(await realpath(denyRoot));
     expect(spec.profile).not.toContain(await realpath(denyRoot));
+  });
+});
+
+describe("resolveWorktreeGitDirs", () => {
+  test("finds the common dir of a real linked worktree", async () => {
+    await withLinkedGitWorktree(async ({ worktreeRoot, commonDir }) => {
+      const dirs = await resolveWorktreeGitDirs(worktreeRoot);
+      expect(dirs?.commonDir).toBe(commonDir);
+      expect(dirname(dirs?.gitDir ?? "")).toBe(join(commonDir, "worktrees"));
+    });
+  });
+
+  test("treats a .git directory as its own common dir", async () => {
+    await withLinkedGitWorktree(async ({ mainRoot, commonDir }) => {
+      expect(await resolveWorktreeGitDirs(mainRoot)).toEqual({ gitDir: commonDir, commonDir });
+    });
+  });
+
+  test("ignores a .git pointer that git's own back-link does not confirm", async () => {
+    const worktreeRoot = await realpath(await mkdtemp(join(fixtureRoot, "forged-pointer-")));
+    const elsewhere = await realpath(await mkdtemp(join(fixtureRoot, "elsewhere-")));
+    await writeFile(join(worktreeRoot, ".git"), `gitdir: ${elsewhere}\n`, "utf8");
+    expect(await resolveWorktreeGitDirs(worktreeRoot)).toBeUndefined();
+  });
+
+  test("ignores a forged in-worktree git dir that names an outside common dir", async () => {
+    const worktreeRoot = await realpath(await mkdtemp(join(fixtureRoot, "forged-layout-")));
+    const elsewhere = await realpath(await mkdtemp(join(fixtureRoot, "elsewhere-")));
+    const fakeGitDir = join(worktreeRoot, "fake", "worktrees", "wt");
+    await mkdir(fakeGitDir, { recursive: true });
+    await writeFile(join(worktreeRoot, ".git"), `gitdir: ${fakeGitDir}\n`, "utf8");
+    await writeFile(join(fakeGitDir, "gitdir"), `${join(worktreeRoot, ".git")}\n`, "utf8");
+    await writeFile(join(fakeGitDir, "commondir"), `${elsewhere}\n`, "utf8");
+    expect(await resolveWorktreeGitDirs(worktreeRoot)).toBeUndefined();
+  });
+
+  test("returns nothing outside a git checkout", async () => {
+    const plain = await realpath(await mkdtemp(join(fixtureRoot, "plain-")));
+    expect(await resolveWorktreeGitDirs(plain)).toBeUndefined();
   });
 });
