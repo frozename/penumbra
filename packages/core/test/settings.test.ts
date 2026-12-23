@@ -116,3 +116,21 @@ test("start idempotency is off by default and PENUMBRA_START_IDEMPOTENCY selects
   expect(settings.startIdempotency).toBe("off");
   expect(warnings).toEqual(["invalid PENUMBRA_START_IDEMPOTENCY=1, using default"]);
 });
+
+test("the contract handshake is off by default and only PENUMBRA_CONTRACT_HANDSHAKE=1 turns it on", () => {
+  expect(SettingsDefaults.build({ env: {}, input: {} }).contractHandshake).toBe(false);
+  expect(
+    SettingsDefaults.build({ env: { PENUMBRA_CONTRACT_HANDSHAKE: "1" }, input: {} })
+      .contractHandshake,
+  ).toBe(true);
+  expect(
+    SettingsDefaults.build({ env: { PENUMBRA_CONTRACT_HANDSHAKE: "0" }, input: {} })
+      .contractHandshake,
+  ).toBe(false);
+  const { settings, warnings } = SettingsDefaults.buildWithWarnings({
+    env: { PENUMBRA_CONTRACT_HANDSHAKE: "on" },
+    input: {},
+  });
+  expect(settings.contractHandshake).toBe(false);
+  expect(warnings).toEqual(["invalid PENUMBRA_CONTRACT_HANDSHAKE=on, using default"]);
+});
