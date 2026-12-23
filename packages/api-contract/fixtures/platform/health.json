@@ -1,0 +1,16 @@
+{
+  "status": "ok",
+  "build": {
+    "source": "git",
+    "commit": "0123456789abcdef0123456789abcdef01234567",
+    "schemaVersion": 50
+  },
+  "features": {
+    "attribution": true,
+    "start_idempotency": "on"
+  },
+  "contract": {
+    "version": "0.3.0",
+    "features": ["attribution", "start_idempotency"]
+  }
+}

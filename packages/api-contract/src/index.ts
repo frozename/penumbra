@@ -13,6 +13,7 @@ export * from "./handoffs.js";
 export * from "./health.js";
 export * from "./lanes.js";
 export * from "./permissions.js";
+export * from "./platform-subset.js";
 export * from "./project-id.js";
 export * from "./registrar.js";
 export * from "./session-events.js";
