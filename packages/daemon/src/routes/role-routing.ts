@@ -22,6 +22,7 @@ import {
 
 import { listCappedGroups } from "../services/provider-concurrency.js";
 import { withCapacityGroupOccupancy } from "./capacity-group-occupancy.js";
+import { expiringCreditForRoute, withExpiringCreditAnnotation } from "./credit-policy.js";
 import { readFleetPolicySnapshot } from "./fleet-evidence-reader.js";
 
 /**
@@ -349,6 +350,17 @@ export function resolveSingleRoute(
     seatAllowsProject(agent.allowed_project_ids, projectId),
   );
   if (agents.length === 0) return null;
+  const credit = expiringCreditForRoute(
+    services,
+    {
+      role,
+      taskType: resolvedTaskType,
+      candidates: agents.map((agent) => agent.name),
+      localOnly: hints?.localOnly,
+    },
+    activeBiases,
+  );
+  const routingBiases = credit === null ? activeBiases : credit.biases;
   const agentchatConfig = {
     // agentRouting.agents already carries adapter via
     // loadAgentRoutingFromConfig, so the scorer can apply the tool-free
@@ -368,11 +380,13 @@ export function resolveSingleRoute(
       hints,
       agentchatConfig,
       pressure,
-      activeBiases,
+      activeBiases: routingBiases,
       unhealthyAgents,
     });
     const decision =
-      rawDecision === null ? null : withCapacityGroupOccupancy(services, rawDecision);
+      rawDecision === null
+        ? null
+        : withExpiringCreditAnnotation(withCapacityGroupOccupancy(services, rawDecision), credit);
     if (decision) {
       if (hints.decisionSink) hints.decisionSink.decision = decision;
       if (mode === "auto") {
@@ -403,7 +417,7 @@ export function resolveSingleRoute(
     roleExplorationPolicy: agentRouting.role_exploration_policy,
     defaultRoles: agentRouting.default_roles,
     applyPressure: pressure,
-    activeBiases,
+    activeBiases: routingBiases,
     unhealthyAgents,
     tool_free: hints?.tool_free,
     permission_profile: hints?.permission_profile,

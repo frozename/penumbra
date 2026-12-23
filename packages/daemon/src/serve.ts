@@ -113,6 +113,7 @@ import {
 } from "./routes/conversation-events.js";
 import { conversationStreamRoute } from "./routes/conversation-stream.js";
 import { conversationsCancelRoute } from "./routes/conversations.js";
+import { creditPolicyRoute } from "./routes/credit-policy.js";
 import {
   curatorPatternsAddRoute,
   curatorPatternsApproveRoute,
@@ -832,6 +833,7 @@ const ROUTES: Route[] = [
     usageSubscriptionPressureRoute(req, ctx.services),
   ),
   staticRoute("GET", "/routing/bias", (req, ctx) => routingBiasListRoute(req, ctx.services)),
+  staticRoute("GET", "/routing/credit-policy", (_req, ctx) => creditPolicyRoute(ctx.services)),
   staticRoute("POST", "/routing/bias", (req, ctx) => routingBiasSetRoute(req, ctx.services)),
   staticRoute("POST", "/routing/bias/clear", (req, ctx) =>
     routingBiasClearRoute(req, ctx.services),
