@@ -110,6 +110,8 @@ The worker sends pair evidence over authenticated worker telemetry. Only the dae
 
 Pair rows distinguish local skip reasons from protocol deferrals and flag truncated output. Cache-hit evidence requires a column-zero stderr line of the form `testhost-run: CACHE_HIT 0|1` or `llamactl sandbox: CACHE_HIT 0|1`. If bounded retries cannot deliver a pair, the worker counts and logs the drop. The daemon prunes pairs older than `PENUMBRA_SHADOW_PAIRS_RETENTION_DAYS` (default 30).
 
+The offline baseline comparison and the eligibility check for the shadow soak before the cell cutover are described in [shadow-soak.md](../shadow-soak.md).
+
 Instant kill switches:
 
 - create `~/.penumbra/remote-heavy.disabled` or `<operator scripts dir>/testhost/DISABLED`;
