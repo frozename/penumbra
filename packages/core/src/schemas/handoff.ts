@@ -1,5 +1,6 @@
 import {
   AttributionSchema,
+  HandoffContinuationSchema,
   IsolationRequirementSchema,
   PermissionProfileSchema,
 } from "@penumbra/api-contract";
@@ -82,6 +83,13 @@ export const HandoffRowSchema = z.object({
    * routes; HandoffReader rows carry the raw columns instead.
    */
   attribution: AttributionSchema.nullable().optional(),
+  /**
+   * WP-016: NOT a handoffs column. Presented on a turn created by
+   * POST /conversations/:id/turns from its creation-time
+   * `dispatch.continuation` event, with the replay rebuilt from the
+   * conversation's recorded turns.
+   */
+  continuation: HandoffContinuationSchema.nullable().optional(),
 });
 export type HandoffRow = z.infer<typeof HandoffRowSchema>;
 

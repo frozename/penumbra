@@ -371,3 +371,48 @@ test("CreateHandoffRequestSchema accepts optional permission_profile and rejects
     CreateHandoffRequestSchema.safeParse({ ...base, permission_profile: "bogus" }).success,
   ).toBe(false);
 });
+
+test("HandoffRowSchema accepts a presented continuation and rejects a malformed one", () => {
+  const base = {
+    handoff_id: "h-2",
+    ts: "2026-12-01T00:00:00.000Z",
+    project_id: null,
+    conversation_id: "conv-8",
+    from_agent: "user",
+    to_agent: "planner",
+    to_role: null,
+    message: "and now the tests",
+    status: "approved",
+    resolved_by: null,
+    resolved_at: null,
+    redirected_to: null,
+    resolution_reason: null,
+    triggered_by_event_id: null,
+    chain_max_hops: null,
+    chain_trust_mode: null,
+    chain_task_type: null,
+    use_worktree: null,
+    error_message: null,
+    cancel_requested_at: null,
+    worker_id: null,
+    parent_handoff_id: null,
+  };
+  const continuation = {
+    v: 1,
+    continues_handoff_id: "h-1",
+    resume: "prefer",
+    agent: "planner",
+    agent_session_id: "sess-1",
+    planned: "resume",
+    reason: null,
+    replay: { turns: [{ speaker: "user", text: "first" }], omitted_turns: 0 },
+  };
+  const ok = HandoffRowSchema.safeParse({ ...base, continuation });
+  expect(ok.success).toBe(true);
+  if (ok.success) expect(ok.data.continuation?.planned).toBe("resume");
+  expect(HandoffRowSchema.safeParse({ ...base, continuation: null }).success).toBe(true);
+  expect(
+    HandoffRowSchema.safeParse({ ...base, continuation: { ...continuation, planned: "warm" } })
+      .success,
+  ).toBe(false);
+});
