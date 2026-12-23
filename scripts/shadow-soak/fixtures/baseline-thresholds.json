@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "latencyP50MaxIncreasePct": 10,
+  "latencyP90MaxIncreasePct": 15,
+  "throughputMaxDecreasePct": 10,
+  "errorRateMaxIncreasePoints": 0.5
+}
