@@ -552,13 +552,16 @@ What the first gated boot does:
 | --- | --- | --- |
 | `handoffs` and `tasks` gain `attribution_json`, `attribution_session`, `attribution_run` (nullable `TEXT`) | `applySchema`, additive column lists | Metadata-only `ALTER TABLE`; existing rows read NULL, nothing is backfilled |
 | `handoffs_by_attr_session`, `tasks_by_attr_session` (partial, `WHERE attribution_session IS NOT NULL`) and `handoffs_by_attr_run`, `tasks_by_attr_run` (partial, `WHERE attribution_run IS NOT NULL`) | `ensureAttributionIndexes`, inside the boot transaction | One scan of `handoffs` and of `tasks` per index; the indexes start empty |
+| `handoffs` gains `idempotency_key`, `idempotency_request_hash`, `idempotency_response_json`; `tasks` gains `idempotency_key`, `idempotency_request_hash` (nullable `TEXT`) | `applySchema`, additive column lists | Metadata-only `ALTER TABLE`; existing rows read NULL, nothing is backfilled |
+| `handoffs_idempotency_key`, `tasks_idempotency_key` (unique, partial, `WHERE idempotency_key IS NOT NULL`) | `ensureIdempotencyIndexes`, inside the boot transaction | One scan of `handoffs` and of `tasks` per index; the indexes start empty, so no existing row can conflict |
 | `shadow_pairs` table and its indexes | `applySchema49To50` | `CREATE TABLE IF NOT EXISTS`; no data is copied |
 | `db_meta.schema_version = 50` | `migrate` | One-way (step 4) |
 
 What changes once the store is at 50:
 
-- The attribution columns stay unused until `PENUMBRA_START_ATTRIBUTION=1`
-  (see `docs/operations/attribution-idempotency-events.md`).
+- The attribution columns stay unused until `PENUMBRA_START_ATTRIBUTION=1`,
+  and the idempotency columns until `PENUMBRA_START_IDEMPOTENCY` is `shadow`
+  or `on` (see `docs/operations/attribution-idempotency-events.md`).
 - `shadow_pairs` exists, so shadow-pair ingestion turns on. The worker shadow
   probe (`POST /worker/heartbeat` with `shadow_probe`) answers
   `available: true`, and pair writes are stored instead of refused with 503.
@@ -600,15 +603,21 @@ Use this section for the one-way 49 to 50 cutover:
    SELECT 'handoffs', name FROM pragma_table_info('handoffs') WHERE name LIKE 'attribution_%'
    UNION ALL
    SELECT 'tasks', name FROM pragma_table_info('tasks') WHERE name LIKE 'attribution_%';
+   SELECT 'handoffs', name FROM pragma_table_info('handoffs') WHERE name LIKE 'idempotency_%'
+   UNION ALL
+   SELECT 'tasks', name FROM pragma_table_info('tasks') WHERE name LIKE 'idempotency_%';
    SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE '%_by_attr_%';
+   SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE '%_idempotency_key';
    SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'shadow_pairs';"
    PORT=$(cat "$ROOT/port")
    curl -fsS "http://127.0.0.1:$PORT/health" | jq .features
    ```
 
    Expect `schema_version` `50`, the three `attribution_*` columns on both
-   tables, the four `*_by_attr_*` indexes, the `shadow_pairs` table, and
-   `features.attribution` `false` (the flag stays off until its own
+   tables, the three `idempotency_*` columns on `handoffs` and two on `tasks`,
+   the four `*_by_attr_*` indexes, the two `*_idempotency_key` indexes, the
+   `shadow_pairs` table, `features.attribution` `false` and
+   `features.start_idempotency` `"off"` (each flag stays off until its own
    activation). If step 1 left shadow ingestion on, also check that the
    workers stop logging `daemon storage unavailable` after their next
    heartbeat and that `SELECT COUNT(*), MAX(created_at) FROM shadow_pairs`
