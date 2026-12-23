@@ -165,7 +165,7 @@ instead of running without them.
 | Value | Behaviour |
 | --- | --- |
 | `0` or unset (default) | The route answers `404` like an unknown route. Nothing is recorded, and `acp.session.start` posts are not bound to the holding worker. Rows created while the flag was on still present their `continuation`, and workers still honour it. |
-| `1` | The route, the session-start binding and `features.chain_continue: true`. |
+| `1` | The route, the session-start binding and `features.chain_continue: true`; with `PENUMBRA_CONTRACT_HANDSHAKE=1`, `/health` also lists `chain_continue` in `contract.features` (`docs/operations/contract-handshake.md`). |
 
 Use exactly `0` or `1`. The env registry rejects any other value wherever a
 process parses its environment through it. The daemon setting reads anything

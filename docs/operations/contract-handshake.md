@@ -12,8 +12,8 @@ With the flag on, `GET /health` adds one block:
 ```json
 {
   "contract": {
-    "version": "0.3.0",
-    "features": ["attribution", "start_idempotency"]
+    "version": "0.4.0",
+    "features": ["attribution", "start_idempotency", "chain_continue"]
   }
 }
 ```
@@ -26,6 +26,7 @@ With the flag on, `GET /health` adds one block:
   | --- | --- |
   | `attribution` | `PENUMBRA_START_ATTRIBUTION=1` |
   | `start_idempotency` | `PENUMBRA_START_IDEMPOTENCY=on` (not `shadow`: shadow stores keys but never replays) |
+  | `chain_continue` | `PENUMBRA_CHAIN_CONTINUE_ENABLED=1` (`POST /conversations/:id/turns`, `docs/operations/conversation-turns.md`) |
 
   The list is open. A client ignores names it does not know, and treats a
   name that is missing as off.
@@ -56,10 +57,11 @@ The daemon reads the flag when it starts
 
 `packages/api-contract/src/platform-subset.ts` (`PLATFORM_SUBSET`) lists the
 routes the platform adapter depends on: `/health`, `POST /chains/start`,
-`POST /tasks` and `POST /maestro/sessions/adhoc` with their `Idempotency-Key`
-replays, `GET /chains?attribution.session=`, `GET /handoffs/:id` and
-`GET /tasks/:id`. For each it names the response fields the adapter reads and
-the contract features the response needs. `packages/api-contract/fixtures/platform/`
+`POST /conversations/:id/turns`, `POST /tasks` and
+`POST /maestro/sessions/adhoc` with their `Idempotency-Key` replays,
+`GET /chains?attribution.session=`, `GET /handoffs/:id` and `GET /tasks/:id`.
+For each it names the response fields the adapter reads and the contract
+features the response needs. `packages/api-contract/fixtures/platform/`
 holds one example response per route and `manifest.json`, the same subset as
 JSON Schema, for clients that vendor the fixtures; its `README.md` explains
 the layout.
@@ -74,6 +76,9 @@ CI keeps the three in step:
   handlers answer every subset route with its status and shape, so removing or
   retyping a subset field in the daemon fails CI.
 
+The subset is first published at `0.4.0`, the version that added
+`POST /conversations/:id/turns` and `chain_continue`; no daemon advertised a
+version before the handshake, so `0.4.0` is the first one a client can see.
 To change the subset on purpose, bump `API_CONTRACT_VERSION`, update the
 fixtures, and regenerate the manifest:
 
@@ -99,13 +104,14 @@ features it lists are only on after their own activation
 export ROOT="${PENUMBRA_STORAGE_ROOT:?set the storage root}"
 PORT=$(cat "$ROOT/port")
 curl -fsS "http://localhost:$PORT/health" | jq '{features, contract}'
-# {"features": {"attribution": false, "start_idempotency": "off"},
-#  "contract": {"version": "0.3.0", "features": []}}
+# {"features": {"attribution": false, "start_idempotency": "off", "chain_continue": false},
+#  "contract": {"version": "0.4.0", "features": []}}
 ```
 
 `contract.features` lists `attribution` only while `features.attribution` is
-`true`, and `start_idempotency` only while `features.start_idempotency` is
-`"on"`. With the flag at `0` the `contract` key is absent.
+`true`, `start_idempotency` only while `features.start_idempotency` is
+`"on"`, and `chain_continue` only while `features.chain_continue` is `true`.
+With the flag at `0` the `contract` key is absent.
 
 ## Rollback
 
