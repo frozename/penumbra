@@ -33,7 +33,7 @@ describe("ContractFeatureSchema", () => {
   });
 
   test("has one name for every key of the /health features block, in its order", () => {
-    expect([...CONTRACT_FEATURES]).toEqual(Object.keys(HealthFeaturesSchema.shape));
+    expect(Object.keys(HealthFeaturesSchema.shape)).toEqual([...CONTRACT_FEATURES]);
   });
 });
 
