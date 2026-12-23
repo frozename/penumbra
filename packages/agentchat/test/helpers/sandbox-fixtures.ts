@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { PermissionDecision } from "@src/sdk/adapter.js";
-import { DEFAULT_SANDBOX_CONFIG } from "@src/worker/sandbox-config.js";
+import { DEFAULT_SANDBOX_CONFIG, type SandboxConfig } from "@src/worker/sandbox-config.js";
 import { WriteToolsExecutor } from "@src/worker/write-tools-executor.js";
 
 export interface CapturedEvent {
@@ -25,9 +25,13 @@ export async function withSandboxedExecutor(
     permissionDefault?: PermissionDecision;
     permissionProfile?: PermissionProfile | null;
     sandboxDenyRoots?: readonly string[];
+    sandboxConfigOverrides?: Partial<SandboxConfig>;
+    remoteHeavy?: ConstructorParameters<typeof WriteToolsExecutor>[0]["remoteHeavy"];
+    /** Caller-owned worktree root; left in place afterwards. */
+    worktreeRoot?: string;
   },
 ): Promise<void> {
-  const worktreeRoot = await mkdtemp(join(tmpdir(), "phase1d-x-"));
+  const worktreeRoot = opts?.worktreeRoot ?? (await mkdtemp(join(tmpdir(), "phase1d-x-")));
   const events: CapturedEvent[] = [];
   const decisions: PermissionDecision[] = [];
   let pendingDecision: PermissionDecision | null = null;
@@ -52,18 +56,19 @@ export async function withSandboxedExecutor(
         return Promise.resolve();
       },
     },
-    sandboxConfig: { ...DEFAULT_SANDBOX_CONFIG },
+    sandboxConfig: { ...DEFAULT_SANDBOX_CONFIG, ...(opts?.sandboxConfigOverrides ?? {}) },
     logger: { warn: noop, info: noop, debug: noop, error: noop },
     handoffId: "h-test",
     dispatchId: "d-test",
     permissionProfile: opts?.permissionProfile ?? null,
     sandboxDenyRoots: opts?.sandboxDenyRoots,
+    ...(opts?.remoteHeavy === undefined ? {} : { remoteHeavy: opts.remoteHeavy }),
   });
 
   try {
     await fn({ executor, worktreeRoot, events, decisions, pushDecision });
   } finally {
     await executor.dispose();
-    await rm(worktreeRoot, { recursive: true, force: true });
+    if (opts?.worktreeRoot === undefined) await rm(worktreeRoot, { recursive: true, force: true });
   }
 }

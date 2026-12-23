@@ -26,6 +26,12 @@ import {
   type SpawnSandboxedResult,
 } from "./sandbox-spawn.js";
 import {
+  allocateTerminalSandbox,
+  createTerminalSandboxTemplate,
+  type TerminalSandboxProfileSpec,
+  type TerminalSandboxTemplate,
+} from "./terminal-sandbox.js";
+import {
   EditAmbiguousError,
   EditMissError,
   IoError,
@@ -121,6 +127,15 @@ interface TerminalHandle {
   startedAt: number;
 }
 
+interface TerminalSpawnRequest {
+  argv: string[];
+  cwd: string;
+  outputMaxBytes: number;
+  controller: AbortController;
+  terminalSandbox?: TerminalSandboxProfileSpec;
+  remotePreparation?: ShadowPreparation;
+}
+
 function extractText(value: unknown): string | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   if (!("text" in value)) return undefined;
@@ -166,7 +181,8 @@ export class WriteToolsExecutor {
   private pendingReservations = 0;
   private readonly pathLocks = new Map<string, Promise<void>>();
   private disposed = false;
-  private terminalSandboxProfile: Promise<string | undefined> | undefined;
+  private denyRootsProfile: string | undefined;
+  private terminalSandboxTemplate: Promise<TerminalSandboxTemplate> | undefined;
 
   constructor(private readonly opts: WriteToolsExecutorOpts) {}
 
@@ -175,10 +191,11 @@ export class WriteToolsExecutor {
     return this.opts.worktreeRoot;
   }
 
-  private renderTerminalSandboxProfile(): Promise<string | undefined> {
-    if (this.opts.permissionProfile === undefined || this.opts.permissionProfile === null) {
-      return Promise.resolve(undefined);
-    }
+  private async terminalSandboxSpec(): Promise<TerminalSandboxProfileSpec | undefined> {
+    const permissionProfileActive =
+      this.opts.permissionProfile !== undefined && this.opts.permissionProfile !== null;
+    const mode = this.opts.sandboxConfig.terminalSandbox;
+    if (mode === undefined && !permissionProfileActive) return undefined;
     // Assert here (not inside spawnSandboxed) so sandbox-exec unavailability
     // rejects terminal/create itself instead of surfacing as a deferred
     // terminal failure on the first wait/output read.
@@ -186,12 +203,21 @@ export class WriteToolsExecutor {
     // SBPL subpath rules match resolved paths; every root (worktreeRoot under
     // /var or any symlinked parent, plus caller/project extra roots) must be
     // realpath'd or the deny rules silently miss.
-    this.terminalSandboxProfile ??= Promise.resolve(
-      renderSandboxExecProfile(
-        resolveSandboxDenyRoots(this.opts.worktreeRoot, this.opts.sandboxDenyRoots),
-      ),
-    );
-    return this.terminalSandboxProfile;
+    const denyRoots = (): string[] =>
+      permissionProfileActive
+        ? resolveSandboxDenyRoots(this.opts.worktreeRoot, this.opts.sandboxDenyRoots)
+        : [];
+    if (mode === undefined) {
+      this.denyRootsProfile ??= renderSandboxExecProfile(denyRoots());
+      return { profile: this.denyRootsProfile, params: {}, cleanup: () => Promise.resolve() };
+    }
+    this.terminalSandboxTemplate ??= createTerminalSandboxTemplate({
+      mode,
+      worktreeRoot: this.opts.worktreeRoot,
+      terminalPath: this.opts.sandboxConfig.path,
+      permissionDenyRoots: denyRoots(),
+    });
+    return await allocateTerminalSandbox(await this.terminalSandboxTemplate);
   }
 
   async writeTextFile(
@@ -395,10 +421,48 @@ export class WriteToolsExecutor {
     });
   }
 
-  async terminalCreate(
-    args: { argv: string[]; cwd?: string; output_byte_limit?: number },
-    ctx: ToolCallContext,
-  ): Promise<{ terminal_id: string }> {
+  private spawnTerminalProcess(request: TerminalSpawnRequest): Promise<SpawnSandboxedResult> {
+    const terminalSandbox = request.terminalSandbox;
+    const rawDone = spawnSandboxed({
+      argv: request.argv,
+      cwd: request.cwd,
+      timeoutMs: this.opts.sandboxConfig.timeoutMs,
+      outputMaxBytes: request.outputMaxBytes,
+      signal: request.controller.signal,
+      path: this.opts.sandboxConfig.path,
+      ...(terminalSandbox === undefined
+        ? {}
+        : {
+            sandboxProfile: terminalSandbox.profile,
+            sandboxProfileParams: terminalSandbox.params,
+            ...(terminalSandbox.seatTmp === undefined
+              ? {}
+              : { envOverride: { TMPDIR: terminalSandbox.seatTmp } }),
+            ...(terminalSandbox.forceLocalReason === undefined
+              ? {}
+              : { forceLocalReason: terminalSandbox.forceLocalReason }),
+          }),
+      heavyJobGate: this.opts.heavyJobGate,
+      worktreeRoot: this.opts.worktreeRoot,
+      remoteHeavy: this.opts.remoteHeavy,
+      remoteShadow: this.opts.remoteShadow,
+      remotePreparation: request.remotePreparation,
+      remoteLog: this.opts.remoteLog,
+      remoteRepo: this.opts.remoteRepo,
+      remoteTag: `penumbra:terminal:${this.opts.handoffId}`,
+      isolationRequirement: this.opts.isolationRequirement,
+      isolationEvents: this.opts.isolationEvents,
+    });
+    return rawDone.finally(async () => {
+      try {
+        await terminalSandbox?.cleanup();
+      } catch (err) {
+        this.opts.logger.warn(`terminal sandbox cleanup failed: ${errorMessage(err)}`);
+      }
+    });
+  }
+
+  private reserveTerminalSlot(): void {
     if (this.oneShots.size + this.pendingReservations >= this.opts.sandboxConfig.maxConcurrent) {
       this.reapExitedTerminals();
     }
@@ -406,40 +470,39 @@ export class WriteToolsExecutor {
       throw new TerminalCapExceededError(this.opts.sandboxConfig.maxConcurrent);
     }
     this.pendingReservations++;
+  }
+
+  async terminalCreate(
+    args: { argv: string[]; cwd?: string; output_byte_limit?: number },
+    ctx: ToolCallContext,
+  ): Promise<{ terminal_id: string }> {
+    this.reserveTerminalSlot();
     let registeredId: string | undefined;
     let remotePreparation: ShadowPreparation | undefined;
     try {
       await this.gate(ctx);
-      const config = this.opts.remoteHeavy?.();
+      const cwd = await this.resolveTerminalCwd(args.cwd);
+      // A remote executor would run the command outside the selected Seatbelt profile.
+      const config =
+        this.opts.sandboxConfig.terminalSandbox === undefined ? this.opts.remoteHeavy?.() : null;
       const analysis =
         config?.backend === "shadow" && config.terminals ? analyzeHeavyCommand(args.argv) : null;
       if (config && analysis !== null && analysis.jobClass !== "build" && !analysis.background) {
         remotePreparation = this.opts.remoteShadow?.prepare(config, this.opts.worktreeRoot);
       }
-      const cwd = await this.resolveTerminalCwd(args.cwd);
       const terminal_id = randomUUID();
       const controller = new AbortController();
       const outputMaxBytes = args.output_byte_limit ?? this.opts.sandboxConfig.outputMaxBytes;
       const argv = args.argv;
+      const terminalSandbox = await this.terminalSandboxSpec();
 
-      const done = spawnSandboxed({
+      const done = this.spawnTerminalProcess({
         argv,
         cwd,
-        timeoutMs: this.opts.sandboxConfig.timeoutMs,
         outputMaxBytes,
-        signal: controller.signal,
-        path: this.opts.sandboxConfig.path,
-        sandboxProfile: await this.renderTerminalSandboxProfile(),
-        heavyJobGate: this.opts.heavyJobGate,
-        worktreeRoot: this.opts.worktreeRoot,
-        remoteHeavy: this.opts.remoteHeavy,
-        remoteShadow: this.opts.remoteShadow,
+        controller,
+        terminalSandbox,
         remotePreparation,
-        remoteLog: this.opts.remoteLog,
-        remoteRepo: this.opts.remoteRepo,
-        remoteTag: `penumbra:terminal:${this.opts.handoffId}`,
-        isolationRequirement: this.opts.isolationRequirement,
-        isolationEvents: this.opts.isolationEvents,
       });
 
       const handle: TerminalHandle = {
@@ -496,7 +559,11 @@ export class WriteToolsExecutor {
           terminal_id,
           argv,
           cwd: cwd === this.opts.worktreeRoot ? "/" : path.relative(this.opts.worktreeRoot, cwd),
-          env_keys: computeSandboxEnvKeys(),
+          env_keys: computeSandboxEnvKeys(
+            terminalSandbox?.seatTmp === undefined
+              ? undefined
+              : { TMPDIR: terminalSandbox.seatTmp },
+          ),
           handoff_id: this.opts.handoffId,
         });
       } catch (err) {
