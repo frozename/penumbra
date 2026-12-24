@@ -287,6 +287,8 @@ export type RemoteHeavyRunResult =
     };
 
 export interface RemoteHeavyRunner {
+  /** The configured backend this runner executes on; the reconciler applies DEC-6 under llamactl. */
+  readonly backend?: RemoteHeavyBackend;
   run(req: RemoteHeavyRunRequest, leg?: RemoteHeavyLeg): Promise<RemoteHeavyRunResult>;
   prepare?(worktreeRoot: string, signal?: AbortSignal): () => void;
 }

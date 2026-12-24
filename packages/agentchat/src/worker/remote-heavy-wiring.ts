@@ -140,6 +140,7 @@ export function createAgentchatWorkerRemoteHeavy(
       const runner = createTesthostRunner(() => cfg, deps);
       let preparation: ReturnType<typeof shadow.prepare>;
       return {
+        backend: cfg.backend,
         prepare(root, signal) {
           const active = shadow.prepare(cfg, root, signal);
           preparation = active;
