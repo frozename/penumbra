@@ -228,6 +228,7 @@ function recordingRemoteRunner(handle: (req: RemoteHeavyRunRequest) => RemoteHea
   return {
     requests,
     runner: {
+      backend: "testhost",
       run: (req: RemoteHeavyRunRequest): Promise<RemoteHeavyRunResult> => {
         requests.push({ ...req, argv: [...req.argv] });
         return Promise.resolve(handle(req));
@@ -517,10 +518,9 @@ test.skipIf(process.platform === "win32")(
     );
     const controller = new AbortController();
     const startedAt = Date.now();
-    const pending = createMergeReconciler(makeDeps(undefined, () => runner))(
-      "h-remote-abort",
-      controller.signal,
-    );
+    const pending = createMergeReconciler(
+      makeDeps(undefined, () => ({ ...runner, backend: "testhost" })),
+    )("h-remote-abort", controller.signal);
     let result: MergeResult | undefined;
     const settled = pending.then(
       (value) => {
@@ -935,6 +935,7 @@ test("kills mutations bypassing emitResult during checks or treating remote exit
   const controller = new AbortController();
   const readExitCode = mock(() => 130);
   const runner: RemoteHeavyRunner = {
+    backend: "testhost",
     run: () => {
       controller.abort();
       return Promise.resolve({
@@ -1394,10 +1395,9 @@ test.skipIf(process.platform === "win32")(
       { env: { PATH: "/bin:/usr/bin" }, home: dir, log: quietLog },
     );
     const controller = new AbortController();
-    const pending = createMergeReconciler(makeDeps(undefined, () => runner))(
-      "h-shutdown-stubborn",
-      controller.signal,
-    );
+    const pending = createMergeReconciler(
+      makeDeps(undefined, () => ({ ...runner, backend: "testhost" })),
+    )("h-shutdown-stubborn", controller.signal);
     await waitForPath(pidFile);
     const pid = Number(readFileSync(pidFile, "utf8"));
     const noop = (): void => {

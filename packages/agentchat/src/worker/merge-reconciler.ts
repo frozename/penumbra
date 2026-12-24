@@ -644,6 +644,10 @@ function isRemoteHeavyClass(
   return jobClass === "test" || jobClass === "typecheck" || jobClass === "lint";
 }
 
+function routesProjectBuildsRemotely(backend: unknown): boolean {
+  return backend === "testhost" || backend === "shadow";
+}
+
 interface LocalReconcileCommand {
   local: true;
   reason: string;
@@ -660,7 +664,8 @@ function remoteReconcileCommandFor(
   const jobClass = classifyHeavyCommand(argv);
   if (!isRemoteHeavyClass(jobClass) || !isPathInsideOrEqual(ctx.wt.path, cwd)) return null;
   // DEC-6: the cell sandbox backend keeps project builds local, as on the terminal path.
-  if (heavyStage.remote.backend === "llamactl" && isProjectBuildTypecheck(argv)) {
+  // Fail closed: only backends known to run project builds may take them remotely.
+  if (!routesProjectBuildsRemotely(heavyStage.remote.backend) && isProjectBuildTypecheck(argv)) {
     return { local: true, reason: "tsc_build_local", stage: heavyStage.stage };
   }
   const remoteArgv = remoteArgvFor(argv);

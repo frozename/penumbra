@@ -286,11 +286,19 @@ export type RemoteHeavyRunResult =
       firstOutputAtMs?: number | null;
     };
 
-export interface RemoteHeavyRunner {
-  /** The configured backend this runner executes on; the reconciler applies DEC-6 under llamactl. */
-  readonly backend?: RemoteHeavyBackend;
+/** Runs remote heavy requests against the configured client; carries no routing policy. */
+export interface RemoteHeavyClientRunner {
   run(req: RemoteHeavyRunRequest, leg?: RemoteHeavyLeg): Promise<RemoteHeavyRunResult>;
   prepare?(worktreeRoot: string, signal?: AbortSignal): () => void;
+}
+
+/** The merge reconciler's runner. */
+export interface RemoteHeavyRunner extends RemoteHeavyClientRunner {
+  /**
+   * The configured backend this runner executes on. Required so DEC-6 fails closed: the
+   * reconciler routes project builds remotely only under testhost or shadow.
+   */
+  readonly backend: RemoteHeavyBackend;
 }
 
 export function remoteHeavyRunnerForConfig(
@@ -700,7 +708,7 @@ export function createRemoteHeavyLegRunner<C extends ResolvedRemoteHeavyConfig |
 export function createTesthostRunner(
   getConfig: () => ResolvedRemoteHeavyConfig | null,
   deps: TesthostRunnerDeps = {},
-): RemoteHeavyRunner {
+): RemoteHeavyClientRunner {
   return {
     run: createRemoteHeavyLegRunner(
       getConfig,
