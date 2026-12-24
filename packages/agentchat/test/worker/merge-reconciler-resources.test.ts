@@ -7,6 +7,7 @@ import {
   isNeutralPerformanceOutcome,
   type Logger,
   mapMergeStatusToAgentOutcome,
+  type VerifyArgv,
   WorktreeManager,
 } from "@penumbra/core";
 import { afterAll, afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
@@ -1432,4 +1433,106 @@ test.skipIf(process.platform === "win32")(
     }
   },
   8000,
+);
+
+function backendRemoteRunner(backend: "llamactl" | "shadow" | "testhost" | undefined): {
+  runner: RemoteHeavyRunner;
+  requests: RemoteHeavyRunRequest[];
+} {
+  const recording = recordingRemoteRunner((req) => remoteSuccess(req));
+  if (backend === undefined) return recording;
+  return { requests: recording.requests, runner: { ...recording.runner, backend } };
+}
+
+function collectInfos(deps: ReconcilerDeps): unknown[] {
+  const infos: unknown[] = [];
+  deps.log = {
+    ...deps.log,
+    info: mock((meta: unknown) => {
+      infos.push(meta);
+    }),
+  };
+  return infos;
+}
+
+function hasTscBuildLocalFallback(infos: unknown[], handoffId?: string): boolean {
+  return infos.some((meta) => {
+    if (typeof meta !== "object" || meta === null) return false;
+    const fields = meta as Record<string, unknown>;
+    return (
+      fields.stage === "typecheck" &&
+      fields.reason === "tsc_build_local" &&
+      (handoffId === undefined || fields.handoffId === handoffId)
+    );
+  });
+}
+
+test("under llamactl the typecheck-stage bun tsc -b stays local with reason tsc_build_local", async () => {
+  prepareOwnedWorktree("h-llamactl-tsc-build");
+  const { runner, requests } = backendRemoteRunner("llamactl");
+  const gateState = countingGate();
+  const deps = makeDeps(gateState.gate, () => runner);
+  const infos = collectInfos(deps);
+
+  const result = await createMergeReconciler(deps)("h-llamactl-tsc-build");
+
+  expect(result.status).toBe("verified");
+  expect(requests.some((req) => req.tag.endsWith(":typecheck"))).toBe(false);
+  expect(execHistory.some((cmd) => cmd.startsWith("bun tsc -b"))).toBe(true);
+  expect(gateState.labels).toEqual(["reconcile-typecheck"]);
+  expect(hasTscBuildLocalFallback(infos, "h-llamactl-tsc-build")).toBe(true);
+  const branchTest = requests.find(
+    (req) => req.argv.join(" ") === "bun test packages/daemon/test/",
+  );
+  expect(branchTest?.tag).toBe("penumbra:reconcile:h-llamactl-tsc-build:tests");
+  expect(execHistory.some((cmd) => cmd === "bun test packages/daemon/test/")).toBe(false);
+});
+
+test("under llamactl a shell-wrapped declared tsc -b typecheck stays local too", async () => {
+  prepareOwnedWorktree("h-llamactl-sh-tsc-build");
+  const { runner, requests } = backendRemoteRunner("llamactl");
+  const deps = makeDeps(countingGate().gate, () => runner);
+  deps.verifyCommandsFor = (): VerifyArgv => ({
+    typecheck: [["sh", "-c", "bun tsc -b packages/core"]],
+    tests: [["bun", "test", "packages/core/test/"]],
+  });
+  const infos = collectInfos(deps);
+
+  const result = await createMergeReconciler(deps)("h-llamactl-sh-tsc-build");
+
+  expect(result.status).toBe("verified");
+  expect(requests.some((req) => req.tag.endsWith(":typecheck"))).toBe(false);
+  expect(execHistory).toContain("sh -c bun tsc -b packages/core");
+  expect(hasTscBuildLocalFallback(infos)).toBe(true);
+  expect(
+    requests.some(
+      (req) =>
+        req.argv.join(" ") === "bun test packages/core/test/" &&
+        req.tag === "penumbra:reconcile:h-llamactl-sh-tsc-build:tests",
+    ),
+  ).toBe(true);
+});
+
+test.each([["testhost"], ["shadow"], [undefined]] as const)(
+  "under backend %p the typecheck-stage bun tsc -b still routes remotely",
+  async (backend) => {
+    const handoffId = `h-${String(backend)}-tsc-build`;
+    prepareOwnedWorktree(handoffId);
+    const { runner, requests } = backendRemoteRunner(backend);
+    const deps = makeDeps(countingGate().gate, () => runner);
+    const infos = collectInfos(deps);
+
+    const result = await createMergeReconciler(deps)(handoffId);
+
+    expect(result.status).toBe("verified");
+    expect(
+      requests.some(
+        (req) =>
+          req.argv.slice(0, 3).join(" ") === "bun tsc -b" &&
+          req.tag === `penumbra:reconcile:${handoffId}:typecheck`,
+      ),
+    ).toBe(true);
+    expect(execHistory.some((cmd) => cmd.startsWith("bun tsc -b"))).toBe(false);
+    expect(hasTscBuildLocalFallback(infos)).toBe(false);
+  },
 );
