@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
 import {
+  type ChainAgent,
   ChainAgentsResponseSchema,
   ChainMessageEventSchema,
   ChainMessagesResponseSchema,
@@ -195,7 +196,7 @@ test("ChainAgentsResponseSchema parses {agents:[{name}]}", () => {
 });
 
 test("ChainAgentsResponseSchema parses a row with every classification field set (#771)", () => {
-  const row = {
+  const row: ChainAgent = {
     name: "seat-a",
     health: { state: "healthy", checked_at: "1970-01-01T00:00:01.000Z" },
     pricing_mode: "subscription",

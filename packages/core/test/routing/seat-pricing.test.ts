@@ -16,20 +16,14 @@ describe("resolveSeatPricingKind (#771)", () => {
 
   test("a pool-member subscription seat is included", () => {
     expect(
-      resolveSeatPricingKind(
-        { name: "included-sub", pricing_mode: "subscription", subscription_provider: "anthropic" },
-        POOLS,
-      ),
+      resolveSeatPricingKind({ name: "included-sub", pricing_mode: "subscription" }, POOLS),
     ).toBe("included");
   });
 
   test("a non-member subscription seat is subscription", () => {
-    expect(
-      resolveSeatPricingKind(
-        { name: "plain-sub", pricing_mode: "subscription", subscription_provider: "anthropic" },
-        POOLS,
-      ),
-    ).toBe("subscription");
+    expect(resolveSeatPricingKind({ name: "plain-sub", pricing_mode: "subscription" }, POOLS)).toBe(
+      "subscription",
+    );
   });
 
   test("an api seat with a non-local provider is paid", () => {
