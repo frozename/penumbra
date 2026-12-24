@@ -1005,6 +1005,14 @@ export class DaemonClient {
       // #360: routable is false when routing excludes the seat; a never-probed seat that
       // routing excludes reads { state: "unknown", routable: false } with no checked_at.
       health?: { state: string; checked_at?: string; http_status?: number; routable?: boolean };
+      // #771: read-only pricing classification, present only for seats with a config entry.
+      pricing_mode?: "api" | "subscription";
+      pricing_kind?: "paid" | "subscription" | "included" | "local";
+      provider?: string | null;
+      api_provider?: string | null;
+      subscription_provider?: string | null;
+      capacity_group?: string | null;
+      credit_pool?: string | null;
     }[];
   }> {
     return await this.get("/chains/agents");

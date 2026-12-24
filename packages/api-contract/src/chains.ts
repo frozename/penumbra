@@ -89,7 +89,21 @@ export const ChainMessagesTailOptionsSchema = z
   .strict();
 export type ChainMessagesTailOptions = z.infer<typeof ChainMessagesTailOptionsSchema>;
 
-export const ChainAgentSchema = z.object({ name: z.string() }).loose();
+export const ChainAgentPricingKindSchema = z.enum(["paid", "subscription", "included", "local"]);
+export type ChainAgentPricingKind = z.infer<typeof ChainAgentPricingKindSchema>;
+
+export const ChainAgentSchema = z
+  .object({
+    name: z.string(),
+    pricing_mode: z.enum(["api", "subscription"]).optional(),
+    pricing_kind: ChainAgentPricingKindSchema.optional(),
+    provider: z.string().nullable().optional(),
+    api_provider: z.string().nullable().optional(),
+    subscription_provider: z.string().nullable().optional(),
+    capacity_group: z.string().nullable().optional(),
+    credit_pool: z.string().nullable().optional(),
+  })
+  .loose();
 export type ChainAgent = z.infer<typeof ChainAgentSchema>;
 
 export const ChainAgentsResponseSchema = z.object({
