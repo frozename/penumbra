@@ -45,7 +45,7 @@ import {
   PRBaseUnavailableError,
   renderDispatchPRBody,
 } from "./github-pr-helper.js";
-import { classifyHeavyCommand } from "./sandbox-spawn.js";
+import { classifyHeavyCommand, isProjectBuildTypecheck } from "./sandbox-spawn.js";
 import {
   remoteArgvFor,
   type RemoteHeavyClass,
@@ -644,15 +644,30 @@ function isRemoteHeavyClass(
   return jobClass === "test" || jobClass === "typecheck" || jobClass === "lint";
 }
 
+function routesProjectBuildsRemotely(backend: unknown): boolean {
+  return backend === "testhost" || backend === "shadow";
+}
+
+interface LocalReconcileCommand {
+  local: true;
+  reason: string;
+  stage: "tests" | "typecheck";
+}
+
 function remoteReconcileCommandFor(
   ctx: ReconcileCtx,
   argv: CommandArgs,
   cwd: string,
-): RemoteReconcileCommand | null {
+): LocalReconcileCommand | RemoteReconcileCommand | null {
   const heavyStage = ctx.heavyStage;
   if (heavyStage?.remote === null || heavyStage === undefined || argv[0] === "git") return null;
   const jobClass = classifyHeavyCommand(argv);
   if (!isRemoteHeavyClass(jobClass) || !isPathInsideOrEqual(ctx.wt.path, cwd)) return null;
+  // DEC-6: the cell sandbox backend keeps project builds local, as on the terminal path.
+  // Fail closed: only backends known to run project builds may take them remotely.
+  if (!routesProjectBuildsRemotely(heavyStage.remote.backend) && isProjectBuildTypecheck(argv)) {
+    return { local: true, reason: "tsc_build_local", stage: heavyStage.stage };
+  }
   const remoteArgv = remoteArgvFor(argv);
   if (remoteArgv === null) return null;
   return { runner: heavyStage.remote, jobClass, remoteArgv, stage: heavyStage.stage };
@@ -706,6 +721,36 @@ async function tryRemoteReconcileCommand(
     : { ran: true, result };
 }
 
+interface RemoteFallback {
+  stage: "tests" | "typecheck";
+  reason: string;
+}
+
+async function runRemoteOrFallback(
+  ctx: ReconcileCtx,
+  command: LocalReconcileCommand | RemoteReconcileCommand,
+  argv: CommandArgs,
+  cwd: string,
+  timeoutSeconds: number | undefined,
+  deadline: TestStageDeadline | undefined,
+): Promise<{ ran: true; result: CmdResultWithTimeout } | { ran: false; fallback: RemoteFallback }> {
+  if ("local" in command) {
+    return { ran: false, fallback: { stage: command.stage, reason: command.reason } };
+  }
+  const remoteAttempt = await tryRemoteReconcileCommand(ctx, command, argv, cwd, timeoutSeconds);
+  if (remoteAttempt.ran) return remoteAttempt;
+  if (deadline !== undefined && remainingStageMs(deadline) <= 0) {
+    ctx.deps.log.info(
+      { handoffId: ctx.handoffId, stage: command.stage, reason: remoteAttempt.reason },
+      "remote heavy check did not run; falling back to local execution",
+    );
+    throw new TestStageDeadlineExhaustedError(
+      `test deadline exhausted before local fallback for ${argv.join(" ")}`,
+    );
+  }
+  return { ran: false, fallback: { stage: command.stage, reason: remoteAttempt.reason } };
+}
+
 async function execCmd(
   ctx: ReconcileCtx,
   argv: CommandArgs,
@@ -717,26 +762,18 @@ async function execCmd(
   const timeoutForCommand = (): number | undefined =>
     deadline === undefined ? timeoutSeconds : remainingStageSeconds(deadline);
   const remoteCommand = remoteReconcileCommandFor(ctx, argv, cwd);
-  let remoteFallback: { stage: "tests" | "typecheck"; reason: string } | null = null;
+  let remoteFallback: RemoteFallback | null = null;
   if (remoteCommand !== null) {
-    const remoteAttempt = await tryRemoteReconcileCommand(
+    const outcome = await runRemoteOrFallback(
       ctx,
       remoteCommand,
       argv,
       cwd,
       timeoutForCommand(),
+      deadline,
     );
-    if (remoteAttempt.ran) return remoteAttempt.result;
-    remoteFallback = { stage: remoteCommand.stage, reason: remoteAttempt.reason };
-    if (deadline !== undefined && remainingStageMs(deadline) <= 0) {
-      ctx.deps.log.info(
-        { handoffId: ctx.handoffId, stage: remoteCommand.stage, reason: remoteAttempt.reason },
-        "remote heavy check did not run; falling back to local execution",
-      );
-      throw new TestStageDeadlineExhaustedError(
-        `test deadline exhausted before local fallback for ${argv.join(" ")}`,
-      );
-    }
+    if (outcome.ran) return outcome.result;
+    remoteFallback = outcome.fallback;
   }
   if (ctx.heavyStage !== undefined && argv[0] !== "git") {
     const admissionStartedAtMs = Date.now();

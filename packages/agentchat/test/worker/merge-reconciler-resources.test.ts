@@ -7,6 +7,7 @@ import {
   isNeutralPerformanceOutcome,
   type Logger,
   mapMergeStatusToAgentOutcome,
+  type VerifyArgv,
   WorktreeManager,
 } from "@penumbra/core";
 import { afterAll, afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
@@ -227,6 +228,7 @@ function recordingRemoteRunner(handle: (req: RemoteHeavyRunRequest) => RemoteHea
   return {
     requests,
     runner: {
+      backend: "testhost",
       run: (req: RemoteHeavyRunRequest): Promise<RemoteHeavyRunResult> => {
         requests.push({ ...req, argv: [...req.argv] });
         return Promise.resolve(handle(req));
@@ -516,10 +518,9 @@ test.skipIf(process.platform === "win32")(
     );
     const controller = new AbortController();
     const startedAt = Date.now();
-    const pending = createMergeReconciler(makeDeps(undefined, () => runner))(
-      "h-remote-abort",
-      controller.signal,
-    );
+    const pending = createMergeReconciler(
+      makeDeps(undefined, () => ({ ...runner, backend: "testhost" })),
+    )("h-remote-abort", controller.signal);
     let result: MergeResult | undefined;
     const settled = pending.then(
       (value) => {
@@ -934,6 +935,7 @@ test("kills mutations bypassing emitResult during checks or treating remote exit
   const controller = new AbortController();
   const readExitCode = mock(() => 130);
   const runner: RemoteHeavyRunner = {
+    backend: "testhost",
     run: () => {
       controller.abort();
       return Promise.resolve({
@@ -1393,10 +1395,9 @@ test.skipIf(process.platform === "win32")(
       { env: { PATH: "/bin:/usr/bin" }, home: dir, log: quietLog },
     );
     const controller = new AbortController();
-    const pending = createMergeReconciler(makeDeps(undefined, () => runner))(
-      "h-shutdown-stubborn",
-      controller.signal,
-    );
+    const pending = createMergeReconciler(
+      makeDeps(undefined, () => ({ ...runner, backend: "testhost" })),
+    )("h-shutdown-stubborn", controller.signal);
     await waitForPath(pidFile);
     const pid = Number(readFileSync(pidFile, "utf8"));
     const noop = (): void => {
@@ -1432,4 +1433,131 @@ test.skipIf(process.platform === "win32")(
     }
   },
   8000,
+);
+
+function backendRemoteRunner(backend: "llamactl" | "shadow" | "testhost"): {
+  runner: RemoteHeavyRunner;
+  requests: RemoteHeavyRunRequest[];
+} {
+  const recording = recordingRemoteRunner((req) => remoteSuccess(req));
+  return { requests: recording.requests, runner: { ...recording.runner, backend } };
+}
+
+function collectInfos(deps: ReconcilerDeps): unknown[] {
+  const infos: unknown[] = [];
+  deps.log = {
+    ...deps.log,
+    info: mock((meta: unknown) => {
+      infos.push(meta);
+    }),
+  };
+  return infos;
+}
+
+function hasTscBuildLocalFallback(infos: unknown[], handoffId?: string): boolean {
+  return infos.some((meta) => {
+    if (typeof meta !== "object" || meta === null) return false;
+    const fields = meta as Record<string, unknown>;
+    return (
+      fields.stage === "typecheck" &&
+      fields.reason === "tsc_build_local" &&
+      (handoffId === undefined || fields.handoffId === handoffId)
+    );
+  });
+}
+
+test("under llamactl the typecheck-stage bun tsc -b stays local with reason tsc_build_local", async () => {
+  prepareOwnedWorktree("h-llamactl-tsc-build");
+  const { runner, requests } = backendRemoteRunner("llamactl");
+  const gateState = countingGate();
+  const deps = makeDeps(gateState.gate, () => runner);
+  const infos = collectInfos(deps);
+
+  const result = await createMergeReconciler(deps)("h-llamactl-tsc-build");
+
+  expect(result.status).toBe("verified");
+  expect(requests.some((req) => req.tag.endsWith(":typecheck"))).toBe(false);
+  expect(execHistory.some((cmd) => cmd.startsWith("bun tsc -b"))).toBe(true);
+  expect(gateState.labels).toEqual(["reconcile-typecheck"]);
+  expect(hasTscBuildLocalFallback(infos, "h-llamactl-tsc-build")).toBe(true);
+  const branchTest = requests.find(
+    (req) => req.argv.join(" ") === "bun test packages/daemon/test/",
+  );
+  expect(branchTest?.tag).toBe("penumbra:reconcile:h-llamactl-tsc-build:tests");
+  expect(execHistory.some((cmd) => cmd === "bun test packages/daemon/test/")).toBe(false);
+});
+
+test("under llamactl a shell-wrapped declared tsc -b typecheck stays local too", async () => {
+  prepareOwnedWorktree("h-llamactl-sh-tsc-build");
+  const { runner, requests } = backendRemoteRunner("llamactl");
+  const deps = makeDeps(countingGate().gate, () => runner);
+  deps.verifyCommandsFor = (): VerifyArgv => ({
+    typecheck: [["sh", "-c", "bun tsc -b packages/core"]],
+    tests: [["bun", "test", "packages/core/test/"]],
+  });
+  const infos = collectInfos(deps);
+
+  const result = await createMergeReconciler(deps)("h-llamactl-sh-tsc-build");
+
+  expect(result.status).toBe("verified");
+  expect(requests.some((req) => req.tag.endsWith(":typecheck"))).toBe(false);
+  expect(execHistory).toContain("sh -c bun tsc -b packages/core");
+  expect(hasTscBuildLocalFallback(infos)).toBe(true);
+  expect(
+    requests.some(
+      (req) =>
+        req.argv.join(" ") === "bun test packages/core/test/" &&
+        req.tag === "penumbra:reconcile:h-llamactl-sh-tsc-build:tests",
+    ),
+  ).toBe(true);
+});
+
+test.each([["testhost"], ["shadow"]] as const)(
+  "under backend %p the typecheck-stage bun tsc -b still routes remotely",
+  async (backend) => {
+    const handoffId = `h-${backend}-tsc-build`;
+    prepareOwnedWorktree(handoffId);
+    const { runner, requests } = backendRemoteRunner(backend);
+    const deps = makeDeps(countingGate().gate, () => runner);
+    const infos = collectInfos(deps);
+
+    const result = await createMergeReconciler(deps)(handoffId);
+
+    expect(result.status).toBe("verified");
+    expect(
+      requests.some(
+        (req) =>
+          req.argv.slice(0, 3).join(" ") === "bun tsc -b" &&
+          req.tag === `penumbra:reconcile:${handoffId}:typecheck`,
+      ),
+    ).toBe(true);
+    expect(execHistory.some((cmd) => cmd.startsWith("bun tsc -b"))).toBe(false);
+    expect(hasTscBuildLocalFallback(infos)).toBe(false);
+  },
+);
+
+test.each([
+  ["missing", undefined],
+  ["unknown", "future-backend"],
+] as const)(
+  "a runner with a %p backend keeps the typecheck-stage bun tsc -b local (DEC-6 fails closed)",
+  async (label, backend) => {
+    const handoffId = `h-${label}-backend-tsc-build`;
+    prepareOwnedWorktree(handoffId);
+    const recording = recordingRemoteRunner((req) => remoteSuccess(req));
+    // A wrapper that drops or mangles the backend at runtime must not route a project build remotely.
+    const runner = { ...recording.runner, backend } as unknown as RemoteHeavyRunner;
+    const deps = makeDeps(countingGate().gate, () => runner);
+    const infos = collectInfos(deps);
+
+    const result = await createMergeReconciler(deps)(handoffId);
+
+    expect(result.status).toBe("verified");
+    expect(recording.requests.some((req) => req.tag.endsWith(":typecheck"))).toBe(false);
+    expect(execHistory.some((cmd) => cmd.startsWith("bun tsc -b"))).toBe(true);
+    expect(hasTscBuildLocalFallback(infos, handoffId)).toBe(true);
+    expect(
+      recording.requests.some((req) => req.tag === `penumbra:reconcile:${handoffId}:tests`),
+    ).toBe(true);
+  },
 );

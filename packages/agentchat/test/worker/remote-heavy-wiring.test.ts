@@ -70,6 +70,30 @@ describe("createAgentchatWorkerRemoteHeavy", () => {
     expect(result).toMatchObject({ ran: false, reason: "spawn_failed" });
   });
 
+  test.each([
+    ["testhost", ENABLED],
+    [
+      "llamactl",
+      { remote: { enabled: true, backend: "llamactl", sandbox_command: ["cell-fake"] } },
+    ],
+    [
+      "shadow",
+      {
+        remote: {
+          enabled: true,
+          backend: "shadow",
+          command: ["testhost-run-fake"],
+          sandbox_command: ["cell-fake"],
+        },
+      },
+    ],
+  ] as const)("the reconciler runner reports the %s backend", (backend, raw) => {
+    const wiring = createAgentchatWorkerRemoteHeavy(() => raw as HeavyJobsConfig, {
+      log: quietLog,
+    });
+    expect(wiring.reconcilerRunner()?.backend).toBe(backend);
+  });
+
   test("the reconciler flag gates only the reconciler runner", () => {
     const wiring = createAgentchatWorkerRemoteHeavy(
       () => ({ remote: { ...ENABLED.remote, reconciler: false } }),
