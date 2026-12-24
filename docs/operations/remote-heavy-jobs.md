@@ -110,7 +110,7 @@ The worker sends pair evidence over authenticated worker telemetry. Only the dae
 
 Pair rows distinguish local skip reasons from protocol deferrals and flag truncated output. Cache-hit evidence requires a column-zero stderr line of the form `testhost-run: CACHE_HIT 0|1` or `llamactl sandbox: CACHE_HIT 0|1`. If bounded retries cannot deliver a pair, the worker counts and logs the drop. The daemon prunes pairs older than `PENUMBRA_SHADOW_PAIRS_RETENTION_DAYS` (default 30).
 
-The offline baseline comparison and the eligibility check for the shadow soak before the cell cutover are described in [shadow-soak.md](../shadow-soak.md).
+The offline baseline comparison and the eligibility check for the shadow soak before the cell cutover are described in [shadow-soak.md](../shadow-soak.md). The cutover itself is described in [Cutover to the cell executor](#cutover-to-the-cell-executor).
 
 Instant kill switches:
 
@@ -120,3 +120,48 @@ Instant kill switches:
 All cause testhost-run to defer and Penumbra to fall back locally. For a configuration rollback, set `heavy_jobs.remote.enabled: false` and reload the daemon config so the worker receives `agentchat_reload`.
 
 Local fallback relies on `HeavyJobLock` finding `flock(1)`. On the mini it is `/opt/homebrew/bin/flock`; the worker PATH must include `/opt/homebrew/bin`. Otherwise Penumbra can fall back to the SQLite lease, which does not exclude testhost-run's `fcntl` lock on the same `heavy-job.lock`.
+
+## Cutover to the cell executor
+
+The cutover moves remote heavy checks from the testhost runner to the cell sandbox client. It is a configuration change on the operator host: `heavy_jobs.remote.backend` goes from `shadow` to `llamactl`. No code changes, and merging this page changes nothing. Run it only in a scheduled maintenance window, after the shadow soak has closed and the owner has signed it off.
+
+### Preconditions
+
+All of these must hold for the same soak window:
+
+1. The schema 49 to 50 cutover in [schema-49-cutover.md](schema-49-cutover.md) is complete, so the daemon has stored shadow pairs for the whole window.
+2. `penumbra heavy-jobs shadow-report --strict --repo NAME [--repo NAME ...] --since UTC --until UTC --gufo-json FILE` exits 0 for every required repository. See [shadow-report.md](../shadow-report.md).
+3. `bun scripts/shadow-soak/baseline-compare.ts --before before.json --during soak.json --thresholds thresholds.json` exits 0. See [shadow-soak.md](../shadow-soak.md).
+4. `bun scripts/shadow-soak/eligibility.ts --annotations soak.jsonl` exits 0 (`ELIGIBLE for owner sign-off`), and the owner has signed the soak off. Eligibility alone is not acceptance.
+
+If any of these fails, do not cut over. Keep `backend: shadow` and record the result with the private soak record.
+
+### Switch
+
+1. Back up `agents.yaml`.
+2. In `heavy_jobs.remote`, change `backend: shadow` to `backend: llamactl`. Keep `sandbox_command` as it was during the soak. The `command` and `shadow_*` keys are ignored under `llamactl`; leaving them in place makes rollback a one-line change.
+
+   ```yaml
+   heavy_jobs:
+     remote:
+       enabled: true
+       backend: llamactl
+       command: ["/usr/bin/python3", "-I", "<operator scripts dir>/testhost/testhost-run"]
+       sandbox_command: ["/usr/local/bin/llamactl", "sandbox"]
+       terminals: true
+       reconciler: true
+   ```
+
+3. Leave `on_refusal` unset (`local`), so a refusal or deferral still falls back to the local heavy path.
+4. Reload the daemon config. The worker picks the change up on its normal reload path and applies it to new checks. Checks already running finish on the backend they started with.
+
+### Verify
+
+- Each remote check logs `remote heavy execution (mode=llamactl, executor=cell)`, and `terminal.exited` records carry `executor: cell`.
+- Project-build typechecks (`tsc -b`) stay local with fallback reason `tsc_build_local`. Test, lint and typecheck without emit run on the cell.
+- No new `:shadow` audit tags or `shadow_pairs` rows appear, because shadow comparisons run only under `backend: shadow`.
+- Deferrals fall back locally with a `defer:<reason>` fallback reason. A sustained rise in deferrals or local fallbacks is a reason to roll back.
+
+### Rollback
+
+Set `backend: shadow` again (testhost stays authoritative and comparisons resume) or `backend: testhost`, and reload the daemon config. For a full stop, set `heavy_jobs.remote.enabled: false` and reload. These changes apply to new checks without a restart. No schema or stored state changes with the cutover, so nothing else needs undoing.

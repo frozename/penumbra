@@ -78,3 +78,5 @@ The soak is eligible for owner sign-off when all four criteria hold:
 An explained mismatch still counts as a lease that does not match. The report lists every mismatch, retirement and containment failure with its explanation, for the owner's review. A soak that compared no shadow leases is not eligible.
 
 Exit status is 0 for `ELIGIBLE for owner sign-off`, 1 for `NOT ELIGIBLE`, and 2 for invalid usage or a file the parser refuses. `--json` prints the evaluation as JSON. Eligibility is not acceptance: the owner signs the soak off.
+
+Once both scripts pass and the owner has signed the soak off, follow [Cutover to the cell executor](operations/remote-heavy-jobs.md#cutover-to-the-cell-executor).
