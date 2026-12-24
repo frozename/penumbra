@@ -20,6 +20,7 @@ export * from "./fleet-policy.js";
 export * from "./replay.js";
 export * from "./router.js";
 export * from "./schemas.js";
+export * from "./seat-pricing.js";
 export {
   type CodingV2BenchExclusion,
   type CodingV2BenchIngestOptions,

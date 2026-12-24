@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
 import {
+  type ChainAgent,
   ChainAgentsResponseSchema,
   ChainMessageEventSchema,
   ChainMessagesResponseSchema,
@@ -192,6 +193,56 @@ test("ChainAgentsResponseSchema parses {agents:[{name}]}", () => {
   if (!parsed.success) return;
   expect(parsed.data.agents).toHaveLength(2);
   expect(parsed.data.agents[0]!.name).toBe("claude");
+});
+
+test("ChainAgentsResponseSchema parses a row with every classification field set (#771)", () => {
+  const row: ChainAgent = {
+    name: "seat-a",
+    health: { state: "healthy", checked_at: "1970-01-01T00:00:01.000Z" },
+    pricing_mode: "subscription",
+    pricing_kind: "included",
+    provider: "anthropic",
+    api_provider: null,
+    subscription_provider: "anthropic",
+    capacity_group: "group-a",
+    credit_pool: "pool-a",
+  };
+  const parsed = ChainAgentsResponseSchema.safeParse({ agents: [row] });
+  expect(parsed.success).toBe(true);
+  if (!parsed.success) return;
+  expect(parsed.data.agents[0]).toEqual(row);
+});
+
+test("ChainAgentsResponseSchema accepts null provider fields (#771)", () => {
+  const parsed = ChainAgentsResponseSchema.safeParse({
+    agents: [
+      {
+        name: "seat-b",
+        pricing_mode: "api",
+        pricing_kind: "paid",
+        provider: null,
+        api_provider: null,
+        subscription_provider: null,
+        capacity_group: null,
+        credit_pool: null,
+      },
+    ],
+  });
+  expect(parsed.success).toBe(true);
+});
+
+test("ChainAgentsResponseSchema rejects an unknown pricing_kind (#771)", () => {
+  const parsed = ChainAgentsResponseSchema.safeParse({
+    agents: [{ name: "seat-c", pricing_kind: "free" }],
+  });
+  expect(parsed.success).toBe(false);
+});
+
+test("ChainAgentsResponseSchema rejects an unknown pricing_mode (#771)", () => {
+  const parsed = ChainAgentsResponseSchema.safeParse({
+    agents: [{ name: "seat-d", pricing_mode: "metered" }],
+  });
+  expect(parsed.success).toBe(false);
 });
 
 test("ChainSendMessageRequestSchema requires non-empty content", () => {

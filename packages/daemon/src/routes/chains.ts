@@ -51,6 +51,7 @@ import { buildProviderCaps } from "../maestro/build-provider-caps.js";
 import { enforceMaestroBudget } from "../maestro/chain-budget-gate.js";
 import { json } from "./_helpers.js";
 import { chainStartAdmissionDrainGuard } from "./admission-drain.js";
+import { chainAgentClassifications } from "./chain-agent-classification.js";
 import { availableBranchNameBestEffort } from "./chains-branch-precheck.js";
 import { continuationForRoutedAgent, recordContinuation } from "./conversation-continuation.js";
 import { type CreditSlotReservation, reserveCreditSlot } from "./credit-slots.js";
@@ -2979,9 +2980,14 @@ function chainAgentHealth(
 
 export function chainsListAgentsRoute(_req: Request, services: Services): Response {
   const unroutable = chainUnroutableSeats(services);
+  const classifications = chainAgentClassifications(services);
   const agents = (services.agentRegistry ?? []).map((name) => {
     const health = chainAgentHealth(services, name, unroutable);
-    return health === undefined ? { name } : { name, health };
+    return {
+      name,
+      ...(health === undefined ? {} : { health }),
+      ...classifications.get(name),
+    };
   });
   return json({ agents });
 }

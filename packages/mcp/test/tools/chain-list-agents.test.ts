@@ -3,6 +3,7 @@ import { z } from "zod";
 
 import type { DaemonClient } from "@src/daemon-client.js";
 import { chainListAgentsHandler, ChainListAgentsInputShape } from "@src/tools/chain-list-agents.js";
+import { TOOL_REGISTRY } from "@src/tools/registry.js";
 
 import { fakeDaemon } from "../helpers.js";
 
@@ -54,4 +55,35 @@ test("chainListAgentsHandler passes each seat's health through unchanged (#256)"
   const text = res.content[0]?.text;
   if (typeof text !== "string") throw new Error("expected text content");
   expect(JSON.parse(text)).toEqual(listed);
+});
+
+test("chainListAgentsHandler passes each seat's pricing classification through unchanged (#771)", async () => {
+  type ChainAgentsList = Awaited<ReturnType<ListChainAgentsFn>>;
+  const listed: ChainAgentsList = {
+    agents: [
+      {
+        name: "a",
+        pricing_mode: "subscription",
+        pricing_kind: "included",
+        provider: "anthropic",
+        api_provider: null,
+        subscription_provider: "anthropic",
+        capacity_group: "group-a",
+        credit_pool: "pool-a",
+      },
+      { name: "b" },
+    ],
+  };
+  const listChainAgents = mock<ListChainAgentsFn>(() => Promise.resolve(listed));
+  const res = await chainListAgentsHandler(fakeDaemon({ listChainAgents }))({});
+  const text = res.content[0]?.text;
+  if (typeof text !== "string") throw new Error("expected text content");
+  expect(JSON.parse(text)).toEqual(listed);
+});
+
+test("chain_list_agents documents the per-seat classification fields (#771)", () => {
+  const description = TOOL_REGISTRY.chain_list_agents?.descriptor.description ?? "";
+  for (const field of ["pricing_kind", "provider", "capacity_group", "credit_pool"]) {
+    expect(description).toContain(field);
+  }
 });

@@ -3599,6 +3599,249 @@ test("GET /chains/agents returns [] when no registry is loaded", async () => {
   expect(await res.json()).toEqual({ agents: [] });
 });
 
+type ChainAgentsConfig = NonNullable<Services["agentchatConfig"]>;
+
+function classifiedAgentsServices(): Services {
+  const services = tempServices({
+    agentRegistry: [
+      "local-seat",
+      "included-seat",
+      "sub-seat",
+      "paid-seat",
+      "grouped-seat",
+      "registry-only",
+    ],
+  });
+  const config: ChainAgentsConfig = {
+    agents: [
+      { name: "local-seat", roles: [], pricing_mode: "api", api_provider: "local" },
+      {
+        name: "included-seat",
+        roles: [],
+        pricing_mode: "subscription",
+        subscription_provider: "anthropic",
+      },
+      {
+        name: "sub-seat",
+        roles: [],
+        pricing_mode: "subscription",
+        subscription_provider: "google",
+      },
+      { name: "paid-seat", roles: [], pricing_mode: "api", api_provider: "openai" },
+      {
+        name: "grouped-seat",
+        roles: [],
+        pricing_mode: "api",
+        api_provider: "deepseek",
+        capacity_group: { id: "group-a", max_in_flight: 3 },
+      },
+    ],
+    prefer_expiring_credit: {
+      mode: "off",
+      max_age_seconds: 300,
+      max_boost: 2,
+      pools: { "pool-a": ["included-seat"] },
+    },
+  };
+  services.agentchatConfig = config;
+  return services;
+}
+
+test("GET /chains/agents adds each configured seat's pricing classification (#771)", async () => {
+  const services = classifiedAgentsServices();
+  const res = chainsListAgentsRoute(new Request("http://x/chains/agents"), services);
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual({
+    agents: [
+      {
+        name: "local-seat",
+        pricing_mode: "api",
+        pricing_kind: "local",
+        provider: "local",
+        api_provider: "local",
+        subscription_provider: null,
+        capacity_group: null,
+        credit_pool: null,
+      },
+      {
+        name: "included-seat",
+        pricing_mode: "subscription",
+        pricing_kind: "included",
+        provider: "anthropic",
+        api_provider: null,
+        subscription_provider: "anthropic",
+        capacity_group: null,
+        credit_pool: "pool-a",
+      },
+      {
+        name: "sub-seat",
+        pricing_mode: "subscription",
+        pricing_kind: "subscription",
+        provider: "google",
+        api_provider: null,
+        subscription_provider: "google",
+        capacity_group: null,
+        credit_pool: null,
+      },
+      {
+        name: "paid-seat",
+        pricing_mode: "api",
+        pricing_kind: "paid",
+        provider: "openai",
+        api_provider: "openai",
+        subscription_provider: null,
+        capacity_group: null,
+        credit_pool: null,
+      },
+      {
+        name: "grouped-seat",
+        pricing_mode: "api",
+        pricing_kind: "paid",
+        provider: "deepseek",
+        api_provider: "deepseek",
+        subscription_provider: null,
+        capacity_group: "group-a",
+        credit_pool: null,
+      },
+      { name: "registry-only" },
+    ],
+  });
+});
+
+test("GET /chains/agents keeps health unchanged next to the classification (#771)", async () => {
+  type SeatHealthRow = { state: string; checkedAtMs: number; httpStatus?: number };
+  const services = classifiedAgentsServices();
+  const records = new Map<string, SeatHealthRow>([
+    ["local-seat", { state: "unauthorized", checkedAtMs: 2_000, httpStatus: 401 }],
+  ]);
+  services.localSeatHealth = {
+    getUnhealthyAgents: (): Set<string> => new Set(["local-seat", "registry-only"]),
+    getSeatHealth: (name: string): SeatHealthRow | undefined => records.get(name),
+  };
+  const res = chainsListAgentsRoute(new Request("http://x/chains/agents"), services);
+  const body = (await res.json()) as { agents: Record<string, unknown>[] };
+  expect(body.agents[0]).toEqual({
+    name: "local-seat",
+    health: {
+      state: "unauthorized",
+      checked_at: "1970-01-01T00:00:02.000Z",
+      http_status: 401,
+      routable: false,
+    },
+    pricing_mode: "api",
+    pricing_kind: "local",
+    provider: "local",
+    api_provider: "local",
+    subscription_provider: null,
+    capacity_group: null,
+    credit_pool: null,
+  });
+  expect(body.agents[5]).toEqual({
+    name: "registry-only",
+    health: { state: "unknown", routable: false },
+  });
+});
+
+const CHAIN_AGENTS_DENIED_KEYS = [
+  "url",
+  "health_url",
+  "bearer_file",
+  "ca_file",
+  "token",
+  "bearer",
+  "options",
+  "baseUrl",
+  "base_url",
+  "endpoint",
+  "env",
+  "max_in_flight",
+  "status_path",
+  "balance",
+  "burn_rate",
+  "expires_at",
+  "quota",
+  "remaining",
+  "adapter",
+  "roles",
+];
+const CHAIN_AGENTS_DENIED_VALUES = [/^https?:/u, /^\//u, /~\//u, /secret/iu];
+
+function collectKeysAndStrings(value: unknown, keys: string[], strings: string[]): void {
+  if (typeof value === "string") {
+    strings.push(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectKeysAndStrings(item, keys, strings);
+    return;
+  }
+  if (value !== null && typeof value === "object") {
+    for (const [key, inner] of Object.entries(value)) {
+      keys.push(key);
+      collectKeysAndStrings(inner, keys, strings);
+    }
+  }
+}
+
+test("GET /chains/agents never exposes secrets, endpoints, paths or caps (#771)", async () => {
+  const services = tempServices({ agentRegistry: ["leaky-seat"] });
+  services.agentchatConfig = {
+    agents: [
+      {
+        name: "leaky-seat",
+        roles: ["executor"],
+        adapter: "openai-compat-http",
+        options: {
+          baseUrl: "https://seat.example.invalid/v1",
+          apiKeyFile: "/secret/key",
+          env: { TOKEN: "secret-token" },
+        },
+        health: {
+          url: "https://seat.example.invalid/health",
+          bearer_file: "/secret/bearer",
+          ca_file: "~/ca.pem",
+          expect_model: "m1",
+        },
+        pricing_mode: "subscription",
+        subscription_provider: "anthropic",
+        max_in_flight: 4,
+        capacity_group: { id: "group-a", max_in_flight: 2 },
+      },
+    ],
+    prefer_expiring_credit: {
+      mode: "capable_roles",
+      status_path: "/secret/credit-status.json",
+      max_age_seconds: 300,
+      max_boost: 2,
+      pools: { "pool-a": ["leaky-seat"] },
+    },
+  };
+  const res = chainsListAgentsRoute(new Request("http://x/chains/agents"), services);
+  const body: unknown = await res.json();
+  const keys: string[] = [];
+  const strings: string[] = [];
+  collectKeysAndStrings(body, keys, strings);
+  for (const denied of CHAIN_AGENTS_DENIED_KEYS) expect(keys).not.toContain(denied);
+  for (const pattern of CHAIN_AGENTS_DENIED_VALUES) {
+    expect(strings.filter((value) => pattern.test(value))).toEqual([]);
+  }
+  expect(JSON.stringify(body)).not.toContain("m1");
+  expect(body).toEqual({
+    agents: [
+      {
+        name: "leaky-seat",
+        pricing_mode: "subscription",
+        pricing_kind: "included",
+        provider: "anthropic",
+        api_provider: null,
+        subscription_provider: "anthropic",
+        capacity_group: "group-a",
+        credit_pool: "pool-a",
+      },
+    ],
+  });
+});
+
 test("GET /chains/agents preserves registry order and shape", async () => {
   const services = tempServices({ agentRegistry: ["planner", "executor", "reviewer"] });
   const res = chainsListAgentsRoute(new Request("http://x/chains/agents"), services);
