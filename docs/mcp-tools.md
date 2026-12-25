@@ -195,7 +195,7 @@ A lane tracks one implementer handoff through review to a landing verdict; the l
 | --- | --- |
 | `lane_open` | Open a lane for an implementer handoff and task class. |
 | `lane_close` | Close an open lane or supersede an orphan-sweeper close once, using the original `lane_id`. Superseding to passed/skipped requires `reviewer_handoff_id` or `override_reason` attesting the real gate evidence; failed/review_debt needs neither. Pass the reviewer when available so passed/failed closes authorize memory verification. Supersede returns the prior close in `superseded` and records an audit trail. A 409 means a real close already exists. |
-| `lane_ledger_recent` | Fetch recent lanes with optional filters. |
+| `lane_ledger_recent` | Fetch recent lanes, newest first, with optional filters (`status`, `task_class`, `since`, `handoff_id`). `handoff_id` matches the lane's `implementer_handoff` only. `next_cursor` is `null` when the read is complete; otherwise pass it back as `cursor` with the same filters for the next older page. A `limit` above 200 is clamped, and the response reports `limit` and `limit_clamped`. |
 
 Orphan lanes receive 120 minutes of grace for TRIVIAL and 1440 minutes for STANDARD/BOUNDARY, measured from the later of handoff resolution and lane opening. Configure `PENUMBRA_LANE_ORPHAN_SWEEPER_GRACE_MINUTES` and `PENUMBRA_LANE_ORPHAN_SWEEPER_NON_TRIVIAL_GRACE_MINUTES`; restart the source-run daemon to activate changes. No dist rebuild or worker/MCP restart is required.
 
@@ -284,7 +284,7 @@ Cost, quota, and operational health, plus the daemon control and reconciler surf
 | `session_end` | Trigger a synchronous T1 rollup for a named session; returns `rollup_id` (or null if nothing to roll up). |
 | `daemon_reload_config` | Reload the daemon configuration. |
 | `reconciler_sweep_orphan_prs` | Manually run the PR orphan sweeper: scan open fleet PRs by handoff `branch_name` membership plus legacy `agent/<uuid>` fallback, classify superseded/stale, close per `dry_run`/`max_close`. |
-| `reconciler_verdicts` | List recent reconciler verdict events joined with handoff metadata (useful for review/landing queues). |
+| `reconciler_verdicts` | List recent reconciler verdict events, newest first, joined with handoff metadata (useful for review/landing queues). Optional filters: `since`, `only_unverified`, `handoff_id`. `next_cursor` is `null` when the read is complete; otherwise pass it back as `cursor` with the same filters for the next older page. |
 | `read_handle` | Resolve a result handle (e.g. from a truncated `workflow_wait`) back to its full payload. |
 
 ### Permissions

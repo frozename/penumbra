@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { HandoffIdFilterSchema, PageCursorSchema } from "./paging.js";
+
 export const TaskClassSchema = z.enum(["BOUNDARY", "STANDARD", "TRIVIAL"]);
 export type TaskClass = z.infer<typeof TaskClassSchema>;
 
@@ -39,10 +41,15 @@ export const CloseLaneRequestSchema = z.object({
 });
 export type CloseLaneRequest = z.infer<typeof CloseLaneRequestSchema>;
 
+// A larger requested limit is clamped to this, and the response says so.
+export const LANES_RECENT_MAX_LIMIT = 200;
+
 export const RecentLaneQuerySchema = z.object({
   status: z.enum(["open", "passed", "failed", "skipped", "review_debt"]).optional(),
   task_class: TaskClassSchema.optional(),
   since: z.string().optional(),
+  handoff_id: HandoffIdFilterSchema.optional(),
+  cursor: PageCursorSchema.optional(),
   limit: z.coerce.number().int().min(1).default(50),
 });
 export type RecentLaneQuery = z.infer<typeof RecentLaneQuerySchema>;
@@ -65,9 +72,14 @@ const LaneRowSchema = z
   .loose();
 export type LaneRow = z.infer<typeof LaneRowSchema>;
 
+// The paging fields are optional so a response from a daemon that predates
+// them still parses. next_cursor is null when no older lane matches.
 export const LanesRecentResponseSchema = z
   .object({
     lanes: z.array(LaneRowSchema),
+    next_cursor: z.string().nullable().optional(),
+    limit: z.number().int().positive().optional(),
+    limit_clamped: z.boolean().optional(),
   })
   .loose();
 export type LanesRecentResponse = z.infer<typeof LanesRecentResponseSchema>;

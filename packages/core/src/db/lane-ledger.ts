@@ -47,10 +47,19 @@ export interface CloseLaneInput {
   metadata?: LaneCloseMetadata | null;
 }
 
+export interface RecentLanePosition {
+  ts_opened: string;
+  lane_id: string;
+}
+
 export interface RecentLaneFilter {
   gate_status?: LaneGateStatus;
   task_class?: TaskClass;
   since_iso?: string;
+  /** Matches implementer_handoff only; reviewer_handoff is never matched. */
+  handoff_id?: string;
+  /** Exclusive upper bound in the (ts_opened DESC, lane_id DESC) result order. */
+  before?: RecentLanePosition;
 }
 
 const CLOSED_STATUSES = new Set<Exclude<LaneGateStatus, "open">>([
@@ -403,23 +412,47 @@ export function getClosedLaneRoundCountForHandoffLineage(
   return row?.count ?? 0;
 }
 
-export function recentLanes(db: Database, filter: RecentLaneFilter, limit = 50): LaneRow[] {
+export function recentLanesQuery(
+  filter: RecentLaneFilter,
+  limit = 50,
+): { sql: string; params: string[] } {
+  // With a handoff filter the unary plus keeps the planner off the status and
+  // task-class indexes, which would scan every lane of that status or class;
+  // lane_ledger_by_implementer narrows to the handful of lanes of one handoff.
+  const offIndex = filter.handoff_id ? "+" : "";
   const where: string[] = [];
   const args: (string | number)[] = [];
   if (filter.gate_status) {
-    where.push("gate_status = ?");
+    where.push(`${offIndex}gate_status = ?`);
     args.push(filter.gate_status);
   }
   if (filter.task_class) {
-    where.push("task_class = ?");
+    where.push(`${offIndex}task_class = ?`);
     args.push(filter.task_class);
   }
   if (filter.since_iso) {
     where.push("ts_opened >= ?");
     args.push(filter.since_iso);
   }
+  if (filter.handoff_id) {
+    where.push("implementer_handoff = ?");
+    args.push(filter.handoff_id);
+  }
+  if (filter.before) {
+    // Keyset form of (ts_opened, lane_id) < (?, ?); the leading <= lets an
+    // index on ts_opened bound the range.
+    where.push("ts_opened <= ? AND (ts_opened < ? OR lane_id < ?)");
+    args.push(filter.before.ts_opened, filter.before.ts_opened, filter.before.lane_id);
+  }
   args.push(limit);
-  const sql = `SELECT * FROM lane_ledger${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY ts_opened DESC LIMIT ?`;
+  return {
+    sql: `SELECT * FROM lane_ledger${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY ts_opened DESC, lane_id DESC LIMIT ?`,
+    params: args.map((arg) => String(arg)),
+  };
+}
+
+export function recentLanes(db: Database, filter: RecentLaneFilter, limit = 50): LaneRow[] {
+  const { sql, params } = recentLanesQuery(filter, limit);
   const rows = (
     db.query(sql) as StatementWithAll<{
       lane_id: string;
@@ -434,6 +467,6 @@ export function recentLanes(db: Database, filter: RecentLaneFilter, limit = 50):
       override_reason: string | null;
       metadata_json: string;
     }>
-  ).all(...args.map((arg) => String(arg)));
+  ).all(...params);
   return rows.map(parseLaneRow);
 }

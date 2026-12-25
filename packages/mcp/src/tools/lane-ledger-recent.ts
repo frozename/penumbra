@@ -7,14 +7,33 @@ import { type DaemonClient, DEFAULT_DAEMON_REQUEST_TIMEOUT_MS } from "../daemon-
 export const LaneLedgerRecentInputShape = {
   status: z.enum(["open", "passed", "failed", "skipped", "review_debt"]).optional(),
   task_class: TaskClassSchema.optional(),
-  since: z.string().optional(),
-  limit: z.coerce.number().int().min(1).optional(),
+  since: z.string().optional().describe("Optional lower-bound timestamp (ISO-8601)."),
+  handoff_id: z
+    .string()
+    .min(1)
+    .optional()
+    .describe("Return only lanes whose implementer_handoff is this handoff."),
+  cursor: z
+    .string()
+    .min(1)
+    .optional()
+    .describe(
+      "A next_cursor from a previous response, sent with the same filters, to read the next older page.",
+    ),
+  limit: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .optional()
+    .describe("Maximum lanes to return (default 50; values above 200 are clamped to 200)."),
 };
 
 interface LaneLedgerRecentInput {
   status?: "open" | "passed" | "failed" | "skipped" | "review_debt";
   task_class?: z.infer<typeof TaskClassSchema>;
   since?: string;
+  handoff_id?: string;
+  cursor?: string;
   limit?: number;
 }
 
@@ -26,6 +45,8 @@ export function laneLedgerRecentHandler(
       status: input.status,
       task_class: input.task_class,
       since: input.since,
+      handoff_id: input.handoff_id,
+      cursor: input.cursor,
       limit: input.limit,
     });
     return toTextContent(response);

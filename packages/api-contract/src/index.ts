@@ -16,6 +16,7 @@ export * from "./events.js";
 export * from "./handoffs.js";
 export * from "./health.js";
 export * from "./lanes.js";
+export * from "./paging.js";
 export * from "./permissions.js";
 export * from "./platform-subset.js";
 export * from "./project-id.js";
