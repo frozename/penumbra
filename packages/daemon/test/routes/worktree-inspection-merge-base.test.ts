@@ -30,6 +30,30 @@ const BASE_FIELDS = [
   "base_fallback_reason",
 ] as const;
 
+// The output-format switches the inspection passes to git diff and git log;
+// worktree-inspection-config-output.test.ts covers what each one pins.
+const PINNED_DIFF_FORMAT = [
+  "--no-ext-diff",
+  "--no-textconv",
+  "--no-color",
+  "--src-prefix=a/",
+  "--dst-prefix=b/",
+  "--unified=3",
+  "--inter-hunk-context=0",
+  "--find-renames",
+  "--diff-algorithm=myers",
+  "--indent-heuristic",
+  "--submodule=short",
+  "-O/dev/null",
+];
+const PINNED_LOG_FORMAT = [
+  "--oneline",
+  "--no-color",
+  "--no-decorate",
+  "--no-show-signature",
+  "--encoding=UTF-8",
+];
+
 interface InspectBody {
   diff_against_main: string;
   branch_log: string;
@@ -111,9 +135,9 @@ function timeoutKill(command: string): Error {
   });
 }
 
-// The inspection passes `-c core.fsmonitor=false -C <path>` ahead of the Git command.
+// The inspection passes its pinned `-c` settings and `-C <path>` ahead of the Git command.
 function commandOf(call: GitCall): string[] {
-  return call.args.slice(4);
+  return call.args.slice(call.args.indexOf("-C") + 2);
 }
 
 function commandNames(calls: readonly GitCall[]): string[] {
@@ -295,7 +319,7 @@ test("with two merge bases, merge_base_sha is the one the returned diff starts f
   }
 });
 
-test("the merge base costs one git merge-base call between base resolution and the unchanged diff and log calls", async () => {
+test("the merge base costs one git merge-base call between base resolution and the diff and log calls", async () => {
   const harness = createWorktreeInspectionHarness();
   try {
     const { handoffId, forkPoint, advancedBase } = await worktreeBehindAdvancedMain(harness);
@@ -316,8 +340,8 @@ test("the merge base costs one git merge-base call between base resolution and t
     expect(calls.slice(mergeBaseAt - 1, mergeBaseAt + 3).map((call) => commandOf(call))).toEqual([
       ["rev-parse", "--verify", "main^{commit}"],
       ["merge-base", advancedBase, body.head_sha],
-      ["diff", "--no-ext-diff", "--no-textconv", `${advancedBase}...${body.head_sha}`],
-      ["log", "--oneline", `${advancedBase}..${body.head_sha}`],
+      ["diff", ...PINNED_DIFF_FORMAT, `${advancedBase}...${body.head_sha}`],
+      ["log", ...PINNED_LOG_FORMAT, `${advancedBase}..${body.head_sha}`],
     ]);
     const mergeBaseTimeout = calls[mergeBaseAt]?.timeout ?? 0;
     expect(mergeBaseTimeout).toBeGreaterThan(0);
