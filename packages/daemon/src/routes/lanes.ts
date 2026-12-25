@@ -1,5 +1,6 @@
 import {
   CloseLaneRequestSchema as CloseLaneBodySchema,
+  LANES_RECENT_MAX_LIMIT,
   OpenLaneRequestSchema as OpenLaneBodySchema,
   RecentLaneQuerySchema,
 } from "@penumbra/api-contract";
@@ -24,6 +25,7 @@ import { z } from "zod";
 
 import { autoRecallForDispatch } from "../dispatch/auto-recall.js";
 import { json } from "./_helpers.js";
+import { decodePageCursor, encodePageCursor, PAGE_CURSOR_ERROR_MESSAGE } from "./_page-cursor.js";
 
 const closeLaneWithLog = closeLane;
 
@@ -481,12 +483,27 @@ export function closeLaneFromBody(services: Services, body: CloseLaneBody): Resp
   });
 }
 
+// GET /lanes/recent: lanes newest first, ordered by (ts_opened DESC, lane_id DESC).
+//
+// handoff_id returns the lanes whose implementer_handoff equals it. It does not
+// match reviewer_handoff. A lane is keyed on its implementer handoff, which is
+// also the handoff a reconciler verdict names, and the existing
+// lane_ledger_by_implementer index serves that lookup. There is no index on
+// reviewer_handoff, so matching either column would scan the ledger.
+//
+// The response's next_cursor is null when no older lane matches the filters,
+// so a caller can tell a complete read from a truncated one. Otherwise it is an
+// opaque position: send it back as `cursor` with the same filters to read the
+// next older page. A limit above LANES_RECENT_MAX_LIMIT is clamped; `limit`
+// carries the applied value and `limit_clamped` says whether it was lowered.
 export function lanesRecentRoute(req: Request, services: Services): Response {
   const url = new URL(req.url);
   const parsed = RecentLaneQuerySchema.safeParse({
     status: url.searchParams.get("status") ?? undefined,
     task_class: url.searchParams.get("task_class") ?? undefined,
     since: url.searchParams.get("since") ?? undefined,
+    handoff_id: url.searchParams.get("handoff_id") ?? undefined,
+    cursor: url.searchParams.get("cursor") ?? undefined,
     limit: url.searchParams.get("limit") ?? undefined,
   });
   if (!parsed.success) return validationError(parsed.error);
@@ -498,20 +515,36 @@ export function lanesRecentRoute(req: Request, services: Services): Response {
     );
   }
 
+  const before =
+    parsed.data.cursor === undefined ? undefined : decodePageCursor("lanes", parsed.data.cursor);
+  if (before === null) {
+    return json({ error: { code: "validation_error", message: PAGE_CURSOR_ERROR_MESSAGE } }, 400);
+  }
+
   const sinceIso =
     parsed.data.since !== undefined ? new Date(parsed.data.since).toISOString() : undefined;
+  const limit = Math.min(parsed.data.limit, LANES_RECENT_MAX_LIMIT);
 
-  const lanes = recentLanes(
+  // One row past the page shows whether an older lane remains.
+  const rows = recentLanes(
     services.db,
     {
       gate_status: parsed.data.status,
       task_class: parsed.data.task_class,
       since_iso: sinceIso,
+      handoff_id: parsed.data.handoff_id,
+      before: before ? { ts_opened: before.ts, lane_id: before.id } : undefined,
     },
-    Math.min(parsed.data.limit, 200),
+    limit + 1,
   );
+  const lanes = rows.slice(0, limit);
+  const last = lanes.at(-1);
+  const next_cursor =
+    rows.length > limit && last
+      ? encodePageCursor("lanes", { ts: last.ts_opened, id: last.lane_id })
+      : null;
 
-  return json({ lanes });
+  return json({ lanes, next_cursor, limit, limit_clamped: parsed.data.limit > limit });
 }
 
 async function safeJson(req: Request): Promise<unknown> {

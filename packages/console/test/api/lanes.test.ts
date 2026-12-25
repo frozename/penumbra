@@ -66,3 +66,37 @@ test("lanes validates requests before HTTP and parses bare close rows", async ()
   const error: unknown = await client.lanes.close(body).catch((error: unknown) => error);
   expect(error).toBeInstanceOf(DaemonContractError);
 });
+
+test("lanes.recent forwards handoff_id and cursor and parses the paging fields (#767)", async () => {
+  const urls: string[] = [];
+  globalThis.fetch = ((input: string | URL | Request) => {
+    urls.push(
+      typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url,
+    );
+    return Promise.resolve(
+      new Response(
+        JSON.stringify({ lanes: [row], next_cursor: "next_-123", limit: 2, limit_clamped: false }),
+        { headers: { "content-type": "application/json" } },
+      ),
+    );
+  }) as unknown as typeof fetch;
+  const client = new DaemonClient({
+    getConfig: (): { baseUrl: string; token: string } => ({
+      baseUrl: "http://daemon.test",
+      token: "test",
+    }),
+  });
+
+  const page = await client.lanes.recent({ handoff_id: "h-1", cursor: "abc_-123", limit: 2 });
+
+  expect(page.next_cursor).toBe("next_-123");
+  expect(page.limit).toBe(2);
+  expect(page.limit_clamped).toBe(false);
+  expect(Object.fromEntries(new URL(urls[0] ?? "").searchParams)).toEqual({
+    handoff_id: "h-1",
+    cursor: "abc_-123",
+    limit: "2",
+  });
+  expect(() => client.lanes.recent({ cursor: "" })).toThrow(DaemonContractError);
+  expect(urls).toHaveLength(1);
+});

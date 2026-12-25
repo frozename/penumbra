@@ -989,6 +989,10 @@ export class DaemonClient {
       since?: string;
       limit?: number;
       only_unverified?: boolean;
+      // #767: handoff_id keeps only that handoff's verdicts; cursor is a
+      // next_cursor from a previous response (null there means a complete read).
+      handoff_id?: string;
+      cursor?: string;
     } = {},
   ): Promise<unknown> {
     const qs = new URLSearchParams();
@@ -996,6 +1000,8 @@ export class DaemonClient {
     if (input.limit !== undefined) qs.set("limit", String(input.limit));
     if (input.only_unverified !== undefined)
       qs.set("only_unverified", String(input.only_unverified));
+    if (input.handoff_id !== undefined) qs.set("handoff_id", input.handoff_id);
+    if (input.cursor !== undefined) qs.set("cursor", input.cursor);
     const q = qs.toString();
     return await this.get(q ? `/reconciler/verdicts?${q}` : "/reconciler/verdicts");
   }

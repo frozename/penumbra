@@ -713,7 +713,8 @@ const RAW_TOOL_REGISTRY: Record<string, ToolDef> = {
   },
   lane_ledger_recent: {
     descriptor: {
-      description: "Fetch recent lanes with optional filters.",
+      description:
+        "Fetch recent lanes, newest first, with optional filters (status, task_class, since, handoff_id). handoff_id matches the lane's implementer_handoff only, never reviewer_handoff. The response carries next_cursor: null means every matching lane was returned; otherwise pass it back as cursor with the same filters to read the next older page. limit above 200 is clamped, and the response reports the applied limit and limit_clamped.",
       inputSchema: LaneLedgerRecentInputShape,
     },
     makeHandler: laneLedgerRecentHandler as unknown as ToolDef["makeHandler"],
@@ -1345,7 +1346,7 @@ const RAW_TOOL_REGISTRY: Record<string, ToolDef> = {
   reconciler_verdicts: {
     descriptor: {
       description:
-        "List recent reconciler verdict events joined with handoff metadata. Useful for review/landing queues.",
+        "List recent reconciler verdict events, newest first, joined with handoff metadata. Useful for review/landing queues. Optional filters: since, only_unverified, handoff_id (verdicts whose payload handoff_id matches). The response carries next_cursor: null means every matching verdict was returned; otherwise pass it back as cursor with the same filters to read the next older page.",
       inputSchema: ReconcilerVerdictsInputShape,
     },
     makeHandler: reconcilerVerdictsHandler as unknown as ToolDef["makeHandler"],
