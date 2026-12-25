@@ -28,8 +28,18 @@ export type WorktreeInspection = {
   head_sha: string;
   branch_name: string;
   base_ref: string;
-  /** Full object id base_ref resolved to; the diff and the log are taken against it. */
+  /**
+   * Full object id base_ref resolved to at inspection time. The log is
+   * base_sha..head_sha; the diff starts at merge_base_sha, not here.
+   */
   base_sha: string;
+  /**
+   * Merge base of base_sha and head_sha: the revision diff_against_main is
+   * taken from, so the one a saved diff applies to. It differs from base_sha
+   * once base_ref has advanced past the fork point. Omitted when the
+   * merge-base lookup failed.
+   */
+  merge_base_sha?: string;
   base_scope: "task" | "stack" | "fallback";
   base_fallback: boolean;
   base_attempted_ref: string;
@@ -48,7 +58,9 @@ export type WorktreeInspection = {
  * `verified` is always false: the post-diff recheck did not complete, so the
  * worktree may have moved since these values were read.
  * The base fields are present together and only once the base resolved;
- * a deadline during base resolution returns none of them.
+ * a deadline during base resolution returns none of them. merge_base_sha
+ * comes only with them, and is absent when the deadline hit during the
+ * merge-base lookup or that lookup failed.
  */
 export type WorktreeInspectionPartial = {
   head_sha: string;
@@ -56,6 +68,7 @@ export type WorktreeInspectionPartial = {
   dirty: boolean;
   base_ref?: string;
   base_sha?: string;
+  merge_base_sha?: string;
   base_scope?: WorktreeInspection["base_scope"];
   base_fallback?: boolean;
   base_attempted_ref?: string;
@@ -132,7 +145,7 @@ class InspectionDeadlineError extends Error {
   }
 }
 
-type InspectionPhase = "snapshot" | "base" | "diff" | "log" | "recheck";
+type InspectionPhase = "snapshot" | "base" | "merge-base" | "diff" | "log" | "recheck";
 
 function deadlineMessage(step: string, elapsedMs: number, budgetMs: number): string {
   return `worktree inspection deadline expired during ${step} after ${String(elapsedMs)} ms (budget ${String(budgetMs)} ms)`;
@@ -164,12 +177,14 @@ function projectMatchesExpected(actual: string | null, expected: string | undefi
 }
 
 const INSPECTION_BASE_REF_RE = /^[\w.][\w./+@-]{0,199}$/;
+const FULL_OBJECT_ID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const MAX_BASE_CHAIN = 16;
 
 type InspectionBaseFields = Pick<
   WorktreeInspection,
   | "base_ref"
   | "base_sha"
+  | "merge_base_sha"
   | "base_scope"
   | "base_fallback"
   | "base_attempted_ref"
@@ -315,6 +330,37 @@ async function resolveInspectionBase(
   return await fallbackToMain(git, attemptedRef, "unresolvable", [root.ref]);
 }
 
+// `git diff A...B` is `git diff $(git merge-base A B) B`, so this is the revision
+// the returned diff starts from. Git computes it inside the diff without printing
+// it, so reporting it takes one more spawn; both arguments are full object ids.
+// The lookup never fails the inspection: no merge base (exit 1), any other Git
+// error or an output that is not a full object id leaves the field out, and the
+// diff that follows reports a real problem as before. Only a command killed by
+// the timeout is a deadline. A budget already spent does not start the lookup,
+// so the diff step still reports that deadline.
+async function tryMergeBase(
+  git: InspectionGit,
+  baseSha: string,
+  headSha: string,
+): Promise<string | undefined> {
+  if (git.budgetSpent()) return undefined;
+  try {
+    const mergeBase = (await git.run(["merge-base", baseSha, headSha])).trim();
+    return FULL_OBJECT_ID_RE.test(mergeBase) ? mergeBase : undefined;
+  } catch (err) {
+    if (err instanceof InspectionDeadlineError) throw err;
+    if (git.budgetSpent() || killedByTimeout(err)) throw new InspectionDeadlineError();
+    return undefined;
+  }
+}
+
+function withMergeBase(
+  base: InspectionBaseFields,
+  mergeBaseSha: string | undefined,
+): InspectionBaseFields {
+  return mergeBaseSha === undefined ? base : { ...base, merge_base_sha: mergeBaseSha };
+}
+
 function truncateUtf8(value: string, maxBytes: number): { value: string; truncated: boolean } {
   const input = Buffer.from(value);
   if (input.byteLength <= maxBytes) return { value, truncated: false };
@@ -370,7 +416,7 @@ function initialSnapshotFailure(
   if (snapshot.canonicalTopLevel !== canonicalPath) {
     return "worktree path is not the canonical Git top-level";
   }
-  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(snapshot.headSha)) {
+  if (!FULL_OBJECT_ID_RE.test(snapshot.headSha)) {
     return "worktree HEAD is not a full Git object id";
   }
   if (snapshot.branchName !== worktree.branchName) {
@@ -530,15 +576,16 @@ export async function inspectWorktreeForHandoff(
     verifiedBefore = before;
 
     phase = "base";
+    const inspectionGit: InspectionGit = { run: git, budgetSpent: () => remainingMs() <= 0 };
     const { baseRef, baseSha, attemptedRef, fallbackReason } = await resolveInspectionBase(
-      { run: git, budgetSpent: () => remainingMs() <= 0 },
+      inspectionGit,
       rootInspectionBase(
         services,
         refreshedHandoff.branch_base,
         refreshedHandoff.project_id ?? null,
       ),
     );
-    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(baseSha)) {
+    if (!FULL_OBJECT_ID_RE.test(baseSha)) {
       return inspectionFailure(`${baseRef} is not a full Git object id`);
     }
     resolvedBase = {
@@ -549,6 +596,11 @@ export async function inspectWorktreeForHandoff(
       base_attempted_ref: attemptedRef,
       base_fallback_reason: fallbackReason,
     };
+    phase = "merge-base";
+    resolvedBase = withMergeBase(
+      resolvedBase,
+      await tryMergeBase(inspectionGit, baseSha, before.headSha),
+    );
     const comparisonRange = `${baseSha}..${before.headSha}`;
     phase = "diff";
     const diff = await captureGitOutput([
