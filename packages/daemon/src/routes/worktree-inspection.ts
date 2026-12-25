@@ -24,10 +24,10 @@ const WORKTREE_STATUS_PATHS = [
 // The inspection commands run under the Git configuration the daemon runs with
 // (system, user and the repository's own), and their output is parsed or
 // returned. Each command is therefore pinned to Git's default output format, so
-// that no setting changes the response or what a saved diff applies to. Every
-// value is Git's default, which keeps the output under default configuration
-// byte for byte what it was, and every option exists in Git 2.31, the oldest
-// version the hook fence works on.
+// that the settings listed below change neither the response nor what a saved
+// diff applies to. Every value is Git's default, which keeps the output under
+// default configuration byte for byte what it was, and every option exists in
+// Git 2.31, the oldest version the hook fence works on.
 //
 // Settings covered, by command, with the pin where it is not the obvious one:
 //   diff:   diff.noprefix, diff.mnemonicPrefix, diff.srcPrefix, diff.dstPrefix;
@@ -35,37 +35,49 @@ const WORKTREE_STATUS_PATHS = [
 //           diff.renames (--find-renames: renames, not copies); diff.algorithm;
 //           diff.indentHeuristic; diff.submodule; diff.orderFile (-O/dev/null);
 //           diff.external; textconv filters; diff.suppressBlankEmpty,
-//           diff.ignoreSubmodules, core.quotePath, core.abbrev and
-//           core.bigFileThreshold (-c); the GIT_DIFF_OPTS environment variable
-//           (emptied by the default runner).
+//           diff.ignoreSubmodules, diff.default.binary, core.quotePath,
+//           core.abbrev and core.bigFileThreshold (-c); the GIT_DIFF_OPTS
+//           environment variable (emptied by the default runner).
 //   status: color.ui, color.status (-c color.status); status.branch;
-//           status.renames, diff.renames (--find-renames);
-//           status.showUntrackedFiles; core.quotePath, diff.ignoreSubmodules (-c).
+//           status.renames, diff.renames (-c status.renames: renames, not
+//           copies); status.showUntrackedFiles; core.quotePath,
+//           diff.ignoreSubmodules (-c).
 //   log:    color.ui; log.decorate; log.showSignature; i18n.logOutputEncoding,
 //           i18n.commitEncoding (--encoding); core.abbrev (-c).
 //   reflog: log.showSignature.
 // rev-parse, symbolic-ref and merge-base print object ids, a ref name and a
 // path, which none of the settings above changes; they carry no pin.
 //
-// Not pinned: diff.renameLimit and status.renameLimit; Git attributes and the
-// diff drivers they select; a submodule's own ignore setting, from .gitmodules
-// or submodule.<name>.ignore. Not examined: settings that decide which files
-// git status reports as changed or untracked, and any setting not named here.
+// Not pinned: diff.renameLimit and status.renameLimit; diff.default.xfuncname
+// and diff.default.funcname, the hunk header pattern of the built-in default
+// diff driver, which no value sets back to Git's own rule; Git attributes and
+// the diff drivers they select; a submodule's own ignore setting, from
+// .gitmodules or submodule.<name>.ignore: "all" leaves the submodule out of
+// the diff, and "all", "dirty" and "untracked" hide changes from git status
+// and so from dirty. Not examined: settings that decide which files git status
+// reports as changed or untracked, and any setting not named here.
 //
 // Settings with no command-line switch are pinned with -c, which outranks the
 // configuration files and the GIT_CONFIG_* environment entries. core.fsmonitor
 // is the one entry that is not a format pin: it keeps Git from running a
-// configured fsmonitor command. diff.ignoreSubmodules is pinned here and not
-// with --ignore-submodules, which would also override a submodule's own ignore
-// setting and so change the diff under default configuration.
+// configured fsmonitor command. status.renames is pinned here and not with
+// --find-renames, which only raises rename detection to renames and leaves a
+// configured copy detection on; it outranks diff.renames in git status.
+// diff.default.binary configures the built-in default diff driver, which
+// every path without a diff attribute uses. diff.ignoreSubmodules is pinned
+// here and not with --ignore-submodules, which would also override a
+// submodule's own ignore setting and so change the diff under default
+// configuration.
 const PINNED_GIT_CONFIG = [
   "core.fsmonitor=false",
   "core.quotePath=true",
   "core.abbrev=auto",
   "core.bigFileThreshold=512m",
   "color.status=false",
+  "status.renames=true",
   "diff.suppressBlankEmpty=false",
   "diff.ignoreSubmodules=none",
+  "diff.default.binary=auto",
 ].flatMap((setting) => ["-c", setting]);
 
 // Explicit prefixes rather than --default-prefix, which needs Git 2.41; they
@@ -94,12 +106,7 @@ const LOG_FORMAT_ARGS = [
 ] as const;
 
 // status.branch would add a "## <branch>" line, which reads as a dirty worktree.
-const STATUS_FORMAT_ARGS = [
-  "--short",
-  "--no-branch",
-  "--find-renames",
-  "--untracked-files=all",
-] as const;
+const STATUS_FORMAT_ARGS = ["--short", "--no-branch", "--untracked-files=all"] as const;
 
 export type WorktreeInspection = {
   worktree: WorktreeHandle;
@@ -138,17 +145,18 @@ export type WorktreeInspection = {
    *   such bytes; in an added line the diff applies and writes U+FFFD where
    *   head_sha has the original bytes.
    *
-   * The four conditions hold whatever the Git configuration the daemon runs
+   * For the settings the comment on PINNED_GIT_CONFIG lists as covered, the
+   * four conditions are enough whatever the Git configuration the daemon runs
    * with (system, user and the repository's own) says: the diff format is
    * pinned to Git's defaults. The paths carry the a/ and b/ prefixes, there
    * are no colour escape sequences and each hunk has three lines of context,
-   * so diff.noprefix, diff.mnemonicPrefix, diff.srcPrefix, diff.dstPrefix,
-   * color.ui, color.diff and diff.context no longer change what git apply
-   * does with the diff. The comment on PINNED_GIT_CONFIG lists every setting
-   * covered, those not pinned and what was not examined. One of those not
-   * pinned changes the result without an error: a submodule whose own ignore
-   * setting is "all" (.gitmodules or submodule.<name>.ignore) is left out of
-   * the diff.
+   * so diff.noprefix, diff.srcPrefix, diff.dstPrefix, color.ui, color.diff
+   * and diff.context no longer change what git apply does with the diff.
+   * That comment also lists the settings not pinned and what was not
+   * examined. One of those not pinned makes the four conditions not enough,
+   * without an error: a submodule whose own ignore setting is "all"
+   * (.gitmodules or submodule.<name>.ignore) is left out of the diff, and
+   * out of git status, so its uncommitted changes do not set dirty.
    */
   merge_base_sha?: string;
   base_scope: "task" | "stack" | "fallback";
