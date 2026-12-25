@@ -28,6 +28,8 @@ export type WorktreeInspection = {
   head_sha: string;
   branch_name: string;
   base_ref: string;
+  /** Full object id base_ref resolved to; the diff and the log are taken against it. */
+  base_sha: string;
   base_scope: "task" | "stack" | "fallback";
   base_fallback: boolean;
   base_attempted_ref: string;
@@ -53,6 +55,7 @@ export type WorktreeInspectionPartial = {
   branch_name: string;
   dirty: boolean;
   base_ref?: string;
+  base_sha?: string;
   base_scope?: WorktreeInspection["base_scope"];
   base_fallback?: boolean;
   base_attempted_ref?: string;
@@ -165,7 +168,12 @@ const MAX_BASE_CHAIN = 16;
 
 type InspectionBaseFields = Pick<
   WorktreeInspection,
-  "base_ref" | "base_scope" | "base_fallback" | "base_attempted_ref" | "base_fallback_reason"
+  | "base_ref"
+  | "base_sha"
+  | "base_scope"
+  | "base_fallback"
+  | "base_attempted_ref"
+  | "base_fallback_reason"
 >;
 
 type InspectionGit = {
@@ -535,6 +543,7 @@ export async function inspectWorktreeForHandoff(
     }
     resolvedBase = {
       base_ref: baseRef,
+      base_sha: baseSha,
       base_scope: inspectionScope(baseRef, refreshedHandoff.branch_base ?? "main", fallbackReason),
       base_fallback: fallbackReason !== null,
       base_attempted_ref: attemptedRef,
