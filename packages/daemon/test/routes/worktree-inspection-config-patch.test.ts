@@ -93,6 +93,12 @@ const BREAKING_SETTINGS: readonly (readonly [string, GitSettings])[] = [
   ],
 ];
 
+// Not in the issue's table: the built-in default diff driver, set as binary,
+// turned every text change into a "Binary files ... differ" line.
+const DEFAULT_DRIVER_SETTINGS: readonly (readonly [string, GitSettings])[] = [
+  ["diff.default.binary=true", { "diff.default.binary": "true" }],
+];
+
 // The issue lists these as not affecting the patch; they must stay that way.
 const HARMLESS_SETTINGS: readonly (readonly [string, GitSettings])[] = [
   ["default configuration", {}],
@@ -189,7 +195,11 @@ async function applyEveryScenario(): Promise<{
   return { outcomes, expected };
 }
 
-for (const [label, settings] of [...BREAKING_SETTINGS, ...HARMLESS_SETTINGS]) {
+for (const [label, settings] of [
+  ...BREAKING_SETTINGS,
+  ...DEFAULT_DRIVER_SETTINGS,
+  ...HARMLESS_SETTINGS,
+]) {
   test(`with ${label}, the inspection diff applied at merge_base_sha reproduces the head tree`, async () => {
     await withRepoConfig(harness, settings, async () => {
       const { outcomes, expected } = await applyEveryScenario();

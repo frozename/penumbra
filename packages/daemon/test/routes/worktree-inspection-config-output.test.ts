@@ -112,6 +112,8 @@ const CANDIDATE_FILES: Readonly<Record<string, string>> = {
   "copysrc.txt": lines("c", 13),
   // Empty context lines, which diff.suppressBlankEmpty prints without the leading space.
   "blank.txt": "a\n\nb\n\nC\n\nd\n",
+  // A binary file, which diff.default.binary=false prints as text.
+  "blob.bin": "\0\u0001 not text\n",
   // A path core.quotePath decides how to print.
   "héllo.txt": "non-ASCII path\n",
   "frob.c": FROB_AFTER,
@@ -184,6 +186,10 @@ async function createDirtyWorktree(): Promise<void> {
     "another commit",
   ]);
   fencedGit(harness, handle.path, ["mv", "base.txt", "moved.txt"]);
+  // A staged copy of a file changed in the same index, which status.renames=copies
+  // and diff.renames=copies report as a copy.
+  writeFiles(handle.path, { "staged-copy.txt": lines("c", 12), "copysrc.txt": lines("c", 13) });
+  fencedGit(harness, handle.path, ["add", "--", "staged-copy.txt", "copysrc.txt"]);
   writeFiles(handle.path, {
     "candidate.txt": "uncommitted edit\n",
     "unt\u00e9.txt": "untracked, non-ASCII path\n",
@@ -210,6 +216,7 @@ test("the fixture has every construct a pinned setting changes, and fits untrunc
   for (const construct of [
     "diff --git a/torename.txt b/renamed.txt\nsimilarity index 100%\nrename from torename.txt\n",
     "diff --git a/copied.txt b/copied.txt\nnew file mode 100644\n",
+    "Binary files /dev/null and b/blob.bin differ\n",
     "+Subproject commit ",
     'diff --git "a/h\\303\\251llo.txt" "b/h\\303\\251llo.txt"\n',
     "\n \n-c\n+C\n \n",
@@ -227,7 +234,9 @@ test("the fixture has every construct a pinned setting changes, and fits untrunc
       "",
       "# git status --short",
       " M candidate.txt",
+      "M  copysrc.txt",
       "R  base.txt -> moved.txt",
+      "A  staged-copy.txt",
       " M vendored",
       "?? fresh/new.txt",
       '?? "unt\\303\\251.txt"',
@@ -340,8 +349,10 @@ const PINNED_CONFIG = [
   "core.abbrev=auto",
   "core.bigFileThreshold=512m",
   "color.status=false",
+  "status.renames=true",
   "diff.suppressBlankEmpty=false",
   "diff.ignoreSubmodules=none",
+  "diff.default.binary=auto",
 ].flatMap((setting) => ["-c", setting]);
 
 test("the inspection runs these Git commands, each with its output format pinned", async () => {
@@ -356,15 +367,7 @@ test("the inspection runs these Git commands, each with its output format pinned
     ["rev-parse", "HEAD"],
     ["symbolic-ref", "--quiet", "--short", "HEAD"],
     ["reflog", "show", "-1", "--no-show-signature", "--format=%H:%gD:%gs", `agent/${CLEAN}`],
-    [
-      "status",
-      "--short",
-      "--no-branch",
-      "--find-renames",
-      "--untracked-files=all",
-      "--",
-      ...STATUS_PATHS,
-    ],
+    ["status", "--short", "--no-branch", "--untracked-files=all", "--", ...STATUS_PATHS],
   ];
   expect(calls.map((call) => call.slice(prefix.length))).toEqual([
     ...snapshot,
