@@ -38,6 +38,18 @@ export type WorktreeInspection = {
    * taken from, so the one a saved diff applies to. It differs from base_sha
    * once base_ref has advanced past the fork point. Omitted when the
    * merge-base lookup failed.
+   *
+   * diff_against_main is a usable patch on top of it only when all three hold:
+   * - dirty is false. The diff holds committed changes only; a dirty
+   *   worktree's uncommitted changes are listed after it in an appended
+   *   "# git status --short" block, as paths without content, so the diff then
+   *   reproduces head_sha and not the files in the worktree.
+   * - truncation.diff_against_main is false. A diff over the size limit is
+   *   cut, and git apply does not always reject a cut diff: one cut between two
+   *   files applies and leaves out the rest.
+   * - The diff has no "Binary files ... differ" line. It is taken without
+   *   --binary, so a binary change is that one line with no content, no field
+   *   reports it, and git apply rejects a diff that has one.
    */
   merge_base_sha?: string;
   base_scope: "task" | "stack" | "fallback";
