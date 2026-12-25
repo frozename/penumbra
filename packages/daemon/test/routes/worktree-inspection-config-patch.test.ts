@@ -273,9 +273,12 @@ test("the response has the fields it had before the format was pinned", async ()
   expect(Object.keys(body.truncation).sort()).toEqual(["branch_log", "diff_against_main", "total"]);
 }, 120_000);
 
-// --default-prefix would pin the prefixes too, but only from Git 2.41. The
-// route has to work on older versions, so it must reach the same diff without it.
-test("a Git that does not know --default-prefix still returns the pinned diff under diff.noprefix", async () => {
+// --default-prefix would pin the prefixes too, but only from Git 2.41, and the
+// route has to work on older versions. No older Git runs here, so this is a
+// stand-in for one: the runner refuses the option the way such a Git does. It
+// shows that the route never passes the option and that the explicit prefixes
+// override diff.noprefix on the installed Git, not how an older Git behaves.
+test("a runner that refuses --default-prefix, as a Git older than 2.41 does, still returns the pinned diff under diff.noprefix", async () => {
   const unconfigured = await inspectHermetic(harness, ALL_FOUR);
   const calls: RecordedGitCall[] = [];
 
