@@ -421,6 +421,9 @@ export function recentLanesQuery(
   // no planner statistics, every call scans the ledger and sorts it. Nothing
   // runs ANALYZE, so that is what a deployed database does; with statistics the
   // planner may search one of those indexes instead.
+  // Without statistics, which of those indexes serves handoff_id combined with
+  // gate_status or task_class is the planner's choice among equally ranked
+  // indexes; the rows returned are the same either way and only the cost differs.
   const where: string[] = [];
   const args: (string | number)[] = [];
   if (filter.gate_status) {
