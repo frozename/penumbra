@@ -59,6 +59,17 @@ export type WorktreeInspection = {
    *   it. git apply rejects the diff only when a context or removed line held
    *   such bytes; in an added line the diff applies and writes U+FFFD where
    *   head_sha has the original bytes.
+   *
+   * The four conditions assume Git's default diff format. The diff is taken
+   * under the Git configuration the daemon runs with (system, user and the
+   * repository's own), and neither path prefixes nor colour are pinned.
+   * diff.noprefix, or a diff.srcPrefix or diff.dstPrefix setting, removes or
+   * changes the a/ and b/ prefixes; git apply then rejects most such diffs,
+   * but it creates a file added in a subdirectory at the wrong path, and can
+   * change a same-named file one directory up, without an error. color.ui or
+   * color.diff set to always puts escape sequences in the diff, and git apply
+   * rejects it. diff.mnemonicPrefix does not change this diff. Other settings
+   * that change the diff format were not examined.
    */
   merge_base_sha?: string;
   base_scope: "task" | "stack" | "fallback";
