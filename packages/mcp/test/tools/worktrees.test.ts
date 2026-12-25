@@ -80,6 +80,28 @@ test("worktree_inspect description names base_ref and every base fallback reason
   }
 });
 
+test("worktree_inspect description states every condition for applying the diff on merge_base_sha", () => {
+  const description = TOOL_REGISTRY.worktree_inspect?.descriptor.description ?? "";
+  for (const term of [
+    "usable patch on top of merge_base_sha only when all four hold",
+    "dirty is false",
+    "truncation.diff_against_main is false",
+    "'Binary files ... differ' line",
+    "valid UTF-8",
+    "apply it and still not produce head_sha",
+    "docs/mcp-tools.md",
+  ]) {
+    expect({ term, present: description.includes(term) }).toEqual({ term, present: true });
+  }
+});
+
+// The description is sent on every tools/list, so it states the rule and
+// leaves the git apply mechanics to docs/mcp-tools.md.
+test("worktree_inspect description stays within its length budget", () => {
+  const description = TOOL_REGISTRY.worktree_inspect?.descriptor.description ?? "";
+  expect(description.length).toBeLessThanOrEqual(1900);
+});
+
 test("worktree.inspect surfaces the daemon inspection error code and message", async () => {
   const { daemon, mocks } = makeMocks();
   mocks.inspectWorktree.mockRejectedValue(

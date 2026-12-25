@@ -38,6 +38,41 @@ export type WorktreeInspection = {
    * taken from, so the one a saved diff applies to. It differs from base_sha
    * once base_ref has advanced past the fork point. Omitted when the
    * merge-base lookup failed.
+   *
+   * diff_against_main is a usable patch on top of it only when all four hold:
+   * - dirty is false. The diff holds committed changes only; a dirty
+   *   worktree's uncommitted changes are listed after it in an appended
+   *   "# git status --short" block, as paths without content, so the diff then
+   *   reproduces head_sha and not the files in the worktree.
+   * - truncation.diff_against_main is false. A diff over the size limit is
+   *   cut, and git apply does not always reject a cut diff: it can apply and
+   *   leave out everything after the cut, and a cut inside an added line that
+   *   ends a hunk also writes that line short.
+   * - The diff has no "Binary files ... differ" line. It is taken without
+   *   --binary, so a binary change is that one line with no content and no
+   *   field reports it. git apply rejects such a diff while its index lines
+   *   hold abbreviated object ids, which is Git's default; with full ids,
+   *   which a core.abbrev setting can produce, it applies only in a
+   *   repository that already has the blobs.
+   * - The text the diff covers is valid UTF-8. Git's output is decoded as
+   *   UTF-8, so any other byte sequence becomes U+FFFD and no field reports
+   *   it. git apply rejects the diff only when a context or removed line held
+   *   such bytes; in an added line the diff applies and writes U+FFFD where
+   *   head_sha has the original bytes.
+   *
+   * The four conditions assume Git's default diff format. The diff is taken
+   * under the Git configuration the daemon runs with (system, user and the
+   * repository's own), and neither path prefixes nor colour are pinned.
+   * diff.noprefix removes the a/ and b/ prefixes, and a diff.srcPrefix or
+   * diff.dstPrefix value other than a single directory name with its slash
+   * (for example an empty value or x/y/) changes how many leading path
+   * components there are to strip. git apply then rejects most such diffs,
+   * but it creates a file added in a subdirectory at the wrong path, and can
+   * change a same-named file one directory up, without an error. A
+   * single-directory value such as old/ applies as the default prefixes do.
+   * color.ui or color.diff set to always puts escape sequences in the diff,
+   * and git apply rejects it. diff.mnemonicPrefix does not change this diff.
+   * Other settings that change the diff format were not examined.
    */
   merge_base_sha?: string;
   base_scope: "task" | "stack" | "fallback";
