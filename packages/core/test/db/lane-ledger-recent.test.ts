@@ -272,55 +272,6 @@ describe("recentLanesQuery SQL (#767)", () => {
     },
   );
 
-  const hintedFilters: [string, RecentLaneFilter][] = [
-    ["with gate_status", { handoff_id: "handoff-7", gate_status: "passed" }],
-    ["with task_class", { handoff_id: "handoff-7", task_class: "STANDARD" }],
-    [
-      "with gate_status and task_class",
-      { handoff_id: "handoff-7", gate_status: "passed", task_class: "STANDARD" },
-    ],
-    [
-      "with every filter and a position",
-      {
-        handoff_id: "handoff-7",
-        gate_status: "passed",
-        task_class: "STANDARD",
-        since_iso: T1,
-        before: { ts_opened: T3, lane_id: "lane-7" },
-      },
-    ],
-  ];
-
-  test.each(hintedFilters)(
-    "the unary plus keeps the handoff filter on lane_ledger_by_implementer when a status or task-class index is newer (%s)",
-    (_label, filter) => {
-      const db = migratedDb();
-      // Without statistics SQLite rates the three (column, ts_opened) indexes
-      // equally and takes the one created last, which the migrations leave as
-      // lane_ledger_by_implementer. Recreating the other two makes them newer,
-      // as a later migration that redefines either one would.
-      db.run("DROP INDEX lane_ledger_by_status_ts");
-      db.run("CREATE INDEX lane_ledger_by_status_ts ON lane_ledger(gate_status, ts_opened DESC)");
-      db.run("DROP INDEX lane_ledger_by_task_class");
-      db.run("CREATE INDEX lane_ledger_by_task_class ON lane_ledger(task_class, ts_opened DESC)");
-
-      const { sql, params } = recentLanesQuery(filter, 50);
-      expect(explain(db, sql, params)).toContain(
-        "SEARCH lane_ledger USING INDEX lane_ledger_by_implementer (implementer_handoff=?",
-      );
-
-      // The same statement without the hint searches the status or task-class
-      // index instead, reading every lane of that status or class.
-      const unhinted = sql
-        .replaceAll("+gate_status", "gate_status")
-        .replaceAll("+task_class", "task_class");
-      expect(unhinted).not.toBe(sql);
-      expect(explain(db, unhinted, params)).toMatch(
-        /SEARCH lane_ledger USING INDEX lane_ledger_by_(status_ts|task_class) \(/,
-      );
-    },
-  );
-
   const unindexedFilters: [string, RecentLaneFilter][] = [
     ["no filter", {}],
     ["since_iso only", { since_iso: T1 }],
@@ -328,10 +279,12 @@ describe("recentLanesQuery SQL (#767)", () => {
   ];
 
   test.each(unindexedFilters)(
-    "without a status, task-class or handoff filter the ledger is scanned and sorted (%s)",
+    "without statistics and without a status, task-class or handoff filter the ledger is scanned and sorted (%s)",
     (_label, filter) => {
       const db = migratedDb();
 
+      // Nothing runs ANALYZE, so this is the plan a deployed database gets.
+      // With statistics the planner may search an index instead.
       expect(planDetails(db, filter)).toBe("SCAN lane_ledger | USE TEMP B-TREE FOR ORDER BY");
     },
   );

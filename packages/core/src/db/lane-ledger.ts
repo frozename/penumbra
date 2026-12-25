@@ -417,24 +417,18 @@ export function recentLanesQuery(
   limit = 50,
 ): { sql: string; params: string[] } {
   // gate_status, task_class and handoff_id each have an index that also carries
-  // ts_opened. With none of them set no index applies, because none leads on
-  // ts_opened: every call scans the ledger and sorts it.
-  //
-  // lane_ledger_by_implementer narrows a handoff filter to the few lanes of one
-  // handoff. Without statistics SQLite rates it equal to the status and
-  // task-class indexes and takes whichever of the three was created last. That
-  // is lane_ledger_by_implementer only while neither of the others is
-  // recreated, so the unary plus takes those two out of consideration instead
-  // of relying on creation order.
-  const offIndex = filter.handoff_id ? "+" : "";
+  // ts_opened, and no index leads on ts_opened. With none of the three set and
+  // no planner statistics, every call scans the ledger and sorts it. Nothing
+  // runs ANALYZE, so that is what a deployed database does; with statistics the
+  // planner may search one of those indexes instead.
   const where: string[] = [];
   const args: (string | number)[] = [];
   if (filter.gate_status) {
-    where.push(`${offIndex}gate_status = ?`);
+    where.push("gate_status = ?");
     args.push(filter.gate_status);
   }
   if (filter.task_class) {
-    where.push(`${offIndex}task_class = ?`);
+    where.push("task_class = ?");
     args.push(filter.task_class);
   }
   if (filter.since_iso) {
