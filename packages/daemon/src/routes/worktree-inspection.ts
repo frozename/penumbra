@@ -39,17 +39,26 @@ export type WorktreeInspection = {
    * once base_ref has advanced past the fork point. Omitted when the
    * merge-base lookup failed.
    *
-   * diff_against_main is a usable patch on top of it only when all three hold:
+   * diff_against_main is a usable patch on top of it only when all four hold:
    * - dirty is false. The diff holds committed changes only; a dirty
    *   worktree's uncommitted changes are listed after it in an appended
    *   "# git status --short" block, as paths without content, so the diff then
    *   reproduces head_sha and not the files in the worktree.
    * - truncation.diff_against_main is false. A diff over the size limit is
-   *   cut, and git apply does not always reject a cut diff: one cut between two
-   *   files applies and leaves out the rest.
+   *   cut, and git apply does not always reject a cut diff: it can apply and
+   *   leave out everything after the cut, and a cut inside an added line that
+   *   ends a hunk also writes that line short.
    * - The diff has no "Binary files ... differ" line. It is taken without
-   *   --binary, so a binary change is that one line with no content, no field
-   *   reports it, and git apply rejects a diff that has one.
+   *   --binary, so a binary change is that one line with no content and no
+   *   field reports it. git apply rejects such a diff while its index lines
+   *   hold abbreviated object ids, which is Git's default; with full ids,
+   *   which a core.abbrev setting can produce, it applies only in a
+   *   repository that already has the blobs.
+   * - The text the diff covers is valid UTF-8. Git's output is decoded as
+   *   UTF-8, so any other byte sequence becomes U+FFFD and no field reports
+   *   it. git apply rejects the diff only when a context or removed line held
+   *   such bytes; in an added line the diff applies and writes U+FFFD where
+   *   head_sha has the original bytes.
    */
   merge_base_sha?: string;
   base_scope: "task" | "stack" | "fallback";
