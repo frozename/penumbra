@@ -80,6 +80,23 @@ test("worktree_inspect description names base_ref and every base fallback reason
   }
 });
 
+test("worktree_inspect description states every condition for applying the diff on merge_base_sha", () => {
+  const description = TOOL_REGISTRY.worktree_inspect?.descriptor.description ?? "";
+  for (const term of [
+    "usable patch on top of merge_base_sha only when all four hold",
+    "dirty is false",
+    "'# git status --short' block",
+    "truncation.diff_against_main is false",
+    "writes that line short",
+    "'Binary files ... differ' line",
+    "abbreviated object ids",
+    "decoded as UTF-8",
+    "U+FFFD",
+  ]) {
+    expect({ term, present: description.includes(term) }).toEqual({ term, present: true });
+  }
+});
+
 test("worktree.inspect surfaces the daemon inspection error code and message", async () => {
   const { daemon, mocks } = makeMocks();
   mocks.inspectWorktree.mockRejectedValue(
