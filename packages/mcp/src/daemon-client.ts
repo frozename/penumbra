@@ -807,6 +807,8 @@ export class DaemonClient {
     diff_against_main: string;
     branch_log: string;
     base_ref: string;
+    base_sha?: string;
+    merge_base_sha?: string;
     base_scope?: "task" | "stack" | "fallback";
     base_fallback: boolean;
     base_attempted_ref: string;

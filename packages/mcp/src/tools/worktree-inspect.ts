@@ -12,15 +12,20 @@ const InspectionErrorBodySchema = z.object({
   error: z.object({ code: z.string(), message: z.string() }),
 });
 
+const FullObjectIdSchema = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
+
 // #263: the cheap fields the daemon attaches to an inspection deadline error,
-// with the base fallback fields once the base resolved. They are unverified
-// (verified is always false). A partial that does not match is dropped and
-// unknown keys are stripped, so no unvalidated field is returned.
+// with the base fields (base_sha among them, and merge_base_sha when the
+// daemon found it) once the base resolved. They are unverified (verified is
+// always false). A partial that does not match is dropped and unknown keys
+// are stripped, so no unvalidated field is returned.
 const InspectionPartialSchema = z.object({
   head_sha: z.string(),
   branch_name: z.string(),
   dirty: z.boolean(),
   base_ref: z.string().optional(),
+  base_sha: FullObjectIdSchema.optional(),
+  merge_base_sha: FullObjectIdSchema.optional(),
   base_scope: z.enum(["task", "stack", "fallback"]).optional(),
   base_fallback: z.boolean().optional(),
   base_attempted_ref: z.string().optional(),

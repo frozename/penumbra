@@ -216,7 +216,7 @@ Each dispatch runs in an isolated git worktree; these inspect and tear them down
 | Tool | Description |
 | --- | --- |
 | `worktree_list` | All currently-tracked worktrees from the manager. |
-| `worktree_inspect` | The diff and branch log for a specific worktree, both taken against `base_ref` with `base_scope` of `task` (direct base, including a staged merge), `stack` (includes ancestor work since the resolved root), or `fallback` (uses `main`). |
+| `worktree_inspect` | The diff and branch log for a specific worktree, both taken against `base_ref` with `base_scope` of `task` (direct base, including a staged merge), `stack` (includes ancestor work since the resolved root), or `fallback` (uses `main`). `base_sha` is the full object id `base_ref` resolved to at inspection time; the log lists the commits reachable from `head_sha` and not from `base_sha`. The diff is taken from the merge base of `base_sha` and `head_sha`, not from `base_sha`, so it leaves out what `base_ref` gained after the worktree branch forked. `merge_base_sha` is that merge base, the revision a saved patch applies to: store it with a saved diff, since it differs from `base_sha` once the base has advanced past the fork point, and `base_ref` can move or be deleted later. `merge_base_sha` is omitted when the daemon could not look the merge base up. |
 | `worktree_cleanup` | Tear down a worktree by `handoff_id`. |
 
 ### Worktree-scoped filesystem and shell
