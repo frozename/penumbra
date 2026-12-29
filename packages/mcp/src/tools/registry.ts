@@ -1226,7 +1226,7 @@ const RAW_TOOL_REGISTRY: Record<string, ToolDef> = {
   chain_list_agents: {
     descriptor: {
       description:
-        "Returns the valid agent names from the loaded agentchat registry. A seat with a config entry also carries read-only classification: pricing_mode, pricing_kind (local | included | subscription | paid), provider, api_provider, subscription_provider, capacity_group (id only) and credit_pool (prefer_expiring_credit pool id), each null when unset. A registry-only seat is { name } plus health.",
+        "Returns the valid agent names from the loaded agentchat registry. A seat with a config entry also carries read-only classification: pricing_mode, pricing_kind (local | included | subscription | paid), provider, api_provider, subscription_provider, capacity_group (id only) and credit_pool (prefer_expiring_credit pool id), each null when unset; project_scope (ambient when the seat has no allowed_project_ids, else scoped; never the ids), text_only (the seat's adapter is text-only) and tool_allowlist_empty (allowed_tools empty or absent; never the names). A registry-only seat is { name } plus health.",
       inputSchema: ChainListAgentsInputShape,
     },
     makeHandler: chainListAgentsHandler as unknown as ToolDef["makeHandler"],

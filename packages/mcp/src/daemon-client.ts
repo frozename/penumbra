@@ -1021,6 +1021,9 @@ export class DaemonClient {
       subscription_provider?: string | null;
       capacity_group?: string | null;
       credit_pool?: string | null;
+      project_scope?: "ambient" | "scoped";
+      text_only?: boolean;
+      tool_allowlist_empty?: boolean;
     }[];
   }> {
     return await this.get("/chains/agents");

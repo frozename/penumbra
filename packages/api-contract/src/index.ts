@@ -1,4 +1,4 @@
-export const API_CONTRACT_VERSION = "0.5.0" as const;
+export const API_CONTRACT_VERSION = "0.6.0" as const;
 
 export * from "./agent-performance.js";
 export * from "./attribution.js";

@@ -23,6 +23,7 @@ const PlatformHealthSchema = z
         start_idempotency: StartIdempotencyModeSchema,
         chain_continue: z.boolean(),
         expiring_credit_withhold: z.boolean(),
+        isolation_requirement: z.boolean(),
       })
       .loose(),
     contract: HealthContractSchema,
@@ -134,7 +135,7 @@ export const PLATFORM_SUBSET: readonly PlatformRoute[] = [
     method: "POST",
     path: "/chains/start",
     status: 200,
-    features: ["attribution"],
+    features: ["attribution", "isolation_requirement"],
     fixture: "chains-start.json",
     schema: PlatformChainStartSchema,
   },

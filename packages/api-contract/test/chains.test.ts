@@ -245,6 +245,35 @@ test("ChainAgentsResponseSchema rejects an unknown pricing_mode (#771)", () => {
   expect(parsed.success).toBe(false);
 });
 
+test("ChainAgentSchema types the seat scope, text-only and tool-allowlist flags", () => {
+  const row: ChainAgent = {
+    name: "seat-e",
+    project_scope: "ambient",
+    text_only: true,
+    tool_allowlist_empty: true,
+  };
+  const parsed = ChainAgentsResponseSchema.safeParse({ agents: [row] });
+  expect(parsed.success).toBe(true);
+  if (!parsed.success) return;
+  expect(parsed.data.agents[0]).toEqual(row);
+  expect(
+    ChainAgentsResponseSchema.safeParse({ agents: [{ name: "seat-f", project_scope: "scoped" }] })
+      .success,
+  ).toBe(true);
+});
+
+test("ChainAgentSchema rejects an unknown project_scope and non-boolean flags", () => {
+  for (const bad of [
+    { project_scope: "partial" },
+    { text_only: "yes" },
+    { tool_allowlist_empty: 0 },
+  ]) {
+    expect(
+      ChainAgentsResponseSchema.safeParse({ agents: [{ name: "seat-g", ...bad }] }).success,
+    ).toBe(false);
+  }
+});
+
 test("ChainSendMessageRequestSchema requires non-empty content", () => {
   expect(ChainSendMessageRequestSchema.safeParse({ content: "hello" }).success).toBe(true);
   expect(ChainSendMessageRequestSchema.safeParse({ content: "" }).success).toBe(false);

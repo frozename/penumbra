@@ -151,6 +151,7 @@ type HealthRouteOpts = {
     start_idempotency: StartIdempotencyMode;
     chain_continue: boolean;
     expiring_credit_withhold: boolean;
+    isolation_requirement: boolean;
   };
   /** The contract handshake (HealthContractSchema); absent while PENUMBRA_CONTRACT_HANDSHAKE is off. */
   contract?: HealthContract | undefined;

@@ -24,6 +24,7 @@ test("/health reports features.attribution false while PENUMBRA_START_ATTRIBUTIO
     start_idempotency: "off",
     chain_continue: false,
     expiring_credit_withhold: true,
+    isolation_requirement: true,
   });
 });
 
@@ -33,6 +34,7 @@ test("/health reports features.attribution true once PENUMBRA_START_ATTRIBUTION=
     start_idempotency: "off",
     chain_continue: false,
     expiring_credit_withhold: true,
+    isolation_requirement: true,
   });
 });
 
@@ -44,6 +46,7 @@ test("/health reports features.start_idempotency as PENUMBRA_START_IDEMPOTENCY s
       start_idempotency: mode,
       chain_continue: false,
       expiring_credit_withhold: true,
+      isolation_requirement: true,
     });
   }
 });
@@ -54,6 +57,7 @@ test("/health reports features.chain_continue once PENUMBRA_CHAIN_CONTINUE_ENABL
     start_idempotency: "off",
     chain_continue: true,
     expiring_credit_withhold: true,
+    isolation_requirement: true,
   });
 });
 
@@ -62,5 +66,13 @@ test("/health always reports features.expiring_credit_withhold: starts accept th
     daemon?.stop();
     const reported = (await features(flag)) as Record<string, unknown>;
     expect(reported["expiring_credit_withhold"]).toBe(true);
+  }
+});
+
+test("/health always reports features.isolation_requirement: starts honour the isolation_requirement field", async () => {
+  for (const flag of [false, true]) {
+    daemon?.stop();
+    const reported = (await features(flag)) as Record<string, unknown>;
+    expect(reported["isolation_requirement"]).toBe(true);
   }
 });
