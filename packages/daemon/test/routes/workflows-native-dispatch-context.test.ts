@@ -453,3 +453,85 @@ test("a worker holding a constrained dispatch raises its workflow's child chains
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// A workflow_run from inside a withheld dispatch (a fan-out, say) declares that
+// dispatch as its ambient handoff: every chain the workflow context starts
+// keeps the expiring-credit withhold.
+async function startAmbientChain(
+  services: Services,
+  extra: { expiring_credit?: "withhold" },
+): Promise<string> {
+  const res = await chainStartFromInput(
+    {
+      initial_agent: "fixture-agent",
+      message: "fan the work out",
+      use_worktree: false,
+      task_type: "implement_substantial",
+      ...extra,
+    },
+    services,
+  );
+  expect(res.status).toBe(200);
+  return ((await res.json()) as { handoff_id: string }).handoff_id;
+}
+
+async function runWorkflowUnder(
+  services: Services,
+  root: string,
+  ambientHandoffId: string,
+): Promise<Response> {
+  return await workflowsRunRoute(
+    new Request("http://localhost/workflows/run", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-penumbra-handoff-id": ambientHandoffId },
+      body: JSON.stringify({
+        name: "native-dispatch-context",
+        cwd: root,
+        wait: true,
+        args: { count: 1 },
+      }),
+    }),
+    services,
+  );
+}
+
+function handoffCredit(db: Database, handoffId: string): string | null | undefined {
+  return db
+    .query<
+      { expiring_credit: string | null },
+      [string]
+    >("SELECT expiring_credit FROM handoffs WHERE handoff_id = ?")
+    .get(handoffId)?.expiring_credit;
+}
+
+test("a workflow run inside a withheld dispatch starts withheld chains", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wf-native-dispatch-withhold-"));
+  const { services, db } = await setupHarness(root, { withRunRegistry: false });
+  try {
+    const ambient = await startAmbientChain(services, { expiring_credit: "withhold" });
+    const response = await runWorkflowUnder(services, root, ambient);
+    expect(response.status).toBe(200);
+    const children = readHandoffs(db).filter((row) => row.handoff_id !== ambient);
+    expect(children).toHaveLength(1);
+    expect(handoffCredit(db, children[0]?.handoff_id ?? "")).toBe("withhold");
+  } finally {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a workflow run inside an unwithheld dispatch starts unwithheld chains", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wf-native-dispatch-no-withhold-"));
+  const { services, db } = await setupHarness(root, { withRunRegistry: false });
+  try {
+    const ambient = await startAmbientChain(services, {});
+    const response = await runWorkflowUnder(services, root, ambient);
+    expect(response.status).toBe(200);
+    const children = readHandoffs(db).filter((row) => row.handoff_id !== ambient);
+    expect(children).toHaveLength(1);
+    expect(handoffCredit(db, children[0]?.handoff_id ?? "")).toBeNull();
+  } finally {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

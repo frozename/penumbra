@@ -364,7 +364,7 @@
       "task_id_in_board",
       "task_meta_id"
     ],
-    "plans": ["file_path", "home_project", "plan_id", "registered_at", "status"],
+    "plans": ["expiring_credit", "file_path", "home_project", "plan_id", "registered_at", "status"],
     "project_briefs": [
       "brief_md",
       "generated_at",

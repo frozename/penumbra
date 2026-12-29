@@ -1293,6 +1293,7 @@ function applyHandoffsMigration(db: Database): void {
 
 function applyTasksMigration(db: Database): void {
   addColumnsIfMissing(db, "tasks", TASKS_ADDITIVE_COLUMNS);
+  addColumnsIfMissing(db, "plans", EXPIRING_CREDIT_ADDITIVE_COLUMNS);
   db.run(
     `CREATE INDEX IF NOT EXISTS tasks_by_gh ON tasks(gh_issue_repo, gh_issue_number) WHERE gh_issue_number IS NOT NULL;`,
   );

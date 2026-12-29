@@ -1620,3 +1620,41 @@ test("a throwing bindTaskToBoard still leaves the requirement recorded before pu
   expect(recorded.get(filedTaskId)).toBe("t1_required");
   db.close();
 });
+
+// A plan registered from inside a withheld dispatch stores the withhold on its
+// row; each task the sweeper fires keeps it, so the orchestrate chain does too.
+test("the plan's expiring-credit withhold is stored on each fired task", async () => {
+  const db = makeDb();
+  const plans = new PlanWriter(db);
+  const taskWriter = makeTaskWriter(db);
+  for (const plan_id of ["p-withheld", "p-plain"]) {
+    plans.register({
+      plan_id,
+      file_path: makePlanFile(`${plan_id}.md`),
+      home_project: "penumbra",
+      tasks: [{ task_meta_id: "1.1", project_id: "penumbra" }],
+    });
+  }
+  db.query("UPDATE plans SET expiring_credit = 'withhold' WHERE plan_id = 'p-withheld'").run();
+
+  const sweeper = createPlanRuntimeSweeper({
+    db,
+    plans,
+    taskWriter,
+    planParser: fakeParser({ plan_id: "p", home_project: "penumbra" }, [
+      { ...baseTask, id: "1.1", depends_on: [] },
+    ]),
+  });
+  await sweeper.tick();
+
+  const credit = (plan_id: string): string | null | undefined =>
+    db
+      .query<{ expiring_credit: string | null }, [string]>(
+        `SELECT t.expiring_credit FROM plan_tasks p JOIN tasks t ON t.id = p.task_id_in_board
+          WHERE p.plan_id = ? AND p.task_meta_id = '1.1'`,
+      )
+      .get(plan_id)?.expiring_credit;
+  expect(credit("p-withheld")).toBe("withhold");
+  expect(credit("p-plain")).toBeNull();
+  db.close();
+});

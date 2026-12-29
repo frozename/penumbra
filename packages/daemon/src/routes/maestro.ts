@@ -17,6 +17,7 @@ import { z } from "zod";
 import { orchestrateOneTask } from "../maestro/orchestrate-one-task.js";
 import { json } from "./_helpers.js";
 import { chainStartInternal } from "./chains.js";
+import { ambientExpiringCredit } from "./expiring-credit-withhold.js";
 import {
   ambientStarterRequirement,
   recordIsolationRequirement,
@@ -389,6 +390,9 @@ async function startAdhocSession(
     {
       attribution: resolveTaskAttribution(services, null, parsed.attribution),
       idempotency,
+      // The filed task keeps the ambient dispatch's expiring-credit withhold;
+      // orchestrateOneTask carries it onto the chain it starts.
+      expiringCredit: ambientExpiringCredit(req, services),
       // #713 r15: the filed task must carry the ambient requirement too, not
       // just the inline chain — a later dispatch of the same task (lease
       // released, reactor backlog) would otherwise run unconstrained.

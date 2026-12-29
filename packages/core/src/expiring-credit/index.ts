@@ -1,8 +1,8 @@
 import type { ExpiringCredit } from "@penumbra/api-contract";
 import type { Database } from "bun:sqlite";
 
-// The caller's expiring-credit withhold, stored with the handoff or task that
-// carried it. NULL is "not withheld"; "withhold" is the only other value.
+// The caller's expiring-credit withhold, stored with the handoff, task or plan
+// that carried it. NULL is "not withheld"; "withhold" is the only other value.
 export const EXPIRING_CREDIT_ADDITIVE_COLUMNS: [string, string][] = [["expiring_credit", "TEXT"]];
 
 function withholds(row: { expiring_credit: string | null } | null): boolean {
@@ -40,6 +40,30 @@ export function taskWithholdsCredit(db: Database, taskId: string): boolean {
         [string]
       >("SELECT expiring_credit FROM tasks WHERE id = ?")
       .get(taskId),
+  );
+}
+
+/** True when the plan's registering caller ran inside a withheld dispatch. */
+export function planWithholdsCredit(db: Database, planId: string): boolean {
+  return withholds(
+    db
+      .query<
+        { expiring_credit: string | null },
+        [string]
+      >("SELECT expiring_credit FROM plans WHERE plan_id = ?")
+      .get(planId),
+  );
+}
+
+export function writePlanExpiringCredit(
+  db: Database,
+  planId: string,
+  expiringCredit: ExpiringCredit | null,
+): void {
+  if (expiringCredit === null) return;
+  db.query<unknown, [string, string]>("UPDATE plans SET expiring_credit = ? WHERE plan_id = ?").run(
+    expiringCredit,
+    planId,
   );
 }
 

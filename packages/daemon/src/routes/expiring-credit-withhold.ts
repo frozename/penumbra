@@ -4,6 +4,7 @@ import type { Services } from "@penumbra/core";
 import {
   conversationWithholdsCredit,
   handoffWithholdsCredit,
+  planWithholdsCredit,
   resolveExpiringCredit,
   taskWithholdsCredit,
 } from "@penumbra/core/expiring-credit";
@@ -25,6 +26,34 @@ type WithholdDb = Pick<Services, "db">;
 function ambientWithholds(req: Request, services: WithholdDb): boolean {
   const handoffId = ambientHandoffIdFromRequest(req);
   return handoffId !== undefined && handoffWithholdsCredit(services.db, handoffId);
+}
+
+/** The ambient dispatch's withhold, for a filing made on the caller's behalf. */
+export function ambientExpiringCredit(req: Request, services: WithholdDb): ExpiringCredit | null {
+  return ambientWithholds(req, services) ? "withhold" : null;
+}
+
+/**
+ * The typed-input raise for daemon-internal chain starts (the workflow-run
+ * context) made on behalf of a caller that declared `ambientHandoffId`: the
+ * start keeps that dispatch's withhold, like the isolation requirement. A
+ * services mock with no db handle raises nothing.
+ */
+export function withAmbientExpiringCredit<T extends { expiring_credit?: ExpiringCredit }>(
+  input: T,
+  services: Partial<WithholdDb>,
+  ambientHandoffId: string | undefined,
+): T {
+  if (input.expiring_credit === "withhold" || ambientHandoffId === undefined) return input;
+  if (services.db === undefined) return input;
+  return handoffWithholdsCredit(services.db, ambientHandoffId)
+    ? { ...input, expiring_credit: "withhold" }
+    : input;
+}
+
+/** What a plan's fired tasks store: the withhold its registering caller ran under. */
+export function planExpiringCredit(db: Services["db"], planId: string): ExpiringCredit | null {
+  return planWithholdsCredit(db, planId) ? "withhold" : null;
 }
 
 /**

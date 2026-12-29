@@ -8,12 +8,14 @@ import {
   TaskNotFound,
   type TaskWriter,
 } from "@penumbra/core";
+import { writePlanExpiringCredit } from "@penumbra/core/expiring-credit";
 import { parsePlanMetaFile, validatePlan } from "@penumbra/workflows";
 import { readFile, stat } from "node:fs/promises";
 import { z } from "zod";
 
 import { getPrincipal } from "../auth.js";
 import { json } from "./_helpers.js";
+import { ambientExpiringCredit } from "./expiring-credit-withhold.js";
 import { ambientStarterRequirement, recordIsolationRequirement } from "./isolation-requirement.js";
 
 // Cap the plan file readFile() to bound memory usage. Prevents an attacker
@@ -187,6 +189,10 @@ export async function plansRegisterRoute(req: Request, services: Services): Prom
       services.clock().toISOString(),
     );
   }
+
+  // The sweeper files the plan's tasks with the ambient dispatch's
+  // expiring-credit withhold, stored on the plan row.
+  writePlanExpiringCredit(services.db, plan_id, ambientExpiringCredit(req, services));
 
   return json({ plan_id, status: "running" }, 201);
 }

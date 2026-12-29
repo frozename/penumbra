@@ -506,3 +506,53 @@ test("POST /plans without an ambient dispatch records no requirement", async () 
     daemon.stop();
   }
 });
+
+// The plan-runtime sweeper fires a plan's tasks long after the request, so the
+// registering caller's expiring-credit withhold is stored on the plan row.
+function planCredit(services: Services, planId: string): string | null | undefined {
+  return services.db
+    .query<
+      { expiring_credit: string | null },
+      [string]
+    >("SELECT expiring_credit FROM plans WHERE plan_id = ?")
+    .get(planId)?.expiring_credit;
+}
+
+async function registerPlanUnder(
+  daemon: ReturnType<typeof startTestDaemon>,
+  name: string,
+  ambientHandoffId: string | null,
+): Promise<string> {
+  // Distinct task ids: the plan id derives from the file bytes.
+  const planPath = writePlanFile(daemon.root, name, fixturePlan({ tasks: [{ id: name }] }));
+  const req = makeRegisterRequest(planPath);
+  if (ambientHandoffId !== null) req.headers.set("x-penumbra-handoff-id", ambientHandoffId);
+  setPrincipalForTest(req, { kind: "shared", via: "config" });
+  const res = await plansRegisterRoute(req, daemon.services);
+  expect(res.status).toBe(201);
+  return ((await res.json()) as { plan_id: string }).plan_id;
+}
+
+test("POST /plans inside a withheld dispatch stores the withhold on the plan", async () => {
+  const daemon = startTestDaemon();
+  try {
+    daemon.services.db
+      .query(
+        `INSERT INTO handoffs
+           (handoff_id, ts, conversation_id, from_agent, to_agent, message, status, expiring_credit)
+         VALUES ('h-withheld', '2026-01-01T00:00:00Z', 'c-1', 'maestro', 'fixture-agent',
+                 'fan out', 'dispatched', 'withhold'),
+                ('h-plain', '2026-01-01T00:00:00Z', 'c-2', 'maestro', 'fixture-agent',
+                 'fan out', 'dispatched', NULL)`,
+      )
+      .run();
+    const withheld = await registerPlanUnder(daemon, "plan-withheld.md", "h-withheld");
+    const plain = await registerPlanUnder(daemon, "plan-plain.md", "h-plain");
+    const bare = await registerPlanUnder(daemon, "plan-bare.md", null);
+    expect(planCredit(daemon.services, withheld)).toBe("withhold");
+    expect(planCredit(daemon.services, plain)).toBeNull();
+    expect(planCredit(daemon.services, bare)).toBeNull();
+  } finally {
+    daemon.stop();
+  }
+});
