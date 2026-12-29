@@ -1,6 +1,8 @@
 import {
   type ChainStartResponse,
   ChainStartResponseSchema,
+  type ExpiringCredit,
+  ExpiringCreditSchema,
   type IsolationRequirement,
   IsolationRequirementSchema,
 } from "@penumbra/api-contract";
@@ -146,6 +148,9 @@ export const ChainStartInputShape = {
   isolation_requirement: IsolationRequirementSchema.optional().describe(
     "Optional isolation intent for the dispatch: t1_required blocks any local route that cannot run the work isolated. Follow-on hops inherit it and cannot lower it.",
   ),
+  expiring_credit: ExpiringCreditSchema.optional().describe(
+    'Optional "withhold": this chain\'s role routes rank as with prefer_expiring_credit off. Every later hop keeps it; no other value exists.',
+  ),
   task_class: TaskClassSchema.describe("Required task class for dispatch routing"),
   caller_cwd: z
     .string()
@@ -239,6 +244,7 @@ interface ChainStartInput {
   tool_free?: boolean;
   permission_profile?: PermissionProfile;
   isolation_requirement?: IsolationRequirement;
+  expiring_credit?: ExpiringCredit;
   task_class?: z.input<typeof TaskClassSchema>;
   caller_cwd?: string;
 }
@@ -374,6 +380,7 @@ const OPTIONAL_BODY_FIELDS = [
   "tool_free",
   "permission_profile",
   "isolation_requirement",
+  "expiring_credit",
   "task_class",
   "caller_cwd",
 ] as const satisfies readonly (keyof ChainStartInput)[];

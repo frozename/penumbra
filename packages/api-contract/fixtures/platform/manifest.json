@@ -1,5 +1,5 @@
 {
-  "contract_version": "0.4.0",
+  "contract_version": "0.5.0",
   "routes": [
     {
       "id": "health",
@@ -50,7 +50,7 @@
       "method": "GET",
       "path": "/handoffs/:id",
       "status": 200,
-      "features": ["attribution"],
+      "features": ["attribution", "expiring_credit_withhold"],
       "fixture": "handoffs-get.json",
       "schema": {
         "$ref": "#/$defs/handoffs.get"
@@ -251,9 +251,17 @@
             },
             "chain_continue": {
               "type": "boolean"
+            },
+            "expiring_credit_withhold": {
+              "type": "boolean"
             }
           },
-          "required": ["attribution", "start_idempotency", "chain_continue"],
+          "required": [
+            "attribution",
+            "start_idempotency",
+            "chain_continue",
+            "expiring_credit_withhold"
+          ],
           "additionalProperties": {}
         },
         "contract": {
@@ -431,6 +439,17 @@
             },
             "attribution": {
               "$ref": "#/$defs/Attribution"
+            },
+            "expiring_credit": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "const": "withhold"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [
@@ -442,7 +461,8 @@
             "ts",
             "resolved_at",
             "error_message",
-            "attribution"
+            "attribution",
+            "expiring_credit"
           ],
           "additionalProperties": {}
         }

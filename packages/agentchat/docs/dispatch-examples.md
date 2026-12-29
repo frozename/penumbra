@@ -86,6 +86,21 @@ chain.start({
 
 → returns `{conversation_id, handoff_id}`. Same poll-for-completion pattern.
 
+## Withholding the expiring-credit preference (`expiring_credit: "withhold"`)
+
+A caller whose own policy forbids steering its work onto included seats with expiring credit sends `expiring_credit: "withhold"` on `POST /chains/start`, on a `POST /tasks` filing (any kind is accepted; only an orchestrate task's dispatch uses it), or on the MCP `chain_start` tool. Every role route of that chain then ranks as with `prefer_expiring_credit` off, and a recorded routing decision names the reason `caller withheld: project policy`. `"withhold"` is the only value: any other value is refused with 400, and the field can never add a seat, a pool, a boost or a role. Without the field, routing is unchanged.
+
+The withhold is stored with the handoff (and the task) and kept by every later hop: a chain hop, a child start under a withheld parent, a later start in the same conversation, a retry, every chain an orchestrate task starts, and a start, task filing, `workflow_run`, ad-hoc maestro session or `plan_start` made from inside a withheld dispatch (named by the ambient `x-penumbra-handoff-id` header). A child request cannot clear it. `/health` reports `features.expiring_credit_withhold: true` on daemons that accept the field. See `docs/router/prefer-expiring-credit.md`.
+
+```json
+{
+  "initial_agent": "executor",
+  "message": "implement the change",
+  "task_class": "STANDARD",
+  "expiring_credit": "withhold"
+}
+```
+
 ## Common pitfalls
 
 **Attachment header convention.** Inline file content with the EXACT `\n\n--- File: <basename> ---\n<content>` template that llama-server's web UI uses, so any model trained on that template (Gemma 4, Qwen 3.x) reads it naturally without needing tool-use support.

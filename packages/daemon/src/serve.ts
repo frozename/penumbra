@@ -1400,6 +1400,7 @@ export function createDaemonFetchHandler(opts: {
             attribution: opts.services.settings.startAttribution,
             start_idempotency: opts.services.settings.startIdempotency,
             chain_continue: opts.services.settings.chainContinue,
+            expiring_credit_withhold: true,
           },
           contract: contractHandshake(opts.services.settings),
         });

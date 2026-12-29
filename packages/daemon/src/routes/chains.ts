@@ -56,6 +56,11 @@ import { availableBranchNameBestEffort } from "./chains-branch-precheck.js";
 import { continuationForRoutedAgent, recordContinuation } from "./conversation-continuation.js";
 import { type CreditSlotReservation, reserveCreditSlot } from "./credit-slots.js";
 import {
+  raiseExpiringCreditForStarter,
+  resolveHandoffExpiringCredit,
+  withheldCreditReason,
+} from "./expiring-credit-withhold.js";
+import {
   ambientStarterRequirement,
   conversationJoinIsolationRefusal,
   isolationRequirementOf,
@@ -601,7 +606,11 @@ async function startChainFromRequest(
   const attribution = readStartAttribution(req, parsedRaw, services);
   if (!attribution.ok) return attribution.response;
   const accepted = withAcceptedAttribution(parsedRaw, attribution.attribution);
-  const raw = raiseChainStartRequirementForStarter(accepted, req, services);
+  const raw = raiseExpiringCreditForStarter(
+    raiseChainStartRequirementForStarter(accepted, req, services),
+    req,
+    services,
+  );
   return await chainStartFromInput(raw, services, {
     applyMaestroBudgetGate: true,
     requireActiveWorker: true,
@@ -883,6 +892,18 @@ function rejectUnknownAgent(
     },
     400,
   );
+}
+
+// The caller's withhold, else the classifier-decline retry's; either way the
+// route ranks as with prefer_expiring_credit off.
+function creditWithheldHint(
+  input: ChainStartRequestWithLongLived,
+  declinedParentId: string | null,
+): { expiringCreditWithheld?: string } {
+  const reason =
+    withheldCreditReason(input.expiring_credit) ??
+    (declinedParentId === null ? undefined : DECLINED_PARENT_CREDIT_REASON);
+  return reason === undefined ? {} : { expiringCreditWithheld: reason };
 }
 
 /** The parent handoff id when this start is a classifier-decline retry, else null. */
@@ -1390,6 +1411,17 @@ function applyParentProfileInheritance(
   return null;
 }
 
+// Every later hop of a withheld chain stays withheld: from its parent, or from
+// any earlier hop of a conversation the start joins.
+function applyExpiringCreditInheritance(
+  input: ChainStartRequestWithLongLived,
+  services: Services,
+): void {
+  if (resolveHandoffExpiringCredit(services, input, input.expiring_credit) === "withhold") {
+    input.expiring_credit = "withhold";
+  }
+}
+
 function rejectUnsupportedPermissionProfile(
   input: ChainStartRequestWithLongLived,
 ): Response | null {
@@ -1607,6 +1639,7 @@ function persistChainStart(args: PersistChainStartArgs): boolean {
         input.attribution,
       ),
       idempotency,
+      expiring_credit: input.expiring_credit ?? null,
     });
     if (openPrOnReviewBool !== undefined) {
       services.db
@@ -1787,9 +1820,7 @@ function resolveRoutingWithFallbacks(
       dispatchKind: input.dispatch_kind,
       tool_free: input.tool_free,
       permission_profile: input.permission_profile,
-      ...(declinedParentId === null
-        ? {}
-        : { expiringCreditWithheld: DECLINED_PARENT_CREDIT_REASON }),
+      ...creditWithheldHint(input, declinedParentId),
     },
   });
   let route = initialRoute;
@@ -2124,6 +2155,7 @@ function resolveStartPermissionProfile(
   services: Services,
 ): Response | null {
   applyPermissionProfileDefault(input);
+  applyExpiringCreditInheritance(input, services);
   return (
     applyParentProfileInheritance(input, services) ?? rejectUnsupportedPermissionProfile(input)
   );

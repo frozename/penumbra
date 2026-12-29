@@ -14,6 +14,7 @@ import { parsePlanMetaFile } from "@penumbra/workflows";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 
+import { planExpiringCredit } from "../routes/expiring-credit-withhold.js";
 import { handoffAgenticPosture } from "../routes/worker-profile-gate.js";
 
 type StageMergedBaseWorktreeManager = {
@@ -407,6 +408,8 @@ async function fireLeaf(
         branch_base: branchBase,
       },
       {
+        // The plan's expiring-credit withhold rides each fired task.
+        expiringCredit: planExpiringCredit(ctx.opts.db, ctx.plan.plan_id),
         beforePublish: (filedTaskId): void => {
           if (planRequirement === "t1_required") {
             ctx.opts.isolationRequirement?.record(filedTaskId, planRequirement);

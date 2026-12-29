@@ -190,7 +190,8 @@ describe("conversation turn response and events", () => {
     ).toBe(false);
   });
 
-  test("the contract version moves to 0.4.0", () => {
-    expect(API_CONTRACT_VERSION).toBe("0.4.0");
+  test("the contract version is at least 0.4.0, the version that added chain_continue", () => {
+    const [major = 0, minor = 0] = API_CONTRACT_VERSION.split(".").map(Number);
+    expect(major > 0 || minor >= 4).toBe(true);
   });
 });

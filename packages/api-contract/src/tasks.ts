@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { AttributionIdSchema, AttributionSchema } from "./attribution.js";
+import { ExpiringCreditSchema } from "./expiring-credit.js";
 import { IsolationRequirementSchema } from "./handoffs.js";
 
 // Mirrors core's TaskStatusSchema (packages/core/src/tasks/schema.ts) — the
@@ -140,6 +141,9 @@ export type FileTaskInput = z.infer<typeof FileTaskInputSchema>;
 // attribution-free, so the MCP task_file tool surface is unchanged.
 export const FileTaskRequestSchema = FileTaskInputSchema.extend({
   attribution: AttributionSchema.optional(),
+  // Accepted and stored on any task kind; only an orchestrate task's dispatch
+  // uses it: the chain it starts carries the withhold.
+  expiring_credit: ExpiringCreditSchema.optional(),
 });
 export type FileTaskRequest = z.infer<typeof FileTaskRequestSchema>;
 

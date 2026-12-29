@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import { AgentTaskTypeSchema } from "./agent-performance.js";
 import { AttributionIdSchema, AttributionSchema } from "./attribution.js";
+import { ExpiringCreditSchema } from "./expiring-credit.js";
 import { HandoffStatusSchema, IsolationRequirementSchema } from "./handoffs.js";
 import { TaskClassSchema } from "./lanes.js";
 import { PermissionProfileSchema } from "./permissions.js";
@@ -221,6 +222,7 @@ export const ChainStartRequestSchema = z.object({
    */
   cwd_override: z.string().min(1).optional(),
   attribution: AttributionSchema.optional(),
+  expiring_credit: ExpiringCreditSchema.optional(),
 });
 export type ChainStartRequest = z.infer<typeof ChainStartRequestSchema>;
 

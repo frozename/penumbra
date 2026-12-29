@@ -142,6 +142,7 @@
       "dispatch_attempts",
       "dispatch_kind",
       "error_message",
+      "expiring_credit",
       "from_agent",
       "handoff_id",
       "idempotency_key",
@@ -363,7 +364,7 @@
       "task_id_in_board",
       "task_meta_id"
     ],
-    "plans": ["file_path", "home_project", "plan_id", "registered_at", "status"],
+    "plans": ["expiring_credit", "file_path", "home_project", "plan_id", "registered_at", "status"],
     "project_briefs": [
       "brief_md",
       "generated_at",
@@ -655,6 +656,7 @@
       "created_by_kind",
       "eligibility",
       "expected_artifacts",
+      "expiring_credit",
       "failure_reason",
       "gh_comments_synced_at",
       "gh_create_error",

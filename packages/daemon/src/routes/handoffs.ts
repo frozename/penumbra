@@ -1,5 +1,6 @@
 import {
   COMPLETION_EVIDENCE_EVENT,
+  type ExpiringCredit,
   type HandoffCompletionEvidence,
   HandoffCompletionEvidenceSchema,
   HandoffFailRequestSchema,
@@ -45,6 +46,7 @@ import { workerHeartbeatStaleMs } from "../worker-heartbeat-stale.js";
 import { json } from "./_helpers.js";
 import { admissionDrainGuardUnlessContinuation } from "./admission-drain.js";
 import { enforceRecursionDepthGuard, getNearestAgents } from "./chains.js";
+import { resolveHandoffExpiringCredit, withheldCreditReason } from "./expiring-credit-withhold.js";
 import { claimCancelRequestedResponse, completeCancelFallback } from "./handoffs-cancel.js";
 import {
   ambientStarterRequirement,
@@ -545,6 +547,7 @@ function resolveCreateRoute(
   },
   effectiveProfile: PermissionProfile | null,
   services: Services,
+  expiringCredit: ExpiringCredit | null = null,
 ): { route: ReturnType<typeof resolveSingleRoute> | null; response: Response | null } {
   try {
     const route = input.to_role
@@ -560,6 +563,7 @@ function resolveCreateRoute(
             ? undefined
             : { permission_profile: effectiveProfile, projectId: input.project_id ?? undefined },
           input.project_id ?? undefined,
+          withheldCreditReason(expiringCredit),
         )
       : null;
     return { route, response: null };
@@ -672,6 +676,8 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
   if (depthResponse) return depthResponse;
 
   const effectiveProfile = resolveEffectivePermissionProfile(parsed.data, services);
+  // Hops only inherit the chain's withhold; no hop body can set or clear it.
+  const expiringCredit = resolveHandoffExpiringCredit(services, parsed.data, null, req);
 
   const handoff_id = services.uuid();
   const ts = services.clock().toISOString();
@@ -679,6 +685,7 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
     parsed.data,
     effectiveProfile,
     services,
+    expiringCredit,
   );
   if (routeResponse) return routeResponse;
   const routedAgent = route?.agent ?? parsed.data.to;
@@ -808,6 +815,7 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
         chainHop(parsed.data, parsed.data.conversation_id),
         null,
       ),
+      expiring_credit: expiringCredit,
     });
   })();
 

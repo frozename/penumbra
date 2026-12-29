@@ -27,8 +27,13 @@ describe("ContractVersionSchema", () => {
 });
 
 describe("ContractFeatureSchema", () => {
-  test("names the start features and follow-up turns with the /health features block keys", () => {
-    expect(CONTRACT_FEATURES).toEqual(["attribution", "start_idempotency", "chain_continue"]);
+  test("names the start features, follow-up turns and the credit withhold with the /health features block keys", () => {
+    expect(CONTRACT_FEATURES).toEqual([
+      "attribution",
+      "start_idempotency",
+      "chain_continue",
+      "expiring_credit_withhold",
+    ]);
     expect(ContractFeatureSchema.options).toEqual([...CONTRACT_FEATURES]);
   });
 

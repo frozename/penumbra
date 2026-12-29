@@ -1,5 +1,6 @@
 import {
   AttributionSchema,
+  ExpiringCreditSchema,
   HandoffContinuationSchema,
   IsolationRequirementSchema,
   PermissionProfileSchema,
@@ -83,6 +84,7 @@ export const HandoffRowSchema = z.object({
    * routes; HandoffReader rows carry the raw columns instead.
    */
   attribution: AttributionSchema.nullable().optional(),
+  expiring_credit: ExpiringCreditSchema.nullable().optional(),
   /**
    * NOT a handoffs column. Presented on a turn created by
    * POST /conversations/:id/turns from its creation-time

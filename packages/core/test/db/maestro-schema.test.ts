@@ -67,6 +67,7 @@ test("maestro schema migrates to version 14 and stays idempotent", () => {
     "attribution_run",
     "idempotency_key",
     "idempotency_request_hash",
+    "expiring_credit",
   ]);
 
   const taskEventCols = db

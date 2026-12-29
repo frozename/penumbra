@@ -1051,3 +1051,63 @@ test("POST /maestro/sessions/adhoc with no ambient files an unconstrained task",
     daemon.stop();
   }
 });
+
+// An adhoc session started from inside a withheld dispatch files a withheld
+// task, and the chain orchestrateOneTask starts for it keeps the withhold.
+function adhocCredit(
+  daemon: ReturnType<typeof startTestDaemon>,
+  table: "tasks" | "handoffs",
+  id: string,
+): string | null | undefined {
+  const key = table === "tasks" ? "id" : "handoff_id";
+  return daemon.services.db
+    .query<
+      { expiring_credit: string | null },
+      [string]
+    >(`SELECT expiring_credit FROM ${table} WHERE ${key} = ?`)
+    .get(id)?.expiring_credit;
+}
+
+async function startAdhocUnder(
+  daemon: ReturnType<typeof startTestDaemon>,
+  ambientHandoffId: string | null,
+): Promise<{ chain_handoff_id: string; session: { task_id: string } }> {
+  const res = await daemon.fetch("/maestro/sessions/adhoc", {
+    method: "POST",
+    headers: authHeaders(daemon.token, {
+      "content-type": "application/json",
+      ...(ambientHandoffId === null ? {} : { "x-penumbra-handoff-id": ambientHandoffId }),
+    }),
+    body: JSON.stringify({
+      message: "summarize the release",
+      agent_id: "acp-fixture-worker",
+      wall_clock_budget_ms: 600_000,
+      cost_budget_cents: 50,
+      sub_dispatch_budget: 5,
+      project_id: "proj-alpha",
+    }),
+  });
+  expect(res.status).toBe(201);
+  return (await res.json()) as { chain_handoff_id: string; session: { task_id: string } };
+}
+
+test("POST /maestro/sessions/adhoc inside a withheld dispatch keeps the expiring-credit withhold", async () => {
+  const daemon = startTestDaemon();
+  try {
+    setMaestroAgents(daemon, [{ name: "acp-fixture-worker", maestro_capable: true }]);
+    const ambient = await startAdhocUnder(daemon, null);
+    daemon.services.db
+      .query("UPDATE handoffs SET expiring_credit = 'withhold' WHERE handoff_id = ?")
+      .run(ambient.chain_handoff_id);
+
+    const nested = await startAdhocUnder(daemon, ambient.chain_handoff_id);
+    expect(adhocCredit(daemon, "tasks", nested.session.task_id)).toBe("withhold");
+    expect(adhocCredit(daemon, "handoffs", nested.chain_handoff_id)).toBe("withhold");
+
+    const unwithheld = await startAdhocUnder(daemon, null);
+    expect(adhocCredit(daemon, "tasks", unwithheld.session.task_id)).toBeNull();
+    expect(adhocCredit(daemon, "handoffs", unwithheld.chain_handoff_id)).toBeNull();
+  } finally {
+    daemon.stop();
+  }
+});

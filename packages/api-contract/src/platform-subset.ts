@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import { AttributionSchema, StartIdempotencyModeSchema } from "./attribution.js";
 import { ConversationTurnContinuationSchema } from "./conversation-turns.js";
+import { ExpiringCreditSchema } from "./expiring-credit.js";
 import { HandoffStatusSchema } from "./handoffs.js";
 import { type ContractFeature, HealthBuildSchema, HealthContractSchema } from "./health.js";
 import { TaskKindSchema, TaskStatusSchema } from "./tasks.js";
@@ -21,6 +22,7 @@ const PlatformHealthSchema = z
         attribution: z.boolean(),
         start_idempotency: StartIdempotencyModeSchema,
         chain_continue: z.boolean(),
+        expiring_credit_withhold: z.boolean(),
       })
       .loose(),
     contract: HealthContractSchema,
@@ -73,6 +75,7 @@ const PlatformHandoffGetSchema = z
         resolved_at: z.string().nullable(),
         error_message: z.string().nullable(),
         attribution: AttributionSchema,
+        expiring_credit: ExpiringCreditSchema.nullable(),
       })
       .loose(),
   })
@@ -158,7 +161,7 @@ export const PLATFORM_SUBSET: readonly PlatformRoute[] = [
     method: "GET",
     path: "/handoffs/:id",
     status: 200,
-    features: ["attribution"],
+    features: ["attribution", "expiring_credit_withhold"],
     fixture: "handoffs-get.json",
     schema: PlatformHandoffGetSchema,
   },
