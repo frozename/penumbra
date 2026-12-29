@@ -3,6 +3,10 @@ import type { Services } from "@penumbra/core";
 import { closeLane, ORPHAN_SWEEPER_REASON_PREFIX } from "@penumbra/core";
 
 import {
+  type OnDemandReviewCursor,
+  runOnDemandReviewFinalize,
+} from "./on-demand-review-finalize.js";
+import {
   type ReviewSweepCursor,
   runPostImplementationReviewSweep,
 } from "./post-implementation-review.js";
@@ -209,6 +213,7 @@ export function startOrphanLanesSweeper(
   const nonTrivialGraceMs = services.settings.laneOrphanSweeperNonTrivialGraceMinutes * 60_000;
   const controller = new AbortController();
   const cursor: ReviewSweepCursor = { completed: "", pending: new Map() };
+  const onDemandCursor: OnDemandReviewCursor = { completed: "" };
   let running = false;
   const timer = setInterval(() => {
     try {
@@ -219,6 +224,7 @@ export function startOrphanLanesSweeper(
     if (running) return;
     running = true;
     void runPostImplementationReviewSweep(services, controller.signal, cursor)
+      .then(() => runOnDemandReviewFinalize(services, controller.signal, onDemandCursor))
       .catch((err: unknown) => {
         if (!controller.signal.aborted) {
           services.log.warn({ err: String(err) }, "post-implementation review sweep failed");

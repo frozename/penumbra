@@ -94,7 +94,7 @@ describe("PLATFORM_SUBSET", () => {
     expect(CONTRACT_FEATURES.filter((feature) => !gated.has(feature))).toEqual([]);
   });
 
-  test("covers the handshake, the start routes, the follow-up turn and their reads", () => {
+  test("covers the handshake, the start routes, the follow-up turn, the review request and their reads", () => {
     expect(PLATFORM_SUBSET.map((r) => `${r.id} ${r.method} ${r.path} ${String(r.status)}`)).toEqual(
       [
         "health GET /health 200",
@@ -109,6 +109,8 @@ describe("PLATFORM_SUBSET", () => {
         "tasks.get GET /tasks/:id 200",
         "maestro.sessions.adhoc POST /maestro/sessions/adhoc 201",
         "maestro.sessions.adhoc.replay POST /maestro/sessions/adhoc 200",
+        "reviews.create POST /reviews 201",
+        "reviews.create.replay POST /reviews 200",
       ],
     );
   });

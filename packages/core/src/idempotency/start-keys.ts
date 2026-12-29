@@ -17,6 +17,7 @@ export type StartRoute =
   | "chains.start"
   | "conversations.turns"
   | "maestro.sessions.adhoc"
+  | "reviews"
   | "tasks.file";
 
 export interface StartIdempotencyClaim {

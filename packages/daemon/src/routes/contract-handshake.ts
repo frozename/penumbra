@@ -10,6 +10,7 @@ export interface ContractHandshakeSettings {
   readonly startAttribution: boolean;
   readonly startIdempotency: StartIdempotencyMode;
   readonly chainContinue: boolean;
+  readonly onDemandReview: boolean;
 }
 
 /**
@@ -28,5 +29,7 @@ export function contractHandshake(settings: ContractHandshakeSettings): HealthCo
   features.push("expiring_credit_withhold");
   // No flag: every start honours isolation_requirement (#713).
   features.push("isolation_requirement");
+  // POST /reviews takes isolation_requirement whenever it is served.
+  if (settings.onDemandReview) features.push("on_demand_review", "on_demand_review_isolation");
   return { version: API_CONTRACT_VERSION, features };
 }

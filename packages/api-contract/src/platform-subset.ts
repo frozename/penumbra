@@ -5,6 +5,7 @@ import { ConversationTurnContinuationSchema } from "./conversation-turns.js";
 import { ExpiringCreditSchema } from "./expiring-credit.js";
 import { HandoffStatusSchema } from "./handoffs.js";
 import { type ContractFeature, HealthBuildSchema, HealthContractSchema } from "./health.js";
+import { OnDemandReviewResponseSchema } from "./reviews.js";
 import { TaskKindSchema, TaskStatusSchema } from "./tasks.js";
 
 // The response fields the platform adapter reads, route by route. Every field
@@ -24,6 +25,8 @@ const PlatformHealthSchema = z
         chain_continue: z.boolean(),
         expiring_credit_withhold: z.boolean(),
         isolation_requirement: z.boolean(),
+        on_demand_review: z.boolean(),
+        on_demand_review_isolation: z.boolean(),
       })
       .loose(),
     contract: HealthContractSchema,
@@ -104,6 +107,8 @@ const PlatformAdhocSessionSchema = z
     session: z.object({ task_id: z.string().min(1), chain_handoff_id: z.string().min(1) }).loose(),
   })
   .loose();
+
+const PlatformReviewRequestSchema = OnDemandReviewResponseSchema.loose();
 
 const Replay = { idempotent: z.literal(true) };
 
@@ -228,6 +233,24 @@ export const PLATFORM_SUBSET: readonly PlatformRoute[] = [
     features: ["start_idempotency"],
     fixture: "maestro-sessions-adhoc-replay.json",
     schema: PlatformAdhocSessionSchema.extend(Replay),
+  },
+  {
+    id: "reviews.create",
+    method: "POST",
+    path: "/reviews",
+    status: 201,
+    features: ["on_demand_review", "on_demand_review_isolation"],
+    fixture: "reviews-create.json",
+    schema: PlatformReviewRequestSchema,
+  },
+  {
+    id: "reviews.create.replay",
+    method: "POST",
+    path: "/reviews",
+    status: 200,
+    features: ["on_demand_review"],
+    fixture: "reviews-create-replay.json",
+    schema: PlatformReviewRequestSchema.extend(Replay),
   },
 ];
 

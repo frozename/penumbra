@@ -135,7 +135,13 @@ describe("platform subset", () => {
     expect(
       health?.schema.safeParse({
         ...body,
-        features: { ...body.features, expiring_credit_withhold: true, isolation_requirement: true },
+        features: {
+          ...body.features,
+          expiring_credit_withhold: true,
+          isolation_requirement: true,
+          on_demand_review: false,
+          on_demand_review_isolation: false,
+        },
       }).success,
     ).toBe(true);
   });
