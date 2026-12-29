@@ -45,7 +45,7 @@ test("/health has no contract block while PENUMBRA_CONTRACT_HANDSHAKE is unset o
 test("/health lists only the always-on features while the start flags are off", async () => {
   const body = await health(false, { PENUMBRA_CONTRACT_HANDSHAKE: "1" });
   expect(body.features?.expiring_credit_withhold).toBe(true);
-  expect(body.features?.["isolation_requirement"]).toBe(true);
+  expect(body.features?.isolation_requirement).toBe(true);
   expect(body.contract).toEqual({
     version: API_CONTRACT_VERSION,
     features: ["expiring_credit_withhold", "isolation_requirement"],
