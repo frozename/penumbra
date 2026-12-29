@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 
+import { EXPIRING_CREDIT_ADDITIVE_COLUMNS } from "../expiring-credit/index.js";
 import { ATTRIBUTION_ADDITIVE_COLUMNS, ensureAttributionIndexes } from "./attribution-columns.js";
 import { ensureControlPlaneIndexes } from "./control-plane-indexes.js";
 import {
@@ -1151,6 +1152,7 @@ const HANDOFFS_ADDITIVE_COLUMNS: [string, string][] = [
   ["cwd_override", "TEXT"],
   ...ATTRIBUTION_ADDITIVE_COLUMNS,
   ...HANDOFFS_IDEMPOTENCY_COLUMNS,
+  ...EXPIRING_CREDIT_ADDITIVE_COLUMNS,
 ];
 
 const TASKS_ADDITIVE_COLUMNS: [string, string][] = [
@@ -1163,6 +1165,7 @@ const TASKS_ADDITIVE_COLUMNS: [string, string][] = [
   ["gh_create_error", "TEXT"],
   ...ATTRIBUTION_ADDITIVE_COLUMNS,
   ...TASKS_IDEMPOTENCY_COLUMNS,
+  ...EXPIRING_CREDIT_ADDITIVE_COLUMNS,
 ];
 
 const AGENT_PERFORMANCE_ADDITIVE_COLUMNS: [string, string][] = [

@@ -23,6 +23,7 @@ test("/health reports features.attribution false while PENUMBRA_START_ATTRIBUTIO
     attribution: false,
     start_idempotency: "off",
     chain_continue: false,
+    expiring_credit_withhold: true,
   });
 });
 
@@ -31,6 +32,7 @@ test("/health reports features.attribution true once PENUMBRA_START_ATTRIBUTION=
     attribution: true,
     start_idempotency: "off",
     chain_continue: false,
+    expiring_credit_withhold: true,
   });
 });
 
@@ -41,6 +43,7 @@ test("/health reports features.start_idempotency as PENUMBRA_START_IDEMPOTENCY s
       attribution: false,
       start_idempotency: mode,
       chain_continue: false,
+      expiring_credit_withhold: true,
     });
   }
 });
@@ -50,5 +53,14 @@ test("/health reports features.chain_continue once PENUMBRA_CHAIN_CONTINUE_ENABL
     attribution: false,
     start_idempotency: "off",
     chain_continue: true,
+    expiring_credit_withhold: true,
   });
+});
+
+test("/health always reports features.expiring_credit_withhold: starts accept the withhold field", async () => {
+  for (const flag of [false, true]) {
+    daemon?.stop();
+    const reported = (await features(flag)) as Record<string, unknown>;
+    expect(reported["expiring_credit_withhold"]).toBe(true);
+  }
 });

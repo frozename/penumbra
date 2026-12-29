@@ -8,10 +8,11 @@
   "features": {
     "attribution": true,
     "start_idempotency": "on",
-    "chain_continue": true
+    "chain_continue": true,
+    "expiring_credit_withhold": true
   },
   "contract": {
-    "version": "0.4.0",
-    "features": ["attribution", "start_idempotency", "chain_continue"]
+    "version": "0.5.0",
+    "features": ["attribution", "start_idempotency", "chain_continue", "expiring_credit_withhold"]
   }
 }

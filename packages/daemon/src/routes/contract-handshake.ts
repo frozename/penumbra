@@ -24,5 +24,7 @@ export function contractHandshake(settings: ContractHandshakeSettings): HealthCo
   if (settings.startAttribution) features.push("attribution");
   if (settings.startIdempotency === "on") features.push("start_idempotency");
   if (settings.chainContinue) features.push("chain_continue");
+  // No flag: every start and orchestrate task filing accepts the withhold.
+  features.push("expiring_credit_withhold");
   return { version: API_CONTRACT_VERSION, features };
 }

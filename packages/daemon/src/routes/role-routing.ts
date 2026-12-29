@@ -324,6 +324,9 @@ export function resolveSingleRoute(
   taskType?: AgentTaskType,
   hints?: RouterRoutingHints,
   projectId = hints?.projectId,
+  // A chain hop passes no hints (that would engage the task router) but must
+  // still honour its chain's expiring-credit withhold.
+  creditWithheld = hints?.expiringCreditWithheld,
 ): RoleRoute | null {
   const agentRouting = services.agentRouting;
   if (!agentRouting) return null;
@@ -360,7 +363,7 @@ export function resolveSingleRoute(
       taskType: resolvedTaskType,
       candidates: agents.map((agent) => agent.name),
       localOnly: hints?.localOnly,
-      withheldReason: hints?.expiringCreditWithheld,
+      withheldReason: creditWithheld,
     },
     activeBiases,
   );

@@ -17,6 +17,8 @@ export const HealthFeaturesSchema = z
     start_idempotency: StartIdempotencyModeSchema.optional(),
     // POST /conversations/:id/turns is served (PENUMBRA_CHAIN_CONTINUE_ENABLED).
     chain_continue: z.boolean().optional(),
+    // Starts and task filings accept expiring_credit: "withhold".
+    expiring_credit_withhold: z.boolean().optional(),
   })
   .loose();
 export type HealthFeatures = z.infer<typeof HealthFeaturesSchema>;
@@ -39,7 +41,12 @@ export const ContractVersionSchema = z.string().regex(/^\d+\.\d+\.\d+$/);
 
 // Contract features a client can gate on. The names are the keys of the
 // /health features block; the daemon lists one only while it is fully on.
-export const CONTRACT_FEATURES = ["attribution", "start_idempotency", "chain_continue"] as const;
+export const CONTRACT_FEATURES = [
+  "attribution",
+  "start_idempotency",
+  "chain_continue",
+  "expiring_credit_withhold",
+] as const;
 export const ContractFeatureSchema = z.enum(CONTRACT_FEATURES);
 export type ContractFeature = z.infer<typeof ContractFeatureSchema>;
 

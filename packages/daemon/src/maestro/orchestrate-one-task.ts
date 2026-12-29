@@ -19,6 +19,7 @@ import {
   TaskNotFound,
 } from "@penumbra/core";
 
+import { taskExpiringCreditField } from "../routes/expiring-credit-withhold.js";
 import { withAmbientIsolationRequirement } from "../routes/isolation-requirement.js";
 import { taskAttributionField } from "../routes/start-attribution.js";
 
@@ -395,6 +396,7 @@ export async function orchestrateOneTask(
           dispatch_kind: "orchestrate",
           // #714: the chain inherits the board task's caller attribution.
           ...taskAttributionField(opts.db, taskId),
+          ...taskExpiringCreditField(opts.db, taskId),
         },
         ambientRequirement,
       ),

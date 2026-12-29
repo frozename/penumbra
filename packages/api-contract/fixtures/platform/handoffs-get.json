@@ -16,6 +16,7 @@
       "run": "run_01",
       "task": "tsk_01",
       "attempt": "att_01"
-    }
+    },
+    "expiring_credit": "withhold"
   }
 }
