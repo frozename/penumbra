@@ -38,7 +38,7 @@ describe("POST /reviews request", () => {
     const body = {
       implementer_handoff: "h-1",
       target: { base: BASE, head: HEAD },
-      isolation_requirement: "t1_required",
+      isolation_requirement: "t1_required" as const,
     };
     expect(OnDemandReviewRequestSchema.parse(body)).toEqual(body);
     expect(
