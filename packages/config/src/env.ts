@@ -845,6 +845,12 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
     description:
       "Serve POST /conversations/:id/turns when set to 1: a follow-up turn on a conversation whose handoffs are all terminal, resuming the prior ACP agent session where the agent supports session/load and otherwise replaying the earlier turns into a fresh session. At 0 the route answers 404.",
   },
+  PENUMBRA_ON_DEMAND_REVIEW: {
+    schema: z.enum(["0", "1"]),
+    default: "0",
+    description:
+      "Serve POST /reviews when set to 1: an independent read-only review of one completed implementer handoff, started on request through the post-implementation review path and closed from the reviewer's structured verdict. At 0 the route answers 404.",
+  },
   PENUMBRA_CONTRACT_HANDSHAKE: {
     schema: z.enum(["0", "1"]),
     default: "0",

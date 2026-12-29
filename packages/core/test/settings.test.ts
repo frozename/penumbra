@@ -131,6 +131,19 @@ test("follow-up turns are off by default and only PENUMBRA_CHAIN_CONTINUE_ENABLE
   expect(warnings).toEqual(["invalid PENUMBRA_CHAIN_CONTINUE_ENABLED=yes, using default"]);
 });
 
+test("on-demand reviews are off by default and only PENUMBRA_ON_DEMAND_REVIEW=1 turns them on", () => {
+  expect(SettingsDefaults.build({ env: {}, input: {} }).onDemandReview).toBe(false);
+  expect(
+    SettingsDefaults.build({ env: { PENUMBRA_ON_DEMAND_REVIEW: "1" }, input: {} }).onDemandReview,
+  ).toBe(true);
+  const { settings, warnings } = SettingsDefaults.buildWithWarnings({
+    env: { PENUMBRA_ON_DEMAND_REVIEW: "true" },
+    input: {},
+  });
+  expect(settings.onDemandReview).toBe(false);
+  expect(warnings).toEqual(["invalid PENUMBRA_ON_DEMAND_REVIEW=true, using default"]);
+});
+
 test("the contract handshake is off by default and only PENUMBRA_CONTRACT_HANDSHAKE=1 turns it on", () => {
   expect(SettingsDefaults.build({ env: {}, input: {} }).contractHandshake).toBe(false);
   expect(
