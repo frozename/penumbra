@@ -12,8 +12,14 @@ With the flag on, `GET /health` adds one block:
 ```json
 {
   "contract": {
-    "version": "0.5.0",
-    "features": ["attribution", "start_idempotency", "chain_continue", "expiring_credit_withhold"]
+    "version": "0.6.0",
+    "features": [
+      "attribution",
+      "start_idempotency",
+      "chain_continue",
+      "expiring_credit_withhold",
+      "isolation_requirement"
+    ]
   }
 }
 ```
@@ -28,6 +34,7 @@ With the flag on, `GET /health` adds one block:
   | `start_idempotency` | `PENUMBRA_START_IDEMPOTENCY=on` (not `shadow`: shadow stores keys but never replays) |
   | `chain_continue` | `PENUMBRA_CHAIN_CONTINUE_ENABLED=1` (`POST /conversations/:id/turns`, `docs/operations/conversation-turns.md`) |
   | `expiring_credit_withhold` | Always: starts and orchestrate task filings accept `expiring_credit: "withhold"` (`docs/router/prefer-expiring-credit.md`) |
+  | `isolation_requirement` | Always: `POST /chains/start` honours `isolation_requirement: "none" \| "t1_required"` and `POST /tasks` its raise-only `isolation_requirement_raise` (copied to every hop and child, never lowered) |
 
   The list is open. A client ignores names it does not know, and treats a
   name that is missing as off.
@@ -84,6 +91,8 @@ The subset is first published at `0.4.0`, the version that added
 version before the handshake, so `0.4.0` is the first one a client can see.
 `0.5.0` adds `expiring_credit_withhold`: `features.expiring_credit_withhold`
 on `/health` and the stored `expiring_credit` on `GET /handoffs/:id`.
+`0.6.0` adds `isolation_requirement`: `features.isolation_requirement` on
+`/health`, and `POST /chains/start` lists it among the features it needs.
 To change the subset on purpose, bump `API_CONTRACT_VERSION`, update the
 fixtures, and regenerate the manifest:
 
@@ -110,14 +119,15 @@ export ROOT="${PENUMBRA_STORAGE_ROOT:?set the storage root}"
 PORT=$(cat "$ROOT/port")
 curl -fsS "http://localhost:$PORT/health" | jq '{features, contract}'
 # {"features": {"attribution": false, "start_idempotency": "off", "chain_continue": false,
-#               "expiring_credit_withhold": true},
-#  "contract": {"version": "0.5.0", "features": ["expiring_credit_withhold"]}}
+#               "expiring_credit_withhold": true, "isolation_requirement": true},
+#  "contract": {"version": "0.6.0",
+#               "features": ["expiring_credit_withhold", "isolation_requirement"]}}
 ```
 
 `contract.features` lists `attribution` only while `features.attribution` is
 `true`, `start_idempotency` only while `features.start_idempotency` is
 `"on"`, and `chain_continue` only while `features.chain_continue` is `true`.
-`expiring_credit_withhold` is always listed.
+`expiring_credit_withhold` and `isolation_requirement` are always listed.
 With the flag at `0` the `contract` key is absent.
 
 ## Rollback

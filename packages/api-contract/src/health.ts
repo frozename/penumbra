@@ -19,6 +19,8 @@ export const HealthFeaturesSchema = z
     chain_continue: z.boolean().optional(),
     // Starts and task filings accept expiring_credit: "withhold".
     expiring_credit_withhold: z.boolean().optional(),
+    // Starts honour isolation_requirement (and task filings its raise).
+    isolation_requirement: z.boolean().optional(),
   })
   .loose();
 export type HealthFeatures = z.infer<typeof HealthFeaturesSchema>;
@@ -46,6 +48,7 @@ export const CONTRACT_FEATURES = [
   "start_idempotency",
   "chain_continue",
   "expiring_credit_withhold",
+  "isolation_requirement",
 ] as const;
 export const ContractFeatureSchema = z.enum(CONTRACT_FEATURES);
 export type ContractFeature = z.infer<typeof ContractFeatureSchema>;

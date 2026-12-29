@@ -9,10 +9,17 @@
     "attribution": true,
     "start_idempotency": "on",
     "chain_continue": true,
-    "expiring_credit_withhold": true
+    "expiring_credit_withhold": true,
+    "isolation_requirement": true
   },
   "contract": {
-    "version": "0.5.0",
-    "features": ["attribution", "start_idempotency", "chain_continue", "expiring_credit_withhold"]
+    "version": "0.6.0",
+    "features": [
+      "attribution",
+      "start_idempotency",
+      "chain_continue",
+      "expiring_credit_withhold",
+      "isolation_requirement"
+    ]
   }
 }

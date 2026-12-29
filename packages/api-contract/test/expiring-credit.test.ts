@@ -114,8 +114,9 @@ describe("expiring_credit_withhold contract feature", () => {
 });
 
 describe("platform subset", () => {
-  test("the contract version moves to 0.5.0 with the credit withhold", () => {
-    expect(API_CONTRACT_VERSION).toBe("0.5.0");
+  test("the contract version is at least 0.5.0, the version that added the credit withhold", () => {
+    const [major = 0, minor = 0] = API_CONTRACT_VERSION.split(".").map(Number);
+    expect(major > 0 || minor >= 5).toBe(true);
   });
 
   test("the /health subset requires features.expiring_credit_withhold", () => {
@@ -134,7 +135,7 @@ describe("platform subset", () => {
     expect(
       health?.schema.safeParse({
         ...body,
-        features: { ...body.features, expiring_credit_withhold: true },
+        features: { ...body.features, expiring_credit_withhold: true, isolation_requirement: true },
       }).success,
     ).toBe(true);
   });
