@@ -66,6 +66,7 @@ A seat in an eligible pool is boosted only when all of the following hold:
 - for an editing route (role `executor` or `implementer`, or task type `implement_small`, `implement_substantial`, `docs_mechanical`, `debug_diagnose` or `smoke_test`), it can write files: `options.fsWriteTextFile` is `true` and its adapter is not text-only;
 - the request is not local-only;
 - the request is not a retry under a parent handoff that the provider's classifier declined;
+- the caller did not withhold the preference for the chain (see below);
 - new work would not queue behind work already running (see below).
 
 The boost reaches the scorer as an agent boost bias, the same mechanism as `routing_bias_set`. Scores remain clamped to the usual range. Like a manual boost, it only changes the order of seats that already have ranked local history.
@@ -82,6 +83,19 @@ A boost is withheld when:
 - a concurrency cap over the seat (its `capacity_group`, its own `max_in_flight`, or its provider's `max_in_flight` in quotas) is already full, counting queued and starting work, even when a seat outside the pool fills it.
 
 A withheld boost is not an exclusion. The seat is still ranked on its own history; it simply gets no credit preference until the work ends.
+
+### Withheld by the caller
+
+A caller can withhold the preference for one chain by sending `expiring_credit: "withhold"` on `POST /chains/start` (also the MCP `chain_start` tool) or on an orchestrate `POST /tasks` filing. That chain's role routes then rank as with the policy off: every boost the route would have applied is withheld, and a recorded routing decision carries a `<seat>.expiring_credit_withheld` factor with the reason `caller withheld: project policy`. `"withhold"` is the only value. Any other value is refused with 400, so the field can only withhold; it never adds a seat, a pool, a boost or a role. A request without it routes exactly as before.
+
+The withhold is stored on the handoff (the `expiring_credit` column, presented on `GET /handoffs/:id`) and on the task, and every later hop keeps it:
+
+- a chain hop (`POST /handoffs`) under a withheld parent, or in a conversation where any hop is withheld;
+- a chain start with a withheld `parent_handoff_id` (a retry or a child dispatch), or a later start in the same `conversation_id`;
+- a chain start or task filing made from inside a withheld dispatch (the ambient `x-penumbra-handoff-id` header the MCP server sends);
+- the chain an orchestrate task starts, on every dispatch or re-dispatch of the task, and a child task filed under it.
+
+No request can clear it. `GET /health` reports `features.expiring_credit_withhold: true`, and the contract handshake lists `expiring_credit_withhold`, on every daemon that accepts the field.
 
 ## Turning it on
 
@@ -100,7 +114,7 @@ A new `routing.yaml` key needs a daemon built from a source revision that knows 
 
 `GET /routing/credit-policy` returns the evaluated view. It reports `mode`, whether the policy is `active`, the snapshot freshness and, for each pool, the reason, boost, cutoff, projection and per-seat eligibility. Seats that cannot be boosted carry `excluded_reason` `unknown_seat`, `paid_seat` or `no_capable_role`. `hand_set_boosts` lists active agent-scoped boost biases on pool seats, each with its pool, weight and expiry. Provider-scoped biases are not listed. The route returns `mode: off`, no pools and no hand-set boosts when the policy is disabled. The view is per pool; it does not show per-route withholding for running work.
 
-When the task router records a routing decision, a boosted route adds a `<seat>.expiring_credit` factor, a reason on each boosted alternative and an explanation naming the pool, boost and cutoff. A withheld boost adds a `<seat>.expiring_credit_withheld` factor and alternative reason that name the pool and why: the count of running, queued or starting work, the full cap, or a classifier-declined parent. When a pool's credit is unknown and one of its seats could have been boosted on this route, the decision carries a `credit_status_unknown` factor naming the cause (`missing`, `invalid`, `stale`, `future_dated` or `pool_not_reported`) and those pools. Routes that no pool seat could take carry no credit factors. With the task router off, no routing decision row is written. Use `GET /routing/credit-policy` instead.
+When the task router records a routing decision, a boosted route adds a `<seat>.expiring_credit` factor, a reason on each boosted alternative and an explanation naming the pool, boost and cutoff. A withheld boost adds a `<seat>.expiring_credit_withheld` factor and alternative reason that name the pool and why: the count of running, queued or starting work, the full cap, a classifier-declined parent, or the caller's withhold. When a pool's credit is unknown and one of its seats could have been boosted on this route, the decision carries a `credit_status_unknown` factor naming the cause (`missing`, `invalid`, `stale`, `future_dated` or `pool_not_reported`) and those pools. Routes that no pool seat could take carry no credit factors. With the task router off, no routing decision row is written. Use `GET /routing/credit-policy` instead.
 
 ## Limitations
 
