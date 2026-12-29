@@ -141,7 +141,8 @@ export type FileTaskInput = z.infer<typeof FileTaskInputSchema>;
 // attribution-free, so the MCP task_file tool surface is unchanged.
 export const FileTaskRequestSchema = FileTaskInputSchema.extend({
   attribution: AttributionSchema.optional(),
-  // Stored with the task; the chain an orchestrate task starts carries it.
+  // Accepted and stored on any task kind; only an orchestrate task's dispatch
+  // uses it: the chain it starts carries the withhold.
   expiring_credit: ExpiringCreditSchema.optional(),
 });
 export type FileTaskRequest = z.infer<typeof FileTaskRequestSchema>;

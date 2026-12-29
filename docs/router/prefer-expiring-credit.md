@@ -86,13 +86,13 @@ A withheld boost is not an exclusion. The seat is still ranked on its own histor
 
 ### Withheld by the caller
 
-A caller can withhold the preference for one chain by sending `expiring_credit: "withhold"` on `POST /chains/start` (also the MCP `chain_start` tool) or on an orchestrate `POST /tasks` filing. That chain's role routes then rank as with the policy off: every boost the route would have applied is withheld, and a recorded routing decision carries a `<seat>.expiring_credit_withheld` factor with the reason `caller withheld: project policy`. `"withhold"` is the only value. Any other value is refused with 400, so the field can only withhold; it never adds a seat, a pool, a boost or a role. A request without it routes exactly as before.
+A caller can withhold the preference for one chain by sending `expiring_credit: "withhold"` on `POST /chains/start` (also the MCP `chain_start` tool) or on a `POST /tasks` filing. A task filing of any kind accepts and stores the field, but only an orchestrate task's dispatch routes through the policy, so it is the only kind it changes. That chain's role routes then rank as with the policy off: every boost the route would have applied is withheld, and a recorded routing decision carries a `<seat>.expiring_credit_withheld` factor with the reason `caller withheld: project policy`. `"withhold"` is the only value. Any other value is refused with 400, so the field can only withhold; it never adds a seat, a pool, a boost or a role. A request without it routes exactly as before.
 
-The withhold is stored on the handoff (the `expiring_credit` column, presented on `GET /handoffs/:id`) and on the task, and every later hop keeps it:
+The withhold is stored on the handoff (the `expiring_credit` column, presented on `GET /handoffs/:id`), on the task and on a plan, and every later hop keeps it:
 
 - a chain hop (`POST /handoffs`) under a withheld parent, or in a conversation where any hop is withheld;
 - a chain start with a withheld `parent_handoff_id` (a retry or a child dispatch), or a later start in the same `conversation_id`;
-- a chain start or task filing made from inside a withheld dispatch (the ambient `x-penumbra-handoff-id` header the MCP server sends);
+- a dispatch made from inside a withheld dispatch, named by the ambient `x-penumbra-handoff-id` header the MCP server sends: a `POST /chains/start`, a `POST /tasks` filing, every chain a `workflow_run` workflow starts, an ad-hoc maestro session's task and chain, and every task a `plan_start` plan fires (the plan row stores the withhold until the sweeper files them);
 - the chain an orchestrate task starts, on every dispatch or re-dispatch of the task, and a child task filed under it.
 
 No request can clear it. `GET /health` reports `features.expiring_credit_withhold: true`, and the contract handshake lists `expiring_credit_withhold`, on every daemon that accepts the field.
@@ -121,6 +121,8 @@ When the task router records a routing decision, a boosted route adds a `<seat>.
 - Seats without ranked local history for the role gain nothing from the boost.
 - Chain-start fallback selection after a failed first attempt is not boosted. The fallback still never picks a seat outside its project allowlist.
 - A retry under a parent the provider's classifier declined is routed without any boost, exactly as with the policy off. Otherwise a boost could put it on a project-scoped seat that the decline fallback must then leave, and chain start would refuse it with `scoped_fallback_denied`. An exact dispatch to a scoped seat is still refused that way, with the policy on or off.
+- A withheld chain start still reserves a slot on the seat it routes to. A withheld dispatch that lands on a pool seat by its own ranking therefore counts in that pool's queue view, as a classifier-declined retry does, which only makes other routes more conservative.
+- The caller's withhold follows the ambient `x-penumbra-handoff-id` header and the stored lineage (parent handoff, conversation, parent task, plan). A worker token that sends no header is not matched to the dispatches it holds, unlike the isolation requirement.
 - Slot reservations live in the daemon process and cover chain starts only. A handoff created as a chain hop is written in the same step as its route, so it needs none; it counts once it is approved.
 - The policy does not write the snapshot, and no publisher ships yet. A stale or missing snapshot turns the policy into a no-op.
 - The policy does not clear hand-set biases itself. It lists them under `hand_set_boosts`.
