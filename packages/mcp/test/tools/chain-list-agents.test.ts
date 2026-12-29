@@ -87,3 +87,25 @@ test("chain_list_agents documents the per-seat classification fields (#771)", ()
     expect(description).toContain(field);
   }
 });
+
+test("chainListAgentsHandler passes each seat's scope, text-only and tool-allowlist flags through unchanged", async () => {
+  type ChainAgentsList = Awaited<ReturnType<ListChainAgentsFn>>;
+  const listed: ChainAgentsList = {
+    agents: [
+      { name: "a", project_scope: "ambient", text_only: true, tool_allowlist_empty: true },
+      { name: "b", project_scope: "scoped", text_only: false, tool_allowlist_empty: false },
+    ],
+  };
+  const listChainAgents = mock<ListChainAgentsFn>(() => Promise.resolve(listed));
+  const res = await chainListAgentsHandler(fakeDaemon({ listChainAgents }))({});
+  const text = res.content[0]?.text;
+  if (typeof text !== "string") throw new Error("expected text content");
+  expect(JSON.parse(text)).toEqual(listed);
+});
+
+test("chain_list_agents documents the seat scope, text-only and tool-allowlist flags", () => {
+  const description = TOOL_REGISTRY.chain_list_agents?.descriptor.description ?? "";
+  for (const field of ["project_scope", "text_only", "tool_allowlist_empty"]) {
+    expect(description).toContain(field);
+  }
+});

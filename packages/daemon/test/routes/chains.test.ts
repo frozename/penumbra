@@ -3662,6 +3662,9 @@ test("GET /chains/agents adds each configured seat's pricing classification (#77
         subscription_provider: null,
         capacity_group: null,
         credit_pool: null,
+        project_scope: "ambient",
+        text_only: false,
+        tool_allowlist_empty: true,
       },
       {
         name: "included-seat",
@@ -3672,6 +3675,9 @@ test("GET /chains/agents adds each configured seat's pricing classification (#77
         subscription_provider: "anthropic",
         capacity_group: null,
         credit_pool: "pool-a",
+        project_scope: "ambient",
+        text_only: false,
+        tool_allowlist_empty: true,
       },
       {
         name: "sub-seat",
@@ -3682,6 +3688,9 @@ test("GET /chains/agents adds each configured seat's pricing classification (#77
         subscription_provider: "google",
         capacity_group: null,
         credit_pool: null,
+        project_scope: "ambient",
+        text_only: false,
+        tool_allowlist_empty: true,
       },
       {
         name: "paid-seat",
@@ -3692,6 +3701,9 @@ test("GET /chains/agents adds each configured seat's pricing classification (#77
         subscription_provider: null,
         capacity_group: null,
         credit_pool: null,
+        project_scope: "ambient",
+        text_only: false,
+        tool_allowlist_empty: true,
       },
       {
         name: "grouped-seat",
@@ -3702,6 +3714,9 @@ test("GET /chains/agents adds each configured seat's pricing classification (#77
         subscription_provider: null,
         capacity_group: "group-a",
         credit_pool: null,
+        project_scope: "ambient",
+        text_only: false,
+        tool_allowlist_empty: true,
       },
       { name: "registry-only" },
     ],
@@ -3735,6 +3750,9 @@ test("GET /chains/agents keeps health unchanged next to the classification (#771
     subscription_provider: null,
     capacity_group: null,
     credit_pool: null,
+    project_scope: "ambient",
+    text_only: false,
+    tool_allowlist_empty: true,
   });
   expect(body.agents[5]).toEqual({
     name: "registry-only",
@@ -3837,6 +3855,9 @@ test("GET /chains/agents never exposes secrets, endpoints, paths or caps (#771)"
         subscription_provider: "anthropic",
         capacity_group: "group-a",
         credit_pool: "pool-a",
+        project_scope: "ambient",
+        text_only: true,
+        tool_allowlist_empty: true,
       },
     ],
   });

@@ -103,6 +103,11 @@ export const ChainAgentSchema = z
     subscription_provider: z.string().nullable().optional(),
     capacity_group: z.string().nullable().optional(),
     credit_pool: z.string().nullable().optional(),
+    // "ambient" when the seat has no allowed_project_ids; the ids are never sent.
+    project_scope: z.enum(["ambient", "scoped"]).optional(),
+    text_only: z.boolean().optional(),
+    // True when the seat's allowed_tools is empty or absent; the names are never sent.
+    tool_allowlist_empty: z.boolean().optional(),
   })
   .loose();
 export type ChainAgent = z.infer<typeof ChainAgentSchema>;
