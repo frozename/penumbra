@@ -857,6 +857,12 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
     description:
       "Emit an artifact manifest at every attempt end the worker reports when set to 1: the files the attempt wrote or changed in its worktree, served by GET /handoffs/:id/artifact-manifest, with each listed file's bytes served by GET /handoffs/:id/artifact-blob?sha256=. At 0 nothing is emitted and both routes answer 409 feature_disabled.",
   },
+  PENUMBRA_CONTENT_REVIEW: {
+    schema: z.enum(["0", "1"]),
+    default: "0",
+    description:
+      "Let POST /reviews take a content target when set to 1, while PENUMBRA_ON_DEMAND_REVIEW and PENUMBRA_ARTIFACT_MANIFEST are also 1: one file the implementer handoff's artifact manifest lists, reviewed inline by a tool-free reviewer. Otherwise a content target is refused as an invalid body.",
+  },
   PENUMBRA_CONTRACT_HANDSHAKE: {
     schema: z.enum(["0", "1"]),
     default: "0",

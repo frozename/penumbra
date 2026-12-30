@@ -1,6 +1,8 @@
 import type { Attribution } from "@penumbra/api-contract";
 import type { Services } from "@penumbra/core";
 
+import { createHash } from "node:crypto";
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { manifestDigest } from "@src/services/artifact-manifest/rules.js";
@@ -39,4 +41,45 @@ export function seedStoredManifest(
     },
     workspace_root: join(services.storageRoot, "workspace"),
   });
+}
+
+/** Writes one file under `<dir>/workspace` and stores a manifest that lists it; returns its sha256. */
+export function storeListedFile(
+  services: Pick<Services, "storageRoot" | "clock">,
+  dir: string,
+  handoffId: string,
+  body: string,
+): string {
+  const workspace = join(dir, "workspace");
+  mkdirSync(join(workspace, "outputs"), { recursive: true });
+  writeFileSync(join(workspace, "outputs/table.csv"), body);
+  const sha256 = createHash("sha256").update(body).digest("hex");
+  const entries = [
+    {
+      path: "outputs/table.csv",
+      kind: "file" as const,
+      bytes: Buffer.byteLength(body),
+      sha256,
+      media_type: "text/csv",
+      declared_type: null,
+      produced_by_step: null,
+      source: "workspace" as const,
+    },
+  ];
+  writeStoredManifest(services.storageRoot, {
+    manifest: {
+      schema: "penumbra.artifact-manifest/v1",
+      handoff_id: handoffId,
+      attribution: null,
+      workspace_ref: { kind: "git", id: `agent/${handoffId}`, head_rev: "0".repeat(40) },
+      attempt_outcome: "completed",
+      emitted_at: services.clock().toISOString(),
+      manifest_digest: manifestDigest(entries),
+      entries,
+      truncated: false,
+      excluded: [],
+    },
+    workspace_root: realpathSync(workspace),
+  });
+  return sha256;
 }

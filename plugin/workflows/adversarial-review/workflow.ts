@@ -1,6 +1,7 @@
 import { agentEnforcesPermissionProfile } from "@penumbra/core";
 import {
   BINARY_BODY_PLACEHOLDER,
+  CONTENT_MODE_REVIEW_PREAMBLE,
   type RecallBundle,
   type WorkflowCtx,
   type WorkflowFn,
@@ -580,17 +581,7 @@ function renderPersonaPrompt(
   const commitsSection = useContent ? "" : `\n## Recent commits\n${commits}\n`;
   const priorFindingsSection = priorFindings ? `\n${priorFindings}\n` : "";
 
-  const contentModePreamble = useContent
-    ? `**Content-mode review** — The target below is a prose document, not a code diff.
-The DOCUMENT'S structure (numbering, evidence schema, scope, time anchors, prose
-quality) is **out of scope** for this review. Your job is to engage with the
-underlying problems the document describes, through your persona lens. If the
-document lists problems, evaluate which are real and how to prioritize them.
-If the document proposes a direction, evaluate that direction. Critique the
-substance, not the document.
-
-`
-    : "";
+  const contentModePreamble = useContent ? CONTENT_MODE_REVIEW_PREAMBLE : "";
 
   return `You are reviewing code as a ${persona.bias} reviewer.
 

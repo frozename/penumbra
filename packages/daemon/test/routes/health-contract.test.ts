@@ -102,6 +102,7 @@ test("/health lists every contract feature once every contract flag is fully on"
     PENUMBRA_CHAIN_CONTINUE_ENABLED: "1",
     PENUMBRA_ON_DEMAND_REVIEW: "1",
     PENUMBRA_ARTIFACT_MANIFEST: "1",
+    PENUMBRA_CONTENT_REVIEW: "1",
   });
   expect(body.contract).toEqual({
     version: API_CONTRACT_VERSION,
@@ -181,6 +182,8 @@ test("every flag combination sends its own features block and the contract it im
       PENUMBRA_CHAIN_CONTINUE_ENABLED: flag(chainContinue),
       PENUMBRA_ON_DEMAND_REVIEW: flag(onDemand),
       PENUMBRA_ARTIFACT_MANIFEST: flag(artifactManifest),
+      // On in every combination: it advertises only with the two flags it needs.
+      PENUMBRA_CONTENT_REVIEW: "1",
     });
     const features = featuresOf(body);
     expect({ combination, keys: Object.keys(features) }).toEqual({
@@ -200,6 +203,7 @@ test("every flag combination sends its own features block and the contract it im
         inference_scope: true,
         sandbox_lease_events: true,
         artifact_manifest: artifactManifest,
+        content_review: onDemand && artifactManifest,
       },
     });
     const on: Record<ContractFeature, boolean> = {
@@ -213,6 +217,7 @@ test("every flag combination sends its own features block and the contract it im
       inference_scope: true,
       sandbox_lease_events: true,
       artifact_manifest: artifactManifest,
+      content_review: onDemand && artifactManifest,
     };
     expect({ combination, contract: body.contract }).toEqual({
       combination,
@@ -234,4 +239,24 @@ test("/health lists artifact_manifest while PENUMBRA_ARTIFACT_MANIFEST=1 and nev
   const off = await health(false, { PENUMBRA_CONTRACT_HANDSHAKE: "1" });
   expect(featuresOf(off)["artifact_manifest"]).toBe(false);
   expect(off.contract?.features).not.toContain("artifact_manifest");
+});
+
+test("/health lists content_review only while the on-demand review, the artifact manifest and the content review flags are all 1", async () => {
+  const both = {
+    PENUMBRA_CONTRACT_HANDSHAKE: "1",
+    PENUMBRA_ON_DEMAND_REVIEW: "1",
+    PENUMBRA_ARTIFACT_MANIFEST: "1",
+  };
+  const on = await health(false, { ...both, PENUMBRA_CONTENT_REVIEW: "1" });
+  expect(featuresOf(on)["content_review"]).toBe(true);
+  expect(on.contract?.features).toContain("content_review");
+  for (const env of [
+    both,
+    { ...both, PENUMBRA_ON_DEMAND_REVIEW: "0", PENUMBRA_CONTENT_REVIEW: "1" },
+    { ...both, PENUMBRA_ARTIFACT_MANIFEST: "0", PENUMBRA_CONTENT_REVIEW: "1" },
+  ]) {
+    const off = await health(false, env);
+    expect({ env, value: featuresOf(off)["content_review"] }).toEqual({ env, value: false });
+    expect(off.contract?.features).not.toContain("content_review");
+  }
 });

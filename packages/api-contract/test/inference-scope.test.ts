@@ -33,6 +33,7 @@ const healthBody = {
     on_demand_review_isolation: true,
     sandbox_lease_events: true,
     artifact_manifest: true,
+    content_review: true,
   },
   contract: { version: API_CONTRACT_VERSION, features: [] },
 };
@@ -131,7 +132,12 @@ describe("platform subset", () => {
     const gated = PLATFORM_SUBSET.filter((route) => route.features.includes("inference_scope"))
       .map((route) => route.id)
       .toSorted();
-    expect(gated).toEqual(["chains.start", "reviews.create", "tasks.create"]);
+    expect(gated).toEqual([
+      "chains.start",
+      "reviews.create",
+      "reviews.create.content",
+      "tasks.create",
+    ]);
   });
 
   test("the /health subset requires features.inference_scope", () => {

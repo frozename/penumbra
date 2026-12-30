@@ -107,6 +107,69 @@ the lane finalize). The sweeper itself is unchanged.
 On a project with a configured reviewer the sweeper may start its own review
 first; a later request then answers `not_eligible` at step 2.
 
+## Content target (`PENUMBRA_CONTENT_REVIEW`)
+
+While `PENUMBRA_ON_DEMAND_REVIEW=1`, `PENUMBRA_ARTIFACT_MANIFEST=1` and
+`PENUMBRA_CONTENT_REVIEW=1` are all set, `POST /reviews` also takes one file
+an attempt produced as its target, named by the sha256 the implementer
+handoff's stored artifact manifest lists for it
+(`docs/operations/artifact-manifest.md`):
+
+```http
+POST /reviews
+Idempotency-Key: <required>
+{
+  "implementer_handoff": "<handoff id>",
+  "target": { "kind": "content", "sha256": "<64 lower-case hex>" },
+  "attribution": { ... },
+  "inference_scope": "local_only",
+  "isolation_requirement": "t1_required"
+}
+```
+
+The body is strict (`OnDemandContentReviewRequestSchema`). `attribution`,
+`inference_scope` and `isolation_requirement` behave exactly as for the patch
+target, and so do the key, the replay and the answer. With any of the three
+flags off, a content target is refused `400 validation_error` like any other
+body the patch schema does not take (and `404` with the route off), and every
+other request is answered as without the flag.
+
+Checks, in order; the first that fails answers:
+
+| # | Check | Code |
+| --- | --- | --- |
+| 1 | The handoff exists, is completed, in a registered project (any task type, with or without a worktree) | `409 not_eligible` |
+| 2-5 | The lane checks 2 to 5 of the patch target | as there |
+| 6 | The stored manifest lists `target.sha256` | `409 content_not_in_manifest` |
+| 7 | The listed file is at most 24 KiB (24576 bytes) | `409 content_too_large` |
+| 8 | The file is read as `GET /handoffs/:id/artifact-blob` reads it (listed digest only, no link below the workspace, never leaving it) and hashes to `target.sha256` | `409 blob_changed` |
+| 9 | No post-implementation review of the project is active | `409 review_active` |
+| 10 | An eligible reviewer seat with no tool surface exists | `409 no_independent_reviewer`, or the `local_only` refusals |
+
+The reviewer is chosen as for the patch target, and the seat must also have
+no tools: its adapter is one with no tool surface (`openai-compat-http`), and
+the start asserts `tool_free`. It runs `review_adversarial` under
+`review_readonly` with no worktree and one hop. Its prompt is the
+adversarial-review workflow's content-mode persona preamble (shared from
+`@penumbra/workflows`), the verdict format, and then the bytes between
+`<<<BEGIN UNTRUSTED CONTENT sha256=…>>>` and `<<<END UNTRUSTED CONTENT
+sha256=…>>>` markers that carry the file's own digest, so the bytes cannot
+close their own block. The workflow itself is not run.
+
+The link records `dispatch.review_target` as `{kind: "content", sha256}` and
+`dispatch.review_request` as for the patch target. The on-demand finalize
+closes the lane `passed` or `failed` from the reviewer's structured verdict
+when its `head` is the pinned sha256, with the same reviewer, resolver,
+profile and seat checks as for a patch; no branch is read. A reply that
+follows instructions inside the content (another verdict word, another
+digest, prose) is not a structured verdict and closes nothing: the lane is
+closed `review_debt` by the orphan-lane sweeper as for any review without a
+verdict. The content finalize runs only while all three flags are on.
+
+Rollback: set `PENUMBRA_CONTENT_REVIEW=0` and restart the daemon. Content
+targets are refused again, the content finalize stops, and a lane left open
+by a content reviewer is closed `review_debt` by the orphan-lane sweeper.
+
 ## Flag
 
 | Value | Behaviour |

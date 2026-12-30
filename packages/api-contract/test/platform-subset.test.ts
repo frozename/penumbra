@@ -111,6 +111,7 @@ describe("PLATFORM_SUBSET", () => {
         "maestro.sessions.adhoc POST /maestro/sessions/adhoc 201",
         "maestro.sessions.adhoc.replay POST /maestro/sessions/adhoc 200",
         "reviews.create POST /reviews 201",
+        "reviews.create.content POST /reviews 201",
         "reviews.create.replay POST /reviews 200",
       ],
     );

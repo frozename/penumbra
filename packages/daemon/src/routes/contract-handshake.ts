@@ -12,6 +12,17 @@ export interface ContractHandshakeSettings {
   readonly chainContinue: boolean;
   readonly onDemandReview: boolean;
   readonly artifactManifest: boolean;
+  readonly contentReview: boolean;
+}
+
+/** POST /reviews takes a content target only while all three flags are on. */
+export function contentReviewEnabled(
+  settings: Pick<
+    ContractHandshakeSettings,
+    "onDemandReview" | "artifactManifest" | "contentReview"
+  >,
+): boolean {
+  return settings.onDemandReview && settings.artifactManifest && settings.contentReview;
 }
 
 /**
@@ -37,5 +48,6 @@ export function contractHandshake(settings: ContractHandshakeSettings): HealthCo
   // No flag: the dispatch events route accepts the lease events from the worker holding the handoff.
   features.push("sandbox_lease_events");
   if (settings.artifactManifest) features.push("artifact_manifest");
+  if (contentReviewEnabled(settings)) features.push("content_review");
   return { version: API_CONTRACT_VERSION, features };
 }

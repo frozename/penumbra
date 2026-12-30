@@ -36,6 +36,7 @@ const healthBody = {
     on_demand_review_isolation: false,
     inference_scope: true,
     artifact_manifest: true,
+    content_review: true,
   },
   contract: { version: API_CONTRACT_VERSION, features: [] },
 };

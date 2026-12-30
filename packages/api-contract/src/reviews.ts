@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { Sha256HexSchema } from "./artifact-manifest.js";
 import { AttributionSchema } from "./attribution.js";
 import { ReviewTargetSchema } from "./completion-evidence.js";
 import { IsolationRequirementSchema } from "./handoffs.js";
@@ -24,6 +25,26 @@ export const OnDemandReviewRequestSchema = z.strictObject({
   inference_scope: InferenceScopeSchema.optional(),
 });
 export type OnDemandReviewRequest = z.infer<typeof OnDemandReviewRequestSchema>;
+
+/**
+ * The content target (PENUMBRA_CONTENT_REVIEW, with PENUMBRA_ON_DEMAND_REVIEW
+ * and PENUMBRA_ARTIFACT_MANIFEST): one file the implementer handoff's stored
+ * artifact manifest lists, named by its sha256. The reviewer is given the
+ * bytes inline, at most CONTENT_REVIEW_MAX_BYTES of them.
+ */
+export const ContentReviewTargetSchema = z.strictObject({
+  kind: z.literal("content"),
+  sha256: Sha256HexSchema,
+});
+export type ContentReviewTarget = z.infer<typeof ContentReviewTargetSchema>;
+
+export const CONTENT_REVIEW_MAX_BYTES = 24 * 1024;
+
+/** POST /reviews with a content target; every other field as for the patch target. */
+export const OnDemandContentReviewRequestSchema = OnDemandReviewRequestSchema.extend({
+  target: ContentReviewTargetSchema,
+});
+export type OnDemandContentReviewRequest = z.infer<typeof OnDemandContentReviewRequestSchema>;
 
 /** 201 on the first request; the same body under the same key replays it as 200. */
 export const OnDemandReviewResponseSchema = z.object({
@@ -57,6 +78,23 @@ export const OnDemandReviewRefusalSchema = z.object({
   }),
 });
 export type OnDemandReviewRefusal = z.infer<typeof OnDemandReviewRefusalSchema>;
+
+/**
+ * The 409 codes a content target adds, in check order. They take the place of
+ * target_moved: the content checks run after round_limit, before review_active.
+ * blob_changed is the blob route's code for a listed file whose bytes changed.
+ */
+export const CONTENT_REVIEW_REFUSAL_CODES = [
+  "content_not_in_manifest",
+  "content_too_large",
+  "blob_changed",
+] as const;
+export const ContentReviewRefusalCodeSchema = z.enum(CONTENT_REVIEW_REFUSAL_CODES);
+export type ContentReviewRefusalCode = z.infer<typeof ContentReviewRefusalCodeSchema>;
+
+export const ContentReviewRefusalSchema = z.object({
+  error: z.object({ code: ContentReviewRefusalCodeSchema, message: z.string() }),
+});
 
 /** Daemon-only event recorded beside the lane link: the reviewer the request chose. */
 export const REVIEW_REQUEST_EVENT = "dispatch.review_request";

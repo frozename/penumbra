@@ -1,5 +1,6 @@
 export { captureWorkflowOutcome } from "./capture.js";
 export type { CaptureInput } from "./capture.js";
+export { CONTENT_MODE_REVIEW_PREAMBLE } from "./content-review-prompt.js";
 export { buildWorkflowCtx } from "./ctx.js";
 export type { AgentChatConfigLike, BuildWorkflowCtxDeps, WorkflowCtx } from "./ctx.js";
 export { executeWorkflow } from "./exec.js";

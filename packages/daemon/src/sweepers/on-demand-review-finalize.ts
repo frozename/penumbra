@@ -2,10 +2,13 @@ import type { Services } from "@penumbra/core";
 
 import { REVIEW_REQUEST_EVENT, ReviewRequestEventMetaSchema } from "@penumbra/api-contract";
 
+import { contentReviewEnabled } from "../routes/contract-handshake.js";
+import { finalizeContentReviews } from "./content-review-finalize.js";
 import { type CompletedReview, finalizeCompletedReviews } from "./post-implementation-review.js";
 
 export interface OnDemandReviewCursor {
   completed: string;
+  content?: string;
 }
 
 function parseJson(raw: string): unknown {
@@ -17,7 +20,10 @@ function parseJson(raw: string): unknown {
 }
 
 // The reviewer POST /reviews chose for this lane, as its link recorded it.
-function requestedReviewer(services: Services, row: CompletedReview): string | undefined {
+function requestedReviewer(
+  services: Services,
+  row: Pick<CompletedReview, "lane_id" | "reviewer_handoff">,
+): string | undefined {
   const event = services.db
     .query<{ meta_json: string }, [string, string]>(
       `SELECT meta_json FROM dispatch_events
@@ -34,6 +40,7 @@ function requestedReviewer(services: Services, row: CompletedReview): string | u
  * Closes the lanes of on-demand reviews from their verdicts, through the same
  * finalize as the post-implementation review sweep, with the reviewer check
  * relaxed from "the configured reviewer" to "the reviewer the link recorded".
+ * While the content review is on, content reviews are closed the same way.
  */
 export async function runOnDemandReviewFinalize(
   services: Services,
@@ -44,5 +51,11 @@ export async function runOnDemandReviewFinalize(
   const next = await finalizeCompletedReviews(services, signal, cursor.completed, (row) =>
     requestedReviewer(services, row),
   );
-  if (next !== null) cursor.completed = next;
+  if (next === null) return;
+  cursor.completed = next;
+  if (!contentReviewEnabled(services.settings)) return;
+  const content = finalizeContentReviews(services, signal, cursor.content ?? "", (row) =>
+    requestedReviewer(services, row),
+  );
+  if (content !== null) cursor.content = content;
 }

@@ -144,6 +144,7 @@ describe("platform subset", () => {
           inference_scope: true,
           sandbox_lease_events: true,
           artifact_manifest: false,
+          content_review: false,
         },
       }).success,
     ).toBe(true);
