@@ -1,6 +1,7 @@
 import {
   COMPLETION_EVIDENCE_EVENT,
   HandoffCompletionEvidenceSchema,
+  type InferenceScope,
   type OnDemandReviewRefusalCode,
   type ReviewTarget,
 } from "@penumbra/api-contract";
@@ -23,6 +24,7 @@ import {
   readReviewDiff,
 } from "../sweepers/post-implementation-review.js";
 import { json } from "./_helpers.js";
+import { inferenceScopeRefused, isLocalSeat, noLocalSeat } from "./inference-scope.js";
 
 type SeatConfig = NonNullable<NonNullable<Services["agentchatConfig"]>["agents"]>[number];
 
@@ -132,19 +134,22 @@ function attestedHead(services: Services, implementer: HandoffRow): string | nul
 /**
  * The project's configured reviewer when set, else the first reviewer-role
  * seat that is not the implementer's, may serve the project and is not paid.
- * Either way the seat must be able to enforce review_readonly.
+ * Either way the seat must be able to enforce review_readonly, and for a
+ * local_only review its pricing_kind must be local.
  */
 export function chooseReviewer(
   services: Services,
   project: ProjectEntry,
   implementerAgent: string,
+  localOnly = false,
 ): string | null {
   const config = services.agentchatConfig;
   const eligible = (seat: SeatConfig): boolean =>
     seat.roles.includes("reviewer") &&
     seat.name !== implementerAgent &&
     seatAllowsProject(seat.allowed_project_ids, project.project_id) &&
-    agentEnforcesPermissionProfile(seat, PERMISSION_PROFILE_REVIEW_READONLY);
+    agentEnforcesPermissionProfile(seat, PERMISSION_PROFILE_REVIEW_READONLY) &&
+    (!localOnly || isLocalSeat(services, seat.name));
   const seats = config?.agents ?? [];
   const configured = project.post_implementation_reviewer;
   if (configured !== undefined) {
@@ -186,12 +191,22 @@ async function targetRefusal(
   return diff;
 }
 
+// A local_only review whose reviewer cannot be local: the configured seat is
+// refused as an exact non-local seat, otherwise no local reviewer is eligible.
+function localReviewerRefusal(services: Services, project: ProjectEntry): Response {
+  const configured = project.post_implementation_reviewer;
+  return configured !== undefined && !isLocalSeat(services, configured)
+    ? inferenceScopeRefused(configured)
+    : noLocalSeat({ role: "reviewer", reason: "no_local_reviewer" });
+}
+
 /** Runs the admission checks in order; the first that fails answers. */
 export async function checkReviewRequest(
   services: Services,
   implementerHandoff: string,
   target: ReviewTarget,
   signal: AbortSignal,
+  inferenceScope: InferenceScope | null = null,
 ): Promise<AdmittedReview | Response> {
   const found = implementerRefusal(services, services.handoffReader.get(implementerHandoff));
   if (found instanceof Response) return found;
@@ -214,7 +229,9 @@ export async function checkReviewRequest(
   if (hasActiveReview(services, found.implementer.project_id)) {
     return reviewRefusal("review_active", "a post-implementation review of the project is active");
   }
-  const reviewer = chooseReviewer(services, found.project, found.implementer.to_agent);
+  const localOnly = inferenceScope === "local_only";
+  const reviewer = chooseReviewer(services, found.project, found.implementer.to_agent, localOnly);
+  if (reviewer === null && localOnly) return localReviewerRefusal(services, found.project);
   if (reviewer === null) {
     return reviewRefusal("no_independent_reviewer", "no eligible independent reviewer seat");
   }

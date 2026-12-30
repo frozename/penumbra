@@ -4,6 +4,7 @@ import { AgentTaskTypeSchema } from "./agent-performance.js";
 import { AttributionIdSchema, AttributionSchema } from "./attribution.js";
 import { ExpiringCreditSchema } from "./expiring-credit.js";
 import { HandoffStatusSchema, IsolationRequirementSchema } from "./handoffs.js";
+import { InferenceScopeSchema } from "./inference-scope.js";
 import { TaskClassSchema } from "./lanes.js";
 import { PermissionProfileSchema } from "./permissions.js";
 import { SafeProjectIdSchema } from "./project-id.js";
@@ -211,6 +212,8 @@ export const ChainStartRequestSchema = z.object({
   // #713: set by the dispatcher; propagated to every follow-on hop and never
   // lowerable by a child request.
   isolation_requirement: IsolationRequirementSchema.optional(),
+  // Copied to every hop and child like isolation_requirement, never lowered.
+  inference_scope: InferenceScopeSchema.optional(),
   permission_profile: PermissionProfileSchema.optional(),
   /**
    * Absolute cwd of the dispatching caller (MCP server cwd, workflow project

@@ -1658,3 +1658,44 @@ test("the plan's expiring-credit withhold is stored on each fired task", async (
   expect(credit("p-plain")).toBeNull();
   db.close();
 });
+
+// The plan's local_only inference scope, recorded on the plan id at
+// registration, rides each fired task before it is published.
+test("the plan's local_only inference scope is copied onto each fired task", async () => {
+  const db = makeDb();
+  const plans = new PlanWriter(db);
+  const taskWriter = makeTaskWriter(db);
+  plans.register({
+    plan_id: "p-local",
+    file_path: makePlanFile("p-local.md"),
+    home_project: "penumbra",
+    tasks: [{ task_meta_id: "1.1", project_id: "penumbra" }],
+  });
+
+  const recorded: { task_id: string; scope: string }[] = [];
+  const sweeper = createPlanRuntimeSweeper({
+    db,
+    plans,
+    taskWriter,
+    planParser: fakeParser({ plan_id: "p-local", home_project: "penumbra" }, [
+      { ...baseTask, id: "1.1", depends_on: [] },
+    ]),
+    inferenceScope: {
+      of: (plan_id) => (plan_id === "p-local" ? "local_only" : null),
+      record: (task_id, scope) => {
+        recorded.push({ task_id, scope });
+      },
+    },
+  });
+
+  const r1 = await sweeper.tick();
+  expect(r1.fired).toEqual(["1.1"]);
+  const bound = db
+    .query<
+      { task_id_in_board: string | null },
+      [string, string]
+    >("SELECT task_id_in_board FROM plan_tasks WHERE plan_id = ? AND task_meta_id = ?")
+    .get("p-local", "1.1");
+  expect(recorded).toEqual([{ task_id: bound?.task_id_in_board ?? "", scope: "local_only" }]);
+  db.close();
+});

@@ -27,7 +27,7 @@ describe("ContractVersionSchema", () => {
 });
 
 describe("ContractFeatureSchema", () => {
-  test("names the start features, follow-up turns, the credit withhold, the isolation requirement and the on-demand review with the /health features block keys", () => {
+  test("names the start features, follow-up turns, the credit withhold, the isolation requirement, the on-demand review and the inference scope with the /health features block keys", () => {
     expect(CONTRACT_FEATURES).toEqual([
       "attribution",
       "start_idempotency",
@@ -36,6 +36,7 @@ describe("ContractFeatureSchema", () => {
       "isolation_requirement",
       "on_demand_review",
       "on_demand_review_isolation",
+      "inference_scope",
     ]);
     expect(ContractFeatureSchema.options).toEqual([...CONTRACT_FEATURES]);
   });

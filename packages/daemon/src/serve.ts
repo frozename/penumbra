@@ -1,5 +1,5 @@
 import type { loadShellConfig } from "@penumbra/agentchat/worker/shell-config";
-import type { IsolationRequirement } from "@penumbra/api-contract";
+import type { InferenceScope, IsolationRequirement } from "@penumbra/api-contract";
 
 import { getAgentDescriptor } from "@penumbra/agentchat";
 import {
@@ -172,6 +172,7 @@ import {
   type ResolveBuildInfoOpts,
   startBuildInfoProbe,
 } from "./routes/health.js";
+import { inferenceScopeOf, isLocalSeat, recordInferenceScope } from "./routes/inference-scope.js";
 import {
   isolationRequirementOf,
   recordIsolationRequirement,
@@ -1406,6 +1407,7 @@ export function createDaemonFetchHandler(opts: {
             isolation_requirement: true,
             on_demand_review: opts.services.settings.onDemandReview,
             on_demand_review_isolation: opts.services.settings.onDemandReview,
+            inference_scope: true,
           },
           contract: contractHandshake(opts.services.settings),
         });
@@ -1546,6 +1548,12 @@ function buildReactorStack(deps: ReactorStackDeps): ReactorStack {
         );
       },
     },
+    inferenceScope: {
+      of: (plan_id): InferenceScope | null => inferenceScopeOf(deps.services, plan_id),
+      record: (task_id, scope): void => {
+        recordInferenceScope(deps.services, task_id, scope, deps.services.clock().toISOString());
+      },
+    },
     isAgenticSeat: (seat: string): boolean => seatDeclaresReadPolicy(deps.services, seat),
     isKnownSeat: (seat: string): boolean => seatKnownInConfig(deps.services, seat),
   });
@@ -1561,6 +1569,8 @@ function buildReactorStack(deps: ReactorStackDeps): ReactorStack {
     chainStart: (request: ChainStartRequest) => chainStartForOrchestrate(deps.services, request),
     isolationRequirementOf: (task_id): IsolationRequirement | null =>
       isolationRequirementOf(deps.services, task_id),
+    inferenceScopeOf: (task_id): InferenceScope | null => inferenceScopeOf(deps.services, task_id),
+    isLocalSeat: (agent_name): boolean => isLocalSeat(deps.services, agent_name),
     resolveAgent: deps.resolveAgent,
     defaults: {
       wall_clock_ms: 1_800_000,

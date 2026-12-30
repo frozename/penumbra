@@ -25,6 +25,8 @@ export const HealthFeaturesSchema = z
     on_demand_review: z.boolean().optional(),
     // POST /reviews honours isolation_requirement (served with on_demand_review).
     on_demand_review_isolation: z.boolean().optional(),
+    // Starts, orchestrate task filings and review requests honour inference_scope.
+    inference_scope: z.boolean().optional(),
   })
   .loose();
 export type HealthFeatures = z.infer<typeof HealthFeaturesSchema>;
@@ -55,6 +57,7 @@ export const CONTRACT_FEATURES = [
   "isolation_requirement",
   "on_demand_review",
   "on_demand_review_isolation",
+  "inference_scope",
 ] as const;
 export const ContractFeatureSchema = z.enum(CONTRACT_FEATURES);
 export type ContractFeature = z.infer<typeof ContractFeatureSchema>;

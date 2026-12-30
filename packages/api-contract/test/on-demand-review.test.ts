@@ -113,8 +113,9 @@ describe("on_demand_review contract features", () => {
 });
 
 describe("platform subset", () => {
-  test("the contract version moves to 0.7.0 with the on-demand review route", () => {
-    expect(API_CONTRACT_VERSION).toBe("0.7.0");
+  test("the contract version is at least 0.7.0, the version that added the on-demand review route", () => {
+    const [major = 0, minor = 0] = API_CONTRACT_VERSION.split(".").map(Number);
+    expect(major > 0 || minor >= 7).toBe(true);
   });
 
   test("POST /reviews and its replay are gated by on_demand_review", () => {
@@ -139,7 +140,7 @@ describe("platform subset", () => {
     expect(
       health?.schema.safeParse({
         ...healthBody,
-        features: { ...features, on_demand_review_isolation: true },
+        features: { ...features, on_demand_review_isolation: true, inference_scope: true },
       }).success,
     ).toBe(true);
   });

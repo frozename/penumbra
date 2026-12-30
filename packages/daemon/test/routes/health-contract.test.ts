@@ -46,9 +46,10 @@ test("/health lists only the always-on features while the start flags are off", 
   const body = await health(false, { PENUMBRA_CONTRACT_HANDSHAKE: "1" });
   expect(body.features?.expiring_credit_withhold).toBe(true);
   expect(body.features?.isolation_requirement).toBe(true);
+  expect(body.features?.inference_scope).toBe(true);
   expect(body.contract).toEqual({
     version: API_CONTRACT_VERSION,
-    features: ["expiring_credit_withhold", "isolation_requirement"],
+    features: ["expiring_credit_withhold", "isolation_requirement", "inference_scope"],
   });
 });
 
@@ -64,6 +65,7 @@ test("/health lists every start feature once both start flags are fully on", asy
       "start_idempotency",
       "expiring_credit_withhold",
       "isolation_requirement",
+      "inference_scope",
     ],
   });
 });
@@ -76,7 +78,12 @@ test("/health lists chain_continue while PENUMBRA_CHAIN_CONTINUE_ENABLED=1", asy
   expect(body.features?.chain_continue).toBe(true);
   expect(body.contract).toEqual({
     version: API_CONTRACT_VERSION,
-    features: ["chain_continue", "expiring_credit_withhold", "isolation_requirement"],
+    features: [
+      "chain_continue",
+      "expiring_credit_withhold",
+      "isolation_requirement",
+      "inference_scope",
+    ],
   });
 });
 
@@ -108,7 +115,11 @@ test("start idempotency in shadow is not advertised: the daemon does not replay 
     PENUMBRA_START_IDEMPOTENCY: "shadow",
   });
   expect(body.features?.start_idempotency).toBe("shadow");
-  expect(body.contract?.features).toEqual(["expiring_credit_withhold", "isolation_requirement"]);
+  expect(body.contract?.features).toEqual([
+    "expiring_credit_withhold",
+    "isolation_requirement",
+    "inference_scope",
+  ]);
 });
 
 test("/health lists both on-demand review features while PENUMBRA_ON_DEMAND_REVIEW=1", async () => {
@@ -123,6 +134,7 @@ test("/health lists both on-demand review features while PENUMBRA_ON_DEMAND_REVI
       "isolation_requirement",
       "on_demand_review",
       "on_demand_review_isolation",
+      "inference_scope",
     ],
   });
 });
@@ -165,6 +177,7 @@ test("every flag combination sends its own features block and the contract it im
         isolation_requirement: true,
         on_demand_review: onDemand,
         on_demand_review_isolation: onDemand,
+        inference_scope: true,
       },
     });
     const on: Record<ContractFeature, boolean> = {
@@ -175,6 +188,7 @@ test("every flag combination sends its own features block and the contract it im
       isolation_requirement: true,
       on_demand_review: onDemand,
       on_demand_review_isolation: onDemand,
+      inference_scope: true,
     };
     expect({ combination, contract: body.contract }).toEqual({
       combination,

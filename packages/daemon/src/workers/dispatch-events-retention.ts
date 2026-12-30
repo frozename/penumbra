@@ -1,6 +1,7 @@
 import type { Services } from "@penumbra/core";
 
 import { CONTINUATION_EVENT_KIND } from "../routes/conversation-continuation.js";
+import { INFERENCE_SCOPE_NON_PRUNED_KINDS } from "../routes/inference-scope.js";
 import { ISOLATION_REQUIREMENT_NON_PRUNED_KINDS } from "../routes/isolation-requirement.js";
 import { runShadowPairsRetention } from "../routes/worker-shadow-pairs.js";
 
@@ -11,9 +12,11 @@ import { runShadowPairsRetention } from "../routes/worker-shadow-pairs.js";
  * off the handoff and an Idempotency-Key replay rebuilds `continuation` from
  * for as long as the key exists. Only the daemon writes that kind, once per
  * follow-up handoff, and handoffs are never pruned, so it grows with them.
+ * The inference scope stamps likewise: hops and children inherit them.
  */
 export const DISPATCH_EVENTS_NON_PRUNED_KINDS: readonly string[] = [
   ...ISOLATION_REQUIREMENT_NON_PRUNED_KINDS,
+  ...INFERENCE_SCOPE_NON_PRUNED_KINDS,
   CONTINUATION_EVENT_KIND,
 ];
 

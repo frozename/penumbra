@@ -17,6 +17,7 @@ import { join } from "node:path";
 
 import { setPrincipalForTest } from "@src/auth.js";
 import { chainStartFromInput } from "@src/routes/chains.js";
+import { inferenceScopeOf, recordInferenceScope } from "@src/routes/inference-scope.js";
 import {
   isolationRequirementOf,
   recordIsolationRequirement,
@@ -534,4 +535,60 @@ test("a workflow run inside an unwithheld dispatch starts unwithheld chains", as
     db.close();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+// A workflow run from inside a local_only dispatch starts sub-dispatches of it:
+// every chain its context starts is local_only, so a non-local seat is refused.
+async function runWorkflowUnderLocalOnly(
+  initialAgent: string,
+): Promise<{ statuses: number[]; children: HandoffRow[]; services: Services }> {
+  const root = mkdtempSync(join(tmpdir(), "wf-native-dispatch-local-only-"));
+  const { services, db } = await setupHarness(root, { withRunRegistry: false });
+  try {
+    services.agentRegistry = [...(services.agentRegistry ?? []), "local-seat"];
+    services.agentchatConfig = {
+      agents: [
+        ...(services.agentchatConfig?.agents ?? []),
+        { name: "local-seat", adapter: "stdio-acp", roles: [], api_provider: "local" },
+      ],
+    };
+    recordInferenceScope(services, "h-local-ambient", "local_only", "2026-09-12T12:00:00.000Z");
+    const response = await workflowsRunRoute(
+      new Request("http://localhost/workflows/run", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-penumbra-handoff-id": "h-local-ambient" },
+        body: JSON.stringify({
+          name: "native-dispatch-context",
+          cwd: root,
+          wait: true,
+          args: { count: 1, initial_agent: initialAgent },
+        }),
+      }),
+      services,
+    );
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { runResult?: { results?: { status: number }[] } };
+    return {
+      statuses: body.runResult?.results?.map((result) => result.status) ?? [],
+      children: readHandoffs(db),
+      services,
+    };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("a workflow run inside a local_only dispatch starts local_only chains", async () => {
+  const { statuses, children, services } = await runWorkflowUnderLocalOnly("local-seat");
+  expect(statuses).toEqual([200]);
+  expect(children).toHaveLength(1);
+  expect(inferenceScopeOf(services, children[0]?.handoff_id ?? "")).toBe("local_only");
+  services.db.close();
+});
+
+test("a workflow run inside a local_only dispatch cannot start a chain on a non-local seat", async () => {
+  const { statuses, children, services } = await runWorkflowUnderLocalOnly("codex");
+  expect(statuses).toEqual([422]);
+  expect(children).toHaveLength(0);
+  services.db.close();
 });

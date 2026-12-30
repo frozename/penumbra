@@ -19,6 +19,13 @@ import { json } from "./_helpers.js";
 import { chainStartInternal } from "./chains.js";
 import { ambientExpiringCredit } from "./expiring-credit-withhold.js";
 import {
+  exactSeatAmbientInferenceScope,
+  inferenceScopeOf,
+  isLocalSeat,
+  recordInferenceScope,
+  withAmbientInferenceScope,
+} from "./inference-scope.js";
+import {
   ambientStarterRequirement,
   recordIsolationRequirement,
   t1AmbientRouteRefusal,
@@ -372,6 +379,9 @@ async function startAdhocSession(
   // inherits the caller's ambient isolation requirement (worker-held or the
   // dispatch its MCP declares), strongest-wins.
   const ambientRequirement = ambientStarterRequirement(req, services);
+  const scope = exactSeatAmbientInferenceScope(req, services, parsed.data.agent_id);
+  if (scope.response) return scope.response;
+  const ambientScope = scope.scope;
 
   const created = taskWriter.file(
     {
@@ -397,6 +407,7 @@ async function startAdhocSession(
       // just the inline chain — a later dispatch of the same task (lease
       // released, reactor backlog) would otherwise run unconstrained.
       beforePublish: (filedTaskId): void => {
+        recordInferenceScope(services, filedTaskId, ambientScope, services.clock().toISOString());
         if (ambientRequirement === null || ambientRequirement === "none") return;
         recordIsolationRequirement(
           services,
@@ -413,7 +424,10 @@ async function startAdhocSession(
     taskWriter,
     chainStart: async (input) => {
       const response = await chainStartInternal(
-        withAmbientIsolationRequirement(input, ambientRequirement),
+        withAmbientInferenceScope(
+          withAmbientIsolationRequirement(input, ambientRequirement),
+          ambientScope,
+        ),
         services,
         { applyMaestroBudgetGate: false },
       );
@@ -447,6 +461,8 @@ async function startAdhocSession(
       return { handoff_id: data.handoff_id, conversation_id: data.conversation_id };
     },
     resolveAgent,
+    inferenceScopeOf: (task_id) => inferenceScopeOf(services, task_id),
+    isLocalSeat: (agent_name) => isLocalSeat(services, agent_name),
     defaults: {
       wall_clock_ms: 1_800_000,
       cost_cents: 200,

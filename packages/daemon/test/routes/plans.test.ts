@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { setPrincipalForTest } from "@src/auth.js";
+import { inferenceScopeOf, recordInferenceScope } from "@src/routes/inference-scope.js";
 import {
   isolationRequirementOf,
   recordIsolationRequirement,
@@ -552,6 +553,26 @@ test("POST /plans inside a withheld dispatch stores the withhold on the plan", a
     expect(planCredit(daemon.services, withheld)).toBe("withhold");
     expect(planCredit(daemon.services, plain)).toBeNull();
     expect(planCredit(daemon.services, bare)).toBeNull();
+  } finally {
+    daemon.stop();
+  }
+});
+
+// The plan's tasks fire long after the request, so the starter's local_only
+// inference scope is recorded on the plan id for the sweeper to copy.
+test("POST /plans records the starter's local_only inference scope on the plan id", async () => {
+  const daemon = startTestDaemon();
+  try {
+    recordInferenceScope(
+      daemon.services,
+      "h-local-ambient",
+      "local_only",
+      daemon.services.clock().toISOString(),
+    );
+    const scoped = await registerPlanUnder(daemon, "plan-local.md", "h-local-ambient");
+    const bare = await registerPlanUnder(daemon, "plan-unscoped.md", null);
+    expect(inferenceScopeOf(daemon.services, scoped)).toBe("local_only");
+    expect(inferenceScopeOf(daemon.services, bare)).toBeNull();
   } finally {
     daemon.stop();
   }

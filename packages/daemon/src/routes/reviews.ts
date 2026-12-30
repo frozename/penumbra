@@ -1,6 +1,7 @@
 import {
   IDEMPOTENCY_KEY_HEADER,
   IdempotencyKeySchema,
+  type InferenceScope,
   OnDemandReviewRequestSchema,
   type OnDemandReviewResponse,
   OnDemandReviewResponseSchema,
@@ -20,6 +21,7 @@ import { getPrincipal } from "../auth.js";
 import { reviewPrompt } from "../sweepers/post-implementation-review.js";
 import { json } from "./_helpers.js";
 import { chainStartInternal } from "./chains.js";
+import { requestInferenceScope } from "./inference-scope.js";
 import {
   ambientStarterRequirement,
   raisedByAmbient,
@@ -115,6 +117,7 @@ interface ParsedRequest {
   target: ReviewTarget;
   attribution: Parameters<typeof withAcceptedAttribution>[1];
   isolation_requirement: "none" | "t1_required" | null;
+  inference_scope: InferenceScope | null;
 }
 
 function parseRequest(req: Request, raw: unknown, services: Services): ParsedRequest | Response {
@@ -145,11 +148,19 @@ function parseRequest(req: Request, raw: unknown, services: Services): ParsedReq
     services,
   ).errorResponse;
   if (lowering) return lowering;
+  const scope = requestInferenceScope(
+    req,
+    parsed.data.inference_scope,
+    parsed.data.implementer_handoff,
+    services,
+  );
+  if (scope.response) return scope.response;
   return {
     implementer_handoff: parsed.data.implementer_handoff,
     target: parsed.data.target,
     attribution: attribution.attribution,
     isolation_requirement: requested,
+    inference_scope: scope.scope,
   };
 }
 
@@ -177,6 +188,7 @@ async function startReviewer(
       ...(request.isolation_requirement === null
         ? {}
         : { isolation_requirement: request.isolation_requirement }),
+      ...(request.inference_scope === null ? {} : { inference_scope: request.inference_scope }),
     },
     services,
     {
@@ -222,6 +234,7 @@ async function admitAndStart(
     request.implementer_handoff,
     request.target,
     signal,
+    request.inference_scope,
   );
   if (admitted instanceof Response) return admitted;
   try {

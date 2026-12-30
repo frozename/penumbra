@@ -7,6 +7,7 @@ import {
   DispatchReliabilityStatusSchema,
 } from "./dispatch-audit.js";
 import { ExpiringCreditSchema } from "./expiring-credit.js";
+import { InferenceScopeSchema } from "./inference-scope.js";
 import { PermissionProfileSchema } from "./permissions.js";
 
 export const HandoffStatusSchema = z.enum([
@@ -70,6 +71,8 @@ export const HandoffRowSchema = z
     // creation-time dispatch.isolation_requirement event on GET /handoffs/:id,
     // which is how the claiming worker learns the handoff's isolation intent.
     isolation_requirement: IsolationRequirementSchema.nullable().optional(),
+    // Not a handoffs column; attached from the dispatch.inference_scope event.
+    inference_scope: InferenceScopeSchema.nullable().optional(),
     attribution: AttributionSchema.nullable().optional(),
     expiring_credit: ExpiringCreditSchema.nullable().optional(),
     // Not a handoffs column; attached from the creation-time

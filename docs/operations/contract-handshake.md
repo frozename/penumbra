@@ -12,7 +12,7 @@ With the flag on, `GET /health` adds one block:
 ```json
 {
   "contract": {
-    "version": "0.7.0",
+    "version": "0.8.0",
     "features": [
       "attribution",
       "start_idempotency",
@@ -20,7 +20,8 @@ With the flag on, `GET /health` adds one block:
       "expiring_credit_withhold",
       "isolation_requirement",
       "on_demand_review",
-      "on_demand_review_isolation"
+      "on_demand_review_isolation",
+      "inference_scope"
     ]
   }
 }
@@ -39,6 +40,7 @@ With the flag on, `GET /health` adds one block:
   | `isolation_requirement` | Always: `POST /chains/start` honours `isolation_requirement: "none" \| "t1_required"` and `POST /tasks` its raise-only `isolation_requirement_raise` (copied to every hop and child, never lowered) |
   | `on_demand_review` | `PENUMBRA_ON_DEMAND_REVIEW=1` (`POST /reviews`, `docs/operations/on-demand-review.md`) |
   | `on_demand_review_isolation` | `PENUMBRA_ON_DEMAND_REVIEW=1`: `POST /reviews` honours `isolation_requirement` with the `POST /chains/start` rules |
+  | `inference_scope` | Always: `POST /chains/start`, `POST /tasks` and `POST /reviews` honour `inference_scope: "local_only"` (`docs/operations/inference-scope.md`) |
 
   The list is open. A client ignores names it does not know, and treats a
   name that is missing as off.
@@ -100,6 +102,9 @@ on `/health` and the stored `expiring_credit` on `GET /handoffs/:id`.
 `/health`, and `POST /chains/start` lists it among the features it needs.
 `0.7.0` adds `on_demand_review` and `on_demand_review_isolation`: both
 `/health` features, and `POST /reviews` with its replay.
+`0.8.0` adds `inference_scope`: `features.inference_scope` on `/health`,
+the stored `inference_scope` on `GET /handoffs/:id`, and `POST /chains/start`,
+`POST /tasks` and `POST /reviews` list it among the features they need.
 To change the subset on purpose, bump `API_CONTRACT_VERSION`, update the
 fixtures, and regenerate the manifest:
 
@@ -127,9 +132,11 @@ PORT=$(cat "$ROOT/port")
 curl -fsS "http://localhost:$PORT/health" | jq '{features, contract}'
 # {"features": {"attribution": false, "start_idempotency": "off", "chain_continue": false,
 #               "expiring_credit_withhold": true, "isolation_requirement": true,
-#               "on_demand_review": false, "on_demand_review_isolation": false},
-#  "contract": {"version": "0.7.0",
-#               "features": ["expiring_credit_withhold", "isolation_requirement"]}}
+#               "on_demand_review": false, "on_demand_review_isolation": false,
+#               "inference_scope": true},
+#  "contract": {"version": "0.8.0",
+#               "features": ["expiring_credit_withhold", "isolation_requirement",
+#                            "inference_scope"]}}
 ```
 
 `contract.features` lists `attribution` only while `features.attribution` is
@@ -137,7 +144,8 @@ curl -fsS "http://localhost:$PORT/health" | jq '{features, contract}'
 `"on"`, `chain_continue` only while `features.chain_continue` is `true`, and
 `on_demand_review` and `on_demand_review_isolation` only while both
 `features` keys are `true`.
-`expiring_credit_withhold` and `isolation_requirement` are always listed.
+`expiring_credit_withhold`, `isolation_requirement` and `inference_scope` are
+always listed.
 With the flag at `0` the `contract` key is absent.
 
 ## Rollback

@@ -17,6 +17,7 @@ import { getPrincipal } from "../auth.js";
 import { json } from "./_helpers.js";
 import { sseIteratorStream } from "./_sse.js";
 import { CONTINUATION_EVENT_KIND } from "./conversation-continuation.js";
+import { INFERENCE_SCOPE_EVENT_KIND } from "./inference-scope.js";
 import { ISOLATION_REQUIREMENT_EVENT_KIND } from "./isolation-requirement.js";
 
 // Every DispatchEventKind the POST route accepts and records. DERIVED from the
@@ -100,6 +101,14 @@ const DAEMON_ONLY_EVENT_KINDS: ReadonlyMap<DispatchEventKind, DaemonOnlyRefusal>
       code: "isolation_requirement_forbidden",
       message:
         "the dispatch.isolation_requirement event is written only by the daemon's chain start/hop/child paths",
+    },
+  ],
+  [
+    INFERENCE_SCOPE_EVENT_KIND,
+    {
+      code: "inference_scope_forbidden",
+      message:
+        "the dispatch.inference_scope event is written only by the daemon's start, hop, task and review paths",
     },
   ],
   [
