@@ -175,3 +175,16 @@ test("the artifact manifest is off by default and only PENUMBRA_ARTIFACT_MANIFES
   expect(settings.artifactManifest).toBe(false);
   expect(warnings).toEqual(["invalid PENUMBRA_ARTIFACT_MANIFEST=on, using default"]);
 });
+
+test("the content review is off by default and only PENUMBRA_CONTENT_REVIEW=1 turns it on", () => {
+  expect(SettingsDefaults.build({ env: {}, input: {} }).contentReview).toBe(false);
+  expect(
+    SettingsDefaults.build({ env: { PENUMBRA_CONTENT_REVIEW: "1" }, input: {} }).contentReview,
+  ).toBe(true);
+  const { settings, warnings } = SettingsDefaults.buildWithWarnings({
+    env: { PENUMBRA_CONTENT_REVIEW: "on" },
+    input: {},
+  });
+  expect(settings.contentReview).toBe(false);
+  expect(warnings).toEqual(["invalid PENUMBRA_CONTENT_REVIEW=on, using default"]);
+});

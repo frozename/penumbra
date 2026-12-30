@@ -32,6 +32,9 @@ export const HealthFeaturesSchema = z
     // GET /handoffs/:id/artifact-manifest and /artifact-blob are served
     // (PENUMBRA_ARTIFACT_MANIFEST).
     artifact_manifest: z.boolean().optional(),
+    // POST /reviews takes a content target (PENUMBRA_CONTENT_REVIEW with
+    // PENUMBRA_ON_DEMAND_REVIEW and PENUMBRA_ARTIFACT_MANIFEST).
+    content_review: z.boolean().optional(),
   })
   .loose();
 export type HealthFeatures = z.infer<typeof HealthFeaturesSchema>;
@@ -65,6 +68,7 @@ export const CONTRACT_FEATURES = [
   "inference_scope",
   "sandbox_lease_events",
   "artifact_manifest",
+  "content_review",
 ] as const;
 export const ContractFeatureSchema = z.enum(CONTRACT_FEATURES);
 export type ContractFeature = z.infer<typeof ContractFeatureSchema>;

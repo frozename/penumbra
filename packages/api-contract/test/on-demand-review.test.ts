@@ -31,6 +31,7 @@ const healthBody = {
     isolation_requirement: true,
     sandbox_lease_events: true,
     artifact_manifest: true,
+    content_review: true,
   },
   contract: { version: API_CONTRACT_VERSION, features: [] },
 };
@@ -120,19 +121,20 @@ describe("platform subset", () => {
     expect(major > 0 || minor >= 7).toBe(true);
   });
 
-  test("POST /reviews and its replay are gated by on_demand_review", () => {
+  test("POST /reviews, its content start and its replay are gated by on_demand_review", () => {
     const gated = PLATFORM_SUBSET.filter((route) => route.features.includes("on_demand_review"));
     expect(gated.map((route) => [route.id, route.method, route.path, route.status])).toEqual([
       ["reviews.create", "POST", "/reviews", 201],
+      ["reviews.create.content", "POST", "/reviews", 201],
       ["reviews.create.replay", "POST", "/reviews", 200],
     ]);
   });
 
-  test("POST /reviews, the route that takes the field, is gated by on_demand_review_isolation", () => {
+  test("the POST /reviews starts, which take the field, are gated by on_demand_review_isolation", () => {
     const gated = PLATFORM_SUBSET.filter((route) =>
       route.features.includes("on_demand_review_isolation"),
     ).map((route) => route.id);
-    expect(gated).toEqual(["reviews.create"]);
+    expect(gated).toEqual(["reviews.create", "reviews.create.content"]);
   });
 
   test("the /health subset requires both on-demand review features", () => {

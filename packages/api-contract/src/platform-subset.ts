@@ -38,6 +38,7 @@ const PlatformHealthSchema = z
         inference_scope: z.boolean(),
         sandbox_lease_events: z.boolean(),
         artifact_manifest: z.boolean(),
+        content_review: z.boolean(),
       })
       .loose(),
     contract: HealthContractSchema,
@@ -280,6 +281,21 @@ export const PLATFORM_SUBSET: readonly PlatformRoute[] = [
     status: 201,
     features: ["on_demand_review", "on_demand_review_isolation", "inference_scope"],
     fixture: "reviews-create.json",
+    schema: PlatformReviewRequestSchema,
+  },
+  {
+    id: "reviews.create.content",
+    method: "POST",
+    path: "/reviews",
+    status: 201,
+    features: [
+      "on_demand_review",
+      "on_demand_review_isolation",
+      "inference_scope",
+      "artifact_manifest",
+      "content_review",
+    ],
+    fixture: "reviews-create-content.json",
     schema: PlatformReviewRequestSchema,
   },
   {

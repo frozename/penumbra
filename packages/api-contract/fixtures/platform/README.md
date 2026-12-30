@@ -12,7 +12,7 @@ source of truth is `PLATFORM_SUBSET` in `src/platform-subset.ts`.
 - Every other `.json` file is a fixture: a response body as the daemon sends
   it with `PENUMBRA_CONTRACT_HANDSHAKE=1`, `PENUMBRA_START_ATTRIBUTION=1`,
   `PENUMBRA_START_IDEMPOTENCY=on`, `PENUMBRA_CHAIN_CONTINUE_ENABLED=1`,
-  `PENUMBRA_ON_DEMAND_REVIEW=1` and `PENUMBRA_ARTIFACT_MANIFEST=1`, cut down to the subset fields. The daemon adds fields a client must ignore.
+  `PENUMBRA_ON_DEMAND_REVIEW=1`, `PENUMBRA_ARTIFACT_MANIFEST=1` and `PENUMBRA_CONTENT_REVIEW=1`, cut down to the subset fields. The daemon adds fields a client must ignore.
 
 Every subset field is required. Penumbra CI checks that each fixture parses
 through its subset schema unchanged and shows every subset field, that the

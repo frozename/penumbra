@@ -52,6 +52,7 @@ const healthBody = {
     on_demand_review_isolation: true,
     inference_scope: true,
     sandbox_lease_events: true,
+    content_review: true,
   },
   contract: { version: API_CONTRACT_VERSION, features: [] },
 };
@@ -162,8 +163,9 @@ describe("artifact_manifest contract feature", () => {
     expect(HealthFeaturesSchema.safeParse({ artifact_manifest: "on" }).success).toBe(false);
   });
 
-  test("the contract version moves to 0.10.0 with the artifact manifest", () => {
-    expect(API_CONTRACT_VERSION).toBe("0.10.0");
+  test("the contract version is at least 0.10.0, the version that added the artifact manifest", () => {
+    const [major = 0, minor = 0] = API_CONTRACT_VERSION.split(".").map(Number);
+    expect(major > 0 || minor >= 10).toBe(true);
   });
 
   test("the /health subset requires features.artifact_manifest", () => {

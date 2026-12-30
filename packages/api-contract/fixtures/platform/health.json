@@ -15,10 +15,11 @@
     "on_demand_review_isolation": true,
     "inference_scope": true,
     "sandbox_lease_events": true,
-    "artifact_manifest": true
+    "artifact_manifest": true,
+    "content_review": true
   },
   "contract": {
-    "version": "0.10.0",
+    "version": "0.11.0",
     "features": [
       "attribution",
       "start_idempotency",
@@ -29,7 +30,8 @@
       "on_demand_review_isolation",
       "inference_scope",
       "sandbox_lease_events",
-      "artifact_manifest"
+      "artifact_manifest",
+      "content_review"
     ]
   }
 }

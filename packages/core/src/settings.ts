@@ -50,6 +50,9 @@ export const SettingsSchema = z.object({
   // PENUMBRA_ARTIFACT_MANIFEST. Off: no attempt manifest is emitted and the
   // artifact-manifest and artifact-blob routes answer 409 feature_disabled.
   artifactManifest: z.boolean().default(false),
+  // PENUMBRA_CONTENT_REVIEW. On, with onDemandReview and artifactManifest:
+  // POST /reviews takes a content target. Off: the target is an invalid body.
+  contentReview: z.boolean().default(false),
 });
 
 export type Settings = z.infer<typeof SettingsSchema>;
@@ -79,6 +82,7 @@ const envKeyFor: Record<keyof Settings, string> = {
   onDemandReview: "PENUMBRA_ON_DEMAND_REVIEW",
   contractHandshake: "PENUMBRA_CONTRACT_HANDSHAKE",
   artifactManifest: "PENUMBRA_ARTIFACT_MANIFEST",
+  contentReview: "PENUMBRA_CONTENT_REVIEW",
 };
 
 const parsers: Record<keyof Settings, (raw: string) => unknown> = {
@@ -105,6 +109,7 @@ const parsers: Record<keyof Settings, (raw: string) => unknown> = {
   onDemandReview: (s) => (s === "1" ? true : s === "0" ? false : s),
   contractHandshake: (s) => (s === "1" ? true : s === "0" ? false : s),
   artifactManifest: (s) => (s === "1" ? true : s === "0" ? false : s),
+  contentReview: (s) => (s === "1" ? true : s === "0" ? false : s),
 };
 
 export const SettingsDefaults = {
