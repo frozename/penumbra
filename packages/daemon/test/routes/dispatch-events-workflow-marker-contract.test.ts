@@ -22,7 +22,12 @@ function setup(): { db: Database; svc: Services } {
   const db = new Database(":memory:");
   loadSqliteVec(db);
   migrate(db, { embeddingDim: 384 });
-  const svc = { db, dispatchEventLog: new DispatchEventLog(db) } as unknown as Services;
+  // The POST route reads the artifact manifest flag to pick its kind list.
+  const svc = {
+    db,
+    dispatchEventLog: new DispatchEventLog(db),
+    settings: { artifactManifest: false },
+  } as unknown as Services;
   return { db, svc };
 }
 
