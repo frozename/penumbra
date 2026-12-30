@@ -1,5 +1,5 @@
 {
-  "contract_version": "0.8.0",
+  "contract_version": "0.9.0",
   "routes": [
     {
       "id": "health",
@@ -17,7 +17,12 @@
       "method": "POST",
       "path": "/chains/start",
       "status": 200,
-      "features": ["attribution", "isolation_requirement", "inference_scope"],
+      "features": [
+        "attribution",
+        "isolation_requirement",
+        "inference_scope",
+        "sandbox_lease_events"
+      ],
       "fixture": "chains-start.json",
       "schema": {
         "$ref": "#/$defs/chains.start"
@@ -288,6 +293,9 @@
             },
             "inference_scope": {
               "type": "boolean"
+            },
+            "sandbox_lease_events": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -298,7 +306,8 @@
             "isolation_requirement",
             "on_demand_review",
             "on_demand_review_isolation",
-            "inference_scope"
+            "inference_scope",
+            "sandbox_lease_events"
           ],
           "additionalProperties": {}
         },

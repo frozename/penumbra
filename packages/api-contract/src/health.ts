@@ -27,6 +27,8 @@ export const HealthFeaturesSchema = z
     on_demand_review_isolation: z.boolean().optional(),
     // Starts, orchestrate task filings and review requests honour inference_scope.
     inference_scope: z.boolean().optional(),
+    // Workers may post sandbox.lease_acquired / sandbox.lease_released.
+    sandbox_lease_events: z.boolean().optional(),
   })
   .loose();
 export type HealthFeatures = z.infer<typeof HealthFeaturesSchema>;
@@ -58,6 +60,7 @@ export const CONTRACT_FEATURES = [
   "on_demand_review",
   "on_demand_review_isolation",
   "inference_scope",
+  "sandbox_lease_events",
 ] as const;
 export const ContractFeatureSchema = z.enum(CONTRACT_FEATURES);
 export type ContractFeature = z.infer<typeof ContractFeatureSchema>;

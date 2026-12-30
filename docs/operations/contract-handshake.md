@@ -12,7 +12,7 @@ With the flag on, `GET /health` adds one block:
 ```json
 {
   "contract": {
-    "version": "0.8.0",
+    "version": "0.9.0",
     "features": [
       "attribution",
       "start_idempotency",
@@ -21,7 +21,8 @@ With the flag on, `GET /health` adds one block:
       "isolation_requirement",
       "on_demand_review",
       "on_demand_review_isolation",
-      "inference_scope"
+      "inference_scope",
+      "sandbox_lease_events"
     ]
   }
 }
@@ -41,6 +42,7 @@ With the flag on, `GET /health` adds one block:
   | `on_demand_review` | `PENUMBRA_ON_DEMAND_REVIEW=1` (`POST /reviews`, `docs/operations/on-demand-review.md`) |
   | `on_demand_review_isolation` | `PENUMBRA_ON_DEMAND_REVIEW=1`: `POST /reviews` honours `isolation_requirement` with the `POST /chains/start` rules |
   | `inference_scope` | Always: `POST /chains/start`, `POST /tasks` and `POST /reviews` honour `inference_scope: "local_only"` (`docs/operations/inference-scope.md`) |
+  | `sandbox_lease_events` | Always: `POST /dispatch/events` accepts `sandbox.lease_acquired` and `sandbox.lease_released` from the worker holding the handoff, with strict payloads (`docs/operations/remote-heavy-jobs.md`, "Lease identity events") |
 
   The list is open. A client ignores names it does not know, and treats a
   name that is missing as off.
@@ -105,6 +107,9 @@ on `/health` and the stored `expiring_credit` on `GET /handoffs/:id`.
 `0.8.0` adds `inference_scope`: `features.inference_scope` on `/health`,
 the stored `inference_scope` on `GET /handoffs/:id`, and `POST /chains/start`,
 `POST /tasks` and `POST /reviews` list it among the features they need.
+`0.9.0` adds `sandbox_lease_events`: `features.sandbox_lease_events` on
+`/health`, and `POST /chains/start` lists it among the features it needs, so
+a client knows the dispatches it starts may report their sandbox leases.
 To change the subset on purpose, bump `API_CONTRACT_VERSION`, update the
 fixtures, and regenerate the manifest:
 
@@ -133,10 +138,10 @@ curl -fsS "http://localhost:$PORT/health" | jq '{features, contract}'
 # {"features": {"attribution": false, "start_idempotency": "off", "chain_continue": false,
 #               "expiring_credit_withhold": true, "isolation_requirement": true,
 #               "on_demand_review": false, "on_demand_review_isolation": false,
-#               "inference_scope": true},
-#  "contract": {"version": "0.8.0",
+#               "inference_scope": true, "sandbox_lease_events": true},
+#  "contract": {"version": "0.9.0",
 #               "features": ["expiring_credit_withhold", "isolation_requirement",
-#                            "inference_scope"]}}
+#                            "inference_scope", "sandbox_lease_events"]}}
 ```
 
 `contract.features` lists `attribution` only while `features.attribution` is
@@ -144,8 +149,8 @@ curl -fsS "http://localhost:$PORT/health" | jq '{features, contract}'
 `"on"`, `chain_continue` only while `features.chain_continue` is `true`, and
 `on_demand_review` and `on_demand_review_isolation` only while both
 `features` keys are `true`.
-`expiring_credit_withhold`, `isolation_requirement` and `inference_scope` are
-always listed.
+`expiring_credit_withhold`, `isolation_requirement`, `inference_scope` and
+`sandbox_lease_events` are always listed.
 With the flag at `0` the `contract` key is absent.
 
 ## Rollback

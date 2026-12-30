@@ -28,6 +28,7 @@ test("/health reports features.attribution false while PENUMBRA_START_ATTRIBUTIO
     on_demand_review: false,
     on_demand_review_isolation: false,
     inference_scope: true,
+    sandbox_lease_events: true,
   });
 });
 
@@ -41,6 +42,7 @@ test("/health reports features.attribution true once PENUMBRA_START_ATTRIBUTION=
     on_demand_review: false,
     on_demand_review_isolation: false,
     inference_scope: true,
+    sandbox_lease_events: true,
   });
 });
 
@@ -56,6 +58,7 @@ test("/health reports features.start_idempotency as PENUMBRA_START_IDEMPOTENCY s
       on_demand_review: false,
       on_demand_review_isolation: false,
       inference_scope: true,
+      sandbox_lease_events: true,
     });
   }
 });
@@ -70,6 +73,7 @@ test("/health reports features.chain_continue once PENUMBRA_CHAIN_CONTINUE_ENABL
     on_demand_review: false,
     on_demand_review_isolation: false,
     inference_scope: true,
+    sandbox_lease_events: true,
   });
 });
 
@@ -99,6 +103,7 @@ test("/health reports both on-demand review features only once PENUMBRA_ON_DEMAN
     on_demand_review: true,
     on_demand_review_isolation: true,
     inference_scope: true,
+    sandbox_lease_events: true,
   });
 });
 
@@ -107,5 +112,13 @@ test("/health always reports features.inference_scope: starts, task filings and 
     daemon?.stop();
     const reported = (await features(flag)) as Record<string, unknown>;
     expect(reported["inference_scope"]).toBe(true);
+  }
+});
+
+test("/health always reports features.sandbox_lease_events: workers may post the lease events", async () => {
+  for (const flag of [false, true]) {
+    daemon?.stop();
+    const reported = (await features(flag)) as Record<string, unknown>;
+    expect(reported["sandbox_lease_events"]).toBe(true);
   }
 });
