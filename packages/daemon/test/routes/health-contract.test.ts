@@ -85,6 +85,7 @@ test("/health lists every contract feature once every contract flag is fully on"
     PENUMBRA_CONTRACT_HANDSHAKE: "1",
     PENUMBRA_START_IDEMPOTENCY: "on",
     PENUMBRA_CHAIN_CONTINUE_ENABLED: "1",
+    PENUMBRA_ON_DEMAND_REVIEW: "1",
   });
   expect(body.contract).toEqual({
     version: API_CONTRACT_VERSION,
@@ -110,46 +111,77 @@ test("start idempotency in shadow is not advertised: the daemon does not replay 
   expect(body.contract?.features).toEqual(["expiring_credit_withhold", "isolation_requirement"]);
 });
 
+test("/health lists both on-demand review features while PENUMBRA_ON_DEMAND_REVIEW=1", async () => {
+  const body = await health(false, {
+    PENUMBRA_CONTRACT_HANDSHAKE: "1",
+    PENUMBRA_ON_DEMAND_REVIEW: "1",
+  });
+  expect(body.contract).toEqual({
+    version: API_CONTRACT_VERSION,
+    features: [
+      "expiring_credit_withhold",
+      "isolation_requirement",
+      "on_demand_review",
+      "on_demand_review_isolation",
+    ],
+  });
+});
+
+const ON_OFF = [false, true] as const;
+const MODES = ["off", "shadow", "on"] as const;
+const FLAG_COMBINATIONS = ON_OFF.flatMap((attribution) =>
+  MODES.flatMap((mode) =>
+    ON_OFF.flatMap((chainContinue) =>
+      ON_OFF.map((onDemand) => ({ attribution, mode, chainContinue, onDemand })),
+    ),
+  ),
+);
+
+function flag(on: boolean): string {
+  return on ? "1" : "0";
+}
+
 test("every flag combination sends its own features block and the contract it implies", async () => {
-  for (const attribution of [false, true]) {
-    for (const mode of ["off", "shadow", "on"] as const) {
-      for (const chainContinue of [false, true]) {
-        const body = await health(attribution, {
-          PENUMBRA_CONTRACT_HANDSHAKE: "1",
-          PENUMBRA_START_IDEMPOTENCY: mode,
-          PENUMBRA_CHAIN_CONTINUE_ENABLED: chainContinue ? "1" : "0",
-        });
-        const combination = { attribution, mode, chainContinue };
-        const features = featuresOf(body);
-        expect({ combination, keys: Object.keys(features) }).toEqual({
-          combination,
-          keys: [...CONTRACT_FEATURES],
-        });
-        expect({ combination, features }).toEqual({
-          combination,
-          features: {
-            attribution,
-            start_idempotency: mode,
-            chain_continue: chainContinue,
-            expiring_credit_withhold: true,
-            isolation_requirement: true,
-          },
-        });
-        const on: Record<ContractFeature, boolean> = {
-          attribution,
-          start_idempotency: mode === "on",
-          chain_continue: chainContinue,
-          expiring_credit_withhold: true,
-          isolation_requirement: true,
-        };
-        expect({ combination, contract: body.contract }).toEqual({
-          combination,
-          contract: {
-            version: API_CONTRACT_VERSION,
-            features: CONTRACT_FEATURES.filter((name) => on[name]),
-          },
-        });
-      }
-    }
+  for (const combination of FLAG_COMBINATIONS) {
+    const { attribution, mode, chainContinue, onDemand } = combination;
+    const body = await health(attribution, {
+      PENUMBRA_CONTRACT_HANDSHAKE: "1",
+      PENUMBRA_START_IDEMPOTENCY: mode,
+      PENUMBRA_CHAIN_CONTINUE_ENABLED: flag(chainContinue),
+      PENUMBRA_ON_DEMAND_REVIEW: flag(onDemand),
+    });
+    const features = featuresOf(body);
+    expect({ combination, keys: Object.keys(features) }).toEqual({
+      combination,
+      keys: [...CONTRACT_FEATURES],
+    });
+    expect({ combination, features }).toEqual({
+      combination,
+      features: {
+        attribution,
+        start_idempotency: mode,
+        chain_continue: chainContinue,
+        expiring_credit_withhold: true,
+        isolation_requirement: true,
+        on_demand_review: onDemand,
+        on_demand_review_isolation: onDemand,
+      },
+    });
+    const on: Record<ContractFeature, boolean> = {
+      attribution,
+      start_idempotency: mode === "on",
+      chain_continue: chainContinue,
+      expiring_credit_withhold: true,
+      isolation_requirement: true,
+      on_demand_review: onDemand,
+      on_demand_review_isolation: onDemand,
+    };
+    expect({ combination, contract: body.contract }).toEqual({
+      combination,
+      contract: {
+        version: API_CONTRACT_VERSION,
+        features: CONTRACT_FEATURES.filter((name) => on[name]),
+      },
+    });
   }
 });

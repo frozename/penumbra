@@ -8,6 +8,7 @@ import type {
 import {
   COMPLETION_EVIDENCE_EVENT,
   DispatchEventKindSchema,
+  REVIEW_REQUEST_EVENT,
   REVIEW_TARGET_EVENT,
 } from "@penumbra/api-contract";
 import { z } from "zod";
@@ -115,6 +116,14 @@ const DAEMON_ONLY_EVENT_KINDS: ReadonlyMap<DispatchEventKind, DaemonOnlyRefusal>
       code: "review_target_forbidden",
       message:
         "the dispatch.review_target event is written only by the daemon's post-implementation review admission",
+    },
+  ],
+  [
+    REVIEW_REQUEST_EVENT,
+    {
+      code: "review_request_forbidden",
+      message:
+        "the dispatch.review_request event is written only by the daemon's on-demand review admission",
     },
   ],
 ]);

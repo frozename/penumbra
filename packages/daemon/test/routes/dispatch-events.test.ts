@@ -1,6 +1,7 @@
 import {
   COMPLETION_EVIDENCE_EVENT,
   DispatchEventKindSchema,
+  REVIEW_REQUEST_EVENT,
   REVIEW_TARGET_EVENT,
 } from "@penumbra/api-contract";
 import { applySchema, buildServices, loadSqliteVec, type Services } from "@penumbra/core";
@@ -168,6 +169,7 @@ describe("dispatch events routes", () => {
       "dispatch.continuation",
       COMPLETION_EVIDENCE_EVENT,
       REVIEW_TARGET_EVENT,
+      REVIEW_REQUEST_EVENT,
     ]);
     const kinds = DispatchEventKindSchema.options.filter((kind) => !guarded.has(kind));
     const events = kinds.map((kind, i) => ({
@@ -212,6 +214,7 @@ describe("dispatch events routes", () => {
   test.each([
     [COMPLETION_EVIDENCE_EVENT, "completion_evidence_forbidden"],
     [REVIEW_TARGET_EVENT, "review_target_forbidden"],
+    [REVIEW_REQUEST_EVENT, "review_request_forbidden"],
   ])("POST refuses daemon-owned event %s even from a shared principal", async (kind, code) => {
     const req = new Request("http://x/dispatch/events", {
       method: "POST",

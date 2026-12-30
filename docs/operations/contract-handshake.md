@@ -12,13 +12,15 @@ With the flag on, `GET /health` adds one block:
 ```json
 {
   "contract": {
-    "version": "0.6.0",
+    "version": "0.7.0",
     "features": [
       "attribution",
       "start_idempotency",
       "chain_continue",
       "expiring_credit_withhold",
-      "isolation_requirement"
+      "isolation_requirement",
+      "on_demand_review",
+      "on_demand_review_isolation"
     ]
   }
 }
@@ -35,6 +37,8 @@ With the flag on, `GET /health` adds one block:
   | `chain_continue` | `PENUMBRA_CHAIN_CONTINUE_ENABLED=1` (`POST /conversations/:id/turns`, `docs/operations/conversation-turns.md`) |
   | `expiring_credit_withhold` | Always: starts and orchestrate task filings accept `expiring_credit: "withhold"` (`docs/router/prefer-expiring-credit.md`) |
   | `isolation_requirement` | Always: `POST /chains/start` honours `isolation_requirement: "none" \| "t1_required"` and `POST /tasks` its raise-only `isolation_requirement_raise` (copied to every hop and child, never lowered) |
+  | `on_demand_review` | `PENUMBRA_ON_DEMAND_REVIEW=1` (`POST /reviews`, `docs/operations/on-demand-review.md`) |
+  | `on_demand_review_isolation` | `PENUMBRA_ON_DEMAND_REVIEW=1`: `POST /reviews` honours `isolation_requirement` with the `POST /chains/start` rules |
 
   The list is open. A client ignores names it does not know, and treats a
   name that is missing as off.
@@ -66,7 +70,8 @@ The daemon reads the flag when it starts
 `packages/api-contract/src/platform-subset.ts` (`PLATFORM_SUBSET`) lists the
 routes the platform adapter depends on: `/health`, `POST /chains/start`,
 `POST /conversations/:id/turns`, `POST /tasks` and
-`POST /maestro/sessions/adhoc` with their `Idempotency-Key` replays,
+`POST /maestro/sessions/adhoc` and `POST /reviews` with their
+`Idempotency-Key` replays,
 `GET /chains?attribution.session=`, `GET /handoffs/:id` and `GET /tasks/:id`.
 For each it names the response fields the adapter reads and the contract
 features the response needs. `packages/api-contract/fixtures/platform/`
@@ -93,6 +98,8 @@ version before the handshake, so `0.4.0` is the first one a client can see.
 on `/health` and the stored `expiring_credit` on `GET /handoffs/:id`.
 `0.6.0` adds `isolation_requirement`: `features.isolation_requirement` on
 `/health`, and `POST /chains/start` lists it among the features it needs.
+`0.7.0` adds `on_demand_review` and `on_demand_review_isolation`: both
+`/health` features, and `POST /reviews` with its replay.
 To change the subset on purpose, bump `API_CONTRACT_VERSION`, update the
 fixtures, and regenerate the manifest:
 
@@ -119,14 +126,17 @@ export ROOT="${PENUMBRA_STORAGE_ROOT:?set the storage root}"
 PORT=$(cat "$ROOT/port")
 curl -fsS "http://localhost:$PORT/health" | jq '{features, contract}'
 # {"features": {"attribution": false, "start_idempotency": "off", "chain_continue": false,
-#               "expiring_credit_withhold": true, "isolation_requirement": true},
-#  "contract": {"version": "0.6.0",
+#               "expiring_credit_withhold": true, "isolation_requirement": true,
+#               "on_demand_review": false, "on_demand_review_isolation": false},
+#  "contract": {"version": "0.7.0",
 #               "features": ["expiring_credit_withhold", "isolation_requirement"]}}
 ```
 
 `contract.features` lists `attribution` only while `features.attribution` is
 `true`, `start_idempotency` only while `features.start_idempotency` is
-`"on"`, and `chain_continue` only while `features.chain_continue` is `true`.
+`"on"`, `chain_continue` only while `features.chain_continue` is `true`, and
+`on_demand_review` and `on_demand_review_isolation` only while both
+`features` keys are `true`.
 `expiring_credit_withhold` and `isolation_requirement` are always listed.
 With the flag at `0` the `contract` key is absent.
 

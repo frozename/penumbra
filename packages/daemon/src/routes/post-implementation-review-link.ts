@@ -2,6 +2,7 @@ import type { Services } from "@penumbra/core";
 
 import {
   POST_IMPLEMENTATION_REVIEW_RESOLVER,
+  REVIEW_REQUEST_EVENT,
   REVIEW_TARGET_EVENT,
   type ReviewTarget,
 } from "@penumbra/api-contract";
@@ -13,6 +14,19 @@ export interface PostImplementationReviewLink {
   reviewer: string;
   signal: AbortSignal;
   target: ReviewTarget;
+  /**
+   * Set by POST /reviews: `reviewer` is the seat the request chose, which need
+   * not be the project's configured reviewer. The link records the choice so
+   * the finalize can check the verdict came from that seat.
+   */
+  requested?: boolean;
+}
+
+function reviewerAdmitted(services: Services, link: PostImplementationReviewLink): boolean {
+  return (
+    link.requested === true ||
+    services.projectRegistry?.get(link.projectId)?.post_implementation_reviewer === link.reviewer
+  );
 }
 
 export function linkPostImplementationReviewer(
@@ -22,11 +36,7 @@ export function linkPostImplementationReviewer(
   reviewerHandoff: string,
   ts: string,
 ): boolean {
-  if (
-    link.signal.aborted ||
-    routedAgent !== link.reviewer ||
-    services.projectRegistry?.get(link.projectId)?.post_implementation_reviewer !== link.reviewer
-  ) {
+  if (link.signal.aborted || routedAgent !== link.reviewer || !reviewerAdmitted(services, link)) {
     return false;
   }
   // Run inside chain admission's transaction before the handoff becomes visible to workers.
@@ -73,6 +83,15 @@ export function linkPostImplementationReviewer(
       ts,
       meta: link.target,
     });
+    if (link.requested === true) {
+      services.dispatchEventLog.record({
+        handoff_id: reviewerHandoff,
+        source: "daemon",
+        kind: REVIEW_REQUEST_EVENT,
+        ts,
+        meta: { lane_id: link.laneId, reviewer_agent: link.reviewer },
+      });
+    }
   }
   return linked;
 }

@@ -10,16 +10,20 @@
     "start_idempotency": "on",
     "chain_continue": true,
     "expiring_credit_withhold": true,
-    "isolation_requirement": true
+    "isolation_requirement": true,
+    "on_demand_review": true,
+    "on_demand_review_isolation": true
   },
   "contract": {
-    "version": "0.6.0",
+    "version": "0.7.0",
     "features": [
       "attribution",
       "start_idempotency",
       "chain_continue",
       "expiring_credit_withhold",
-      "isolation_requirement"
+      "isolation_requirement",
+      "on_demand_review",
+      "on_demand_review_isolation"
     ]
   }
 }

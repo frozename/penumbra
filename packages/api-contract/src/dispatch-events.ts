@@ -23,6 +23,9 @@ export const DispatchEventKindSchema = z.enum([
   "dispatch.end",
   "dispatch.completion_evidence",
   "dispatch.review_target",
+  // The reviewer a POST /reviews request chose, recorded by the daemon beside
+  // the lane link (daemon-only).
+  "dispatch.review_request",
   "acp.server.start",
   "acp.warm_pool.deposit_rejected",
   "acp.warm_pool.prewarm_evicted",

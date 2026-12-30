@@ -1,5 +1,5 @@
 {
-  "contract_version": "0.6.0",
+  "contract_version": "0.7.0",
   "routes": [
     {
       "id": "health",
@@ -132,6 +132,28 @@
       "schema": {
         "$ref": "#/$defs/maestro.sessions.adhoc.replay"
       }
+    },
+    {
+      "id": "reviews.create",
+      "method": "POST",
+      "path": "/reviews",
+      "status": 201,
+      "features": ["on_demand_review", "on_demand_review_isolation"],
+      "fixture": "reviews-create.json",
+      "schema": {
+        "$ref": "#/$defs/reviews.create"
+      }
+    },
+    {
+      "id": "reviews.create.replay",
+      "method": "POST",
+      "path": "/reviews",
+      "status": 200,
+      "features": ["on_demand_review"],
+      "fixture": "reviews-create-replay.json",
+      "schema": {
+        "$ref": "#/$defs/reviews.create.replay"
+      }
     }
   ],
   "$defs": {
@@ -257,6 +279,12 @@
             },
             "isolation_requirement": {
               "type": "boolean"
+            },
+            "on_demand_review": {
+              "type": "boolean"
+            },
+            "on_demand_review_isolation": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -264,7 +292,9 @@
             "start_idempotency",
             "chain_continue",
             "expiring_credit_withhold",
-            "isolation_requirement"
+            "isolation_requirement",
+            "on_demand_review",
+            "on_demand_review_isolation"
           ],
           "additionalProperties": {}
         },
@@ -740,6 +770,62 @@
         }
       },
       "required": ["status", "conversation_id", "chain_handoff_id", "session", "idempotent"],
+      "additionalProperties": {}
+    },
+    "reviews.create": {
+      "type": "object",
+      "properties": {
+        "lane_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reviewer_handoff": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reviewer_agent": {
+          "type": "string",
+          "minLength": 1
+        },
+        "conversation_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": ["lane_id", "reviewer_handoff", "reviewer_agent", "conversation_id"],
+      "additionalProperties": {}
+    },
+    "reviews.create.replay": {
+      "type": "object",
+      "properties": {
+        "lane_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reviewer_handoff": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reviewer_agent": {
+          "type": "string",
+          "minLength": 1
+        },
+        "conversation_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "idempotent": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "lane_id",
+        "reviewer_handoff",
+        "reviewer_agent",
+        "conversation_id",
+        "idempotent"
+      ],
       "additionalProperties": {}
     }
   }

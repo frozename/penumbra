@@ -11,6 +11,12 @@ import {
   ROOT_ATTRIBUTION,
   startAttributionDaemon,
 } from "../helpers/attribution-daemon.js";
+import {
+  bodyFor,
+  installReviewProject,
+  makeReviewRepo,
+  seedImplementer,
+} from "../helpers/review-request-fixture.js";
 
 interface Answer {
   status: number;
@@ -21,7 +27,9 @@ const CONTRACT_FLAGS = {
   PENUMBRA_CONTRACT_HANDSHAKE: "1",
   PENUMBRA_START_IDEMPOTENCY: "on",
   PENUMBRA_CHAIN_CONTINUE_ENABLED: "1",
+  PENUMBRA_ON_DEMAND_REVIEW: "1",
 };
+const REVIEW_KEY = "subset-review-7b1f0c2e94a3";
 const CHAIN_KEY = "subset-chain-7b1f0c2e94a3";
 const TURN_KEY = "subset-turn-7b1f0c2e94a3";
 const TASK_KEY = "subset-task-7b1f0c2e94a34";
@@ -116,6 +124,19 @@ async function driveSubset(d: AttributionDaemon): Promise<Map<string, Answer>> {
   };
   await call("maestro.sessions.adhoc", "POST", "/maestro/sessions/adhoc", adhoc, ADHOC_KEY);
   await call("maestro.sessions.adhoc.replay", "POST", "/maestro/sessions/adhoc", adhoc, ADHOC_KEY);
+
+  // A completed implementer with an open lane in a project whose repository
+  // holds its branch, and a reviewer seat that can enforce review_readonly.
+  const repo = makeReviewRepo();
+  try {
+    installReviewProject(d.services, repo.repo);
+    seedImplementer(d.services);
+    const review = { ...bodyFor(repo), attribution: ROOT_ATTRIBUTION };
+    await call("reviews.create", "POST", "/reviews", review, REVIEW_KEY);
+    await call("reviews.create.replay", "POST", "/reviews", review, REVIEW_KEY);
+  } finally {
+    repo.dispose();
+  }
   return live;
 }
 

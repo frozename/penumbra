@@ -21,6 +21,10 @@ export const HealthFeaturesSchema = z
     expiring_credit_withhold: z.boolean().optional(),
     // Starts honour isolation_requirement (and task filings its raise).
     isolation_requirement: z.boolean().optional(),
+    // POST /reviews is served (PENUMBRA_ON_DEMAND_REVIEW).
+    on_demand_review: z.boolean().optional(),
+    // POST /reviews honours isolation_requirement (served with on_demand_review).
+    on_demand_review_isolation: z.boolean().optional(),
   })
   .loose();
 export type HealthFeatures = z.infer<typeof HealthFeaturesSchema>;
@@ -49,6 +53,8 @@ export const CONTRACT_FEATURES = [
   "chain_continue",
   "expiring_credit_withhold",
   "isolation_requirement",
+  "on_demand_review",
+  "on_demand_review_isolation",
 ] as const;
 export const ContractFeatureSchema = z.enum(CONTRACT_FEATURES);
 export type ContractFeature = z.infer<typeof ContractFeatureSchema>;

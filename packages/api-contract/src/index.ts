@@ -1,4 +1,4 @@
-export const API_CONTRACT_VERSION = "0.6.0" as const;
+export const API_CONTRACT_VERSION = "0.7.0" as const;
 
 export * from "./agent-performance.js";
 export * from "./attribution.js";
@@ -22,6 +22,7 @@ export * from "./permissions.js";
 export * from "./platform-subset.js";
 export * from "./project-id.js";
 export * from "./registrar.js";
+export * from "./reviews.js";
 export * from "./session-events.js";
 export * from "./session-note-drafts.js";
 export { MissionSessionSchema } from "./session.js";

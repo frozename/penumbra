@@ -49,6 +49,7 @@ const ROUTE_NAMESPACE: Record<StartRoute, StartKeyNamespace> = {
   "chains.start": "chain_start",
   "conversations.turns": "chain_start",
   "maestro.sessions.adhoc": "task_file",
+  reviews: "chain_start",
   "tasks.file": "task_file",
 };
 
@@ -279,7 +280,11 @@ async function runWithClaim(
 // nothing). The unique index still settles a race this queue cannot see.
 const inFlight = new WeakMap<object, Map<string, Promise<void>>>();
 
-async function oneAtATime<T>(scope: object, slot: string, run: () => Promise<T>): Promise<T> {
+export async function oneAtATime<T>(
+  scope: object,
+  slot: string,
+  run: () => Promise<T>,
+): Promise<T> {
   let slots = inFlight.get(scope);
   if (slots === undefined) {
     slots = new Map();

@@ -250,6 +250,7 @@ import {
   registrarListRoute,
 } from "./routes/registrar.js";
 import { reloadConfigRoute } from "./routes/reload-config.js";
+import { reviewsCreateRoute } from "./routes/reviews.js";
 import {
   routingBiasClearRoute,
   routingBiasListRoute,
@@ -1173,6 +1174,7 @@ const ROUTES: Route[] = [
   regexRoute("POST", /^\/conversations\/([^/]+)\/turns$/, (req, ctx, id) =>
     conversationTurnsRoute(req, decodeURIComponent(id), ctx.services),
   ),
+  staticRoute("POST", "/reviews", (req, ctx) => reviewsCreateRoute(req, ctx.services)),
   // plans
   staticRoute("POST", "/plans", (req, ctx) => plansRegisterRoute(req, ctx.services)),
   staticRoute("GET", "/plans", (req, ctx) => plansListRoute(req, ctx.services)),
@@ -1402,6 +1404,8 @@ export function createDaemonFetchHandler(opts: {
             chain_continue: opts.services.settings.chainContinue,
             expiring_credit_withhold: true,
             isolation_requirement: true,
+            on_demand_review: opts.services.settings.onDemandReview,
+            on_demand_review_isolation: opts.services.settings.onDemandReview,
           },
           contract: contractHandshake(opts.services.settings),
         });

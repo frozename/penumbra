@@ -34,8 +34,9 @@ describe("isolation_requirement contract feature", () => {
 });
 
 describe("platform subset", () => {
-  test("the contract version moves to 0.6.0 with the isolation requirement feature", () => {
-    expect(API_CONTRACT_VERSION).toBe("0.6.0");
+  test("the contract version is at least 0.6.0, the version that added the isolation requirement", () => {
+    const [major = 0, minor = 0] = API_CONTRACT_VERSION.split(".").map(Number);
+    expect(major > 0 || minor >= 6).toBe(true);
   });
 
   test("POST /chains/start, the route that takes the field, is gated by isolation_requirement", () => {
@@ -51,7 +52,12 @@ describe("platform subset", () => {
     expect(
       health?.schema.safeParse({
         ...healthBody,
-        features: { ...healthBody.features, isolation_requirement: true },
+        features: {
+          ...healthBody.features,
+          isolation_requirement: true,
+          on_demand_review: false,
+          on_demand_review_isolation: false,
+        },
       }).success,
     ).toBe(true);
   });
