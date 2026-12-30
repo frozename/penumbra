@@ -1,8 +1,11 @@
+import type { InferenceScope } from "@penumbra/api-contract";
+
 import {
   isTextOnlyAdapter,
   NON_MUTATING_TASK_TYPES,
   resolveBiasEffect,
   resolveProvider,
+  resolveSeatPricingKind,
   type RoutingBiasEffectInput,
 } from "@penumbra/core";
 
@@ -20,11 +23,18 @@ export function buildRetryRoutingMaps(
   validAgents: ReadonlySet<string>;
   agentProviders: ReadonlyMap<string, string | null>;
   agentAdapters: ReadonlyMap<string, string | null>;
+  localSeats: ReadonlySet<string>;
 } {
   return {
     validAgents: new Set(agents.map((agent) => agent.name)),
     agentProviders: new Map(agents.map((agent) => [agent.name, resolveProvider(agent)] as const)),
     agentAdapters: new Map(agents.map((agent) => [agent.name, agent.adapter ?? null] as const)),
+    // pricing_kind local is decided by api_provider alone, before any credit pool.
+    localSeats: new Set(
+      agents
+        .filter((agent) => resolveSeatPricingKind(agent, undefined) === "local")
+        .map((agent) => agent.name),
+    ),
   };
 }
 
@@ -61,6 +71,7 @@ export interface SilentRetryPayloadInput {
   chain_max_hops?: number | null;
   message: string;
   next_agent: string;
+  inference_scope?: InferenceScope | null;
 }
 
 export interface SilentRetryPayload {
@@ -75,6 +86,7 @@ export interface SilentRetryPayload {
   branch_base?: string;
   use_worktree: true;
   trust_mode: "all";
+  inference_scope?: "local_only";
 }
 
 export const SILENT_RETRY_PREFIX = "[silent-failure-retry]";
@@ -111,6 +123,10 @@ export interface SelectRetryAgentInput {
   activeBiases: readonly RoutingBiasLike[];
   /** Caller asserts the retry task is pure text and does not require tools. */
   tool_free?: boolean;
+  /** The failed handoff's scope; local_only admits only `localSeats`. */
+  inferenceScope?: InferenceScope | null;
+  /** Seats whose pricing_kind is local (buildRetryRoutingMaps). */
+  localSeats?: ReadonlySet<string>;
 }
 
 function isBiasExcluded(
@@ -135,11 +151,22 @@ function isBiasExcluded(
  *    ones the daemon scorer applies on first-pass routing) so a retry never
  *    lands on a provider/agent the operator has steered away from.
  */
+// Not the failed seat, ranked above zero, dispatchable, and for a local_only
+// chain a seat whose pricing_kind is local.
+function admissibleCandidate(
+  candidate: RetryAgentCandidate,
+  input: SelectRetryAgentInput,
+): boolean {
+  if (candidate.agent_name === input.failedAgent || candidate.score <= 0) return false;
+  if (!input.validAgents.has(candidate.agent_name)) return false;
+  return (
+    input.inferenceScope !== "local_only" || input.localSeats?.has(candidate.agent_name) === true
+  );
+}
+
 export function selectRetryAgent(input: SelectRetryAgentInput): string | null {
   for (const candidate of input.candidates) {
-    if (candidate.agent_name === input.failedAgent) continue;
-    if (candidate.score <= 0) continue;
-    if (!input.validAgents.has(candidate.agent_name)) continue;
+    if (!admissibleCandidate(candidate, input)) continue;
     const adapter = input.agentAdapters.get(candidate.agent_name) ?? null;
     if (input.tool_free !== true && isTextOnlyAdapter(adapter)) continue;
     const provider = input.agentProviders.get(candidate.agent_name) ?? null;
@@ -238,6 +265,7 @@ export function buildSilentRetryPayload(input: SilentRetryPayloadInput): SilentR
     ...chainFields,
     use_worktree: true,
     trust_mode: "all",
+    ...(input.inference_scope === "local_only" ? { inference_scope: "local_only" as const } : {}),
   };
 }
 

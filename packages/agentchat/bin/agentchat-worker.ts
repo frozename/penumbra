@@ -662,7 +662,9 @@ async function tryAutoRetrySilentFailure(
     //  - activeBiases honors operator usage-steering excludes so the retry does
     //    not bypass a steer the first-pass route obeyed.
     // Both degrade open: an empty registry/bias set just relaxes the guard.
-    const { validAgents, agentProviders, agentAdapters } = buildRetryRoutingMaps(config.agents);
+    const { validAgents, agentProviders, agentAdapters, localSeats } = buildRetryRoutingMaps(
+      config.agents,
+    );
     let activeBiases: RoutingBiasLike[] = [];
     try {
       activeBiases = await client.listRoutingBiases();
@@ -681,6 +683,9 @@ async function tryAutoRetrySilentFailure(
       agentProviders,
       agentAdapters,
       activeBiases,
+      // A local_only chain retries only on a local seat, or not at all.
+      inferenceScope: failedHandoff.inference_scope ?? null,
+      localSeats,
     });
   } catch (err) {
     log.warn(
@@ -691,7 +696,11 @@ async function tryAutoRetrySilentFailure(
   }
   if (!nextAgent) {
     log.warn(
-      { handoff_id: failedHandoff.handoff_id, failed_agent: failedHandoff.to_agent },
+      {
+        handoff_id: failedHandoff.handoff_id,
+        failed_agent: failedHandoff.to_agent,
+        ...(failedHandoff.inference_scope === "local_only" ? { reason: "no_local_seat" } : {}),
+      },
       "silent-failure retry: no eligible alternate agent found in agent_rank",
     );
     return;
@@ -711,6 +720,7 @@ async function tryAutoRetrySilentFailure(
       chain_max_hops: failedHandoff.chain_max_hops ?? null,
       message: failedHandoff.message,
       next_agent: nextAgent,
+      inference_scope: failedHandoff.inference_scope ?? null,
     });
     if (retryPayload === null) {
       console.error(

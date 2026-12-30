@@ -1,5 +1,6 @@
 import type {
   HandoffCompletionEvidence,
+  InferenceScope,
   IsolationRequirement,
   WorkerAdmission,
 } from "@penumbra/api-contract";
@@ -111,6 +112,7 @@ type ChainStartInput = {
   branch_base?: string;
   open_pr_on_review?: boolean;
   isolation_requirement?: IsolationRequirement;
+  inference_scope?: InferenceScope;
 };
 
 export interface PenumbraClientLogger {
