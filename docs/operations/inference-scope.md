@@ -76,6 +76,9 @@ lists `inference_scope`. It first appears in contract `0.8.0`
 ## Rollback
 
 Revert the change. Stored `dispatch.inference_scope` events are inert to a
-daemon that does not know the kind. Starts that carried the field route
-unrestricted after a revert, so any caller that relies on local_only should
-first check `features.inference_scope`.
+daemon that does not know the kind. After a revert the three starts differ.
+`POST /chains/start` has a non-strict schema, so it drops the field and the
+chain routes unrestricted. `POST /tasks` and `POST /reviews` have strict
+schemas, so they refuse a body that carries the field with 400 (`invalid_input`
+and `validation_error`). Any caller that relies on local_only should first
+check `features.inference_scope`.
