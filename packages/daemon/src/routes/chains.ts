@@ -1091,13 +1091,15 @@ function handlePressureGateOutcome(opts: {
 function enforceSubscriptionPressureGate(
   input: ChainStartRequestWithLongLived,
   services: Services,
+  gateServices: Services,
 ): { response?: Response; fallbackAgent?: string } {
   if (!input.parent_handoff_id) return {};
   const parentToAgent = services.handoffReader.get(input.parent_handoff_id)?.to_agent;
   if (!parentToAgent) return {};
   const cfg = services.agentchatConfig;
-  const maestroAgent = cfg?.agents?.find((agent) => agent.name === parentToAgent);
-  const subAgent = cfg?.agents?.find((agent) => agent.name === input.initial_agent);
+  const gateAgents = gateServices.agentchatConfig?.agents;
+  const maestroAgent = gateAgents?.find((agent) => agent.name === parentToAgent);
+  const subAgent = gateAgents?.find((agent) => agent.name === input.initial_agent);
   if (!cfg || !maestroAgent || !subAgent) return {};
   const providerCaps = buildProviderCaps(services.providerQuotas);
   const gateChecks = [
@@ -1828,14 +1830,18 @@ function resolveRoutingWithFallbacks(
     input,
     scope.scope === "local_only" ? localSeatsOnly(services) : services,
     applyMaestroBudgetGate,
+    services,
   );
 }
 
+// `services` may be the local-seat view, which narrows candidate selection
+// only; the pressure gate looks the parent and target seats up in `gateServices`.
 // eslint-disable-next-line sonarjs/cognitive-complexity -- Preserve routing fallback resolution while grandfathering its pre-existing complexity.
 function resolveRoutingForSeats(
   input: ChainStartRequestWithLongLived,
   services: Services,
   applyMaestroBudgetGate: boolean,
+  gateServices: Services,
 ): RoutingResolution {
   const stripped = stripAgentPrefixes(input);
   if (stripped.response) {
@@ -1957,7 +1963,7 @@ function resolveRoutingForSeats(
     }
   }
 
-  const pressureOutcome = enforceSubscriptionPressureGate(input, services);
+  const pressureOutcome = enforceSubscriptionPressureGate(input, services, gateServices);
   if (pressureOutcome.response) {
     return {
       response: pressureOutcome.response,

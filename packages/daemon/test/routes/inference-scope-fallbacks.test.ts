@@ -238,3 +238,53 @@ test("a sub-dispatch pressure fallback of a local_only chain with no local candi
   expect(res.status).toBe(503);
   expect(await errorCode(res)).toBe("no_local_seat");
 });
+
+function seedParent(services: Services, handoffId: string, toAgent: string): void {
+  services.handoffWriter.createApproved({
+    handoff_id: handoffId,
+    ts: NOW.toISOString(),
+    project_id: null,
+    conversation_id: `conv-${handoffId}`,
+    from: "user",
+    to: toAgent,
+    to_role: null,
+    message: "parent dispatch",
+    triggered_by_event_id: null,
+    resolved_by: "test",
+    resolved_at: NOW.toISOString(),
+    chain_max_hops: null,
+    chain_trust_mode: null,
+    chain_task_type: null,
+    use_worktree: null,
+    parent_handoff_id: null,
+    branch_base: null,
+  });
+}
+
+// The pressure gate looks the parent seat up in the full config: a local_only
+// child of a non-local parent is gated exactly like the same child without the field.
+test("a local_only child of a non-local parent still meets the sub-agent pressure cap", async () => {
+  const services = servicesWith([CLOUD, LOCAL_SUB], true);
+  seedParent(services, "h-cloud-parent", CLOUD.name);
+  capLocalPool(services);
+  const plain = await startChild(services, LOCAL_SUB.name, "h-cloud-parent");
+  expect(plain.status).toBe(400);
+  expect(await errorCode(plain)).toBe("subscription_pressure_capped");
+
+  const scoped = await chainStartInternal(
+    {
+      initial_agent: LOCAL_SUB.name,
+      message: "spawn child",
+      parent_handoff_id: "h-cloud-parent",
+      task_type: "implement_substantial",
+      inference_scope: "local_only",
+    },
+    services,
+  );
+  expect(scoped.status).toBe(503);
+  expect(await errorCode(scoped)).toBe("no_local_seat");
+  const routed = services.db
+    .query<{ n: number }, [string]>(`SELECT COUNT(*) AS n FROM handoffs WHERE to_agent = ?`)
+    .get(LOCAL_SUB.name);
+  expect(routed?.n).toBe(0);
+});
