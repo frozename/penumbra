@@ -58,7 +58,8 @@ const healthBody = {
 
 describe("ArtifactManifestV1Schema", () => {
   test("parses a manifest with an entry and an exclusion", () => {
-    expect(ArtifactManifestV1Schema.parse(manifest)).toEqual(manifest);
+    const parsed: unknown = ArtifactManifestV1Schema.parse(manifest);
+    expect(parsed).toEqual(manifest);
   });
 
   test("accepts every attempt outcome and refuses any other", () => {
@@ -145,7 +146,8 @@ describe("artifact.manifest dispatch event", () => {
       entries: 1,
       truncated: false,
     };
-    expect(ArtifactManifestEventMetaSchema.parse(meta)).toEqual(meta);
+    const parsedMeta: unknown = ArtifactManifestEventMetaSchema.parse(meta);
+    expect(parsedMeta).toEqual(meta);
     expect(ArtifactManifestEventMetaSchema.safeParse({ ...meta, entries: -1 }).success).toBe(false);
     expect(ArtifactManifestEventMetaSchema.safeParse({ ...meta, extra: 1 }).success).toBe(false);
   });
