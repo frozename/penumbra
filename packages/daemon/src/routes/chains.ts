@@ -614,7 +614,7 @@ async function startChainFromRequest(
   const attribution = readStartAttribution(req, parsedRaw, services);
   if (!attribution.ok) return attribution.response;
   const accepted = withAcceptedAttribution(parsedRaw, attribution.attribution);
-  const raw = raiseChainStartInferenceScopeForStarter(
+  const scoped = raiseChainStartInferenceScopeForStarter(
     raiseExpiringCreditForStarter(
       raiseChainStartRequirementForStarter(accepted, req, services),
       req,
@@ -623,7 +623,8 @@ async function startChainFromRequest(
     req,
     services,
   );
-  return await chainStartFromInput(raw, services, {
+  if (scoped.response !== null) return scoped.response;
+  return await chainStartFromInput(scoped.raw, services, {
     applyMaestroBudgetGate: true,
     requireActiveWorker: true,
     idempotency,

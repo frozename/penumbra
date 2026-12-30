@@ -238,6 +238,30 @@ describe("POST /chains/start inference_scope", () => {
     expect(await errorCode(res)).toBe("inference_scope_refused");
   });
 
+  test("a starter inside a local_only dispatch cannot lower its start: 400 inference_scope_lowering", async () => {
+    recordInferenceScope(services, "ambient-dispatch", "local_only", "2026-05-21T10:00:00Z");
+    const req = new Request("http://daemon.test/chains/start", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-penumbra-handoff-id": "ambient-dispatch" },
+      body: JSON.stringify({
+        initial_agent: "agent:cloud-exec",
+        message: "escape attempt",
+        use_worktree: false,
+        inference_scope: "unrestricted",
+      }),
+    });
+    setPrincipalForTest(req, { kind: "shared", via: "config" });
+    const before = handoffCount();
+    const res = await chainsStartRoute(req, services);
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as {
+      error: { code: string; parent_handoff_id: string | null };
+    };
+    expect(body.error.code).toBe("inference_scope_lowering");
+    expect(body.error.parent_handoff_id).toBe("ambient-dispatch");
+    expect(handoffCount()).toBe(before);
+  });
+
   test("GET /handoffs/:id hands the scope to the claiming worker", async () => {
     const id = await startedHandoff(
       await start({ initial_agent: "executor", inference_scope: "local_only" }),

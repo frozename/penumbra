@@ -192,20 +192,27 @@ export function startInheritedScopes(
 
 /**
  * The raw chain-start body form of the ambient raise: a start made from
- * inside a local_only dispatch is local_only. An explicit `unrestricted` is
- * left in place, so the resolver refuses it as a lowering.
+ * inside a local_only dispatch is local_only, and an explicit `unrestricted`
+ * there is refused as a lowering of the ambient dispatch.
  */
 export function raiseChainStartInferenceScopeForStarter(
   raw: unknown,
   req: Request,
   services: ScopeDb,
-): unknown {
-  if (ambientInferenceScope(req, services) !== "local_only") return raw;
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return raw;
+): { raw: unknown; response: Response | null } {
+  const ambientId = ambientHandoffIdFromRequest(req) ?? null;
+  const ambient = ambientId === null ? null : inferenceScopeOf(services, ambientId);
+  if (ambient !== "local_only") return { raw, response: null };
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return { raw, response: null };
+  }
   const input = raw as Record<string, unknown>;
   const parsed = InferenceScopeSchema.safeParse(input["inference_scope"]);
-  if (parsed.success) return raw;
-  return { ...input, inference_scope: "local_only" };
+  const resolved = resolveInferenceScope(parsed.success ? parsed.data : undefined, [
+    { scope: ambient, handoffId: ambientId },
+  ]);
+  if (resolved.response !== null) return { raw, response: resolved.response };
+  return { raw: { ...input, inference_scope: "local_only" }, response: null };
 }
 
 type SeatServices = Pick<Services, "agentchatConfig" | "agentRouting">;
