@@ -31,7 +31,19 @@ A scope is never lowered. The daemon combines every source of a scope with
 conversation and the starter's own dispatch. If an explicit `"unrestricted"`
 meets a local_only inheritance, the daemon answers 400
 `inference_scope_lowering` with `parent_handoff_id` and
-`parent_inference_scope`.
+`parent_inference_scope`. That includes a `POST /chains/start` that declares a
+local_only dispatch as its ambient handoff and names `"unrestricted"`.
+
+Starts made on a caller's behalf inherit the caller's ambient scope the same
+way the isolation requirement does:
+
+- `maestro_session_start_adhoc` records it on the filed task and its chain. A
+  non-local `agent_id` is refused 422 `inference_scope_refused` and nothing is
+  filed.
+- `plan_start` records it on the plan id. The plan-runtime sweeper copies it
+  onto each task it fires.
+- every chain a workflow run or trigger starts through its context is
+  local_only. An explicit `"unrestricted"` there is raised, not honoured.
 
 ## Routing
 
@@ -46,7 +58,9 @@ never routes to another seat.
 Every re-pick path keeps the scope:
 
 - the classifier-decline fallback (reason `classifier_decline_no_local_fallback`)
-- the sub-dispatch pressure fallback (reason `pressure_fallback_no_local_seat`)
+- the sub-dispatch pressure fallback (reason `pressure_fallback_no_local_seat`).
+  The pressure caps themselves read the parent and target seats from the full
+  config, so a local_only child meets the same caps as one without the field.
 - the silent-failure retry in the worker. It picks only a local alternate. With
   none, it logs `no_local_seat` and does not retry.
 - hop and child starts
