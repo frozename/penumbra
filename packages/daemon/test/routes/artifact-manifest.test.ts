@@ -126,6 +126,27 @@ describe("emission at the attempt's end", () => {
     ]);
   });
 
+  test("the report is answered before the workspace is scanned; the manifest follows", async () => {
+    const f = await setUp();
+    writeFileSync(join(f.worktree.path, "out.csv"), "x\n");
+    const res = await f.send("POST", `/handoffs/${HANDOFF_ID}/complete`, {});
+    expect(await bodyOf(res)).toEqual({ handoff_id: HANDOFF_ID, status: "completed" });
+    expect(await bodyOf(await f.send("GET", MANIFEST))).toEqual({
+      error: { code: "no_manifest" },
+    });
+    await f.settle();
+    expect((await manifestOf(f)).entries.map((e) => e.path)).toEqual(["candidate.txt", "out.csv"]);
+  });
+
+  test("a scan that finds the handoff requeued keeps the outcome of the reported end", async () => {
+    const f = await setUp();
+    const res = await f.send("POST", `/handoffs/${HANDOFF_ID}/complete`, {});
+    expect(res.status).toBe(200);
+    f.harness.db.run("UPDATE handoffs SET status = 'pending' WHERE handoff_id = ?", [HANDOFF_ID]);
+    await f.settle();
+    expect((await manifestOf(f)).attempt_outcome).toBe("completed");
+  });
+
   test("manifest_digest is the SHA-256 of the JCS serialisation of the entries", async () => {
     const f = await setUp();
     writeFileSync(join(f.worktree.path, "résumé.md"), "# é\n");

@@ -4,6 +4,7 @@ import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 
 import { createDaemonFetchHandler } from "@src/serve.js";
+import { artifactManifestEmitter } from "@src/services/artifact-manifest/emitter.js";
 
 import {
   createInspectionWorktree,
@@ -25,7 +26,12 @@ export const HANDOFF_ID = "11111111-1111-4111-8111-111111111111";
 export interface ManifestFixture {
   harness: WorktreeInspectionHarness;
   worktree: WorktreeHandle;
+  /** Sends a request, then waits for any manifest emission it started. */
   call: (method: string, path: string, body?: unknown) => Promise<Response>;
+  /** Sends a request and returns as soon as it is answered. */
+  send: (method: string, path: string, body?: unknown) => Promise<Response>;
+  /** Waits for every manifest emission in flight. */
+  settle: () => Promise<void>;
   cleanup: () => void;
 }
 
@@ -44,20 +50,28 @@ export async function createManifestFixture(
     throw new Error("fixture claim failed");
   }
   const handler = createDaemonFetchHandler({ services: harness.services, token: MANIFEST_TOKEN });
+  const send = (method: string, path: string, body?: unknown): Promise<Response> =>
+    handler(
+      new Request(`http://x${path}`, {
+        method,
+        headers: {
+          authorization: `Bearer ${MANIFEST_TOKEN}`,
+          "content-type": "application/json",
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      }),
+    );
+  const settle = (): Promise<void> => artifactManifestEmitter(harness.services).idle();
   return {
     harness,
     worktree,
-    call: (method, path, body) =>
-      handler(
-        new Request(`http://x${path}`, {
-          method,
-          headers: {
-            authorization: `Bearer ${MANIFEST_TOKEN}`,
-            "content-type": "application/json",
-          },
-          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-        }),
-      ),
+    send,
+    settle,
+    call: async (method, path, body) => {
+      const res = await send(method, path, body);
+      await settle();
+      return res;
+    },
     cleanup: (): void => {
       harness.services.supervisor.stopAll();
       harness.cleanup();

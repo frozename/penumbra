@@ -17,10 +17,19 @@ requested for the handoff; a completion that lands after a cancel request is
 expiry, an exhausted requeue, a worker that died) emits nothing, and the
 manifest route answers `no_manifest`.
 
-The daemon reads the attempt workspace before it applies the report, and stores
-the manifest in the same turn as the terminal transition, so a reader that sees
-the handoff ended also finds its manifest. A report that loses the transition
-(the handoff was already terminal) emits nothing. Each emission records the
+The report is applied and answered exactly as with the flag off: the workspace
+scan is never on the report's path, so a large output cannot push the worker's
+complete or fail call past its step timeout. Once the report has applied the
+terminal transition, the daemon scans the attempt workspace in the background
+and stores the manifest when the scan ends. Between the transition and that
+point the manifest route answers `no_manifest` and the blob route
+`blob_not_found`; a reader that sees the handoff ended and gets `no_manifest`
+retries or waits for the `artifact.manifest` event. `attempt_outcome` is fixed
+when the report is applied, so a later requeue does not change it. A report
+that loses the transition (the handoff was already terminal) emits nothing. If
+the workspace is torn down before the scan reads it, or the scan fails, no
+manifest is stored and a warning is logged; a daemon that stops mid-scan stores
+none either. Each emission records the
 dispatch event `artifact.manifest {handoff_id, manifest_digest,
 attempt_outcome, entries, truncated}` (`entries` is the count). Only the daemon
 writes that event; `POST /dispatch/events` refuses it with `403

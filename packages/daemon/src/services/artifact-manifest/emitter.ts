@@ -1,4 +1,4 @@
-import type { HandoffRow, HandoffTransitionEvent, Services } from "@penumbra/core";
+import type { HandoffRow, Services } from "@penumbra/core";
 
 import {
   ARTIFACT_MANIFEST_EVENT_KIND,
@@ -65,65 +65,67 @@ function outcomeOf(row: HandoffRow): ArtifactAttemptOutcome {
 }
 
 /**
- * Emits an attempt's manifest when the worker reports the attempt's end. The
- * workspace is read before the report is applied, and the manifest is stored
- * in the same turn as the terminal transition, so a reader that sees the
- * handoff completed, failed or cancelled also finds its manifest. An end the
- * worker did not report (a sweeper, an expiry, a requeue) emits nothing.
+ * Emits an attempt's manifest after the worker's report of the attempt's end
+ * has been applied. The report is answered exactly as without the manifest;
+ * the workspace is scanned afterwards, off the report's path, and the manifest
+ * is stored when the scan ends. Until then the routes answer no_manifest. An
+ * end the worker did not report (a sweeper, an expiry, a requeue) emits nothing.
  */
 export class ArtifactManifestEmitter {
-  private readonly pending = new Map<string, Candidate>();
+  /** Reports in progress: handoff id → whether this report ended the attempt. */
+  private readonly watched = new Map<string, boolean>();
+  private readonly inflight = new Set<Promise<void>>();
 
   constructor(private readonly services: EmitterServices) {
     services.handoffTransitions.subscribe((evt) => {
-      this.onTransition(evt);
+      if (!this.watched.has(evt.handoff_id)) return;
+      if (evt.to_status === "completed" || evt.to_status === "failed") {
+        this.watched.set(evt.handoff_id, true);
+      }
     });
   }
 
-  /** Reads the attempt workspace ahead of a worker's complete or fail report. */
-  async prepare(handoffId: string): Promise<void> {
-    if (!this.services.settings.artifactManifest) return;
-    const row = this.services.handoffReader.get(handoffId);
-    if (row?.status !== "dispatched") return;
-    try {
-      const candidate = await buildCandidate(this.services, row);
-      if (candidate !== null) this.pending.set(handoffId, candidate);
-    } catch (err) {
-      this.services.log.warn(
-        { handoff_id: handoffId, err: String(err) },
-        "artifact manifest: workspace read failed; no manifest",
-      );
-    }
+  /** Watches a complete or fail report for the terminal transition it applies. */
+  watch(handoffId: string): boolean {
+    if (!this.services.settings.artifactManifest) return false;
+    if (this.services.handoffReader.get(handoffId)?.status !== "dispatched") return false;
+    this.watched.set(handoffId, false);
+    return true;
   }
 
-  discard(handoffId: string): void {
-    this.pending.delete(handoffId);
-  }
-
-  private onTransition(evt: HandoffTransitionEvent): void {
-    const candidate = this.pending.get(evt.handoff_id);
-    if (candidate === undefined) return;
-    this.pending.delete(evt.handoff_id);
-    if (evt.to_status !== "completed" && evt.to_status !== "failed") return;
-    try {
-      this.emit(evt.handoff_id, candidate);
-    } catch (err) {
-      this.services.log.warn(
-        { handoff_id: evt.handoff_id, err: String(err) },
-        "artifact manifest: emission failed; no manifest",
-      );
-    }
-  }
-
-  private emit(handoffId: string, candidate: Candidate): void {
+  /** Ends the watch; starts the emission when the report ended the attempt. */
+  release(handoffId: string): void {
+    const ended = this.watched.get(handoffId) === true;
+    this.watched.delete(handoffId);
+    if (!ended) return;
     const row = this.services.handoffReader.get(handoffId);
     if (row === null) return;
+    const outcome = outcomeOf(row);
+    const run = this.emit(row, outcome).catch((err: unknown) => {
+      this.services.log.warn(
+        { handoff_id: handoffId, err: String(err) },
+        "artifact manifest: emission failed; no manifest",
+      );
+    });
+    this.inflight.add(run);
+    void run.finally(() => this.inflight.delete(run));
+  }
+
+  /** Resolves once every emission started so far has been stored or dropped. */
+  async idle(): Promise<void> {
+    while (this.inflight.size > 0) await Promise.all(this.inflight);
+  }
+
+  private async emit(row: HandoffRow, outcome: ArtifactAttemptOutcome): Promise<void> {
+    const handoffId = row.handoff_id;
+    const candidate = await buildCandidate(this.services, row);
+    if (candidate === null) return;
     const manifest = ArtifactManifestV1Schema.parse({
       schema: ARTIFACT_MANIFEST_SCHEMA,
       handoff_id: handoffId,
       attribution: readHandoffAttribution(this.services.db, handoffId),
       workspace_ref: candidate.workspaceRef,
-      attempt_outcome: outcomeOf(row),
+      attempt_outcome: outcome,
       emitted_at: this.services.clock().toISOString(),
       manifest_digest: manifestDigest(candidate.entries),
       entries: candidate.entries,
@@ -163,7 +165,10 @@ export function artifactManifestEmitter(services: EmitterServices): ArtifactMani
   return emitter;
 }
 
-/** Runs a worker's complete or fail report with the attempt's manifest emitted at its end. */
+/**
+ * Runs a worker's complete or fail report, then starts the attempt's manifest
+ * emission when the report ended the attempt. The response is not held for it.
+ */
 export async function withArtifactManifest(
   services: EmitterServices,
   handoffId: string,
@@ -171,10 +176,10 @@ export async function withArtifactManifest(
 ): Promise<Response> {
   if (!services.settings.artifactManifest) return await report();
   const emitter = artifactManifestEmitter(services);
-  await emitter.prepare(handoffId);
+  if (!emitter.watch(handoffId)) return await report();
   try {
     return await report();
   } finally {
-    emitter.discard(handoffId);
+    emitter.release(handoffId);
   }
 }
