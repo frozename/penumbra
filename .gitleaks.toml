@@ -60,3 +60,10 @@ targetRules = ["generic-api-key"]
 condition = "AND"
 paths = ['''(^|/)packages/daemon/test/routes/conversation-turns\.test\.ts$''']
 regexes = ['''^turn-5d2c9a7e41b04f8e$''']
+
+[[allowlists]]
+description = "Inert GitHub-token-shaped literal in the artifact manifest credential-exclusion test"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(^|/)packages/daemon/test/routes/artifact-manifest\.test\.ts$''']
+regexes = ['''^ghp_0123456789abcdefghijklmn$''']

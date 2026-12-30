@@ -223,7 +223,10 @@ describe("emission at the attempt's end", () => {
 
   test("a credential file is excluded as credential_content", async () => {
     const f = await setUp();
-    writeFileSync(join(f.worktree.path, "deploy.cfg"), "token = ghp_0123456789abcdefghijklmn\n");
+    writeFileSync(
+      join(f.worktree.path, "deploy.cfg"),
+      "token = " + "ghp_" + "0123456789abcdefghijklmn" + "\n",
+    );
     await f.call("POST", `/handoffs/${HANDOFF_ID}/complete`, {});
     const manifest = await manifestOf(f);
     expect(manifest.excluded).toEqual([{ path: "deploy.cfg", reason: "credential_content" }]);
