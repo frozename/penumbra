@@ -384,4 +384,16 @@ describe("the inference scope event is daemon-only and durable", () => {
     });
     expect(inferenceScopeOf(services, "h-twice")).toBe("local_only");
   });
+
+  test("the strictest recorded event wins over an earlier unrestricted one", () => {
+    services.dispatchEventLog.record({
+      handoff_id: "h-reversed",
+      source: "daemon",
+      kind: "dispatch.inference_scope",
+      ts: "2026-05-21T09:00:00Z",
+      meta: { scope: "unrestricted" },
+    });
+    recordInferenceScope(services, "h-reversed", "local_only", "2026-05-21T10:00:00Z");
+    expect(inferenceScopeOf(services, "h-reversed")).toBe("local_only");
+  });
 });
