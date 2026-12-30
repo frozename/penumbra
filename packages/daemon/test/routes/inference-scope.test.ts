@@ -142,7 +142,7 @@ describe("POST /chains/start inference_scope", () => {
       const id = await startedHandoff(
         await start({ initial_agent: "executor", inference_scope: "local_only" }),
       );
-      expect(["local-exec", "local-other"]).toContain(toAgent(id));
+      expect(["local-exec", "local-other"]).toContain(toAgent(id) ?? "");
     }
   });
 
@@ -177,7 +177,7 @@ describe("POST /chains/start inference_scope", () => {
       await start({ initial_agent: "executor", parent_handoff_id: parent }),
     );
     expect(inferenceScopeOf(services, child)).toBe("local_only");
-    expect(["local-exec", "local-other"]).toContain(toAgent(child));
+    expect(["local-exec", "local-other"]).toContain(toAgent(child) ?? "");
     const refused = await start({ initial_agent: "agent:cloud-exec", parent_handoff_id: parent });
     expect(refused.status).toBe(422);
     expect(await errorCode(refused)).toBe("inference_scope_refused");
@@ -277,7 +277,7 @@ describe("POST /handoffs (chain hop) inference_scope", () => {
     expect(res.status).toBe(200);
     const hop = ((await res.json()) as { handoff_id: string }).handoff_id;
     expect(inferenceScopeOf(services, hop)).toBe("local_only");
-    expect(["local-exec", "local-other"]).toContain(toAgent(hop));
+    expect(["local-exec", "local-other"]).toContain(toAgent(hop) ?? "");
   });
 
   test("a hop to an exact non-local seat is refused 422 inference_scope_refused", async () => {
