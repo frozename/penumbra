@@ -6,6 +6,7 @@ import type {
 } from "@penumbra/core";
 
 import {
+  ARTIFACT_MANIFEST_EVENT_KIND,
   COMPLETION_EVIDENCE_EVENT,
   DispatchEventKindSchema,
   REVIEW_REQUEST_EVENT,
@@ -25,7 +26,7 @@ import { ISOLATION_REQUIREMENT_EVENT_KIND } from "./isolation-requirement.js";
 // Every DispatchEventKind the POST route accepts and records. DERIVED from the
 // api-contract schema (the single source of truth), with an explicit heartbeat
 // guard for older package-level imports. The previous copy was hand-maintained
-// and omitted "acp.session.reuse" and "agent.heartbeat": because BatchSchema
+// and omitted "acp.session.reuse" and "agent.heartbeat": because the batch schema
 // below 400-rejects a whole batch on any unknown kind, every worker batch
 // carrying those events was dropped at ingestion and never recorded. Adding a
 // kind to the api-contract enum now auto-extends this list.
@@ -34,14 +35,17 @@ const KIND_VALUES = [
   "agent.heartbeat",
 ] as const satisfies readonly DispatchEventKind[];
 
-const EventSchema = z.object({
-  handoff_id: z.string(),
-  worker_id: z.string().nullish(),
-  source: z.enum(["worker", "daemon"]),
-  kind: z.enum(KIND_VALUES),
-  ts: z.string().min(1),
-  meta: z.record(z.string(), z.unknown()).optional(),
-});
+// While PENUMBRA_ARTIFACT_MANIFEST is off, artifact.manifest is not a kind
+// this route knows: a batch or filter naming it is rejected exactly as one
+// naming any other unknown kind, with the same issues it drew before the kind
+// existed.
+const KIND_VALUES_WITHOUT_MANIFEST = KIND_VALUES.filter(
+  (kind) => kind !== ARTIFACT_MANIFEST_EVENT_KIND,
+) as unknown as typeof KIND_VALUES;
+
+function knownKinds(services: Services): typeof KIND_VALUES {
+  return services.settings.artifactManifest ? KIND_VALUES : KIND_VALUES_WITHOUT_MANIFEST;
+}
 
 // A lease event's payload is checked against its strict schema, so a batch can
 // never store a lease identity with fields or values the contract does not name.
@@ -50,18 +54,31 @@ const LEASE_META_SCHEMAS: ReadonlyMap<string, z.ZodType> = new Map<string, z.Zod
   ["sandbox.lease_released", SandboxLeaseReleasedEventMetaSchema],
 ]);
 
-const BatchSchema = z.object({
-  events: z
-    .array(
-      EventSchema.superRefine((event, ctx) => {
-        const schema = LEASE_META_SCHEMAS.get(event.kind);
-        if (schema === undefined || schema.safeParse(event.meta).success) return;
-        ctx.addIssue({ code: "custom", path: ["meta"], message: `invalid ${event.kind} meta` });
-      }),
-    )
-    .min(1)
-    .max(50),
-});
+function batchSchemaFor(kinds: typeof KIND_VALUES): z.ZodType<{ events: DispatchEventInput[] }> {
+  const event = z.object({
+    handoff_id: z.string(),
+    worker_id: z.string().nullish(),
+    source: z.enum(["worker", "daemon"]),
+    kind: z.enum(kinds),
+    ts: z.string().min(1),
+    meta: z.record(z.string(), z.unknown()).optional(),
+  });
+  return z.object({
+    events: z
+      .array(
+        event.superRefine((evt, ctx) => {
+          const schema = LEASE_META_SCHEMAS.get(evt.kind);
+          if (schema === undefined || schema.safeParse(evt.meta).success) return;
+          ctx.addIssue({ code: "custom", path: ["meta"], message: `invalid ${evt.kind} meta` });
+        }),
+      )
+      .min(1)
+      .max(50),
+  });
+}
+
+const BATCH_SCHEMA = batchSchemaFor(KIND_VALUES);
+const BATCH_SCHEMA_WITHOUT_MANIFEST = batchSchemaFor(KIND_VALUES_WITHOUT_MANIFEST);
 
 // #713: the sandbox markers are the only channel by which a dispatch reports
 // that required isolation could not be met, and they drive the sub-state the
@@ -148,6 +165,13 @@ const DAEMON_ONLY_EVENT_KINDS: ReadonlyMap<DispatchEventKind, DaemonOnlyRefusal>
     },
   ],
   [
+    ARTIFACT_MANIFEST_EVENT_KIND,
+    {
+      code: "artifact_manifest_forbidden",
+      message: "the artifact.manifest event is written only by the daemon when it emits a manifest",
+    },
+  ],
+  [
     REVIEW_REQUEST_EVENT,
     {
       code: "review_request_forbidden",
@@ -230,12 +254,13 @@ export async function dispatchEventsPostRoute(req: Request, services: Services):
   } catch {
     return json({ error: "invalid_json" }, 400);
   }
-  const parsed = BatchSchema.safeParse(body);
+  const schema = services.settings.artifactManifest ? BATCH_SCHEMA : BATCH_SCHEMA_WITHOUT_MANIFEST;
+  const parsed = schema.safeParse(body);
   if (!parsed.success) {
     return json({ error: "invalid_payload", issues: parsed.error.issues }, 400);
   }
 
-  const events = parsed.data.events as DispatchEventInput[];
+  const events = parsed.data.events;
   const daemonOnly = daemonOnlyEventRefusal(events);
   if (daemonOnly !== null) return daemonOnly;
   if (events.some((event) => event.kind === CONTINUATION_EVENT_KIND)) {
@@ -288,14 +313,17 @@ interface DispatchEventDbRow {
   meta_json: string | null;
 }
 
-function parseStreamKindFilter(raw: string | null): Set<DispatchEventKind> | Response | null {
+function parseStreamKindFilter(
+  raw: string | null,
+  kinds: typeof KIND_VALUES,
+): Set<DispatchEventKind> | Response | null {
   if (!raw) return null;
   const items = raw
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
   if (items.length === 0) return null;
-  const parsed = z.array(z.enum(KIND_VALUES)).min(1).safeParse(items);
+  const parsed = z.array(z.enum(kinds)).min(1).safeParse(items);
   if (!parsed.success) {
     return json({ error: "invalid_input", details: parsed.error.issues }, 400);
   }
@@ -373,7 +401,7 @@ export function dispatchEventsStreamRoute(req: Request, services: Services): Res
   });
   if (!query.success) return json({ error: "invalid_input", details: query.error.issues }, 400);
 
-  const kindFilter = parseStreamKindFilter(url.searchParams.get("kind"));
+  const kindFilter = parseStreamKindFilter(url.searchParams.get("kind"), knownKinds(services));
   if (kindFilter instanceof Response) return kindFilter;
 
   const predicate = (event: DispatchEvent): boolean => {

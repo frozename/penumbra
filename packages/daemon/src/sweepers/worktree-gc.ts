@@ -10,6 +10,8 @@ import { hooklessGitEnv } from "@penumbra/core/worktree/git-hooks";
 import { execFile as execFileCb } from "node:child_process";
 import { promisify } from "node:util";
 
+import type { ArtifactManifestGcHooks } from "../services/artifact-manifest/store.js";
+
 import { lifecycleLock } from "../dispatch/lifecycle-lock.js";
 
 type TeardownResult = Awaited<ReturnType<WorktreeManagerLocal["teardownWorktree"]>>;
@@ -40,6 +42,11 @@ export interface WorktreeGcOpts {
   branchLandedCheck?: (branch: string) => Promise<BranchLandStatus>;
   /** Override main branch name probed by the default check. Defaults to "main". */
   mainBranch?: string;
+  /**
+   * Set while PENUMBRA_ARTIFACT_MANIFEST is on: a worktree whose manifest is
+   * younger than its retention window is kept, so its blobs stay readable.
+   */
+  artifactManifests?: ArtifactManifestGcHooks;
   log?: {
     warn?: (obj: unknown, msg?: string) => void;
     debug?: (obj: unknown, msg?: string) => void;
@@ -257,6 +264,17 @@ async function reapStageBranches(
   return { reaped, deferred };
 }
 
+function teardownDeferred(opts: WorktreeGcOpts, handoffId: string, nowMs: number): boolean {
+  if (lifecycleLock.isHeld()) {
+    opts.log?.debug?.(
+      { handoff_id: handoffId },
+      "worktree-gc teardown deferred while lifecycle lock is held",
+    );
+    return true;
+  }
+  return opts.artifactManifests?.retains(handoffId, nowMs) === true;
+}
+
 /**
  * One GC tick: remove worktrees whose handoff is terminal and resolved
  * more than gracePeriodMs ago. Emits a worktree.gc dispatch event per removal.
@@ -292,12 +310,8 @@ export async function runWorktreeGcTick(
 
   for (const candidate of gcCandidates) {
     try {
-      if (lifecycleLock.isHeld()) {
+      if (teardownDeferred(opts, candidate.handoff_id, nowMs)) {
         deferred.push(candidate.handoff_id);
-        opts.log?.debug?.(
-          { handoff_id: candidate.handoff_id },
-          "worktree-gc teardown deferred while lifecycle lock is held",
-        );
         continue;
       }
 
@@ -352,6 +366,7 @@ export async function runWorktreeGcTick(
   }
 
   recordUnlandedSkippedSummary(services, unlanded_skipped, now().toISOString(), opts.log);
+  opts.artifactManifests?.prune(nowMs);
 
   const stageResult = lifecycleLock.isHeld()
     ? { reaped: [] as string[], deferred: [] as string[] }

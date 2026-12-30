@@ -1,5 +1,5 @@
 {
-  "contract_version": "0.9.0",
+  "contract_version": "0.10.0",
   "routes": [
     {
       "id": "health",
@@ -59,6 +59,17 @@
       "fixture": "handoffs-get.json",
       "schema": {
         "$ref": "#/$defs/handoffs.get"
+      }
+    },
+    {
+      "id": "handoffs.artifact_manifest",
+      "method": "GET",
+      "path": "/handoffs/:id/artifact-manifest",
+      "status": 200,
+      "features": ["artifact_manifest"],
+      "fixture": "artifact-manifest.json",
+      "schema": {
+        "$ref": "#/$defs/handoffs.artifact_manifest"
       }
     },
     {
@@ -296,6 +307,9 @@
             },
             "sandbox_lease_events": {
               "type": "boolean"
+            },
+            "artifact_manifest": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -307,7 +321,8 @@
             "on_demand_review",
             "on_demand_review_isolation",
             "inference_scope",
-            "sandbox_lease_events"
+            "sandbox_lease_events",
+            "artifact_manifest"
           ],
           "additionalProperties": {}
         },
@@ -515,6 +530,170 @@
         }
       },
       "required": ["handoff"],
+      "additionalProperties": {}
+    },
+    "handoffs.artifact_manifest": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string",
+          "const": "penumbra.artifact-manifest/v1"
+        },
+        "handoff_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "attribution": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Attribution"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "workspace_ref": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32
+            },
+            "id": {
+              "type": "string"
+            },
+            "head_rev": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": ["kind", "id", "head_rev"],
+          "additionalProperties": {}
+        },
+        "attempt_outcome": {
+          "type": "string",
+          "enum": ["completed", "failed", "cancelled"]
+        },
+        "emitted_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+        },
+        "manifest_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "kind": {
+                "type": "string",
+                "const": "file"
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "media_type": {
+                "type": "string",
+                "maxLength": 127,
+                "pattern": "^[a-z0-9][a-z0-9.+-]{0,62}\\/[a-z0-9][a-z0-9.+-]{0,62}$"
+              },
+              "declared_type": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_]{0,63}$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "produced_by_step": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "maxLength": 128
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "source": {
+                "type": "string",
+                "enum": ["workspace", "cell_export"]
+              }
+            },
+            "required": [
+              "path",
+              "kind",
+              "bytes",
+              "sha256",
+              "media_type",
+              "declared_type",
+              "produced_by_step",
+              "source"
+            ],
+            "additionalProperties": {}
+          }
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "excluded": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string",
+                "maxLength": 512
+              },
+              "reason": {
+                "type": "string",
+                "enum": ["symlink", "outside_workspace", "too_large", "credential_content"]
+              }
+            },
+            "required": ["path", "reason"],
+            "additionalProperties": {}
+          }
+        }
+      },
+      "required": [
+        "schema",
+        "handoff_id",
+        "attribution",
+        "workspace_ref",
+        "attempt_outcome",
+        "emitted_at",
+        "manifest_digest",
+        "entries",
+        "truncated",
+        "excluded"
+      ],
       "additionalProperties": {}
     },
     "conversations.turns": {

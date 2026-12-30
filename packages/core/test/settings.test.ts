@@ -161,3 +161,17 @@ test("the contract handshake is off by default and only PENUMBRA_CONTRACT_HANDSH
   expect(settings.contractHandshake).toBe(false);
   expect(warnings).toEqual(["invalid PENUMBRA_CONTRACT_HANDSHAKE=on, using default"]);
 });
+
+test("the artifact manifest is off by default and only PENUMBRA_ARTIFACT_MANIFEST=1 turns it on", () => {
+  expect(SettingsDefaults.build({ env: {}, input: {} }).artifactManifest).toBe(false);
+  expect(
+    SettingsDefaults.build({ env: { PENUMBRA_ARTIFACT_MANIFEST: "1" }, input: {} })
+      .artifactManifest,
+  ).toBe(true);
+  const { settings, warnings } = SettingsDefaults.buildWithWarnings({
+    env: { PENUMBRA_ARTIFACT_MANIFEST: "on" },
+    input: {},
+  });
+  expect(settings.artifactManifest).toBe(false);
+  expect(warnings).toEqual(["invalid PENUMBRA_ARTIFACT_MANIFEST=on, using default"]);
+});

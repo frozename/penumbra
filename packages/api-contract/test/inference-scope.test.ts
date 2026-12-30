@@ -32,6 +32,7 @@ const healthBody = {
     on_demand_review: true,
     on_demand_review_isolation: true,
     sandbox_lease_events: true,
+    artifact_manifest: true,
   },
   contract: { version: API_CONTRACT_VERSION, features: [] },
 };

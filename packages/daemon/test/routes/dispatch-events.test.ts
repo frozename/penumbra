@@ -161,7 +161,8 @@ describe("dispatch events routes", () => {
     // start/hop/child paths, never through this route. The continuation plan
     // is likewise written only by the follow-up turn route, and the
     // post-implementation review evidence only by the daemon's completion and
-    // review admission paths.
+    // review admission paths. The artifact manifest event is unknown while its
+    // flag is off (the default here), as on main.
     const guarded = new Set<string>([
       "sandbox.refused",
       "sandbox.blocked",
@@ -174,7 +175,9 @@ describe("dispatch events routes", () => {
       REVIEW_TARGET_EVENT,
       REVIEW_REQUEST_EVENT,
     ]);
-    const kinds = DispatchEventKindSchema.options.filter((kind) => !guarded.has(kind));
+    const kinds = DispatchEventKindSchema.options.filter(
+      (kind) => !guarded.has(kind) && kind !== "artifact.manifest",
+    );
     const events = kinds.map((kind, i) => ({
       handoff_id: "h-all",
       worker_id: "w",
@@ -229,6 +232,26 @@ describe("dispatch events routes", () => {
       expect(res.status).toBe(403);
       expect(services.dispatchEventLog.listByHandoff("h-guarded")).toHaveLength(0);
     }
+  });
+
+  test("with the artifact manifest flag off, artifact.manifest is refused as an unknown kind", async () => {
+    const post = async (kind: string): Promise<{ status: number; body: unknown }> => {
+      const res = await dispatchEventsPostRoute(
+        new Request("http://x/dispatch/events", {
+          method: "POST",
+          body: JSON.stringify({
+            events: [{ handoff_id: "h-off", source: "worker", kind, ts: "t0" }],
+          }),
+        }),
+        services,
+      );
+      return { status: res.status, body: await res.json() };
+    };
+    const manifest = await post("artifact.manifest");
+    expect(manifest.status).toBe(400);
+    expect(manifest).toEqual(await post("no.such.kind"));
+    expect(JSON.stringify(manifest.body)).not.toContain("artifact.manifest");
+    expect(services.dispatchEventLog.listByHandoff("h-off")).toEqual([]);
   });
 
   test.each([

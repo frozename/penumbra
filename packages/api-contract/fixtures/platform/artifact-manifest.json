@@ -1,0 +1,40 @@
+{
+  "schema": "penumbra.artifact-manifest/v1",
+  "handoff_id": "3b9d7c1e-5a2f-4e8b-9c6d-7f1a2b3c4d5e",
+  "attribution": {
+    "v": 1,
+    "workspace": "wsp_01",
+    "project": "prj_01",
+    "session": "ses_01",
+    "run": "run_01",
+    "task": "tsk_01",
+    "attempt": "att_01"
+  },
+  "workspace_ref": {
+    "kind": "git",
+    "id": "agent/3b9d7c1e-5a2f-4e8b-9c6d-7f1a2b3c4d5e",
+    "head_rev": "0123456789abcdef0123456789abcdef01234567"
+  },
+  "attempt_outcome": "completed",
+  "emitted_at": "2026-12-01T12:00:00.000Z",
+  "manifest_digest": "sha256:1d54e7b0dc5f25e5b159b0dc4dc4ffc3174b580acbffd4360500ce71f9d6de9f",
+  "entries": [
+    {
+      "path": "outputs/table.csv",
+      "kind": "file",
+      "bytes": 22,
+      "sha256": "39d75fbd0afe0afa00c8f5124b7ccc464e6a88e2d5ff333618a376c73d39ce70",
+      "media_type": "text/csv",
+      "declared_type": null,
+      "produced_by_step": null,
+      "source": "workspace"
+    }
+  ],
+  "truncated": false,
+  "excluded": [
+    {
+      "path": "outputs/latest.csv",
+      "reason": "symlink"
+    }
+  ]
+}

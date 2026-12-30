@@ -1,5 +1,13 @@
 import { z } from "zod";
 
+import {
+  ArtifactAttemptOutcomeSchema,
+  ArtifactManifestDigestSchema,
+  ArtifactManifestEntrySchema,
+  ArtifactManifestExclusionSchema,
+  ArtifactManifestV1Schema,
+  ArtifactWorkspaceRefSchema,
+} from "./artifact-manifest.js";
 import { AttributionSchema, StartIdempotencyModeSchema } from "./attribution.js";
 import { ConversationTurnContinuationSchema } from "./conversation-turns.js";
 import { ExpiringCreditSchema } from "./expiring-credit.js";
@@ -29,6 +37,7 @@ const PlatformHealthSchema = z
         on_demand_review_isolation: z.boolean(),
         inference_scope: z.boolean(),
         sandbox_lease_events: z.boolean(),
+        artifact_manifest: z.boolean(),
       })
       .loose(),
     contract: HealthContractSchema,
@@ -112,6 +121,25 @@ const PlatformAdhocSessionSchema = z
 
 const PlatformReviewRequestSchema = OnDemandReviewResponseSchema.loose();
 
+// The manifest fields an ingest reads; an entry's optional title and declared
+// checks are read when present and are not part of the subset.
+const PlatformArtifactManifestSchema = z
+  .object({
+    schema: ArtifactManifestV1Schema.shape.schema,
+    handoff_id: z.string().min(1),
+    attribution: AttributionSchema.nullable(),
+    workspace_ref: ArtifactWorkspaceRefSchema.loose(),
+    attempt_outcome: ArtifactAttemptOutcomeSchema,
+    emitted_at: z.iso.datetime(),
+    manifest_digest: ArtifactManifestDigestSchema,
+    entries: z.array(
+      ArtifactManifestEntrySchema.omit({ title: true, declared_checks: true }).loose(),
+    ),
+    truncated: z.boolean(),
+    excluded: z.array(ArtifactManifestExclusionSchema.loose()),
+  })
+  .loose();
+
 const Replay = { idempotent: z.literal(true) };
 
 export interface PlatformRoute {
@@ -172,6 +200,15 @@ export const PLATFORM_SUBSET: readonly PlatformRoute[] = [
     features: ["attribution", "expiring_credit_withhold"],
     fixture: "handoffs-get.json",
     schema: PlatformHandoffGetSchema,
+  },
+  {
+    id: "handoffs.artifact_manifest",
+    method: "GET",
+    path: "/handoffs/:id/artifact-manifest",
+    status: 200,
+    features: ["artifact_manifest"],
+    fixture: "artifact-manifest.json",
+    schema: PlatformArtifactManifestSchema,
   },
   {
     id: "conversations.turns",

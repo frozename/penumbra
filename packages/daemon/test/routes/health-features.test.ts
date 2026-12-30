@@ -29,6 +29,7 @@ test("/health reports features.attribution false while PENUMBRA_START_ATTRIBUTIO
     on_demand_review_isolation: false,
     inference_scope: true,
     sandbox_lease_events: true,
+    artifact_manifest: false,
   });
 });
 
@@ -43,6 +44,7 @@ test("/health reports features.attribution true once PENUMBRA_START_ATTRIBUTION=
     on_demand_review_isolation: false,
     inference_scope: true,
     sandbox_lease_events: true,
+    artifact_manifest: false,
   });
 });
 
@@ -59,6 +61,7 @@ test("/health reports features.start_idempotency as PENUMBRA_START_IDEMPOTENCY s
       on_demand_review_isolation: false,
       inference_scope: true,
       sandbox_lease_events: true,
+      artifact_manifest: false,
     });
   }
 });
@@ -74,6 +77,7 @@ test("/health reports features.chain_continue once PENUMBRA_CHAIN_CONTINUE_ENABL
     on_demand_review_isolation: false,
     inference_scope: true,
     sandbox_lease_events: true,
+    artifact_manifest: false,
   });
 });
 
@@ -104,6 +108,7 @@ test("/health reports both on-demand review features only once PENUMBRA_ON_DEMAN
     on_demand_review_isolation: true,
     inference_scope: true,
     sandbox_lease_events: true,
+    artifact_manifest: false,
   });
 });
 
@@ -120,5 +125,17 @@ test("/health always reports features.sandbox_lease_events: workers may post the
     daemon?.stop();
     const reported = (await features(flag)) as Record<string, unknown>;
     expect(reported["sandbox_lease_events"]).toBe(true);
+  }
+});
+
+test("/health reports features.artifact_manifest only while PENUMBRA_ARTIFACT_MANIFEST=1", async () => {
+  for (const [env, expected] of [
+    [{}, false],
+    [{ PENUMBRA_ARTIFACT_MANIFEST: "0" }, false],
+    [{ PENUMBRA_ARTIFACT_MANIFEST: "1" }, true],
+  ] as const) {
+    daemon?.stop();
+    const reported = (await features(false, env)) as Record<string, unknown>;
+    expect({ env, value: reported["artifact_manifest"] }).toEqual({ env, value: expected });
   }
 });

@@ -59,6 +59,7 @@ describe("platform subset", () => {
           on_demand_review_isolation: false,
           inference_scope: true,
           sandbox_lease_events: true,
+          artifact_manifest: false,
         },
       }).success,
     ).toBe(true);

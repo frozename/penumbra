@@ -47,6 +47,9 @@ export const SettingsSchema = z.object({
   // PENUMBRA_CONTRACT_HANDSHAKE. On: /health adds the contract block (API
   // contract version and enabled features). Off: /health is unchanged.
   contractHandshake: z.boolean().default(false),
+  // PENUMBRA_ARTIFACT_MANIFEST. Off: no attempt manifest is emitted and the
+  // artifact-manifest and artifact-blob routes answer 409 feature_disabled.
+  artifactManifest: z.boolean().default(false),
 });
 
 export type Settings = z.infer<typeof SettingsSchema>;
@@ -75,6 +78,7 @@ const envKeyFor: Record<keyof Settings, string> = {
   chainContinue: "PENUMBRA_CHAIN_CONTINUE_ENABLED",
   onDemandReview: "PENUMBRA_ON_DEMAND_REVIEW",
   contractHandshake: "PENUMBRA_CONTRACT_HANDSHAKE",
+  artifactManifest: "PENUMBRA_ARTIFACT_MANIFEST",
 };
 
 const parsers: Record<keyof Settings, (raw: string) => unknown> = {
@@ -100,6 +104,7 @@ const parsers: Record<keyof Settings, (raw: string) => unknown> = {
   chainContinue: (s) => (s === "1" ? true : s === "0" ? false : s),
   onDemandReview: (s) => (s === "1" ? true : s === "0" ? false : s),
   contractHandshake: (s) => (s === "1" ? true : s === "0" ? false : s),
+  artifactManifest: (s) => (s === "1" ? true : s === "0" ? false : s),
 };
 
 export const SettingsDefaults = {
