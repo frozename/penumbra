@@ -213,7 +213,7 @@ export function startOrphanLanesSweeper(
   const nonTrivialGraceMs = services.settings.laneOrphanSweeperNonTrivialGraceMinutes * 60_000;
   const controller = new AbortController();
   const cursor: ReviewSweepCursor = { completed: "", pending: new Map() };
-  const onDemandCursor: OnDemandReviewCursor = { completed: "" };
+  const onDemandCursor: OnDemandReviewCursor = { completed: "", content: "" };
   let running = false;
   const timer = setInterval(() => {
     try {

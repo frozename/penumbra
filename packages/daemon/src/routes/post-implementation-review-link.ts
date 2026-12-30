@@ -1,6 +1,7 @@
 import type { Services } from "@penumbra/core";
 
 import {
+  type ContentReviewTarget,
   POST_IMPLEMENTATION_REVIEW_RESOLVER,
   REVIEW_REQUEST_EVENT,
   REVIEW_TARGET_EVENT,
@@ -13,7 +14,8 @@ export interface PostImplementationReviewLink {
   projectId: string;
   reviewer: string;
   signal: AbortSignal;
-  target: ReviewTarget;
+  /** The patch reviewed, or the listed file of a content review. */
+  target: ContentReviewTarget | ReviewTarget;
   /**
    * Set by POST /reviews: `reviewer` is the seat the request chose, which need
    * not be the project's configured reviewer. The link records the choice so
@@ -39,6 +41,10 @@ export function linkPostImplementationReviewer(
   if (link.signal.aborted || routedAgent !== link.reviewer || !reviewerAdmitted(services, link)) {
     return false;
   }
+  // A content review's implementer may be any completed handoff; a patch
+  // review's is a completed implement_small worktree handoff.
+  const implementationShape =
+    "kind" in link.target ? "" : "AND h.chain_task_type = 'implement_small' AND h.use_worktree = 1";
   // Run inside chain admission's transaction before the handoff becomes visible to workers.
   const linked =
     services.db
@@ -50,8 +56,7 @@ export function linkPostImplementationReviewer(
          AND EXISTS (
            SELECT 1 FROM handoffs h
             WHERE h.handoff_id = lane_ledger.implementer_handoff AND h.status = 'completed'
-              AND h.project_id = ? AND h.to_agent <> ? AND h.chain_task_type = 'implement_small'
-              AND h.use_worktree = 1
+              AND h.project_id = ? AND h.to_agent <> ? ${implementationShape}
          )
          AND NOT EXISTS (
            SELECT 1 FROM handoffs child

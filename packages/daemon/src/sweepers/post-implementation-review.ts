@@ -125,7 +125,7 @@ async function readGit(cwd: string, signal: AbortSignal, args: string[]): Promis
   }
 }
 
-function lookbackCutoff(services: Services): string {
+export function lookbackCutoff(services: Services): string {
   return new Date(services.clock().getTime() - LOOKBACK_MS).toISOString();
 }
 

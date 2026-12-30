@@ -17,7 +17,7 @@ import {
   makeReviewRepo,
   seedImplementer,
 } from "../helpers/review-request-fixture.js";
-import { seedStoredManifest } from "../helpers/stored-manifest.js";
+import { seedStoredManifest, storeListedFile } from "../helpers/stored-manifest.js";
 
 interface Answer {
   status: number;
@@ -30,8 +30,10 @@ const CONTRACT_FLAGS = {
   PENUMBRA_CHAIN_CONTINUE_ENABLED: "1",
   PENUMBRA_ON_DEMAND_REVIEW: "1",
   PENUMBRA_ARTIFACT_MANIFEST: "1",
+  PENUMBRA_CONTENT_REVIEW: "1",
 };
 const REVIEW_KEY = "subset-review-7b1f0c2e94a3";
+const CONTENT_REVIEW_KEY = "subset-content-7b1f0c2e94a3";
 const CHAIN_KEY = "subset-chain-7b1f0c2e94a3";
 const TURN_KEY = "subset-turn-7b1f0c2e94a3";
 const TASK_KEY = "subset-task-7b1f0c2e94a34";
@@ -144,6 +146,21 @@ async function driveSubset(d: AttributionDaemon): Promise<Map<string, Answer>> {
     const review = { ...bodyFor(repo), attribution: ROOT_ATTRIBUTION };
     await call("reviews.create", "POST", "/reviews", review, REVIEW_KEY);
     await call("reviews.create.replay", "POST", "/reviews", review, REVIEW_KEY);
+    // A content review of a file another completed handoff's manifest lists,
+    // once the patch review has ended.
+    d.services.db
+      .query(
+        "UPDATE handoffs SET status = 'completed' WHERE chain_task_type = 'review_adversarial'",
+      )
+      .run();
+    seedImplementer(d.services, { handoffId: "content-implementation", laneId: "lane-content" });
+    const digest = storeListedFile(d.services, repo.repo, "content-implementation", "north,12\n");
+    const content = {
+      implementer_handoff: "content-implementation",
+      target: { kind: "content", sha256: digest },
+      attribution: ROOT_ATTRIBUTION,
+    };
+    await call("reviews.create.content", "POST", "/reviews", content, CONTENT_REVIEW_KEY);
   } finally {
     repo.dispose();
   }

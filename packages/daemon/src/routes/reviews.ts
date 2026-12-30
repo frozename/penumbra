@@ -1,7 +1,9 @@
 import {
+  type ContentReviewTarget,
   IDEMPOTENCY_KEY_HEADER,
   IdempotencyKeySchema,
   type InferenceScope,
+  OnDemandContentReviewRequestSchema,
   OnDemandReviewRequestSchema,
   type OnDemandReviewResponse,
   OnDemandReviewResponseSchema,
@@ -18,9 +20,9 @@ import {
 } from "@penumbra/core/idempotency";
 
 import { getPrincipal } from "../auth.js";
-import { reviewPrompt } from "../sweepers/post-implementation-review.js";
 import { json } from "./_helpers.js";
 import { chainStartInternal } from "./chains.js";
+import { checkContentReviewRequest, takesContentTarget } from "./content-review.js";
 import { requestInferenceScope } from "./inference-scope.js";
 import {
   ambientStarterRequirement,
@@ -114,7 +116,7 @@ function answerStored(
 
 interface ParsedRequest {
   implementer_handoff: string;
-  target: ReviewTarget;
+  target: ContentReviewTarget | ReviewTarget;
   attribution: Parameters<typeof withAcceptedAttribution>[1];
   isolation_requirement: "none" | "t1_required" | null;
   inference_scope: InferenceScope | null;
@@ -123,9 +125,12 @@ interface ParsedRequest {
 function parseRequest(req: Request, raw: unknown, services: Services): ParsedRequest | Response {
   const attribution = readStartAttribution(req, raw, services);
   if (!attribution.ok) return attribution.response;
-  const parsed = OnDemandReviewRequestSchema.safeParse(
-    withAcceptedAttribution(raw, attribution.attribution),
-  );
+  // A content target is parsed only while the route takes one; otherwise the
+  // patch schema refuses it like any other unknown target.
+  const schema = takesContentTarget(services, raw)
+    ? OnDemandContentReviewRequestSchema
+    : OnDemandReviewRequestSchema;
+  const parsed = schema.safeParse(withAcceptedAttribution(raw, attribution.attribution));
   if (!parsed.success) {
     return errorResponse(400, "validation_error", "body failed schema validation", {
       field_errors: parsed.error.issues.map((i) => ({
@@ -183,7 +188,8 @@ async function startReviewer(
       use_worktree: false,
       max_hops: 1,
       caller_cwd: project.root_path,
-      message: reviewPrompt(request.target, admitted.diff),
+      message: admitted.message,
+      ...(admitted.toolFree ? { tool_free: true } : {}),
       ...(request.attribution === null ? {} : { attribution: request.attribution }),
       ...(request.isolation_requirement === null
         ? {}
@@ -229,13 +235,22 @@ async function admitAndStart(
   const request = parseRequest(req, raw, services);
   if (request instanceof Response) return request;
   const signal = req.signal;
-  const admitted = await checkReviewRequest(
-    services,
-    request.implementer_handoff,
-    request.target,
-    signal,
-    request.inference_scope,
-  );
+  const { target } = request;
+  const admitted =
+    "kind" in target
+      ? await checkContentReviewRequest(
+          services,
+          request.implementer_handoff,
+          target,
+          request.inference_scope,
+        )
+      : await checkReviewRequest(
+          services,
+          request.implementer_handoff,
+          target,
+          signal,
+          request.inference_scope,
+        );
   if (admitted instanceof Response) return admitted;
   try {
     return await startReviewer(services, request, admitted, claim, signal);

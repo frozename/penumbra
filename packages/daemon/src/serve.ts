@@ -108,7 +108,7 @@ import {
   chainsStartRoute,
   chainStartInternal,
 } from "./routes/chains.js";
-import { contractHandshake } from "./routes/contract-handshake.js";
+import { contentReviewEnabled, contractHandshake } from "./routes/contract-handshake.js";
 import {
   conversationEventsRoute,
   conversationEventsStreamRoute,
@@ -1419,6 +1419,7 @@ export function createDaemonFetchHandler(opts: {
             inference_scope: true,
             sandbox_lease_events: true,
             artifact_manifest: opts.services.settings.artifactManifest,
+            content_review: contentReviewEnabled(opts.services.settings),
           },
           contract: contractHandshake(opts.services.settings),
         });

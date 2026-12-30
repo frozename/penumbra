@@ -127,6 +127,47 @@ function verifiedStream(handle: FileHandle, entry: ArtifactManifestEntry): Reada
   });
 }
 
+export type ListedContent =
+  | { ok: true; bytes: Buffer }
+  | { ok: false; code: "content_not_in_manifest" | "content_too_large" | "blob_changed" };
+
+/**
+ * The whole bytes of a file the handoff's stored manifest lists under `sha256`,
+ * read as the blob route reads them (no link anywhere below the workspace
+ * root, never leaving it) and hashed again; a listed file over `maxBytes` is
+ * not read.
+ */
+export async function readListedContent(
+  storageRoot: string,
+  handoffId: string,
+  sha256: string,
+  maxBytes: number,
+): Promise<ListedContent> {
+  const found = readStoredManifest(storageRoot, handoffId);
+  const entry = found?.manifest.entries.find((e) => e.sha256 === sha256);
+  if (found === null || entry === undefined) return { ok: false, code: "content_not_in_manifest" };
+  if (entry.bytes > maxBytes) return { ok: false, code: "content_too_large" };
+  const handle = (await isRealDirectory(found.workspace_root))
+    ? await openListedFile(found.workspace_root, entry.path)
+    : null;
+  if (handle === null) return { ok: false, code: "blob_changed" };
+  try {
+    const buffer = Buffer.alloc(entry.bytes + 1);
+    let size = 0;
+    while (size < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, size, buffer.length - size, size);
+      if (bytesRead === 0) break;
+      size += bytesRead;
+    }
+    const bytes = buffer.subarray(0, size);
+    return size === entry.bytes && createHash("sha256").update(bytes).digest("hex") === sha256
+      ? { ok: true, bytes }
+      : { ok: false, code: "blob_changed" };
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function artifactBlobRoute(
   req: Request,
   handoffId: string,

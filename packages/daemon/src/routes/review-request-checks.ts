@@ -9,6 +9,7 @@ import {
   agentEnforcesPermissionProfile,
   getClosedLaneRoundCountForHandoffLineage,
   type HandoffRow,
+  isTextOnlyAdapter,
   PERMISSION_PROFILE_REVIEW_READONLY,
   type ProjectEntry,
   resolveSeatPricingKind,
@@ -22,6 +23,7 @@ import {
   branchHead,
   hasActiveReview,
   readReviewDiff,
+  reviewPrompt,
 } from "../sweepers/post-implementation-review.js";
 import { json } from "./_helpers.js";
 import { inferenceScopeRefused, isLocalSeat, noLocalSeat } from "./inference-scope.js";
@@ -30,12 +32,17 @@ type SeatConfig = NonNullable<NonNullable<Services["agentchatConfig"]>["agents"]
 
 /** What a request that passed every check starts the reviewer with. */
 export interface AdmittedReview {
-  implementer: HandoffRow & { project_id: string; branch_name: string };
+  implementer: HandoffRow & { project_id: string };
   project: ProjectEntry;
   laneId: string;
   reviewer: string;
-  diff: string;
+  /** The reviewer's prompt. */
+  message: string;
+  /** True for a reviewer chosen among seats with no tool surface. */
+  toolFree: boolean;
 }
+
+type PatchImplementer = HandoffRow & { project_id: string; branch_name: string };
 
 export function reviewRefusal(
   code: OnDemandReviewRefusalCode,
@@ -48,7 +55,7 @@ export function reviewRefusal(
 function implementerRefusal(
   services: Services,
   implementer: HandoffRow | null,
-): { implementer: AdmittedReview["implementer"]; project: ProjectEntry } | Response {
+): { implementer: PatchImplementer; project: ProjectEntry } | Response {
   const projectId = implementer?.project_id ?? null;
   const branchName = implementer?.branch_name ?? null;
   const project = projectId === null ? undefined : services.projectRegistry?.get(projectId);
@@ -135,13 +142,15 @@ function attestedHead(services: Services, implementer: HandoffRow): string | nul
  * The project's configured reviewer when set, else the first reviewer-role
  * seat that is not the implementer's, may serve the project and is not paid.
  * Either way the seat must be able to enforce review_readonly, and for a
- * local_only review its pricing_kind must be local.
+ * local_only review its pricing_kind must be local, and for a tool-free review
+ * its adapter must have no tool surface.
  */
 export function chooseReviewer(
   services: Services,
   project: ProjectEntry,
   implementerAgent: string,
   localOnly = false,
+  toolFree = false,
 ): string | null {
   const config = services.agentchatConfig;
   const eligible = (seat: SeatConfig): boolean =>
@@ -149,7 +158,8 @@ export function chooseReviewer(
     seat.name !== implementerAgent &&
     seatAllowsProject(seat.allowed_project_ids, project.project_id) &&
     agentEnforcesPermissionProfile(seat, PERMISSION_PROFILE_REVIEW_READONLY) &&
-    (!localOnly || isLocalSeat(services, seat.name));
+    (!localOnly || isLocalSeat(services, seat.name)) &&
+    (!toolFree || isTextOnlyAdapter(seat.adapter));
   const seats = config?.agents ?? [];
   const configured = project.post_implementation_reviewer;
   if (configured !== undefined) {
@@ -165,7 +175,7 @@ export function chooseReviewer(
 
 async function targetRefusal(
   services: Services,
-  admitted: Pick<AdmittedReview, "implementer" | "project">,
+  admitted: { implementer: PatchImplementer; project: ProjectEntry },
   target: ReviewTarget,
   signal: AbortSignal,
 ): Promise<Response | string> {
@@ -193,23 +203,19 @@ async function targetRefusal(
 
 // A local_only review whose reviewer cannot be local: the configured seat is
 // refused as an exact non-local seat, otherwise no local reviewer is eligible.
-function localReviewerRefusal(services: Services, project: ProjectEntry): Response {
+export function localReviewerRefusal(services: Services, project: ProjectEntry): Response {
   const configured = project.post_implementation_reviewer;
   return configured !== undefined && !isLocalSeat(services, configured)
     ? inferenceScopeRefused(configured)
     : noLocalSeat({ role: "reviewer", reason: "no_local_reviewer" });
 }
 
-/** Runs the admission checks in order; the first that fails answers. */
-export async function checkReviewRequest(
-  services: Services,
-  implementerHandoff: string,
-  target: ReviewTarget,
-  signal: AbortSignal,
-  inferenceScope: InferenceScope | null = null,
-): Promise<AdmittedReview | Response> {
-  const found = implementerRefusal(services, services.handoffReader.get(implementerHandoff));
-  if (found instanceof Response) return found;
+/**
+ * The lane checks every target shares, in order: no review child, no lane
+ * closed unreviewed, an open STANDARD lane, fewer than two closed rounds.
+ * Answers the open lane's id, or the refusal.
+ */
+export function laneRefusal(services: Services, implementerHandoff: string): Response | string {
   if (hasReviewChild(services, implementerHandoff)) {
     return reviewRefusal("not_eligible", "the implementer handoff already has a review");
   }
@@ -224,16 +230,52 @@ export async function checkReviewRequest(
   if (getClosedLaneRoundCountForHandoffLineage(services.db, implementerHandoff) >= 2) {
     return reviewRefusal("round_limit", "the lineage already has two closed lane rounds");
   }
-  const diff = await targetRefusal(services, found, target, signal);
-  if (diff instanceof Response) return diff;
+  return laneId;
+}
+
+/**
+ * The last checks every target shares: no active review in the project, then
+ * an eligible reviewer seat. Answers the seat, or the refusal.
+ */
+export function reviewerRefusal(
+  services: Services,
+  found: { implementer: HandoffRow & { project_id: string }; project: ProjectEntry },
+  inferenceScope: InferenceScope | null,
+  toolFree: boolean,
+): Response | string {
   if (hasActiveReview(services, found.implementer.project_id)) {
     return reviewRefusal("review_active", "a post-implementation review of the project is active");
   }
   const localOnly = inferenceScope === "local_only";
-  const reviewer = chooseReviewer(services, found.project, found.implementer.to_agent, localOnly);
+  const reviewer = chooseReviewer(
+    services,
+    found.project,
+    found.implementer.to_agent,
+    localOnly,
+    toolFree,
+  );
   if (reviewer === null && localOnly) return localReviewerRefusal(services, found.project);
   if (reviewer === null) {
     return reviewRefusal("no_independent_reviewer", "no eligible independent reviewer seat");
   }
-  return { ...found, laneId, reviewer, diff };
+  return reviewer;
+}
+
+/** Runs the admission checks in order; the first that fails answers. */
+export async function checkReviewRequest(
+  services: Services,
+  implementerHandoff: string,
+  target: ReviewTarget,
+  signal: AbortSignal,
+  inferenceScope: InferenceScope | null = null,
+): Promise<AdmittedReview | Response> {
+  const found = implementerRefusal(services, services.handoffReader.get(implementerHandoff));
+  if (found instanceof Response) return found;
+  const laneId = laneRefusal(services, implementerHandoff);
+  if (laneId instanceof Response) return laneId;
+  const diff = await targetRefusal(services, found, target, signal);
+  if (diff instanceof Response) return diff;
+  const reviewer = reviewerRefusal(services, found, inferenceScope, false);
+  if (reviewer instanceof Response) return reviewer;
+  return { ...found, laneId, reviewer, message: reviewPrompt(target, diff), toolFree: false };
 }
