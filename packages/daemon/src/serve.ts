@@ -172,7 +172,7 @@ import {
   type ResolveBuildInfoOpts,
   startBuildInfoProbe,
 } from "./routes/health.js";
-import { inferenceScopeOf, isLocalSeat } from "./routes/inference-scope.js";
+import { inferenceScopeOf, isLocalSeat, recordInferenceScope } from "./routes/inference-scope.js";
 import {
   isolationRequirementOf,
   recordIsolationRequirement,
@@ -1546,6 +1546,12 @@ function buildReactorStack(deps: ReactorStackDeps): ReactorStack {
           requirement,
           deps.services.clock().toISOString(),
         );
+      },
+    },
+    inferenceScope: {
+      of: (plan_id): InferenceScope | null => inferenceScopeOf(deps.services, plan_id),
+      record: (task_id, scope): void => {
+        recordInferenceScope(deps.services, task_id, scope, deps.services.clock().toISOString());
       },
     },
     isAgenticSeat: (seat: string): boolean => seatDeclaresReadPolicy(deps.services, seat),

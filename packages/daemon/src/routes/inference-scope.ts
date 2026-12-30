@@ -215,6 +215,19 @@ export function raiseChainStartInferenceScopeForStarter(
   return { raw: { ...input, inference_scope: "local_only" }, response: null };
 }
 
+/**
+ * An in-process start made on a caller's behalf (an adhoc session, a
+ * workflow's chain) runs under the caller's ambient dispatch: local_only is
+ * raised onto it and nothing lowers it.
+ */
+export function withAmbientInferenceScope<T extends { inference_scope?: InferenceScope }>(
+  input: T,
+  ambient: InferenceScope | null,
+): T {
+  if (ambient !== "local_only" || input.inference_scope === "local_only") return input;
+  return { ...input, inference_scope: "local_only" };
+}
+
 type SeatServices = Pick<Services, "agentchatConfig" | "agentRouting">;
 
 /** True when the named seat is configured and its pricing_kind is local. */
@@ -339,6 +352,19 @@ export function localOnlyTargetRefusal(
     services.agentchatConfig?.agents?.some((seat) => seat.name === name) === true;
   if (!known) return null;
   return isLocalSeat(services, name) ? null : inferenceScopeRefused(name);
+}
+
+/** The caller's ambient scope for a start pinned to one seat: local_only refuses a non-local seat. */
+export function exactSeatAmbientInferenceScope(
+  req: Request,
+  services: ScopeDb & SeatServices,
+  agent: string,
+): InferenceScopeResolution {
+  const scope = ambientInferenceScope(req, services);
+  if (scope === "local_only" && !isLocalSeat(services, agent)) {
+    return { scope: null, response: inferenceScopeRefused(agent) };
+  }
+  return { scope, response: null };
 }
 
 /** Defence in depth after routing: a local_only dispatch never lands on a non-local seat. */

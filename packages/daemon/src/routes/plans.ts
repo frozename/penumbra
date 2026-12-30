@@ -16,6 +16,7 @@ import { z } from "zod";
 import { getPrincipal } from "../auth.js";
 import { json } from "./_helpers.js";
 import { ambientExpiringCredit } from "./expiring-credit-withhold.js";
+import { ambientInferenceScope, recordInferenceScope } from "./inference-scope.js";
 import { ambientStarterRequirement, recordIsolationRequirement } from "./isolation-requirement.js";
 
 // Cap the plan file readFile() to bound memory usage. Prevents an attacker
@@ -189,6 +190,14 @@ export async function plansRegisterRoute(req: Request, services: Services): Prom
       services.clock().toISOString(),
     );
   }
+
+  // The starter's local_only inference scope rides the plan id the same way.
+  recordInferenceScope(
+    services,
+    plan_id,
+    ambientInferenceScope(req, services),
+    services.clock().toISOString(),
+  );
 
   // The sweeper files the plan's tasks with the ambient dispatch's
   // expiring-credit withhold, stored on the plan row.
