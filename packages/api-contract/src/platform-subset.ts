@@ -28,6 +28,7 @@ const PlatformHealthSchema = z
         on_demand_review: z.boolean(),
         on_demand_review_isolation: z.boolean(),
         inference_scope: z.boolean(),
+        sandbox_lease_events: z.boolean(),
       })
       .loose(),
     contract: HealthContractSchema,
@@ -141,7 +142,7 @@ export const PLATFORM_SUBSET: readonly PlatformRoute[] = [
     method: "POST",
     path: "/chains/start",
     status: 200,
-    features: ["attribution", "isolation_requirement", "inference_scope"],
+    features: ["attribution", "isolation_requirement", "inference_scope", "sandbox_lease_events"],
     fixture: "chains-start.json",
     schema: PlatformChainStartSchema,
   },

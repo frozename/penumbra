@@ -165,6 +165,8 @@ describe("dispatch events routes", () => {
     const guarded = new Set<string>([
       "sandbox.refused",
       "sandbox.blocked",
+      "sandbox.lease_acquired",
+      "sandbox.lease_released",
       "dispatch.isolation_requirement",
       "dispatch.inference_scope",
       "dispatch.continuation",
@@ -194,6 +196,17 @@ describe("dispatch events routes", () => {
 
     // A 403 rejects the whole batch: an unguarded event batched with a guarded
     // kind is refused too, so the guard cannot be bypassed by piggybacking.
+    // The lease kinds carry a valid payload so the credential guard is what refuses them.
+    const validMeta: Record<string, Record<string, unknown>> = {
+      "sandbox.lease_acquired": {
+        lease_id: "l",
+        node: "n",
+        class: "test",
+        flavour: "linux-container",
+        expires_at: 1,
+      },
+      "sandbox.lease_released": { lease_id: "l", outcome: "released" },
+    };
     for (const kind of guarded) {
       const res = await dispatchEventsPostRoute(
         new Request("http://x/dispatch/events", {
@@ -201,7 +214,13 @@ describe("dispatch events routes", () => {
           body: JSON.stringify({
             events: [
               { handoff_id: "h-guarded", source: "worker", kind: "dispatch.start", ts: "t0" },
-              { handoff_id: "h-guarded", source: "worker", kind, ts: "t1" },
+              {
+                handoff_id: "h-guarded",
+                source: "worker",
+                kind,
+                ts: "t1",
+                ...(validMeta[kind] === undefined ? {} : { meta: validMeta[kind] }),
+              },
             ],
           }),
         }),

@@ -33,5 +33,7 @@ export function contractHandshake(settings: ContractHandshakeSettings): HealthCo
   if (settings.onDemandReview) features.push("on_demand_review", "on_demand_review_isolation");
   // No flag: starts, orchestrate task filings and review requests honour inference_scope.
   features.push("inference_scope");
+  // No flag: the dispatch events route accepts the lease events from the worker holding the handoff.
+  features.push("sandbox_lease_events");
   return { version: API_CONTRACT_VERSION, features };
 }

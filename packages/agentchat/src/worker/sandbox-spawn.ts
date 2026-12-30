@@ -6,6 +6,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 
 import type { RemoteAttempt } from "./remote-heavy-routing.js";
+import type { SandboxLeaseRecords } from "./sandbox-lease-record.js";
 import type { ShadowHeavyRunner, ShadowPreparation, ShadowResult } from "./shadow-heavy.js";
 
 import {
@@ -96,6 +97,8 @@ export interface SpawnSandboxedOpts {
   isolationEvents?: IsolationEmit | undefined;
   /** #713: fake-clock seam for the isolation retry loop (tests only). */
   isolationRetryTiming?: { nowMs: () => number; sleepMs: (ms: number) => Promise<void> };
+  /** Lease records for llamactl runs: each run gets a fresh record, read once after exit. */
+  leaseRecords?: SandboxLeaseRecords | undefined;
 }
 
 export const SANDBOX_EXEC_PATH = "/usr/bin/sandbox-exec";
@@ -373,7 +376,9 @@ function remoteTerminalLeg(
   return createRemoteHeavyLegRunner(
     () => attempt.cfg,
     async (cfg, req, leg) => {
-      const argv = buildTesthostArgv(cfg, req, leg);
+      const { worktreeRoot, cwd } = req;
+      const lease = await opts.leaseRecords?.open({ cfg, leg, env, cwd, worktreeRoot });
+      const argv = buildTesthostArgv(cfg, { ...req, leaseRecord: lease?.path }, leg);
       const result = await runSpawned(
         { ...opts, cwd: req.cwd, signal: req.signal },
         argv,
@@ -385,6 +390,7 @@ function remoteTerminalLeg(
           timeoutMs: req.maxDurationMs ?? opts.timeoutMs + cfg.deadlineSlackMs,
         },
       );
+      await lease?.collect();
       const verdict = terminalRemoteVerdict(result, req.jobClass);
       const evidence = terminalEvidence(result, verdict);
       const audit: RemoteHeavyRunResult = evidence.ran

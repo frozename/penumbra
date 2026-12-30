@@ -10,6 +10,8 @@ import {
   DispatchEventKindSchema,
   REVIEW_REQUEST_EVENT,
   REVIEW_TARGET_EVENT,
+  SandboxLeaseAcquiredEventMetaSchema,
+  SandboxLeaseReleasedEventMetaSchema,
 } from "@penumbra/api-contract";
 import { z } from "zod";
 
@@ -41,8 +43,24 @@ const EventSchema = z.object({
   meta: z.record(z.string(), z.unknown()).optional(),
 });
 
+// A lease event's payload is checked against its strict schema, so a batch can
+// never store a lease identity with fields or values the contract does not name.
+const LEASE_META_SCHEMAS: ReadonlyMap<string, z.ZodType> = new Map<string, z.ZodType>([
+  ["sandbox.lease_acquired", SandboxLeaseAcquiredEventMetaSchema],
+  ["sandbox.lease_released", SandboxLeaseReleasedEventMetaSchema],
+]);
+
 const BatchSchema = z.object({
-  events: z.array(EventSchema).min(1).max(50),
+  events: z
+    .array(
+      EventSchema.superRefine((event, ctx) => {
+        const schema = LEASE_META_SCHEMAS.get(event.kind);
+        if (schema === undefined || schema.safeParse(event.meta).success) return;
+        ctx.addIssue({ code: "custom", path: ["meta"], message: `invalid ${event.kind} meta` });
+      }),
+    )
+    .min(1)
+    .max(50),
 });
 
 // #713: the sandbox markers are the only channel by which a dispatch reports
@@ -53,6 +71,8 @@ const BatchSchema = z.object({
 const ISOLATION_EVENT_KINDS: ReadonlySet<DispatchEventKind> = new Set<DispatchEventKind>([
   "sandbox.refused",
   "sandbox.blocked",
+  "sandbox.lease_acquired",
+  "sandbox.lease_released",
 ]);
 
 function isolationEventForbidden(): Response {

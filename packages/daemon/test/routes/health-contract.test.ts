@@ -47,9 +47,15 @@ test("/health lists only the always-on features while the start flags are off", 
   expect(body.features?.expiring_credit_withhold).toBe(true);
   expect(body.features?.isolation_requirement).toBe(true);
   expect(body.features?.inference_scope).toBe(true);
+  expect(body.features?.sandbox_lease_events).toBe(true);
   expect(body.contract).toEqual({
     version: API_CONTRACT_VERSION,
-    features: ["expiring_credit_withhold", "isolation_requirement", "inference_scope"],
+    features: [
+      "expiring_credit_withhold",
+      "isolation_requirement",
+      "inference_scope",
+      "sandbox_lease_events",
+    ],
   });
 });
 
@@ -66,6 +72,7 @@ test("/health lists every start feature once both start flags are fully on", asy
       "expiring_credit_withhold",
       "isolation_requirement",
       "inference_scope",
+      "sandbox_lease_events",
     ],
   });
 });
@@ -83,6 +90,7 @@ test("/health lists chain_continue while PENUMBRA_CHAIN_CONTINUE_ENABLED=1", asy
       "expiring_credit_withhold",
       "isolation_requirement",
       "inference_scope",
+      "sandbox_lease_events",
     ],
   });
 });
@@ -119,6 +127,7 @@ test("start idempotency in shadow is not advertised: the daemon does not replay 
     "expiring_credit_withhold",
     "isolation_requirement",
     "inference_scope",
+    "sandbox_lease_events",
   ]);
 });
 
@@ -135,6 +144,7 @@ test("/health lists both on-demand review features while PENUMBRA_ON_DEMAND_REVI
       "on_demand_review",
       "on_demand_review_isolation",
       "inference_scope",
+      "sandbox_lease_events",
     ],
   });
 });
@@ -178,6 +188,7 @@ test("every flag combination sends its own features block and the contract it im
         on_demand_review: onDemand,
         on_demand_review_isolation: onDemand,
         inference_scope: true,
+        sandbox_lease_events: true,
       },
     });
     const on: Record<ContractFeature, boolean> = {
@@ -189,6 +200,7 @@ test("every flag combination sends its own features block and the contract it im
       on_demand_review: onDemand,
       on_demand_review_isolation: onDemand,
       inference_scope: true,
+      sandbox_lease_events: true,
     };
     expect({ combination, contract: body.contract }).toEqual({
       combination,

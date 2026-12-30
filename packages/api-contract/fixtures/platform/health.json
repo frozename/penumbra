@@ -13,10 +13,11 @@
     "isolation_requirement": true,
     "on_demand_review": true,
     "on_demand_review_isolation": true,
-    "inference_scope": true
+    "inference_scope": true,
+    "sandbox_lease_events": true
   },
   "contract": {
-    "version": "0.8.0",
+    "version": "0.9.0",
     "features": [
       "attribution",
       "start_idempotency",
@@ -25,7 +26,8 @@
       "isolation_requirement",
       "on_demand_review",
       "on_demand_review_isolation",
-      "inference_scope"
+      "inference_scope",
+      "sandbox_lease_events"
     ]
   }
 }

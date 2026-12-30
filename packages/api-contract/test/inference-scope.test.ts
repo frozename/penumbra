@@ -31,6 +31,7 @@ const healthBody = {
     isolation_requirement: true,
     on_demand_review: true,
     on_demand_review_isolation: true,
+    sandbox_lease_events: true,
   },
   contract: { version: API_CONTRACT_VERSION, features: [] },
 };
@@ -120,8 +121,9 @@ describe("inference_scope contract feature", () => {
 });
 
 describe("platform subset", () => {
-  test("the contract version moves to 0.8.0 with the inference scope", () => {
-    expect(API_CONTRACT_VERSION).toBe("0.8.0");
+  test("the contract version is at least 0.8.0, the version that added the inference scope", () => {
+    const [major = 0, minor = 0] = API_CONTRACT_VERSION.split(".").map(Number);
+    expect(major > 0 || minor >= 8).toBe(true);
   });
 
   test("the three routes that take the field are gated by inference_scope", () => {

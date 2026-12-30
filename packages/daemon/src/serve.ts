@@ -1408,6 +1408,7 @@ export function createDaemonFetchHandler(opts: {
             on_demand_review: opts.services.settings.onDemandReview,
             on_demand_review_isolation: opts.services.settings.onDemandReview,
             inference_scope: true,
+            sandbox_lease_events: true,
           },
           contract: contractHandshake(opts.services.settings),
         });

@@ -29,6 +29,7 @@ const healthBody = {
     chain_continue: true,
     expiring_credit_withhold: true,
     isolation_requirement: true,
+    sandbox_lease_events: true,
   },
   contract: { version: API_CONTRACT_VERSION, features: [] },
 };

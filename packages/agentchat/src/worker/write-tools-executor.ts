@@ -15,6 +15,7 @@ import type { ToolCallContext } from "../sdk/adapter.js";
 import type { IsolationEmit } from "./isolation-policy.js";
 import type { PermissionCallback } from "./permission-callback.js";
 import type { SandboxConfig } from "./sandbox-config.js";
+import type { SandboxLeaseRecords } from "./sandbox-lease-record.js";
 import type { ShadowHeavyRunner, ShadowPreparation } from "./shadow-heavy.js";
 import type { ResolvedRemoteHeavyConfig } from "./testhost-executor.js";
 
@@ -84,6 +85,8 @@ export interface WriteToolsExecutorOpts {
   remoteShadow?: ShadowHeavyRunner;
   remoteLog?: Pick<Logger, "info" | "warn">;
   remoteRepo?: string;
+  /** Lease records for this dispatch's llamactl sandbox runs. */
+  leaseRecords?: SandboxLeaseRecords;
 }
 
 export interface ExitStatus {
@@ -452,6 +455,7 @@ export class WriteToolsExecutor {
       remoteTag: `penumbra:terminal:${this.opts.handoffId}`,
       isolationRequirement: this.opts.isolationRequirement,
       isolationEvents: this.opts.isolationEvents,
+      leaseRecords: this.opts.leaseRecords,
     });
     return rawDone.finally(async () => {
       try {
