@@ -312,6 +312,23 @@ test("rejects invalid kind with 400", async () => {
   }
 });
 
+test("with the artifact manifest flag off, ?kind=artifact.manifest is an unknown kind", async () => {
+  const daemon = startTestDaemon();
+  try {
+    const get = async (kind: string): Promise<{ status: number; body: string }> => {
+      const res = await daemon.fetch(`/dispatch/events/stream?kind=${kind}`, {
+        headers: authHeaders(daemon.token),
+      });
+      return { status: res.status, body: await res.text() };
+    };
+    const manifest = await get("artifact.manifest");
+    expect(manifest.status).toBe(400);
+    expect(manifest.body).not.toContain("artifact.manifest");
+  } finally {
+    daemon.stop();
+  }
+});
+
 test("handoff filter is applied before the replay limit", async () => {
   const daemon = startTestDaemon();
   try {

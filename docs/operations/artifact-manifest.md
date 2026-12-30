@@ -32,8 +32,11 @@ manifest is stored and a warning is logged; a daemon that stops mid-scan stores
 none either. Each emission records the
 dispatch event `artifact.manifest {handoff_id, manifest_digest,
 attempt_outcome, entries, truncated}` (`entries` is the count). Only the daemon
-writes that event; `POST /dispatch/events` refuses it with `403
-artifact_manifest_forbidden`.
+writes that event: with the flag on, `POST /dispatch/events` refuses it with
+`403 artifact_manifest_forbidden`. With the flag off the kind is unknown to
+the dispatch event routes, as before it existed: a posted batch naming it is
+`400 invalid_payload` and a `?kind=artifact.manifest` stream filter `400
+invalid_input`, with the same issues as for any other unknown kind.
 
 ### Which files are listed
 
@@ -141,7 +144,7 @@ exists.
 
 | Value | Behaviour |
 | --- | --- |
-| `0` or unset (default) | No emission; both routes answer `409 feature_disabled`; worktree GC as before; `features.artifact_manifest: false`. |
+| `0` or unset (default) | No emission; both routes answer `409 feature_disabled`; `artifact.manifest` is an unknown dispatch event kind; worktree GC as before; `features.artifact_manifest: false`. |
 | `1` | Emission, both routes, GC retention; `features.artifact_manifest: true` and, with `PENUMBRA_CONTRACT_HANDSHAKE=1`, `artifact_manifest` in `contract.features`. |
 
 The daemon reads the flag when it starts, so a change needs a daemon restart.

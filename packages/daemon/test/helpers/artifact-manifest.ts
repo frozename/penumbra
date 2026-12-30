@@ -67,7 +67,7 @@ export async function createManifestFixture(
     worktree,
     send,
     settle,
-    call: async (method, path, body) => {
+    call: async (method, path, body): Promise<Response> => {
       const res = await send(method, path, body);
       await settle();
       return res;
