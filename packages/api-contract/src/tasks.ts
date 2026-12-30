@@ -3,6 +3,7 @@ import { z } from "zod";
 import { AttributionIdSchema, AttributionSchema } from "./attribution.js";
 import { ExpiringCreditSchema } from "./expiring-credit.js";
 import { IsolationRequirementSchema } from "./handoffs.js";
+import { InferenceScopeSchema } from "./inference-scope.js";
 
 // Mirrors core's TaskStatusSchema (packages/core/src/tasks/schema.ts) — the
 // daemon returns these values verbatim (no API-boundary translation). Kept in
@@ -144,6 +145,8 @@ export const FileTaskRequestSchema = FileTaskInputSchema.extend({
   // Accepted and stored on any task kind; only an orchestrate task's dispatch
   // uses it: the chain it starts carries the withhold.
   expiring_credit: ExpiringCreditSchema.optional(),
+  // Recorded on the task; an orchestrate task's chain carries it.
+  inference_scope: InferenceScopeSchema.optional(),
 });
 export type FileTaskRequest = z.infer<typeof FileTaskRequestSchema>;
 

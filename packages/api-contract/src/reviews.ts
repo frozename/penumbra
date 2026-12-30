@@ -3,6 +3,7 @@ import { z } from "zod";
 import { AttributionSchema } from "./attribution.js";
 import { ReviewTargetSchema } from "./completion-evidence.js";
 import { IsolationRequirementSchema } from "./handoffs.js";
+import { InferenceScopeSchema } from "./inference-scope.js";
 
 /**
  * POST /reviews (PENUMBRA_ON_DEMAND_REVIEW): an independent review of one
@@ -13,12 +14,14 @@ import { IsolationRequirementSchema } from "./handoffs.js";
  * `attribution` follows the start routes' rules. `isolation_requirement`
  * has the POST /chains/start semantics: the reviewer chain and its hops carry
  * it, and it cannot lower the implementer handoff's requirement.
+ * `inference_scope` likewise: a local_only review runs on a local reviewer seat.
  */
 export const OnDemandReviewRequestSchema = z.strictObject({
   implementer_handoff: z.string().min(1),
   target: ReviewTargetSchema,
   attribution: AttributionSchema.optional(),
   isolation_requirement: IsolationRequirementSchema.optional(),
+  inference_scope: InferenceScopeSchema.optional(),
 });
 export type OnDemandReviewRequest = z.infer<typeof OnDemandReviewRequestSchema>;
 

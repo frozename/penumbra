@@ -12,10 +12,11 @@
     "expiring_credit_withhold": true,
     "isolation_requirement": true,
     "on_demand_review": true,
-    "on_demand_review_isolation": true
+    "on_demand_review_isolation": true,
+    "inference_scope": true
   },
   "contract": {
-    "version": "0.7.0",
+    "version": "0.8.0",
     "features": [
       "attribution",
       "start_idempotency",
@@ -23,7 +24,8 @@
       "expiring_credit_withhold",
       "isolation_requirement",
       "on_demand_review",
-      "on_demand_review_isolation"
+      "on_demand_review_isolation",
+      "inference_scope"
     ]
   }
 }

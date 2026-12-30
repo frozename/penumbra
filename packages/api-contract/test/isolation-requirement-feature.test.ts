@@ -57,6 +57,7 @@ describe("platform subset", () => {
           isolation_requirement: true,
           on_demand_review: false,
           on_demand_review_isolation: false,
+          inference_scope: true,
         },
       }).success,
     ).toBe(true);

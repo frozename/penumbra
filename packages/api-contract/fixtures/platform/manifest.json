@@ -1,5 +1,5 @@
 {
-  "contract_version": "0.7.0",
+  "contract_version": "0.8.0",
   "routes": [
     {
       "id": "health",
@@ -17,7 +17,7 @@
       "method": "POST",
       "path": "/chains/start",
       "status": 200,
-      "features": ["attribution", "isolation_requirement"],
+      "features": ["attribution", "isolation_requirement", "inference_scope"],
       "fixture": "chains-start.json",
       "schema": {
         "$ref": "#/$defs/chains.start"
@@ -83,7 +83,7 @@
       "method": "POST",
       "path": "/tasks",
       "status": 201,
-      "features": [],
+      "features": ["inference_scope"],
       "fixture": "tasks-create.json",
       "schema": {
         "$ref": "#/$defs/tasks.create"
@@ -138,7 +138,7 @@
       "method": "POST",
       "path": "/reviews",
       "status": 201,
-      "features": ["on_demand_review", "on_demand_review_isolation"],
+      "features": ["on_demand_review", "on_demand_review_isolation", "inference_scope"],
       "fixture": "reviews-create.json",
       "schema": {
         "$ref": "#/$defs/reviews.create"
@@ -285,6 +285,9 @@
             },
             "on_demand_review_isolation": {
               "type": "boolean"
+            },
+            "inference_scope": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -294,7 +297,8 @@
             "expiring_credit_withhold",
             "isolation_requirement",
             "on_demand_review",
-            "on_demand_review_isolation"
+            "on_demand_review_isolation",
+            "inference_scope"
           ],
           "additionalProperties": {}
         },
