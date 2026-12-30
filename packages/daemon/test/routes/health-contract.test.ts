@@ -101,6 +101,7 @@ test("/health lists every contract feature once every contract flag is fully on"
     PENUMBRA_START_IDEMPOTENCY: "on",
     PENUMBRA_CHAIN_CONTINUE_ENABLED: "1",
     PENUMBRA_ON_DEMAND_REVIEW: "1",
+    PENUMBRA_ARTIFACT_MANIFEST: "1",
   });
   expect(body.contract).toEqual({
     version: API_CONTRACT_VERSION,
@@ -154,7 +155,15 @@ const MODES = ["off", "shadow", "on"] as const;
 const FLAG_COMBINATIONS = ON_OFF.flatMap((attribution) =>
   MODES.flatMap((mode) =>
     ON_OFF.flatMap((chainContinue) =>
-      ON_OFF.map((onDemand) => ({ attribution, mode, chainContinue, onDemand })),
+      ON_OFF.flatMap((onDemand) =>
+        ON_OFF.map((artifactManifest) => ({
+          attribution,
+          mode,
+          chainContinue,
+          onDemand,
+          artifactManifest,
+        })),
+      ),
     ),
   ),
 );
@@ -165,12 +174,13 @@ function flag(on: boolean): string {
 
 test("every flag combination sends its own features block and the contract it implies", async () => {
   for (const combination of FLAG_COMBINATIONS) {
-    const { attribution, mode, chainContinue, onDemand } = combination;
+    const { attribution, mode, chainContinue, onDemand, artifactManifest } = combination;
     const body = await health(attribution, {
       PENUMBRA_CONTRACT_HANDSHAKE: "1",
       PENUMBRA_START_IDEMPOTENCY: mode,
       PENUMBRA_CHAIN_CONTINUE_ENABLED: flag(chainContinue),
       PENUMBRA_ON_DEMAND_REVIEW: flag(onDemand),
+      PENUMBRA_ARTIFACT_MANIFEST: flag(artifactManifest),
     });
     const features = featuresOf(body);
     expect({ combination, keys: Object.keys(features) }).toEqual({
@@ -189,6 +199,7 @@ test("every flag combination sends its own features block and the contract it im
         on_demand_review_isolation: onDemand,
         inference_scope: true,
         sandbox_lease_events: true,
+        artifact_manifest: artifactManifest,
       },
     });
     const on: Record<ContractFeature, boolean> = {
@@ -201,6 +212,7 @@ test("every flag combination sends its own features block and the contract it im
       on_demand_review_isolation: onDemand,
       inference_scope: true,
       sandbox_lease_events: true,
+      artifact_manifest: artifactManifest,
     };
     expect({ combination, contract: body.contract }).toEqual({
       combination,
@@ -210,4 +222,16 @@ test("every flag combination sends its own features block and the contract it im
       },
     });
   }
+});
+
+test("/health lists artifact_manifest while PENUMBRA_ARTIFACT_MANIFEST=1 and never while it is off", async () => {
+  const on = await health(false, {
+    PENUMBRA_CONTRACT_HANDSHAKE: "1",
+    PENUMBRA_ARTIFACT_MANIFEST: "1",
+  });
+  expect(featuresOf(on)["artifact_manifest"]).toBe(true);
+  expect(on.contract?.features).toContain("artifact_manifest");
+  const off = await health(false, { PENUMBRA_CONTRACT_HANDSHAKE: "1" });
+  expect(featuresOf(off)["artifact_manifest"]).toBe(false);
+  expect(off.contract?.features).not.toContain("artifact_manifest");
 });

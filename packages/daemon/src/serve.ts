@@ -97,6 +97,7 @@ import {
   agentsRecommendRoute,
   agentsRouteForRoute,
 } from "./routes/agents.js";
+import { artifactBlobRoute, artifactManifestRoute } from "./routes/artifact-manifest.js";
 import {
   chainSendMessageRoute,
   chainsHistoryRoute,
@@ -309,6 +310,8 @@ import {
   worktreesInspectRoute,
   worktreesListRoute,
 } from "./routes/worktrees.js";
+import { withArtifactManifest } from "./services/artifact-manifest/emitter.js";
+import { artifactManifestGcHooks } from "./services/artifact-manifest/store.js";
 import {
   type ClaimSpreadReoffer,
   createClaimSpreadReoffer,
@@ -1092,10 +1095,16 @@ const ROUTES: Route[] = [
     handoffsProgressRoute(req, id, ctx.services),
   ),
   regexRoute("POST", /^\/handoffs\/([^/]+)\/complete$/, (req, ctx, id) =>
-    handoffsCompleteRoute(req, id, ctx.services),
+    withArtifactManifest(ctx.services, id, () => handoffsCompleteRoute(req, id, ctx.services)),
   ),
   regexRoute("POST", /^\/handoffs\/([^/]+)\/fail$/, (req, ctx, id) =>
-    handoffsFailRoute(req, id, ctx.services),
+    withArtifactManifest(ctx.services, id, () => handoffsFailRoute(req, id, ctx.services)),
+  ),
+  regexRoute("GET", /^\/handoffs\/([^/]+)\/artifact-manifest$/, (req, ctx, id) =>
+    artifactManifestRoute(req, id, ctx.services),
+  ),
+  regexRoute("GET", /^\/handoffs\/([^/]+)\/artifact-blob$/, (req, ctx, id) =>
+    artifactBlobRoute(req, id, ctx.services),
   ),
   // tasks lifecycle
   regexRoute("POST", /^\/tasks\/([^/]+)\/cancel$/, (req, ctx, id) =>
@@ -1409,6 +1418,7 @@ export function createDaemonFetchHandler(opts: {
             on_demand_review_isolation: opts.services.settings.onDemandReview,
             inference_scope: true,
             sandbox_lease_events: true,
+            artifact_manifest: opts.services.settings.artifactManifest,
           },
           contract: contractHandshake(opts.services.settings),
         });
@@ -2144,6 +2154,9 @@ function setupRecoverySweepers(args: {
   const stopWorktreeGcSweeper = startWorktreeGcSweeper({
     services: opts.services,
     log: opts.services.log,
+    ...(opts.services.settings.artifactManifest
+      ? { artifactManifests: artifactManifestGcHooks(opts.services.storageRoot) }
+      : {}),
   });
   // Crash recovery: a daemon that died mid-run leaves .scratch-* dirs whose
   // owning run can never release them — reap anything not in the (empty at

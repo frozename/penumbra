@@ -17,6 +17,7 @@ import {
   makeReviewRepo,
   seedImplementer,
 } from "../helpers/review-request-fixture.js";
+import { seedStoredManifest } from "../helpers/stored-manifest.js";
 
 interface Answer {
   status: number;
@@ -28,6 +29,7 @@ const CONTRACT_FLAGS = {
   PENUMBRA_START_IDEMPOTENCY: "on",
   PENUMBRA_CHAIN_CONTINUE_ENABLED: "1",
   PENUMBRA_ON_DEMAND_REVIEW: "1",
+  PENUMBRA_ARTIFACT_MANIFEST: "1",
 };
 const REVIEW_KEY = "subset-review-7b1f0c2e94a3";
 const CHAIN_KEY = "subset-chain-7b1f0c2e94a3";
@@ -95,6 +97,14 @@ async function driveSubset(d: AttributionDaemon): Promise<Map<string, Answer>> {
   await call("chains.start.replay", "POST", "/chains/start", start, CHAIN_KEY);
   await call("chains.list", "GET", `/chains?attribution.session=${ROOT_ATTRIBUTION.session}`);
   await call("handoffs.get", "GET", `/handoffs/${field(started, "handoff_id")}`);
+  // The stored manifest of an attempt that ended (emission itself is covered
+  // by the artifact manifest route tests).
+  seedStoredManifest(d.services, field(started, "handoff_id"), ROOT_ATTRIBUTION);
+  await call(
+    "handoffs.artifact_manifest",
+    "GET",
+    `/handoffs/${field(started, "handoff_id")}/artifact-manifest`,
+  );
 
   // A follow-up turn needs every handoff in the conversation to be terminal.
   d.services.db

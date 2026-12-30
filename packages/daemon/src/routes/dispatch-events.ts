@@ -6,6 +6,7 @@ import type {
 } from "@penumbra/core";
 
 import {
+  ARTIFACT_MANIFEST_EVENT_KIND,
   COMPLETION_EVIDENCE_EVENT,
   DispatchEventKindSchema,
   REVIEW_REQUEST_EVENT,
@@ -145,6 +146,13 @@ const DAEMON_ONLY_EVENT_KINDS: ReadonlyMap<DispatchEventKind, DaemonOnlyRefusal>
       code: "review_target_forbidden",
       message:
         "the dispatch.review_target event is written only by the daemon's post-implementation review admission",
+    },
+  ],
+  [
+    ARTIFACT_MANIFEST_EVENT_KIND,
+    {
+      code: "artifact_manifest_forbidden",
+      message: "the artifact.manifest event is written only by the daemon when it emits a manifest",
     },
   ],
   [

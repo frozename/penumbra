@@ -11,6 +11,7 @@ export interface ContractHandshakeSettings {
   readonly startIdempotency: StartIdempotencyMode;
   readonly chainContinue: boolean;
   readonly onDemandReview: boolean;
+  readonly artifactManifest: boolean;
 }
 
 /**
@@ -35,5 +36,6 @@ export function contractHandshake(settings: ContractHandshakeSettings): HealthCo
   features.push("inference_scope");
   // No flag: the dispatch events route accepts the lease events from the worker holding the handoff.
   features.push("sandbox_lease_events");
+  if (settings.artifactManifest) features.push("artifact_manifest");
   return { version: API_CONTRACT_VERSION, features };
 }

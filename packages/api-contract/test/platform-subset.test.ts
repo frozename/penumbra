@@ -102,6 +102,7 @@ describe("PLATFORM_SUBSET", () => {
         "chains.start.replay POST /chains/start 200",
         "chains.list GET /chains?attribution.session=:session 200",
         "handoffs.get GET /handoffs/:id 200",
+        "handoffs.artifact_manifest GET /handoffs/:id/artifact-manifest 200",
         "conversations.turns POST /conversations/:id/turns 201",
         "conversations.turns.replay POST /conversations/:id/turns 200",
         "tasks.create POST /tasks 201",

@@ -29,6 +29,9 @@ export const HealthFeaturesSchema = z
     inference_scope: z.boolean().optional(),
     // Workers may post sandbox.lease_acquired / sandbox.lease_released.
     sandbox_lease_events: z.boolean().optional(),
+    // GET /handoffs/:id/artifact-manifest and /artifact-blob are served
+    // (PENUMBRA_ARTIFACT_MANIFEST).
+    artifact_manifest: z.boolean().optional(),
   })
   .loose();
 export type HealthFeatures = z.infer<typeof HealthFeaturesSchema>;
@@ -61,6 +64,7 @@ export const CONTRACT_FEATURES = [
   "on_demand_review_isolation",
   "inference_scope",
   "sandbox_lease_events",
+  "artifact_manifest",
 ] as const;
 export const ContractFeatureSchema = z.enum(CONTRACT_FEATURES);
 export type ContractFeature = z.infer<typeof ContractFeatureSchema>;

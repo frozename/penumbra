@@ -851,6 +851,12 @@ export const ENV_REGISTRY: Readonly<Record<string, EnvEntry<unknown>>> = {
     description:
       "Serve POST /reviews when set to 1: an independent read-only review of one completed implementer handoff, started on request through the post-implementation review path and closed from the reviewer's structured verdict. At 0 the route answers 404.",
   },
+  PENUMBRA_ARTIFACT_MANIFEST: {
+    schema: z.enum(["0", "1"]),
+    default: "0",
+    description:
+      "Emit an artifact manifest at every attempt end the worker reports when set to 1: the files the attempt wrote or changed in its worktree, served by GET /handoffs/:id/artifact-manifest, with each listed file's bytes served by GET /handoffs/:id/artifact-blob?sha256=. At 0 nothing is emitted and both routes answer 409 feature_disabled.",
+  },
   PENUMBRA_CONTRACT_HANDSHAKE: {
     schema: z.enum(["0", "1"]),
     default: "0",

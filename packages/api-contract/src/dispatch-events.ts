@@ -121,6 +121,9 @@ export const DispatchEventKindSchema = z.enum([
   // creation (daemon-only), and what the adapter did with it.
   "dispatch.continuation",
   "acp.session.continue",
+  // PENUMBRA_ARTIFACT_MANIFEST: the attempt's artifact manifest was emitted
+  // (daemon-only; ArtifactManifestEventMetaSchema).
+  "artifact.manifest",
 ]);
 export type DispatchEventKind = z.infer<typeof DispatchEventKindSchema>;
 

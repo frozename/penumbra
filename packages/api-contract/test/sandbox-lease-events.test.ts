@@ -35,6 +35,7 @@ const healthBody = {
     on_demand_review: false,
     on_demand_review_isolation: false,
     inference_scope: true,
+    artifact_manifest: true,
   },
   contract: { version: API_CONTRACT_VERSION, features: [] },
 };
@@ -108,8 +109,9 @@ describe("sandbox_lease_events contract feature", () => {
     expect(HealthFeaturesSchema.safeParse({ sandbox_lease_events: "yes" }).success).toBe(false);
   });
 
-  test("the contract version moves to 0.9.0 with the lease events", () => {
-    expect(API_CONTRACT_VERSION).toBe("0.9.0");
+  test("the contract version is at least 0.9.0, the version that added the lease events", () => {
+    const [major = 0, minor = 0] = API_CONTRACT_VERSION.split(".").map(Number);
+    expect(major > 0 || minor >= 9).toBe(true);
   });
 
   test("the /health subset requires features.sandbox_lease_events", () => {

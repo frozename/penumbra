@@ -156,6 +156,7 @@ type HealthRouteOpts = {
     on_demand_review_isolation: boolean;
     inference_scope: boolean;
     sandbox_lease_events: boolean;
+    artifact_manifest: boolean;
   };
   /** The contract handshake (HealthContractSchema); absent while PENUMBRA_CONTRACT_HANDSHAKE is off. */
   contract?: HealthContract | undefined;

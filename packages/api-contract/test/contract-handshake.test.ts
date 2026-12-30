@@ -38,6 +38,7 @@ describe("ContractFeatureSchema", () => {
       "on_demand_review_isolation",
       "inference_scope",
       "sandbox_lease_events",
+      "artifact_manifest",
     ]);
     expect(ContractFeatureSchema.options).toEqual([...CONTRACT_FEATURES]);
   });

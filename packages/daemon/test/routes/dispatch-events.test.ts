@@ -161,7 +161,7 @@ describe("dispatch events routes", () => {
     // start/hop/child paths, never through this route. The continuation plan
     // is likewise written only by the follow-up turn route, and the
     // post-implementation review evidence only by the daemon's completion and
-    // review admission paths.
+    // review admission paths, and the artifact manifest event only at emission.
     const guarded = new Set<string>([
       "sandbox.refused",
       "sandbox.blocked",
@@ -173,6 +173,7 @@ describe("dispatch events routes", () => {
       COMPLETION_EVIDENCE_EVENT,
       REVIEW_TARGET_EVENT,
       REVIEW_REQUEST_EVENT,
+      "artifact.manifest",
     ]);
     const kinds = DispatchEventKindSchema.options.filter((kind) => !guarded.has(kind));
     const events = kinds.map((kind, i) => ({
