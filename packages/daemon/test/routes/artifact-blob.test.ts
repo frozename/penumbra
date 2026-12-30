@@ -1,6 +1,6 @@
 import { ArtifactManifestV1Schema } from "@penumbra/api-contract";
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import {
@@ -117,6 +117,14 @@ describe("GET /handoffs/:id/artifact-blob", () => {
     rmSync(path);
     symlinkSync(elsewhere, path);
     await expectError(await f.call("GET", blobPath(sha256(TABLE))), 409, "blob_changed");
+  });
+
+  test("a listed file hard-linked after emission is never served", async () => {
+    const f = await emitted();
+    linkSync(join(f.worktree.path, "outputs/table.csv"), join(f.harness.root, "alias.csv"));
+    const res = await f.call("GET", blobPath(sha256(TABLE)));
+    expect(res.headers.get("x-penumbra-sha256")).toBeNull();
+    await expectError(res, 409, "blob_changed");
   });
 
   test("a listed file whose directory became a link is not followed out of the workspace", async () => {

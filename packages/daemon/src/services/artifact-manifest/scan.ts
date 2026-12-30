@@ -6,7 +6,10 @@ import {
   type ArtifactManifestExclusionReason,
   ArtifactManifestPathSchema,
 } from "@penumbra/api-contract";
-import { hasSensitiveReadContent } from "@penumbra/core/redaction/secret-shapes";
+import {
+  hasSensitiveReadContent,
+  isSensitiveReadPath,
+} from "@penumbra/core/redaction/secret-shapes";
 import { createHash } from "node:crypto";
 import { constants, type Stats } from "node:fs";
 import { type FileHandle, lstat, open, realpath } from "node:fs/promises";
@@ -51,7 +54,18 @@ async function lstatOrNull(path: string): Promise<Stats | null> {
   }
 }
 
-/** Opens a regular file without following a link in its last component. */
+/**
+ * A hard link shares its inode with another name that may lie outside the
+ * workspace, so a regular file with more than one link is never listed or served.
+ */
+export function isHardLinked(stat: Stats): boolean {
+  return stat.nlink > 1;
+}
+
+/**
+ * Opens a regular file without following a link in its last component; null
+ * when it is not one, or when it is hard-linked.
+ */
 export async function openRegularNoFollow(path: string): Promise<FileHandle | null> {
   let handle: FileHandle;
   try {
@@ -59,7 +73,8 @@ export async function openRegularNoFollow(path: string): Promise<FileHandle | nu
   } catch {
     return null;
   }
-  if ((await handle.stat()).isFile()) return handle;
+  const stat = await handle.stat();
+  if (stat.isFile() && !isHardLinked(stat)) return handle;
   await handle.close();
   return null;
 }
@@ -111,6 +126,10 @@ async function scanFile(root: string, path: string, maxFileBytes: number): Promi
   if (!stat.isFile()) return { kind: "absent" };
   const misplaced = await placement(root, full);
   if (misplaced !== null) return { kind: "excluded", path, reason: misplaced };
+  if (isHardLinked(stat)) return { kind: "excluded", path, reason: "outside_workspace" };
+  // The path rule the delegated read tools apply: dotfile credential stores,
+  // key material and the like are credentials whatever their bytes hold.
+  if (isSensitiveReadPath(path)) return { kind: "excluded", path, reason: "credential_content" };
   if (stat.size > maxFileBytes) return { kind: "excluded", path, reason: "too_large" };
   const handle = await openRegularNoFollow(full);
   if (handle === null) return { kind: "absent" };

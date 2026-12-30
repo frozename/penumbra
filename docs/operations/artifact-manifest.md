@@ -54,6 +54,8 @@ Each file is then checked, in this order:
 | A directory on the way is a link that resolves outside the workspace | `excluded`, `outside_workspace` |
 | A directory on the way is a link inside the workspace | `excluded`, `symlink` |
 | Not a regular file (a directory, a submodule), or gone | left out |
+| A regular file with more than one hard link (it may share its inode with a file outside the workspace) | `excluded`, `outside_workspace` |
+| Its path matches the sensitive-path rule the delegated read tools apply (`isSensitiveReadPath`: `.env`, `.npmrc`, `.netrc`, `.aws/`, `*.pem`, `id_rsa*` and the like, and any path segment or name part `cred`, `credential`, `secret`, `token`, `key`, `env`, `log`, `dump`, `fixture`, `profile`, `vendor` or `generated`, singular or plural, so `run.log` and `fixtures/` are excluded too), whatever the file holds | `excluded`, `credential_content` (never read) |
 | Larger than 64 MiB | `excluded`, `too_large` (never read) |
 | Its bytes hold credential material, by the same structural secret shapes the delegated read gate uses (`hasSensitiveReadContent`: private key headers, provider token prefixes, JWTs and the like), scanned over the whole file | `excluded`, `credential_content` |
 | Otherwise | an entry |
@@ -100,14 +102,16 @@ digest listed in that handoff's manifest; no caller-chosen path is read:
 | --- | --- |
 | `200` the bytes, `Content-Type: application/octet-stream`, `Content-Length`, `X-Penumbra-Sha256: <hex>` | the listed file still holds the listed bytes |
 | `404 {"error":{"code":"blob_not_found"}}` | no manifest, a digest it does not list, a malformed digest, or the workspace is gone |
-| `409 {"error":{"code":"blob_changed"}}` | the file was changed, grown, removed or replaced by a link (or a directory on its path was) since emission; no file bytes are sent |
+| `409 {"error":{"code":"blob_changed"}}` | the file was changed, grown, removed, hard-linked or replaced by a link (or a directory on its path was) since emission; no file bytes are sent |
 | `404 handoff_not_found`, `409 feature_disabled` | as above |
 
 The daemon hashes the file before it sends the headers, and again while it
 streams; the last chunk is held back until the digest is known, so a file
 changed during the send ends the stream with an error and never arrives whole.
 The file is opened without following a link in any path component, and only
-below the workspace root recorded at emission.
+below the workspace root recorded at emission. A listed file that has gained a
+second hard link since emission answers `blob_changed`: the link count is
+checked again on the opened file.
 
 ## Storage and retention
 

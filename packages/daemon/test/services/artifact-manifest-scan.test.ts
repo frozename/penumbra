@@ -1,6 +1,14 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -105,6 +113,27 @@ describe("collectManifestFiles", () => {
     const result = await collect(["outputs/key.txt", "outputs/notes.md"]);
     expect(result.entries.map((e) => e.path)).toEqual(["outputs/notes.md"]);
     expect(result.excluded).toEqual([{ path: "outputs/key.txt", reason: "credential_content" }]);
+  });
+
+  test("excludes a file the sensitive-path rule flags even with no secret shape in it", async () => {
+    writeFileSync(join(root, ".env"), "DB_PASSWORD=hunter2\n");
+    writeFileSync(join(root, "outputs/.npmrc"), "_password=hunter2\n");
+    writeFileSync(join(root, "outputs/summary.md"), "DB_PASSWORD=hunter2\n");
+    const result = await collect([".env", "outputs/.npmrc", "outputs/summary.md"]);
+    expect(result.entries.map((e) => e.path)).toEqual(["outputs/summary.md"]);
+    expect(result.excluded).toEqual([
+      { path: ".env", reason: "credential_content" },
+      { path: "outputs/.npmrc", reason: "credential_content" },
+    ]);
+  });
+
+  test("excludes a hard-linked file as outside_workspace", async () => {
+    writeFileSync(join(outside, "shared.csv"), "x\n");
+    linkSync(join(outside, "shared.csv"), join(root, "outputs/shared.csv"));
+    writeFileSync(join(root, "outputs/own.csv"), "y\n");
+    const result = await collect(["outputs/own.csv", "outputs/shared.csv"]);
+    expect(result.entries.map((e) => e.path)).toEqual(["outputs/own.csv"]);
+    expect(result.excluded).toEqual([{ path: "outputs/shared.csv", reason: "outside_workspace" }]);
   });
 
   test("finds a token that straddles two read chunks", async () => {
