@@ -266,6 +266,24 @@ describe("sandbox lease records on the llamactl backend", () => {
     expect(events).toEqual([]);
   });
 
+  test("a symlink at the record path to a file holding a valid record posts no lease event", async () => {
+    const fx = fixture();
+    const events: SandboxLeaseEvent[] = [];
+    const target = join(fx.logs, "planted-record.json");
+    writeFileSync(target, releasedRecord);
+    const client = fakeClient(fx, {
+      body: `if [ -n "$record" ]; then ln -s "${target}" "$record"; fi`,
+    });
+    const result = await runTerminal(fx, llamactlCfg(client), recorder(fx, events));
+    expect(result.exitCode).toBe(0);
+    expect(result.output).toBe("all checks passed\n");
+    expect(events).toEqual([]);
+    const path = recordPathOf(loggedArgv(fx)) ?? "";
+    expect(path).not.toBe("");
+    expect(existsSync(path)).toBe(false);
+    expect(readFileSync(target, "utf8")).toBe(releasedRecord);
+  });
+
   test("the record path is outside the workspace and removed after reading", async () => {
     const fx = fixture();
     const events: SandboxLeaseEvent[] = [];
