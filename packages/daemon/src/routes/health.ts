@@ -154,6 +154,7 @@ type HealthRouteOpts = {
     isolation_requirement: boolean;
     on_demand_review: boolean;
     on_demand_review_isolation: boolean;
+    inference_scope: boolean;
   };
   /** The contract handshake (HealthContractSchema); absent while PENUMBRA_CONTRACT_HANDSHAKE is off. */
   contract?: HealthContract | undefined;

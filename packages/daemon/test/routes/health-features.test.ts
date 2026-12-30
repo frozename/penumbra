@@ -27,6 +27,7 @@ test("/health reports features.attribution false while PENUMBRA_START_ATTRIBUTIO
     isolation_requirement: true,
     on_demand_review: false,
     on_demand_review_isolation: false,
+    inference_scope: true,
   });
 });
 
@@ -39,6 +40,7 @@ test("/health reports features.attribution true once PENUMBRA_START_ATTRIBUTION=
     isolation_requirement: true,
     on_demand_review: false,
     on_demand_review_isolation: false,
+    inference_scope: true,
   });
 });
 
@@ -53,6 +55,7 @@ test("/health reports features.start_idempotency as PENUMBRA_START_IDEMPOTENCY s
       isolation_requirement: true,
       on_demand_review: false,
       on_demand_review_isolation: false,
+      inference_scope: true,
     });
   }
 });
@@ -66,6 +69,7 @@ test("/health reports features.chain_continue once PENUMBRA_CHAIN_CONTINUE_ENABL
     isolation_requirement: true,
     on_demand_review: false,
     on_demand_review_isolation: false,
+    inference_scope: true,
   });
 });
 
@@ -94,5 +98,14 @@ test("/health reports both on-demand review features only once PENUMBRA_ON_DEMAN
     isolation_requirement: true,
     on_demand_review: true,
     on_demand_review_isolation: true,
+    inference_scope: true,
   });
+});
+
+test("/health always reports features.inference_scope: starts, task filings and reviews honour the field", async () => {
+  for (const flag of [false, true]) {
+    daemon?.stop();
+    const reported = (await features(flag)) as Record<string, unknown>;
+    expect(reported["inference_scope"]).toBe(true);
+  }
 });

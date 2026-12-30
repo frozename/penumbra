@@ -61,6 +61,14 @@ import {
   withheldCreditReason,
 } from "./expiring-credit-withhold.js";
 import {
+  chainStartInferenceScope,
+  localSeatsOnly,
+  noLocalSeat,
+  raiseChainStartInferenceScopeForStarter,
+  recordInferenceScope,
+  routedSeatScopeRefusal,
+} from "./inference-scope.js";
+import {
   ambientStarterRequirement,
   conversationJoinIsolationRefusal,
   isolationRequirementOf,
@@ -606,8 +614,12 @@ async function startChainFromRequest(
   const attribution = readStartAttribution(req, parsedRaw, services);
   if (!attribution.ok) return attribution.response;
   const accepted = withAcceptedAttribution(parsedRaw, attribution.attribution);
-  const raw = raiseExpiringCreditForStarter(
-    raiseChainStartRequirementForStarter(accepted, req, services),
+  const raw = raiseChainStartInferenceScopeForStarter(
+    raiseExpiringCreditForStarter(
+      raiseChainStartRequirementForStarter(accepted, req, services),
+      req,
+      services,
+    ),
     req,
     services,
   );
@@ -942,6 +954,12 @@ function applyClassifierDeclineFallback(
   }
   const cfg = services.agentchatConfig;
   const fallback = cfg ? maybeSelectClassifierDeclineFallback({ services, input, cfg }) : null;
+  if (!fallback && input.inference_scope === "local_only") {
+    return {
+      fallbackAgent: undefined,
+      response: noLocalSeat({ reason: "classifier_decline_no_local_fallback" }),
+    };
+  }
   if (!fallback) {
     return {
       fallbackAgent: undefined,
@@ -1024,6 +1042,12 @@ function handlePressureGateOutcome(opts: {
     fallbackExhaustedReason = fallback.exhaustedReason;
     if (fallback.selectedAgent) {
       return { fallbackAgent: fallback.selectedAgent, continueLoop: true };
+    }
+    if (opts.input.inference_scope === "local_only") {
+      return {
+        response: noLocalSeat({ reason: "pressure_fallback_no_local_seat" }),
+        continueLoop: false,
+      };
     }
   }
 
@@ -1594,6 +1618,7 @@ function persistChainStart(args: PersistChainStartArgs): boolean {
     // and the worker dispatches from that SSE row, so the requirement event has
     // to be visible to the emit — record it first, inside this transaction.
     recordIsolationRequirement(services, handoff_id, isolationRequirement, ts);
+    recordInferenceScope(services, handoff_id, input.inference_scope ?? null, ts);
     // The worker reads the continuation plan off the same emitted row.
     if (continuation !== null) recordContinuation(services, handoff_id, continuation, ts);
     // #713 r16: the user-prompt event above lands under the conversation id,
@@ -1780,8 +1805,33 @@ function rerouteForAgent(
   };
 }
 
-// eslint-disable-next-line sonarjs/cognitive-complexity -- Preserve routing fallback resolution while grandfathering its pre-existing complexity.
+// A local_only start routes, and re-picks in every fallback, among local seats only.
 function resolveRoutingWithFallbacks(
+  input: ChainStartRequestWithLongLived,
+  services: Services,
+  applyMaestroBudgetGate: boolean,
+): RoutingResolution {
+  const scope = chainStartInferenceScope(input, services);
+  if (scope.response) {
+    return {
+      response: scope.response,
+      route: null,
+      routedAgent: "",
+      routedRole: null,
+      requestedAgent: null,
+      routingResolutionReason: null,
+      routingDecision: null,
+    };
+  }
+  return resolveRoutingForSeats(
+    input,
+    scope.scope === "local_only" ? localSeatsOnly(services) : services,
+    applyMaestroBudgetGate,
+  );
+}
+
+// eslint-disable-next-line sonarjs/cognitive-complexity -- Preserve routing fallback resolution while grandfathering its pre-existing complexity.
+function resolveRoutingForSeats(
   input: ChainStartRequestWithLongLived,
   services: Services,
   applyMaestroBudgetGate: boolean,
@@ -2110,6 +2160,7 @@ function chainSeatGate(
   opts?: Pick<ChainStartInternalOpts, "continuation" | "postImplementationReview">,
 ): Response | null {
   const seatResponse =
+    routedSeatScopeRefusal(services, input.inference_scope ?? null, routedAgent) ??
     scopedSeatGate(services, routedAgent, input.project_id) ??
     rejectRetiredAgent(routedAgent) ??
     enforcePermissionProfileSeatGate(services, routedAgent, input.permission_profile) ??

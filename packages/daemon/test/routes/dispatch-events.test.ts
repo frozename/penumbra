@@ -166,6 +166,7 @@ describe("dispatch events routes", () => {
       "sandbox.refused",
       "sandbox.blocked",
       "dispatch.isolation_requirement",
+      "dispatch.inference_scope",
       "dispatch.continuation",
       COMPLETION_EVIDENCE_EVENT,
       REVIEW_TARGET_EVENT,

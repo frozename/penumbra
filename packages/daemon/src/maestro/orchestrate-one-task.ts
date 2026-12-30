@@ -1,4 +1,4 @@
-import type { IsolationRequirement } from "@penumbra/api-contract";
+import type { InferenceScope, IsolationRequirement } from "@penumbra/api-contract";
 import type {
   AgentDescriptor,
   ChainStartRequest,
@@ -56,6 +56,13 @@ export type OrchestrateOneTaskOpts = {
    * sibling through the task board.
    */
   isolationRequirementOf?: (task_id: string) => IsolationRequirement | null;
+  /**
+   * The inference scope recorded on the task. A local_only task picks its
+   * orchestrator among the allowed seats that are local, or fails
+   * no_local_seat, and its chain carries the scope.
+   */
+  inferenceScopeOf?: (task_id: string) => InferenceScope | null;
+  isLocalSeat?: (agent_name: string) => boolean;
 };
 
 export type OrchestrateOneTaskResult =
@@ -336,8 +343,23 @@ function resolveAgentForDispatch(
   nowMs: number,
 ): { kind: "ok"; agentName: string } | { kind: "result"; result: OrchestrateOneTaskResult } {
   let agentName = preboundSession?.agent_id ?? "";
+  const localOnly = opts.inferenceScopeOf?.(taskId) === "local_only";
+  const isLocal = (name: string): boolean => opts.isLocalSeat?.(name) === true;
+  if (preboundSession && localOnly && !isLocal(agentName)) {
+    return {
+      kind: "result",
+      result: { status: "failed", error: "inference_scope_refused", agent_name: agentName },
+    };
+  }
   if (!preboundSession) {
-    const allowAgents = task.eligibility.allow_agents ?? [];
+    const allowed = task.eligibility.allow_agents ?? [];
+    const allowAgents = localOnly ? allowed.filter(isLocal) : allowed;
+    if (localOnly && allowAgents.length === 0) {
+      return {
+        kind: "result",
+        result: { status: "failed", error: "no_local_seat", agent_name: null },
+      };
+    }
     const selection = selectAgentName(taskId, allowAgents, opts, nowMs);
     if (selection.kind === "result") return selection;
     agentName = selection.agentName;
@@ -397,6 +419,9 @@ export async function orchestrateOneTask(
           // #714: the chain inherits the board task's caller attribution.
           ...taskAttributionField(opts.db, taskId),
           ...taskExpiringCreditField(opts.db, taskId),
+          ...(opts.inferenceScopeOf?.(taskId) === "local_only"
+            ? { inference_scope: "local_only" as const }
+            : {}),
         },
         ambientRequirement,
       ),

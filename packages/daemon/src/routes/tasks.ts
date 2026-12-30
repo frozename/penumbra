@@ -23,6 +23,7 @@ import type { GhTaskSyncService, GhTaskSyncSummary } from "../sweepers/gh-task-s
 import { getPrincipal } from "../auth.js";
 import { bodyJson, json } from "./_helpers.js";
 import { resolveTaskExpiringCredit } from "./expiring-credit-withhold.js";
+import { recordInferenceScope, requestInferenceScope } from "./inference-scope.js";
 import {
   ambientHandoffIdFromRequest,
   recordIsolationRequirement,
@@ -302,7 +303,14 @@ function fileTaskFromRequest(
     withAcceptedAttribution(raw, accepted.attribution),
   );
   if (!parsed.success) return invalidInput(parsed.error.issues);
-  const { attribution, expiring_credit: suppliedCredit, ...filing } = parsed.data;
+  const {
+    attribution,
+    expiring_credit: suppliedCredit,
+    inference_scope: requestedScope,
+    ...filing
+  } = parsed.data;
+  const scope = requestInferenceScope(req, requestedScope, filing.parent_task_id, services);
+  if (scope.response) return scope.response;
 
   const originHeader = req.headers.get("x-penumbra-origin");
   const bodyOrigin = filing.origin;
@@ -328,6 +336,7 @@ function fileTaskFromRequest(
       // surfaces the filed task, so the orchestrate reactor never sees an
       // unconstrained orchestrate task filed from inside a constrained one.
       beforePublish: (filedTaskId): void => {
+        recordInferenceScope(services, filedTaskId, scope.scope, services.clock().toISOString());
         // #713 r8: the raise-only body field is a raise like any other — it
         // merges strongest-wins and never lowers the ambient or draft value.
         const requirement = strongestIsolationRequirement(

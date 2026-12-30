@@ -31,5 +31,7 @@ export function contractHandshake(settings: ContractHandshakeSettings): HealthCo
   features.push("isolation_requirement");
   // POST /reviews takes isolation_requirement whenever it is served.
   if (settings.onDemandReview) features.push("on_demand_review", "on_demand_review_isolation");
+  // No flag: starts, orchestrate task filings and review requests honour inference_scope.
+  features.push("inference_scope");
   return { version: API_CONTRACT_VERSION, features };
 }

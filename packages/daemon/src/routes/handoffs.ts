@@ -4,6 +4,7 @@ import {
   type HandoffCompletionEvidence,
   HandoffCompletionEvidenceSchema,
   HandoffFailRequestSchema,
+  type InferenceScope,
   type IsolationRequirement,
   POST_IMPLEMENTATION_REVIEW_RESOLVER,
 } from "@penumbra/api-contract";
@@ -48,6 +49,12 @@ import { admissionDrainGuardUnlessContinuation } from "./admission-drain.js";
 import { enforceRecursionDepthGuard, getNearestAgents } from "./chains.js";
 import { resolveHandoffExpiringCredit, withheldCreditReason } from "./expiring-credit-withhold.js";
 import { claimCancelRequestedResponse, completeCancelFallback } from "./handoffs-cancel.js";
+import {
+  hopInferenceScope,
+  localSeatsOnly,
+  recordInferenceScope,
+  routedSeatScopeRefusal,
+} from "./inference-scope.js";
 import {
   ambientStarterRequirement,
   type IsolationRequirementResolution,
@@ -608,6 +615,29 @@ function resolveCreateRoute(
   }
 }
 
+// A local_only hop routes among local seats only and never lands elsewhere.
+function resolveScopedCreateRoute(
+  req: Request,
+  data: Parameters<typeof hopInferenceScope>[1] & Parameters<typeof resolveCreateRoute>[0],
+  effectiveProfile: PermissionProfile | null,
+  services: Services,
+  expiringCredit: ExpiringCredit | null,
+): ReturnType<typeof resolveCreateRoute> & { inferenceScope: InferenceScope | null } {
+  const scope = hopInferenceScope(req, data, services);
+  if (scope.response) return { route: null, response: scope.response, inferenceScope: null };
+  const localOnly = scope.scope === "local_only";
+  const resolved = resolveCreateRoute(
+    data,
+    effectiveProfile,
+    localOnly ? localSeatsOnly(services) : services,
+    expiringCredit,
+  );
+  const refusal =
+    resolved.response ??
+    routedSeatScopeRefusal(services, scope.scope, resolved.route?.agent ?? data.to);
+  return { ...resolved, response: refusal, inferenceScope: scope.scope };
+}
+
 // The create route cannot carry cwd_override at all — it is set only by the
 // in-process chain_start path — and a child under a scratch-bound parent is
 // rejected outright. What remains to gate is a live scratch-capable worker
@@ -681,12 +711,11 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
 
   const handoff_id = services.uuid();
   const ts = services.clock().toISOString();
-  const { route, response: routeResponse } = resolveCreateRoute(
-    parsed.data,
-    effectiveProfile,
-    services,
-    expiringCredit,
-  );
+  const {
+    route,
+    inferenceScope,
+    response: routeResponse,
+  } = resolveScopedCreateRoute(req, parsed.data, effectiveProfile, services, expiringCredit);
   if (routeResponse) return routeResponse;
   const routedAgent = route?.agent ?? parsed.data.to;
   const scopedResponse = scopedSeatGate(services, routedAgent, parsed.data.project_id);
@@ -784,6 +813,7 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
     // resolves the handoff — including one reached through a later emit — sees
     // the same event the daemon wrote beside it.
     recordIsolationRequirement(services, handoff_id, requirement, ts);
+    recordInferenceScope(services, handoff_id, inferenceScope, ts);
     // #713 r16: the hop's conversation id is caller-supplied and names the
     // session its content lands under; a t1 hop stamps that session's
     // provenance like a t1 chain start does.

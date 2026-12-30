@@ -22,6 +22,11 @@ import {
   attachContinuationToRow,
   type WithContinuation,
 } from "./conversation-continuation.js";
+import {
+  attachInferenceScope,
+  attachInferenceScopeToRow,
+  type InferenceScopeFields,
+} from "./inference-scope.js";
 import { attachIsolationContext, attachIsolationContextToRow } from "./isolation-requirement.js";
 
 /**
@@ -294,13 +299,13 @@ export function startResponseAttribution(
 type IsolationRow = Parameters<typeof attachIsolationContextToRow>[1];
 
 type PresentedRow<T extends IsolationRow> = WithAttribution<
-  WithContinuation<ReturnType<typeof attachIsolationContextToRow<T>>>
+  WithContinuation<ReturnType<typeof attachIsolationContextToRow<T>> & InferenceScopeFields>
 >;
 
 /**
  * Every handoff read surface (list, :id, latest, SSE) presents rows through
- * these: the #713 isolation fields, the follow-up turn's continuation plan, then the
- * #714 attribution, then the list's attribution filter.
+ * these: the #713 isolation fields and the inference scope, the follow-up turn's
+ * continuation plan, then the #714 attribution, then the list's attribution filter.
  */
 export function presentHandoffs<T extends IsolationRow>(
   services: Services,
@@ -310,7 +315,10 @@ export function presentHandoffs<T extends IsolationRow>(
   return filterByAttribution(
     presentHandoffAttribution(
       services,
-      attachContinuation(services, attachIsolationContext(services, rows)),
+      attachContinuation(
+        services,
+        attachInferenceScope(services, attachIsolationContext(services, rows)),
+      ),
     ),
     filter,
   );
@@ -322,6 +330,9 @@ export function presentHandoff<T extends IsolationRow>(
 ): PresentedRow<T> {
   return presentHandoffAttributionRow(
     services,
-    attachContinuationToRow(services, attachIsolationContextToRow(services, row)),
+    attachContinuationToRow(
+      services,
+      attachInferenceScopeToRow(services, attachIsolationContextToRow(services, row)),
+    ),
   );
 }

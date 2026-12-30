@@ -175,10 +175,13 @@ test("every platform subset route answers in its subset shape with every contrac
   expect(chains).toHaveLength(1);
 });
 
-test("routes that need no contract feature keep their subset shape with the start flags off", async () => {
+// Features the daemon advertises whatever its flags.
+const ALWAYS_ON = new Set(["expiring_credit_withhold", "isolation_requirement", "inference_scope"]);
+
+test("routes that need no flagged contract feature keep their subset shape with the start flags off", async () => {
   daemon = startAttributionDaemon({ flag: false, env: { PENUMBRA_CONTRACT_HANDSHAKE: "1" } });
   const live = await driveSubset(daemon);
-  const featureFree = PLATFORM_SUBSET.filter((r) => r.features.length === 0);
+  const featureFree = PLATFORM_SUBSET.filter((r) => r.features.every((f) => ALWAYS_ON.has(f)));
   expect(featureFree.map((r) => r.id)).toEqual([
     "health",
     "tasks.create",
