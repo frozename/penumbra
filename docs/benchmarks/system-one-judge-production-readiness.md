@@ -60,7 +60,7 @@ Two independently blind AI reviewers also relabeled the already executed long pi
 
 All new runs use the Mac mini M4 16 GiB. Granite retains its original binary, model and 16,384-token launch configuration. Native runs use the versioned HTTP-only Metal build at llama.cpp `2cbe0ec429b849a88664e0f62388fc92a5abd699`, 8192 context/batch/ubatch, one server slot, two CPU threads, text only, no projector, loopback port 18944 and `nice -n10`. Native timeout is5s, no retries; Granite timeout is20s. No heavy build or CI overlaps these model runs. Ordinary production activity remains uncontrolled.
 
-The new runtime is installed separately under `/Volumes/AI-DATA/maestro/inference/system-one-llama/2cbe0ec-http-only`, with OpenSSL disabled and no global binary replacement. Its artifact/version, linked executable libraries and build flags are in [runtime.json](results/system-one-judges-2026-11-11-production-readiness/runtime.json). This removes the initial build's Homebrew OpenSSL4 runtime dependency. Production inference workers on the MacBook and Z13 were untouched.
+The new runtime is installed separately under `<operator inference dir>/system-one-llama/2cbe0ec-http-only`, with OpenSSL disabled and no global binary replacement. Its artifact/version, linked executable libraries and build flags are in [runtime.json](results/system-one-judges-2026-11-11-production-readiness/runtime.json). This removes the initial build's Homebrew OpenSSL4 runtime dependency. Production inference workers on the MacBook and Z13 were untouched.
 
 Operationally, Nano/Edge/d1 reuse one C++ runtime and existing TypeSafe transport; no Python inference service, database migration, hosted account or package dependency is added. Nano adds a 2.552 GB pinned artifact and dedicated process; d1 Q4 is1.674 GB but adds custom-license obligations; Edge is0.806 GB but fails quality. Artifact deployment, capacity admission and restart supervision remain real operating responsibilities. Existing Granite already serves required generative workloads; specialist-only residency savings do not prove whole-system savings when both must remain available.
 
@@ -101,7 +101,7 @@ Run commands from the repository root. Private corpus paths require authorized l
 
 ```sh
 R=docs/benchmarks/results/system-one-judges-2026-11-11-production-readiness
-P=/Volumes/AI-DATA/maestro/bench/system-one-judges-20261111/review-200
+P="<private bench dir>/system-one-judges-20261111/review-200"
 bun scripts/system-one-judge-bench.ts --config "$R/nano-config.json" \
   --fixtures "$P/ai-reviewed-judges-v2.jsonl" --out /tmp/nano-new-run --live
 bun scripts/system-one-judge-compare.ts --incumbent "$R/granite-reviewed/run.json" \

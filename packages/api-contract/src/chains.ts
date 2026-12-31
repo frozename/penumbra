@@ -2,7 +2,9 @@ import { z } from "zod";
 
 import { AgentTaskTypeSchema } from "./agent-performance.js";
 import { AttributionIdSchema, AttributionSchema } from "./attribution.js";
+import { ExpiringCreditSchema } from "./expiring-credit.js";
 import { HandoffStatusSchema, IsolationRequirementSchema } from "./handoffs.js";
+import { InferenceScopeSchema } from "./inference-scope.js";
 import { TaskClassSchema } from "./lanes.js";
 import { PermissionProfileSchema } from "./permissions.js";
 import { SafeProjectIdSchema } from "./project-id.js";
@@ -89,7 +91,26 @@ export const ChainMessagesTailOptionsSchema = z
   .strict();
 export type ChainMessagesTailOptions = z.infer<typeof ChainMessagesTailOptionsSchema>;
 
-export const ChainAgentSchema = z.object({ name: z.string() }).loose();
+export const ChainAgentPricingKindSchema = z.enum(["paid", "subscription", "included", "local"]);
+export type ChainAgentPricingKind = z.infer<typeof ChainAgentPricingKindSchema>;
+
+export const ChainAgentSchema = z
+  .object({
+    name: z.string(),
+    pricing_mode: z.enum(["api", "subscription"]).optional(),
+    pricing_kind: ChainAgentPricingKindSchema.optional(),
+    provider: z.string().nullable().optional(),
+    api_provider: z.string().nullable().optional(),
+    subscription_provider: z.string().nullable().optional(),
+    capacity_group: z.string().nullable().optional(),
+    credit_pool: z.string().nullable().optional(),
+    // "ambient" when the seat has no allowed_project_ids; the ids are never sent.
+    project_scope: z.enum(["ambient", "scoped"]).optional(),
+    text_only: z.boolean().optional(),
+    // True when the seat's allowed_tools is empty or absent; the names are never sent.
+    tool_allowlist_empty: z.boolean().optional(),
+  })
+  .loose();
 export type ChainAgent = z.infer<typeof ChainAgentSchema>;
 
 export const ChainAgentsResponseSchema = z.object({
@@ -191,6 +212,8 @@ export const ChainStartRequestSchema = z.object({
   // #713: set by the dispatcher; propagated to every follow-on hop and never
   // lowerable by a child request.
   isolation_requirement: IsolationRequirementSchema.optional(),
+  // Copied to every hop and child like isolation_requirement, never lowered.
+  inference_scope: InferenceScopeSchema.optional(),
   permission_profile: PermissionProfileSchema.optional(),
   /**
    * Absolute cwd of the dispatching caller (MCP server cwd, workflow project
@@ -207,6 +230,7 @@ export const ChainStartRequestSchema = z.object({
    */
   cwd_override: z.string().min(1).optional(),
   attribution: AttributionSchema.optional(),
+  expiring_credit: ExpiringCreditSchema.optional(),
 });
 export type ChainStartRequest = z.infer<typeof ChainStartRequestSchema>;
 

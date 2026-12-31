@@ -1,9 +1,15 @@
-import { DispatchEventKindSchema } from "@penumbra/api-contract";
+import {
+  COMPLETION_EVIDENCE_EVENT,
+  DispatchEventKindSchema,
+  REVIEW_REQUEST_EVENT,
+  REVIEW_TARGET_EVENT,
+} from "@penumbra/api-contract";
 import { applySchema, buildServices, loadSqliteVec, type Services } from "@penumbra/core";
 import { TestEmbedder } from "@penumbra/core/testing";
 import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
 
+import { setPrincipalForTest } from "@src/auth.js";
 import { dispatchEventsGetRoute, dispatchEventsPostRoute } from "@src/routes/dispatch-events.js";
 import { createDaemonFetchHandler } from "@src/serve.js";
 
@@ -153,14 +159,25 @@ describe("dispatch events routes", () => {
     // the credential of the worker holding the handoff (or a shared principal),
     // and the requirement kind is written only by the daemon's chain
     // start/hop/child paths, never through this route. The continuation plan
-    // is likewise written only by the follow-up turn route.
-    const guarded = new Set([
+    // is likewise written only by the follow-up turn route, and the
+    // post-implementation review evidence only by the daemon's completion and
+    // review admission paths. The artifact manifest event is unknown while its
+    // flag is off (the default here), as on main.
+    const guarded = new Set<string>([
       "sandbox.refused",
       "sandbox.blocked",
+      "sandbox.lease_acquired",
+      "sandbox.lease_released",
       "dispatch.isolation_requirement",
+      "dispatch.inference_scope",
       "dispatch.continuation",
+      COMPLETION_EVIDENCE_EVENT,
+      REVIEW_TARGET_EVENT,
+      REVIEW_REQUEST_EVENT,
     ]);
-    const kinds = DispatchEventKindSchema.options.filter((kind) => !guarded.has(kind));
+    const kinds = DispatchEventKindSchema.options.filter(
+      (kind) => !guarded.has(kind) && kind !== "artifact.manifest",
+    );
     const events = kinds.map((kind, i) => ({
       handoff_id: "h-all",
       worker_id: "w",
@@ -182,6 +199,17 @@ describe("dispatch events routes", () => {
 
     // A 403 rejects the whole batch: an unguarded event batched with a guarded
     // kind is refused too, so the guard cannot be bypassed by piggybacking.
+    // The lease kinds carry a valid payload so the credential guard is what refuses them.
+    const validMeta: Record<string, Record<string, unknown>> = {
+      "sandbox.lease_acquired": {
+        lease_id: "l",
+        node: "n",
+        class: "test",
+        flavour: "linux-container",
+        expires_at: 1,
+      },
+      "sandbox.lease_released": { lease_id: "l", outcome: "released" },
+    };
     for (const kind of guarded) {
       const res = await dispatchEventsPostRoute(
         new Request("http://x/dispatch/events", {
@@ -189,7 +217,13 @@ describe("dispatch events routes", () => {
           body: JSON.stringify({
             events: [
               { handoff_id: "h-guarded", source: "worker", kind: "dispatch.start", ts: "t0" },
-              { handoff_id: "h-guarded", source: "worker", kind, ts: "t1" },
+              {
+                handoff_id: "h-guarded",
+                source: "worker",
+                kind,
+                ts: "t1",
+                ...(validMeta[kind] === undefined ? {} : { meta: validMeta[kind] }),
+              },
             ],
           }),
         }),
@@ -198,6 +232,52 @@ describe("dispatch events routes", () => {
       expect(res.status).toBe(403);
       expect(services.dispatchEventLog.listByHandoff("h-guarded")).toHaveLength(0);
     }
+  });
+
+  test("with the artifact manifest flag off, artifact.manifest is refused as an unknown kind", async () => {
+    const post = async (kind: string): Promise<{ status: number; body: unknown }> => {
+      const res = await dispatchEventsPostRoute(
+        new Request("http://x/dispatch/events", {
+          method: "POST",
+          body: JSON.stringify({
+            events: [{ handoff_id: "h-off", source: "worker", kind, ts: "t0" }],
+          }),
+        }),
+        services,
+      );
+      return { status: res.status, body: await res.json() };
+    };
+    const manifest = await post("artifact.manifest");
+    expect(manifest.status).toBe(400);
+    expect(manifest).toEqual(await post("no.such.kind"));
+    expect(JSON.stringify(manifest.body)).not.toContain("artifact.manifest");
+    expect(services.dispatchEventLog.listByHandoff("h-off")).toEqual([]);
+  });
+
+  test.each([
+    [COMPLETION_EVIDENCE_EVENT, "completion_evidence_forbidden"],
+    [REVIEW_TARGET_EVENT, "review_target_forbidden"],
+    [REVIEW_REQUEST_EVENT, "review_request_forbidden"],
+  ])("POST refuses daemon-owned event %s even from a shared principal", async (kind, code) => {
+    const req = new Request("http://x/dispatch/events", {
+      method: "POST",
+      body: JSON.stringify({
+        events: [
+          {
+            handoff_id: "claimed",
+            worker_id: "w",
+            source: "daemon",
+            kind,
+            ts: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+      }),
+    });
+    setPrincipalForTest(req, { kind: "shared", via: "config" });
+    const res = await dispatchEventsPostRoute(req, services);
+    expect(res.status).toBe(403);
+    expect(((await res.json()) as { error?: { code?: string } }).error?.code).toBe(code);
+    expect(services.dispatchEventLog.listByHandoff("claimed")).toEqual([]);
   });
 
   test("POST accepts agent thought event kinds and GET returns them", async () => {

@@ -1,6 +1,7 @@
 import type { DispatchEventKind, Services } from "@penumbra/core";
 
 import {
+  type ConversationTurnContinuation,
   type HandoffContinuation,
   HandoffContinuationSchema,
   type ResumeMode,
@@ -88,6 +89,21 @@ export function attachContinuationToRow<T extends { handoff_id: string }>(
 ): WithContinuation<T> {
   const continuation = continuationsFor(services, [row.handoff_id]).get(row.handoff_id);
   return continuation === undefined ? row : { ...row, continuation };
+}
+
+/** The `continuation` a turn answers: the recorded plan and the base its worktree is cut from. */
+export function turnContinuation(
+  continuation: HandoffContinuation,
+  branchBase: string | null,
+): ConversationTurnContinuation {
+  return {
+    continues_handoff_id: continuation.continues_handoff_id,
+    resume: continuation.resume,
+    planned: continuation.planned,
+    agent_session_id: continuation.agent_session_id,
+    reason: continuation.reason,
+    branch_base: branchBase,
+  };
 }
 
 export interface PriorAgentSession {

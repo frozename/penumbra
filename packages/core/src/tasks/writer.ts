@@ -1,4 +1,4 @@
-import type { Attribution } from "@penumbra/api-contract";
+import type { Attribution, ExpiringCredit } from "@penumbra/api-contract";
 import type { Changes, Database } from "bun:sqlite";
 
 import type { MaestroSessionWriter } from "../maestro/writer.js";
@@ -6,6 +6,7 @@ import type { RouteAgentFn } from "./rank-bridge.js";
 
 import { inheritTaskAttribution } from "../attribution/inherit.js";
 import { attributionFilterClauses, writeTaskAttribution } from "../attribution/store.js";
+import { writeTaskExpiringCredit } from "../expiring-credit/index.js";
 import { type StartIdempotencyClaim, writeTaskStartKey } from "../idempotency/start-keys.js";
 import { safeParseJSON } from "../utils/json.js";
 import { type AgentRankRow, pickPreferred } from "./auction.js";
@@ -375,6 +376,7 @@ export class TaskWriter {
       attribution?: Attribution | null;
       /** #715: a duplicate key fails the filing transaction, so nothing is published. */
       idempotency?: StartIdempotencyClaim | null;
+      expiringCredit?: ExpiringCredit | null;
     } = {},
   ): { task_id: string } {
     const events: TaskEvent[] = [];
@@ -382,6 +384,7 @@ export class TaskWriter {
       const created = this._fileInTransaction(input, { emittedEvents: events });
       writeTaskAttribution(this.db, created.task_id, opts.attribution ?? null);
       writeTaskStartKey(this.db, created.task_id, opts.idempotency ?? null);
+      writeTaskExpiringCredit(this.db, created.task_id, opts.expiringCredit ?? null);
       return created;
     })();
     // #713: subscribers may read state the filer owes the new row (its

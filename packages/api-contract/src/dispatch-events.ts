@@ -21,6 +21,11 @@ export const DispatchEventKindSchema = z.enum([
   "dispatch.worktree_setup",
   "dispatch.worktree_ready",
   "dispatch.end",
+  "dispatch.completion_evidence",
+  "dispatch.review_target",
+  // The reviewer a POST /reviews request chose, recorded by the daemon beside
+  // the lane link (daemon-only).
+  "dispatch.review_request",
   "acp.server.start",
   "acp.warm_pool.deposit_rejected",
   "acp.warm_pool.prewarm_evicted",
@@ -96,10 +101,16 @@ export const DispatchEventKindSchema = z.enum([
   // and the dispatch ended blocked because the refusal could not be retried.
   "sandbox.refused",
   "sandbox.blocked",
+  // A sandbox lease a heavy command used, read from the llamactl lease record
+  // after the command exited: one acquired and one released event per lease.
+  "sandbox.lease_acquired",
+  "sandbox.lease_released",
   // #713: the dispatcher's isolation requirement for the handoff, recorded at
   // creation time. The handoffs table has no column for it, so the event stream
   // is the carrier the daemon hands to each hop and to the claiming worker.
   "dispatch.isolation_requirement",
+  // The local_only inference scope, recorded at creation like the requirement.
+  "dispatch.inference_scope",
   // Agentic (deny_sensitive_reads) cancel/timeout grace: the worker holds the
   // provider slot this long after an abandoned upstream call before ending.
   "acp.cancel_grace_held",
@@ -110,6 +121,9 @@ export const DispatchEventKindSchema = z.enum([
   // creation (daemon-only), and what the adapter did with it.
   "dispatch.continuation",
   "acp.session.continue",
+  // PENUMBRA_ARTIFACT_MANIFEST: the attempt's artifact manifest was emitted
+  // (daemon-only; ArtifactManifestEventMetaSchema).
+  "artifact.manifest",
 ]);
 export type DispatchEventKind = z.infer<typeof DispatchEventKindSchema>;
 
@@ -125,6 +139,39 @@ export const SandboxBlockedEventMetaSchema = z.object({
   state: IsolationStateSchema.optional(),
 });
 export type SandboxBlockedEventMeta = z.infer<typeof SandboxBlockedEventMetaSchema>;
+
+// Lease identifiers as the sandbox control plane bounds them: 1-128 printable ASCII.
+const SandboxLeaseTextSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[ -~]+$/);
+
+export const SANDBOX_LEASE_OUTCOMES = ["released", "expired", "preempted"] as const;
+export const SandboxLeaseOutcomeSchema = z.enum(SANDBOX_LEASE_OUTCOMES);
+export type SandboxLeaseOutcome = z.infer<typeof SandboxLeaseOutcomeSchema>;
+
+export const SandboxLeaseAcquiredEventMetaSchema = z.strictObject({
+  lease_id: SandboxLeaseTextSchema,
+  node: SandboxLeaseTextSchema,
+  class: SandboxLeaseTextSchema,
+  flavour: SandboxLeaseTextSchema,
+  // Epoch seconds: the lease's final expiry as the node reported it.
+  expires_at: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+});
+export type SandboxLeaseAcquiredEventMeta = z.infer<typeof SandboxLeaseAcquiredEventMetaSchema>;
+
+export const SandboxLeaseReleasedEventMetaSchema = z.strictObject({
+  lease_id: SandboxLeaseTextSchema,
+  outcome: SandboxLeaseOutcomeSchema,
+  rc: z
+    .number()
+    .int()
+    .min(-(2 ** 31))
+    .max(2 ** 31 - 1)
+    .optional(),
+});
+export type SandboxLeaseReleasedEventMeta = z.infer<typeof SandboxLeaseReleasedEventMetaSchema>;
 
 export const IsolationRequirementEventMetaSchema = z.object({
   requirement: IsolationRequirementSchema,

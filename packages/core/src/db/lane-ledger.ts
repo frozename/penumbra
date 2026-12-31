@@ -47,10 +47,19 @@ export interface CloseLaneInput {
   metadata?: LaneCloseMetadata | null;
 }
 
+export interface RecentLanePosition {
+  ts_opened: string;
+  lane_id: string;
+}
+
 export interface RecentLaneFilter {
   gate_status?: LaneGateStatus;
   task_class?: TaskClass;
   since_iso?: string;
+  /** Matches implementer_handoff only; reviewer_handoff is never matched. */
+  handoff_id?: string;
+  /** Exclusive upper bound in the (ts_opened DESC, lane_id DESC) result order. */
+  before?: RecentLanePosition;
 }
 
 const CLOSED_STATUSES = new Set<Exclude<LaneGateStatus, "open">>([
@@ -403,7 +412,18 @@ export function getClosedLaneRoundCountForHandoffLineage(
   return row?.count ?? 0;
 }
 
-export function recentLanes(db: Database, filter: RecentLaneFilter, limit = 50): LaneRow[] {
+export function recentLanesQuery(
+  filter: RecentLaneFilter,
+  limit = 50,
+): { sql: string; params: string[] } {
+  // gate_status, task_class and handoff_id each have an index that also carries
+  // ts_opened, and no index leads on ts_opened. With none of the three set and
+  // no planner statistics, every call scans the ledger and sorts it. Nothing
+  // runs ANALYZE, so that is what a deployed database does; with statistics the
+  // planner may search one of those indexes instead.
+  // Without statistics, which of those indexes serves handoff_id combined with
+  // gate_status or task_class is the planner's choice among equally ranked
+  // indexes; the rows returned are the same either way and only the cost differs.
   const where: string[] = [];
   const args: (string | number)[] = [];
   if (filter.gate_status) {
@@ -418,8 +438,25 @@ export function recentLanes(db: Database, filter: RecentLaneFilter, limit = 50):
     where.push("ts_opened >= ?");
     args.push(filter.since_iso);
   }
+  if (filter.handoff_id) {
+    where.push("implementer_handoff = ?");
+    args.push(filter.handoff_id);
+  }
+  if (filter.before) {
+    // Keyset form of (ts_opened, lane_id) < (?, ?); the leading <= lets an
+    // index on ts_opened bound the range.
+    where.push("ts_opened <= ? AND (ts_opened < ? OR lane_id < ?)");
+    args.push(filter.before.ts_opened, filter.before.ts_opened, filter.before.lane_id);
+  }
   args.push(limit);
-  const sql = `SELECT * FROM lane_ledger${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY ts_opened DESC LIMIT ?`;
+  return {
+    sql: `SELECT * FROM lane_ledger${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY ts_opened DESC, lane_id DESC LIMIT ?`,
+    params: args.map((arg) => String(arg)),
+  };
+}
+
+export function recentLanes(db: Database, filter: RecentLaneFilter, limit = 50): LaneRow[] {
+  const { sql, params } = recentLanesQuery(filter, limit);
   const rows = (
     db.query(sql) as StatementWithAll<{
       lane_id: string;
@@ -434,6 +471,6 @@ export function recentLanes(db: Database, filter: RecentLaneFilter, limit = 50):
       override_reason: string | null;
       metadata_json: string;
     }>
-  ).all(...args.map((arg) => String(arg)));
+  ).all(...params);
   return rows.map(parseLaneRow);
 }

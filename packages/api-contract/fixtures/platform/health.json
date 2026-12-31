@@ -1,0 +1,37 @@
+{
+  "status": "ok",
+  "build": {
+    "source": "git",
+    "commit": "0123456789abcdef0123456789abcdef01234567",
+    "schemaVersion": 50
+  },
+  "features": {
+    "attribution": true,
+    "start_idempotency": "on",
+    "chain_continue": true,
+    "expiring_credit_withhold": true,
+    "isolation_requirement": true,
+    "on_demand_review": true,
+    "on_demand_review_isolation": true,
+    "inference_scope": true,
+    "sandbox_lease_events": true,
+    "artifact_manifest": true,
+    "content_review": true
+  },
+  "contract": {
+    "version": "0.11.0",
+    "features": [
+      "attribution",
+      "start_idempotency",
+      "chain_continue",
+      "expiring_credit_withhold",
+      "isolation_requirement",
+      "on_demand_review",
+      "on_demand_review_isolation",
+      "inference_scope",
+      "sandbox_lease_events",
+      "artifact_manifest",
+      "content_review"
+    ]
+  }
+}

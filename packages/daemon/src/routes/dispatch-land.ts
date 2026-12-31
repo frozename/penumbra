@@ -1,4 +1,7 @@
-import { DispatchLandRequestSchema as DispatchLandInputSchema } from "@penumbra/api-contract";
+import {
+  DispatchLandRequestSchema as DispatchLandInputSchema,
+  POST_IMPLEMENTATION_REVIEW_RESOLVER,
+} from "@penumbra/api-contract";
 import { captureAgentPerformanceFromReconciler, type Services } from "@penumbra/core";
 import {
   resolveHandoffBranchName,
@@ -430,17 +433,22 @@ function resolveReviewerHandoffForDispatchLand(
   services: Services,
   handoffId: string,
 ): string | null {
+  // An automated verdict covers the pinned implementation head, which landing
+  // can change, so a lane the post-implementation reviewer closed authorizes
+  // nothing and masks earlier reviewed lanes.
   const row = services.db
-    .query<{ reviewer_handoff: string | null }, [string]>(
-      `SELECT reviewer_handoff
-     FROM lane_ledger
-     WHERE implementer_handoff = ?
-       AND ts_closed IS NOT NULL
-       AND reviewer_handoff IS NOT NULL
-     ORDER BY ts_closed DESC
+    .query<{ reviewer_handoff: string | null }, [string, string]>(
+      `SELECT CASE WHEN reviewer.resolved_by IS NOT ? THEN lane.reviewer_handoff END
+              AS reviewer_handoff
+     FROM lane_ledger lane
+     LEFT JOIN handoffs reviewer ON reviewer.handoff_id = lane.reviewer_handoff
+     WHERE lane.implementer_handoff = ?
+       AND lane.ts_closed IS NOT NULL
+       AND lane.reviewer_handoff IS NOT NULL
+     ORDER BY lane.ts_closed DESC
      LIMIT 1`,
     )
-    .get(handoffId);
+    .get(POST_IMPLEMENTATION_REVIEW_RESOLVER, handoffId);
   return row?.reviewer_handoff ?? null;
 }
 

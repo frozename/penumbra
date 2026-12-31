@@ -5,19 +5,28 @@ import type {
   Services,
 } from "@penumbra/core";
 
-import { DispatchEventKindSchema } from "@penumbra/api-contract";
+import {
+  ARTIFACT_MANIFEST_EVENT_KIND,
+  COMPLETION_EVIDENCE_EVENT,
+  DispatchEventKindSchema,
+  REVIEW_REQUEST_EVENT,
+  REVIEW_TARGET_EVENT,
+  SandboxLeaseAcquiredEventMetaSchema,
+  SandboxLeaseReleasedEventMetaSchema,
+} from "@penumbra/api-contract";
 import { z } from "zod";
 
 import { getPrincipal } from "../auth.js";
 import { json } from "./_helpers.js";
 import { sseIteratorStream } from "./_sse.js";
 import { CONTINUATION_EVENT_KIND } from "./conversation-continuation.js";
+import { INFERENCE_SCOPE_EVENT_KIND } from "./inference-scope.js";
 import { ISOLATION_REQUIREMENT_EVENT_KIND } from "./isolation-requirement.js";
 
 // Every DispatchEventKind the POST route accepts and records. DERIVED from the
 // api-contract schema (the single source of truth), with an explicit heartbeat
 // guard for older package-level imports. The previous copy was hand-maintained
-// and omitted "acp.session.reuse" and "agent.heartbeat": because BatchSchema
+// and omitted "acp.session.reuse" and "agent.heartbeat": because the batch schema
 // below 400-rejects a whole batch on any unknown kind, every worker batch
 // carrying those events was dropped at ingestion and never recorded. Adding a
 // kind to the api-contract enum now auto-extends this list.
@@ -26,18 +35,50 @@ const KIND_VALUES = [
   "agent.heartbeat",
 ] as const satisfies readonly DispatchEventKind[];
 
-const EventSchema = z.object({
-  handoff_id: z.string(),
-  worker_id: z.string().nullish(),
-  source: z.enum(["worker", "daemon"]),
-  kind: z.enum(KIND_VALUES),
-  ts: z.string().min(1),
-  meta: z.record(z.string(), z.unknown()).optional(),
-});
+// While PENUMBRA_ARTIFACT_MANIFEST is off, artifact.manifest is not a kind
+// this route knows: a batch or filter naming it is rejected exactly as one
+// naming any other unknown kind, with the same issues it drew before the kind
+// existed.
+const KIND_VALUES_WITHOUT_MANIFEST = KIND_VALUES.filter(
+  (kind) => kind !== ARTIFACT_MANIFEST_EVENT_KIND,
+) as unknown as typeof KIND_VALUES;
 
-const BatchSchema = z.object({
-  events: z.array(EventSchema).min(1).max(50),
-});
+function knownKinds(services: Services): typeof KIND_VALUES {
+  return services.settings.artifactManifest ? KIND_VALUES : KIND_VALUES_WITHOUT_MANIFEST;
+}
+
+// A lease event's payload is checked against its strict schema, so a batch can
+// never store a lease identity with fields or values the contract does not name.
+const LEASE_META_SCHEMAS: ReadonlyMap<string, z.ZodType> = new Map<string, z.ZodType>([
+  ["sandbox.lease_acquired", SandboxLeaseAcquiredEventMetaSchema],
+  ["sandbox.lease_released", SandboxLeaseReleasedEventMetaSchema],
+]);
+
+function batchSchemaFor(kinds: typeof KIND_VALUES): z.ZodType<{ events: DispatchEventInput[] }> {
+  const event = z.object({
+    handoff_id: z.string(),
+    worker_id: z.string().nullish(),
+    source: z.enum(["worker", "daemon"]),
+    kind: z.enum(kinds),
+    ts: z.string().min(1),
+    meta: z.record(z.string(), z.unknown()).optional(),
+  });
+  return z.object({
+    events: z
+      .array(
+        event.superRefine((evt, ctx) => {
+          const schema = LEASE_META_SCHEMAS.get(evt.kind);
+          if (schema === undefined || schema.safeParse(evt.meta).success) return;
+          ctx.addIssue({ code: "custom", path: ["meta"], message: `invalid ${evt.kind} meta` });
+        }),
+      )
+      .min(1)
+      .max(50),
+  });
+}
+
+const BATCH_SCHEMA = batchSchemaFor(KIND_VALUES);
+const BATCH_SCHEMA_WITHOUT_MANIFEST = batchSchemaFor(KIND_VALUES_WITHOUT_MANIFEST);
 
 // #713: the sandbox markers are the only channel by which a dispatch reports
 // that required isolation could not be met, and they drive the sub-state the
@@ -47,6 +88,8 @@ const BatchSchema = z.object({
 const ISOLATION_EVENT_KINDS: ReadonlySet<DispatchEventKind> = new Set<DispatchEventKind>([
   "sandbox.refused",
   "sandbox.blocked",
+  "sandbox.lease_acquired",
+  "sandbox.lease_released",
 ]);
 
 function isolationEventForbidden(): Response {
@@ -77,25 +120,73 @@ function isolationEventAuthError(
   return null;
 }
 
-// #713: the isolation requirement is dispatcher intent. Only the daemon's
-// chain start/hop/child paths write it, and they record it beside the row
-// directly — never through this route. Refuse the kind from every principal so
-// no client-supplied ts can reorder or dilute the resolved requirement.
-const DAEMON_ONLY_EVENT_KINDS: ReadonlySet<DispatchEventKind> = new Set<DispatchEventKind>([
-  ISOLATION_REQUIREMENT_EVENT_KIND,
+interface DaemonOnlyRefusal {
+  code: string;
+  message: string;
+}
+
+// Kinds only the daemon writes, beside the row they describe — never through
+// this route. Refuse them from every principal so no client can forge or
+// reorder them. #713: the isolation requirement is dispatcher intent from the
+// chain start/hop/child paths. Completion evidence is recorded by the
+// completion route for the claimed attempt, and a review target by the
+// post-implementation review admission that links the reviewer.
+const DAEMON_ONLY_EVENT_KINDS: ReadonlyMap<DispatchEventKind, DaemonOnlyRefusal> = new Map([
+  [
+    ISOLATION_REQUIREMENT_EVENT_KIND,
+    {
+      code: "isolation_requirement_forbidden",
+      message:
+        "the dispatch.isolation_requirement event is written only by the daemon's chain start/hop/child paths",
+    },
+  ],
+  [
+    INFERENCE_SCOPE_EVENT_KIND,
+    {
+      code: "inference_scope_forbidden",
+      message:
+        "the dispatch.inference_scope event is written only by the daemon's start, hop, task and review paths",
+    },
+  ],
+  [
+    COMPLETION_EVIDENCE_EVENT,
+    {
+      code: "completion_evidence_forbidden",
+      message:
+        "the dispatch.completion_evidence event is written only by the daemon's completion route",
+    },
+  ],
+  [
+    REVIEW_TARGET_EVENT,
+    {
+      code: "review_target_forbidden",
+      message:
+        "the dispatch.review_target event is written only by the daemon's post-implementation review admission",
+    },
+  ],
+  [
+    ARTIFACT_MANIFEST_EVENT_KIND,
+    {
+      code: "artifact_manifest_forbidden",
+      message: "the artifact.manifest event is written only by the daemon when it emits a manifest",
+    },
+  ],
+  [
+    REVIEW_REQUEST_EVENT,
+    {
+      code: "review_request_forbidden",
+      message:
+        "the dispatch.review_request event is written only by the daemon's on-demand review admission",
+    },
+  ],
 ]);
 
-function daemonOnlyEventForbidden(): Response {
-  return json(
-    {
-      error: {
-        code: "isolation_requirement_forbidden",
-        message:
-          "the dispatch.isolation_requirement event is written only by the daemon's chain start/hop/child paths",
-      },
-    },
-    403,
-  );
+function daemonOnlyEventRefusal(events: DispatchEventInput[]): Response | null {
+  for (const event of events) {
+    const refusal = DAEMON_ONLY_EVENT_KINDS.get(event.kind);
+    if (refusal !== undefined) return json({ error: refusal }, 403);
+  }
+  return null;
 }
 
 // The continuation plan is written only by the follow-up turn route, beside
@@ -163,15 +254,15 @@ export async function dispatchEventsPostRoute(req: Request, services: Services):
   } catch {
     return json({ error: "invalid_json" }, 400);
   }
-  const parsed = BatchSchema.safeParse(body);
+  const schema = services.settings.artifactManifest ? BATCH_SCHEMA : BATCH_SCHEMA_WITHOUT_MANIFEST;
+  const parsed = schema.safeParse(body);
   if (!parsed.success) {
     return json({ error: "invalid_payload", issues: parsed.error.issues }, 400);
   }
 
-  const events = parsed.data.events as DispatchEventInput[];
-  if (events.some((event) => DAEMON_ONLY_EVENT_KINDS.has(event.kind))) {
-    return daemonOnlyEventForbidden();
-  }
+  const events = parsed.data.events;
+  const daemonOnly = daemonOnlyEventRefusal(events);
+  if (daemonOnly !== null) return daemonOnly;
   if (events.some((event) => event.kind === CONTINUATION_EVENT_KIND)) {
     return continuationEventForbidden();
   }
@@ -222,14 +313,17 @@ interface DispatchEventDbRow {
   meta_json: string | null;
 }
 
-function parseStreamKindFilter(raw: string | null): Set<DispatchEventKind> | Response | null {
+function parseStreamKindFilter(
+  raw: string | null,
+  kinds: typeof KIND_VALUES,
+): Set<DispatchEventKind> | Response | null {
   if (!raw) return null;
   const items = raw
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
   if (items.length === 0) return null;
-  const parsed = z.array(z.enum(KIND_VALUES)).min(1).safeParse(items);
+  const parsed = z.array(z.enum(kinds)).min(1).safeParse(items);
   if (!parsed.success) {
     return json({ error: "invalid_input", details: parsed.error.issues }, 400);
   }
@@ -307,7 +401,7 @@ export function dispatchEventsStreamRoute(req: Request, services: Services): Res
   });
   if (!query.success) return json({ error: "invalid_input", details: query.error.issues }, 400);
 
-  const kindFilter = parseStreamKindFilter(url.searchParams.get("kind"));
+  const kindFilter = parseStreamKindFilter(url.searchParams.get("kind"), knownKinds(services));
   if (kindFilter instanceof Response) return kindFilter;
 
   const predicate = (event: DispatchEvent): boolean => {

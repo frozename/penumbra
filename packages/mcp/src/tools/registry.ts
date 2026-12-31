@@ -713,7 +713,8 @@ const RAW_TOOL_REGISTRY: Record<string, ToolDef> = {
   },
   lane_ledger_recent: {
     descriptor: {
-      description: "Fetch recent lanes with optional filters.",
+      description:
+        "Fetch recent lanes, newest first, with optional filters (status, task_class, since, handoff_id). handoff_id matches the lane's implementer_handoff only, never reviewer_handoff. The response carries next_cursor: null means every matching lane was returned; otherwise pass it back as cursor with the same filters to read the next older page. limit above 200 is clamped, and the response reports the applied limit and limit_clamped.",
       inputSchema: LaneLedgerRecentInputShape,
     },
     makeHandler: laneLedgerRecentHandler as unknown as ToolDef["makeHandler"],
@@ -1224,7 +1225,8 @@ const RAW_TOOL_REGISTRY: Record<string, ToolDef> = {
   },
   chain_list_agents: {
     descriptor: {
-      description: "Returns the valid agent names from the loaded agentchat registry.",
+      description:
+        "Returns the valid agent names from the loaded agentchat registry. A seat with a config entry also carries read-only classification: pricing_mode, pricing_kind (local | included | subscription | paid), provider, api_provider, subscription_provider, capacity_group (id only) and credit_pool (prefer_expiring_credit pool id), each null when unset; project_scope (ambient when the seat has no allowed_project_ids, else scoped; never the ids), text_only (the seat's adapter is text-only) and tool_allowlist_empty (allowed_tools empty or absent; never the names). A registry-only seat is { name } plus health.",
       inputSchema: ChainListAgentsInputShape,
     },
     makeHandler: chainListAgentsHandler as unknown as ToolDef["makeHandler"],
@@ -1250,7 +1252,7 @@ const RAW_TOOL_REGISTRY: Record<string, ToolDef> = {
   worktree_inspect: {
     descriptor: {
       description:
-        "Returns the diff and branch log for a specific worktree. The diff (diff_against_main) and log are taken against base_ref: the root dispatch base found by walking same-project owned branch_base links, or main on fallback (base_fallback true). base_scope is task for the direct dispatch base (a stage/<id> merge excludes its ancestors' changes), stack after following same-project handoff branches, or fallback when the diff uses main after a base lookup failure. base_attempted_ref is the ref the walk tried: equal to base_ref without fallback; on chain_limit it is the still-owned ref where the walk stopped, not a root. base_fallback_reason: unresolvable = the attempted ref does not resolve to a commit; rejected_ref = the attempted ref is not a plain branch name (HEAD, @, a .. range or disallowed characters) and is never passed to git; chain_limit = the walk hit a cycle or the owned-link limit.",
+        "Returns the diff and branch log for a specific worktree. The diff (diff_against_main) and log are taken against base_ref: the root dispatch base found by walking same-project owned branch_base links, or main on fallback (base_fallback true). base_sha is the full object id base_ref resolved to at inspection time; the log lists the commits reachable from head_sha and not from base_sha. The diff is taken from the merge base of base_sha and head_sha, not from base_sha, so it leaves out what base_ref gained after the worktree branch forked. merge_base_sha is the revision a saved diff applies to: store it with the diff, because it differs from base_sha once the base has advanced past the fork point, and base_ref can move or be deleted later. merge_base_sha is omitted when the daemon could not look the merge base up. The diff is a usable patch on top of merge_base_sha only when all four hold: dirty is false, truncation.diff_against_main is false, the diff has no 'Binary files ... differ' line, and the text it covers is valid UTF-8. Otherwise git apply can reject it, or apply it and still not produce head_sha; when dirty, the uncommitted changes are not in the diff. docs/mcp-tools.md gives the detail. base_scope is task for the direct dispatch base (a stage/<id> merge excludes its ancestors' changes), stack after following same-project handoff branches, or fallback when the diff uses main after a base lookup failure. base_attempted_ref is the ref the walk tried: equal to base_ref without fallback; on chain_limit it is the still-owned ref where the walk stopped, not a root. base_fallback_reason: unresolvable = the attempted ref does not resolve to a commit; rejected_ref = the attempted ref is not a plain branch name (HEAD, @, a .. range or disallowed characters) and is never passed to git; chain_limit = the walk hit a cycle or the owned-link limit.",
       inputSchema: WorktreeInspectInputShape,
     },
     makeHandler: worktreeInspectHandler as unknown as ToolDef["makeHandler"],
@@ -1344,7 +1346,7 @@ const RAW_TOOL_REGISTRY: Record<string, ToolDef> = {
   reconciler_verdicts: {
     descriptor: {
       description:
-        "List recent reconciler verdict events joined with handoff metadata. Useful for review/landing queues.",
+        "List recent reconciler verdict events, newest first, joined with handoff metadata. Useful for review/landing queues. Optional filters: since, only_unverified, handoff_id (verdicts whose payload handoff_id matches). The response carries next_cursor: null means every matching verdict was returned; otherwise pass it back as cursor with the same filters to read the next older page.",
       inputSchema: ReconcilerVerdictsInputShape,
     },
     makeHandler: reconcilerVerdictsHandler as unknown as ToolDef["makeHandler"],

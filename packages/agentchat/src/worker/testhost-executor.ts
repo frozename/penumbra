@@ -5,6 +5,8 @@ import { accessSync, constants } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, relative, resolve } from "node:path";
 
+import type { SandboxLeaseRecords } from "./sandbox-lease-record.js";
+
 import { DEFAULT_SNAPSHOT_BUDGET } from "./shadow-snapshot.js";
 import {
   processGroupAlive,
@@ -171,6 +173,8 @@ export function buildTesthostArgv(
     tag: string;
     argv: string[];
     placement?: RemoteHeavyPlacement;
+    /** `llamactl sandbox run --lease-record <file>`: where the client writes the lease record. */
+    leaseRecord?: string;
   },
   leg: RemoteHeavyLeg = "primary",
 ): string[] {
@@ -178,6 +182,7 @@ export function buildTesthostArgv(
   return [
     ...commandForLeg(cfg, leg),
     "run",
+    ...(req.leaseRecord === undefined ? [] : ["--lease-record", req.leaseRecord]),
     "--worktree",
     req.worktreeRoot,
     "--cwd",
@@ -286,9 +291,19 @@ export type RemoteHeavyRunResult =
       firstOutputAtMs?: number | null;
     };
 
-export interface RemoteHeavyRunner {
+/** Runs remote heavy requests against the configured client; carries no routing policy. */
+export interface RemoteHeavyClientRunner {
   run(req: RemoteHeavyRunRequest, leg?: RemoteHeavyLeg): Promise<RemoteHeavyRunResult>;
   prepare?(worktreeRoot: string, signal?: AbortSignal): () => void;
+}
+
+/** The merge reconciler's runner. */
+export interface RemoteHeavyRunner extends RemoteHeavyClientRunner {
+  /**
+   * The configured backend this runner executes on. Required so DEC-6 fails closed: the
+   * reconciler routes project builds remotely only under testhost or shadow.
+   */
+  readonly backend: RemoteHeavyBackend;
 }
 
 export function remoteHeavyRunnerForConfig(
@@ -337,6 +352,8 @@ interface TesthostRunnerDeps {
   env?: Record<string, string | undefined>;
   home?: string;
   log?: Pick<Logger, "info" | "warn">;
+  /** Lease records for the dispatch a request belongs to; only llamactl runs use them. */
+  leaseRecordsFor?: (req: RemoteHeavyRunRequest) => SandboxLeaseRecords | undefined;
 }
 
 interface PreparedTesthostSpawn {
@@ -370,6 +387,7 @@ function prepareTesthostSpawn(
   req: RemoteHeavyRunRequest,
   deps: TesthostRunnerDeps,
   leg: RemoteHeavyLeg,
+  leaseRecord?: string,
 ): PreparedTesthostSpawn {
   const sourceEnv = deps.env ?? Bun.env;
   return {
@@ -383,6 +401,7 @@ function prepareTesthostSpawn(
         tag: req.tag,
         argv: req.argv,
         placement: req.placement,
+        ...(leaseRecord === undefined ? {} : { leaseRecord }),
       },
       leg,
     ),
@@ -666,11 +685,15 @@ async function executeTesthostRun(
     return immediateResult("spawn_failed", elapsedMs(start));
   }
 
-  const prepared = prepareTesthostSpawn(cfg, req, deps, leg);
+  const { env } = prepareTesthostSpawn(cfg, req, deps, leg);
+  const { worktreeRoot, cwd } = req;
+  const lease = await deps.leaseRecordsFor?.(req)?.open({ cfg, leg, env, cwd, worktreeRoot });
+  const prepared = prepareTesthostSpawn(cfg, req, deps, leg, lease?.path);
   const spawned = spawnTesthostClient(deps.spawn ?? Bun.spawn, prepared, req.cwd);
   if (!spawned.ok) return immediateResult("spawn_failed", elapsedMs(start));
 
   const completion = await captureTesthostRun(spawned.proc, req, cfg, leg);
+  await lease?.collect();
   const completed = resultFromCompletion(completion, req.jobClass, elapsedMs(start));
   const result = req.recordTimings
     ? { ...completed, firstOutputAtMs: completion.firstOutputAtMs }
@@ -698,7 +721,7 @@ export function createRemoteHeavyLegRunner<C extends ResolvedRemoteHeavyConfig |
 export function createTesthostRunner(
   getConfig: () => ResolvedRemoteHeavyConfig | null,
   deps: TesthostRunnerDeps = {},
-): RemoteHeavyRunner {
+): RemoteHeavyClientRunner {
   return {
     run: createRemoteHeavyLegRunner(
       getConfig,

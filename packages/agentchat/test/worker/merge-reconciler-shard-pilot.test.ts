@@ -273,6 +273,7 @@ interface RunCapture {
 
 function remoteDeferRunner(): ReconcilerDeps["remoteHeavyRunner"] {
   return () => ({
+    backend: "testhost",
     run: ({ jobClass }): Promise<RemoteHeavyRunResult> =>
       Promise.resolve(
         jobClass === "test"

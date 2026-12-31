@@ -1,5 +1,5 @@
 import type { loadShellConfig } from "@penumbra/agentchat/worker/shell-config";
-import type { IsolationRequirement } from "@penumbra/api-contract";
+import type { InferenceScope, IsolationRequirement } from "@penumbra/api-contract";
 
 import { getAgentDescriptor } from "@penumbra/agentchat";
 import {
@@ -97,6 +97,7 @@ import {
   agentsRecommendRoute,
   agentsRouteForRoute,
 } from "./routes/agents.js";
+import { artifactBlobRoute, artifactManifestRoute } from "./routes/artifact-manifest.js";
 import {
   chainSendMessageRoute,
   chainsHistoryRoute,
@@ -107,6 +108,7 @@ import {
   chainsStartRoute,
   chainStartInternal,
 } from "./routes/chains.js";
+import { contentReviewEnabled, contractHandshake } from "./routes/contract-handshake.js";
 import {
   conversationEventsRoute,
   conversationEventsStreamRoute,
@@ -114,6 +116,7 @@ import {
 import { conversationStreamRoute } from "./routes/conversation-stream.js";
 import { conversationTurnsRoute } from "./routes/conversation-turns.js";
 import { conversationsCancelRoute } from "./routes/conversations.js";
+import { creditPolicyRoute } from "./routes/credit-policy.js";
 import {
   curatorPatternsAddRoute,
   curatorPatternsApproveRoute,
@@ -170,6 +173,7 @@ import {
   type ResolveBuildInfoOpts,
   startBuildInfoProbe,
 } from "./routes/health.js";
+import { inferenceScopeOf, isLocalSeat, recordInferenceScope } from "./routes/inference-scope.js";
 import {
   isolationRequirementOf,
   recordIsolationRequirement,
@@ -248,6 +252,7 @@ import {
   registrarListRoute,
 } from "./routes/registrar.js";
 import { reloadConfigRoute } from "./routes/reload-config.js";
+import { reviewsCreateRoute } from "./routes/reviews.js";
 import {
   routingBiasClearRoute,
   routingBiasListRoute,
@@ -305,6 +310,8 @@ import {
   worktreesInspectRoute,
   worktreesListRoute,
 } from "./routes/worktrees.js";
+import { withArtifactManifest } from "./services/artifact-manifest/emitter.js";
+import { artifactManifestGcHooks } from "./services/artifact-manifest/store.js";
 import {
   type ClaimSpreadReoffer,
   createClaimSpreadReoffer,
@@ -833,6 +840,7 @@ const ROUTES: Route[] = [
     usageSubscriptionPressureRoute(req, ctx.services),
   ),
   staticRoute("GET", "/routing/bias", (req, ctx) => routingBiasListRoute(req, ctx.services)),
+  staticRoute("GET", "/routing/credit-policy", (_req, ctx) => creditPolicyRoute(ctx.services)),
   staticRoute("POST", "/routing/bias", (req, ctx) => routingBiasSetRoute(req, ctx.services)),
   staticRoute("POST", "/routing/bias/clear", (req, ctx) =>
     routingBiasClearRoute(req, ctx.services),
@@ -1087,10 +1095,16 @@ const ROUTES: Route[] = [
     handoffsProgressRoute(req, id, ctx.services),
   ),
   regexRoute("POST", /^\/handoffs\/([^/]+)\/complete$/, (req, ctx, id) =>
-    handoffsCompleteRoute(req, id, ctx.services),
+    withArtifactManifest(ctx.services, id, () => handoffsCompleteRoute(req, id, ctx.services)),
   ),
   regexRoute("POST", /^\/handoffs\/([^/]+)\/fail$/, (req, ctx, id) =>
-    handoffsFailRoute(req, id, ctx.services),
+    withArtifactManifest(ctx.services, id, () => handoffsFailRoute(req, id, ctx.services)),
+  ),
+  regexRoute("GET", /^\/handoffs\/([^/]+)\/artifact-manifest$/, (req, ctx, id) =>
+    artifactManifestRoute(req, id, ctx.services),
+  ),
+  regexRoute("GET", /^\/handoffs\/([^/]+)\/artifact-blob$/, (req, ctx, id) =>
+    artifactBlobRoute(req, id, ctx.services),
   ),
   // tasks lifecycle
   regexRoute("POST", /^\/tasks\/([^/]+)\/cancel$/, (req, ctx, id) =>
@@ -1170,6 +1184,7 @@ const ROUTES: Route[] = [
   regexRoute("POST", /^\/conversations\/([^/]+)\/turns$/, (req, ctx, id) =>
     conversationTurnsRoute(req, decodeURIComponent(id), ctx.services),
   ),
+  staticRoute("POST", "/reviews", (req, ctx) => reviewsCreateRoute(req, ctx.services)),
   // plans
   staticRoute("POST", "/plans", (req, ctx) => plansRegisterRoute(req, ctx.services)),
   staticRoute("GET", "/plans", (req, ctx) => plansListRoute(req, ctx.services)),
@@ -1397,7 +1412,16 @@ export function createDaemonFetchHandler(opts: {
             attribution: opts.services.settings.startAttribution,
             start_idempotency: opts.services.settings.startIdempotency,
             chain_continue: opts.services.settings.chainContinue,
+            expiring_credit_withhold: true,
+            isolation_requirement: true,
+            on_demand_review: opts.services.settings.onDemandReview,
+            on_demand_review_isolation: opts.services.settings.onDemandReview,
+            inference_scope: true,
+            sandbox_lease_events: true,
+            artifact_manifest: opts.services.settings.artifactManifest,
+            content_review: contentReviewEnabled(opts.services.settings),
           },
+          contract: contractHandshake(opts.services.settings),
         });
       }
       // OTLP routes skip bearer auth only while the daemon is loopback-bound, so
@@ -1536,6 +1560,12 @@ function buildReactorStack(deps: ReactorStackDeps): ReactorStack {
         );
       },
     },
+    inferenceScope: {
+      of: (plan_id): InferenceScope | null => inferenceScopeOf(deps.services, plan_id),
+      record: (task_id, scope): void => {
+        recordInferenceScope(deps.services, task_id, scope, deps.services.clock().toISOString());
+      },
+    },
     isAgenticSeat: (seat: string): boolean => seatDeclaresReadPolicy(deps.services, seat),
     isKnownSeat: (seat: string): boolean => seatKnownInConfig(deps.services, seat),
   });
@@ -1551,6 +1581,8 @@ function buildReactorStack(deps: ReactorStackDeps): ReactorStack {
     chainStart: (request: ChainStartRequest) => chainStartForOrchestrate(deps.services, request),
     isolationRequirementOf: (task_id): IsolationRequirement | null =>
       isolationRequirementOf(deps.services, task_id),
+    inferenceScopeOf: (task_id): InferenceScope | null => inferenceScopeOf(deps.services, task_id),
+    isLocalSeat: (agent_name): boolean => isLocalSeat(deps.services, agent_name),
     resolveAgent: deps.resolveAgent,
     defaults: {
       wall_clock_ms: 1_800_000,
@@ -2123,6 +2155,9 @@ function setupRecoverySweepers(args: {
   const stopWorktreeGcSweeper = startWorktreeGcSweeper({
     services: opts.services,
     log: opts.services.log,
+    ...(opts.services.settings.artifactManifest
+      ? { artifactManifests: artifactManifestGcHooks(opts.services.storageRoot) }
+      : {}),
   });
   // Crash recovery: a daemon that died mid-run leaves .scratch-* dirs whose
   // owning run can never release them — reap anything not in the (empty at

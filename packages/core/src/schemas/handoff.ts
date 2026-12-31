@@ -1,6 +1,8 @@
 import {
   AttributionSchema,
+  ExpiringCreditSchema,
   HandoffContinuationSchema,
+  InferenceScopeSchema,
   IsolationRequirementSchema,
   PermissionProfileSchema,
 } from "@penumbra/api-contract";
@@ -78,11 +80,14 @@ export const HandoffRowSchema = z.object({
    * from. Reading it off a HandoffReader row yields undefined (= no requirement).
    */
   isolation_requirement: IsolationRequirementSchema.nullable().optional(),
+  /** NOT a handoffs column: attached from the `dispatch.inference_scope` event. */
+  inference_scope: InferenceScopeSchema.nullable().optional(),
   /**
    * #714: presented from the attribution_* columns by the daemon's read
    * routes; HandoffReader rows carry the raw columns instead.
    */
   attribution: AttributionSchema.nullable().optional(),
+  expiring_credit: ExpiringCreditSchema.nullable().optional(),
   /**
    * NOT a handoffs column. Presented on a turn created by
    * POST /conversations/:id/turns from its creation-time
@@ -125,5 +130,7 @@ export const CreateHandoffRequestSchema = z.object({
   // #713: isolation intent. Not a handoffs column: the daemon carries it as a
   // creation-time dispatch event, copied from the parent and never lowered.
   isolation_requirement: IsolationRequirementSchema.nullable().optional(),
+  // Inference scope: carried like isolation_requirement, never lowered.
+  inference_scope: InferenceScopeSchema.nullable().optional(),
 });
 export type CreateHandoffRequest = z.infer<typeof CreateHandoffRequestSchema>;

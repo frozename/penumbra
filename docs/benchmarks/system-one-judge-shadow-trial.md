@@ -33,7 +33,7 @@ Dry-run is the default. This command does not call inference:
 
 ```sh
 bun scripts/system-one-judge-observe.ts \
-  --db /Volumes/AI-DATA/maestro/state/penumbra/db.sqlite \
+  --db "<storage root>/db.sqlite" \
   --config docs/benchmarks/fixtures/system-one-d3-direct.json \
   --out /tmp/system-one-shadow-dry \
   --since 2026-09-01T00:00:00Z --limit 20
@@ -84,7 +84,7 @@ The frozen export selected 200 cases from 923 eligible unique cases among 19,238
 Only the [manifest](results/system-one-judges-2026-11-11-shadow/review-manifest.json) is tracked. Raw text remains local:
 
 ```text
-/Volumes/AI-DATA/maestro/bench/system-one-judges-20261111/review-200/
+<private bench dir>/system-one-judges-20261111/review-200/
   reviewer-a.jsonl
   reviewer-b.jsonl
   private-source-key.jsonl

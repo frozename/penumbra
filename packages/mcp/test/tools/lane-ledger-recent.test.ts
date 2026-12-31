@@ -5,6 +5,7 @@ import {
   laneLedgerRecentHandler,
   LaneLedgerRecentInputShape,
 } from "@src/tools/lane-ledger-recent.js";
+import { TOOL_REGISTRY } from "@src/tools/registry.js";
 
 import { type FetchImpl, installFetchMock, requestUrl } from "../helpers.js";
 
@@ -163,3 +164,59 @@ async function expectRejection(promise: Promise<unknown>, needle: string): Promi
   }
   throw new Error(`expected promise to reject containing ${JSON.stringify(needle)}`);
 }
+
+test("LaneLedgerRecentInputShape accepts handoff_id and cursor (#767)", () => {
+  const schema = z.object(LaneLedgerRecentInputShape);
+  expect(schema.parse({ handoff_id: "handoff-a", cursor: "abc_-123" })).toEqual({
+    handoff_id: "handoff-a",
+    cursor: "abc_-123",
+  });
+  expect(() => schema.parse({ handoff_id: "" })).toThrow();
+  expect(() => schema.parse({ cursor: "" })).toThrow();
+});
+
+test("laneLedgerRecentHandler forwards handoff_id and cursor and returns the paging fields (#767)", async () => {
+  let receivedSearch: URLSearchParams | undefined;
+  const daemonBody = { lanes: [], next_cursor: "next_-123", limit: 200, limit_clamped: true };
+  const { daemon, restore } = installFetchMock(
+    fetchMock((input): Promise<Response> => {
+      receivedSearch = new URL(requestUrl(input)).searchParams;
+      return Promise.resolve(Response.json(daemonBody));
+    }),
+  );
+
+  try {
+    const out = parseToolResult(
+      await laneLedgerRecentHandler(daemon)({
+        status: "passed",
+        handoff_id: "handoff-a",
+        cursor: "abc_-123",
+        limit: 999,
+      }),
+    );
+
+    expect(Object.fromEntries(receivedSearch ?? [])).toEqual({
+      status: "passed",
+      handoff_id: "handoff-a",
+      cursor: "abc_-123",
+      limit: "999",
+    });
+    expect(out).toEqual(daemonBody);
+  } finally {
+    restore();
+  }
+});
+
+test("lane_ledger_recent documents the handoff filter, paging and the limit clamp (#767)", () => {
+  const description = TOOL_REGISTRY.lane_ledger_recent?.descriptor.description ?? "";
+  for (const field of [
+    "handoff_id",
+    "implementer_handoff",
+    "cursor",
+    "next_cursor",
+    "limit_clamped",
+    "200",
+  ]) {
+    expect(description).toContain(field);
+  }
+});

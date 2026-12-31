@@ -1,0 +1,16 @@
+{
+  "id": "task_8e2f4a6c-1b3d-4c5e-8f7a-9b0c1d2e3f4a",
+  "kind": "work",
+  "status": "pending",
+  "chain_id": null,
+  "created_at": 1796126400000,
+  "attribution": {
+    "v": 1,
+    "workspace": "wsp_01",
+    "project": "prj_01",
+    "session": "ses_01",
+    "run": "run_01",
+    "task": "tsk_01",
+    "attempt": "att_01"
+  }
+}

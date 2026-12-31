@@ -106,6 +106,7 @@ describe("request hash", () => {
       startRequestHash("tasks.file", body),
     );
     expect(startRequestHash("conversations.turns", body)).not.toBe(hash);
+    expect(startRequestHash("reviews", body)).not.toBe(hash);
   });
 });
 

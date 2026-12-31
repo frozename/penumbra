@@ -1,4 +1,4 @@
-import type { IsolationRequirement } from "@penumbra/api-contract";
+import type { InferenceScope, IsolationRequirement } from "@penumbra/api-contract";
 import type {
   PlanTaskRecord,
   PlanWriter,
@@ -14,6 +14,7 @@ import { parsePlanMetaFile } from "@penumbra/workflows";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 
+import { planExpiringCredit } from "../routes/expiring-credit-withhold.js";
 import { handoffAgenticPosture } from "../routes/worker-profile-gate.js";
 
 type StageMergedBaseWorktreeManager = {
@@ -93,6 +94,11 @@ export interface PlanRuntimeSweeperOpts {
   isolationRequirement?: {
     of: (plan_id: string) => IsolationRequirement | null;
     record: (task_id: string, requirement: IsolationRequirement) => void;
+  };
+  /** The plan's inference scope, recorded on the plan id and copied the same way. */
+  inferenceScope?: {
+    of: (plan_id: string) => InferenceScope | null;
+    record: (task_id: string, scope: InferenceScope) => void;
   };
   // Reports whether a seat declares read_policy deny_sensitive. When any
   // fan-in ancestor came from such a seat, merge staging runs hook-less.
@@ -395,6 +401,7 @@ async function fireLeaf(
     // a bindTaskToBoard throw below cannot leave the already-published
     // orchestrate task failing open to an unconstrained dispatch.
     const planRequirement = ctx.opts.isolationRequirement?.of(ctx.plan.plan_id) ?? null;
+    const planScope = ctx.opts.inferenceScope?.of(ctx.plan.plan_id) ?? null;
     const result = ctx.opts.taskWriter.file(
       {
         kind: "orchestrate",
@@ -407,7 +414,10 @@ async function fireLeaf(
         branch_base: branchBase,
       },
       {
+        // The plan's expiring-credit withhold rides each fired task.
+        expiringCredit: planExpiringCredit(ctx.opts.db, ctx.plan.plan_id),
         beforePublish: (filedTaskId): void => {
+          if (planScope === "local_only") ctx.opts.inferenceScope?.record(filedTaskId, planScope);
           if (planRequirement === "t1_required") {
             ctx.opts.isolationRequirement?.record(filedTaskId, planRequirement);
           }

@@ -42,6 +42,8 @@ export function lanesSlice(t: DaemonTransport): LanesSlice {
           status: parsed.data.status,
           task_class: parsed.data.task_class,
           since: parsed.data.since,
+          handoff_id: parsed.data.handoff_id,
+          cursor: parsed.data.cursor,
           limit: parsed.data.limit,
         },
         schema: LanesRecentResponseSchema,

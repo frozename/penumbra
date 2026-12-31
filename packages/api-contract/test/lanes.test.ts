@@ -4,8 +4,10 @@ import {
   CloseLaneRequestSchema,
   LANE_CLOSE_METADATA_MAX_SERIALIZED_BYTES,
   LaneCloseMetadataSchema,
+  LANES_RECENT_MAX_LIMIT,
   LanesRecentResponseSchema,
   OpenLaneRequestSchema,
+  PAGE_CURSOR_MAX_LENGTH,
   RecentLaneQuerySchema,
   TaskClassSchema,
 } from "../src/index.js";
@@ -151,4 +153,53 @@ test("lane request objects strip unknown keys and preserve exact status options"
     "skipped",
     "review_debt",
   ]);
+});
+
+test("RecentLaneQuerySchema accepts the optional handoff_id filter and cursor (#767)", () => {
+  expect(RecentLaneQuerySchema.parse({ handoff_id: "handoff-a", cursor: "abc_-123" })).toEqual({
+    handoff_id: "handoff-a",
+    cursor: "abc_-123",
+    limit: 50,
+  });
+  expect(RecentLaneQuerySchema.parse({})).toEqual({ limit: 50 });
+});
+
+test("RecentLaneQuerySchema rejects empty and oversized handoff_id and cursor (#767)", () => {
+  expect(RecentLaneQuerySchema.safeParse({ handoff_id: "" }).success).toBe(false);
+  expect(RecentLaneQuerySchema.safeParse({ handoff_id: "h".repeat(257) }).success).toBe(false);
+  expect(RecentLaneQuerySchema.safeParse({ cursor: "" }).success).toBe(false);
+  expect(
+    RecentLaneQuerySchema.safeParse({ cursor: "c".repeat(PAGE_CURSOR_MAX_LENGTH) }).success,
+  ).toBe(true);
+  expect(
+    RecentLaneQuerySchema.safeParse({ cursor: "c".repeat(PAGE_CURSOR_MAX_LENGTH + 1) }).success,
+  ).toBe(false);
+});
+
+test("LanesRecentResponseSchema types the additive paging fields and keeps them optional (#767)", () => {
+  expect(LANES_RECENT_MAX_LIMIT).toBe(200);
+
+  const complete = LanesRecentResponseSchema.parse({
+    lanes: [],
+    next_cursor: null,
+    limit: 200,
+    limit_clamped: true,
+  });
+  expect(complete.next_cursor).toBeNull();
+  expect(complete.limit).toBe(200);
+  expect(complete.limit_clamped).toBe(true);
+
+  const truncated = LanesRecentResponseSchema.parse({ lanes: [], next_cursor: "abc" });
+  expect(truncated.next_cursor).toBe("abc");
+
+  // A daemon that predates the fields still parses.
+  const legacy = LanesRecentResponseSchema.parse({ lanes: [] });
+  expect(legacy.next_cursor).toBeUndefined();
+  expect(legacy.limit).toBeUndefined();
+  expect(legacy.limit_clamped).toBeUndefined();
+
+  expect(LanesRecentResponseSchema.safeParse({ lanes: [], next_cursor: 7 }).success).toBe(false);
+  expect(LanesRecentResponseSchema.safeParse({ lanes: [], limit_clamped: "yes" }).success).toBe(
+    false,
+  );
 });

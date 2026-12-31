@@ -6,6 +6,7 @@ import {
   ChainStartResponseSchema,
   type HandoffContinuation,
   type IsolationRequirement,
+  POST_IMPLEMENTATION_REVIEW_RESOLVER,
 } from "@penumbra/api-contract";
 import { WORKLOADS } from "@penumbra/config";
 import {
@@ -50,8 +51,23 @@ import { buildProviderCaps } from "../maestro/build-provider-caps.js";
 import { enforceMaestroBudget } from "../maestro/chain-budget-gate.js";
 import { json } from "./_helpers.js";
 import { chainStartAdmissionDrainGuard } from "./admission-drain.js";
+import { chainAgentClassifications } from "./chain-agent-classification.js";
 import { availableBranchNameBestEffort } from "./chains-branch-precheck.js";
 import { continuationForRoutedAgent, recordContinuation } from "./conversation-continuation.js";
+import { type CreditSlotReservation, reserveCreditSlot } from "./credit-slots.js";
+import {
+  raiseExpiringCreditForStarter,
+  resolveHandoffExpiringCredit,
+  withheldCreditReason,
+} from "./expiring-credit-withhold.js";
+import {
+  chainStartInferenceScope,
+  localSeatsOnly,
+  noLocalSeat,
+  raiseChainStartInferenceScopeForStarter,
+  recordInferenceScope,
+  routedSeatScopeRefusal,
+} from "./inference-scope.js";
 import {
   ambientStarterRequirement,
   conversationJoinIsolationRefusal,
@@ -62,6 +78,10 @@ import {
   resolveIsolationRequirementForServices,
   strongestIsolationRequirement,
 } from "./isolation-requirement.js";
+import {
+  linkPostImplementationReviewer,
+  type PostImplementationReviewLink,
+} from "./post-implementation-review-link.js";
 import {
   firstAgentOutsideCooldown,
   readActiveRoutingBiases,
@@ -102,7 +122,13 @@ interface RouterHarnessHints {
   dispatchKind?: string;
   tool_free?: boolean;
   permission_profile?: PermissionProfile;
+  expiringCreditWithheld?: string;
 }
+
+// A retry under a classifier-declined parent routes as with
+// prefer_expiring_credit off: a boost onto a project-scoped seat would make
+// the decline fallback move it and chain start refuse scoped_fallback_denied.
+const DECLINED_PARENT_CREDIT_REASON = "parent handoff was declined by the provider classifier";
 
 type AgentChatConfigLike = {
   agents?: {
@@ -588,8 +614,17 @@ async function startChainFromRequest(
   const attribution = readStartAttribution(req, parsedRaw, services);
   if (!attribution.ok) return attribution.response;
   const accepted = withAcceptedAttribution(parsedRaw, attribution.attribution);
-  const raw = raiseChainStartRequirementForStarter(accepted, req, services);
-  return await chainStartFromInput(raw, services, {
+  const scoped = raiseChainStartInferenceScopeForStarter(
+    raiseExpiringCreditForStarter(
+      raiseChainStartRequirementForStarter(accepted, req, services),
+      req,
+      services,
+    ),
+    req,
+    services,
+  );
+  if (scoped.response !== null) return scoped.response;
+  return await chainStartFromInput(scoped.raw, services, {
     applyMaestroBudgetGate: true,
     requireActiveWorker: true,
     idempotency,
@@ -872,18 +907,38 @@ function rejectUnknownAgent(
   );
 }
 
+// The caller's withhold, else the classifier-decline retry's; either way the
+// route ranks as with prefer_expiring_credit off.
+function creditWithheldHint(
+  input: ChainStartRequestWithLongLived,
+  declinedParentId: string | null,
+): { expiringCreditWithheld?: string } {
+  const reason =
+    withheldCreditReason(input.expiring_credit) ??
+    (declinedParentId === null ? undefined : DECLINED_PARENT_CREDIT_REASON);
+  return reason === undefined ? {} : { expiringCreditWithheld: reason };
+}
+
+/** The parent handoff id when this start is a classifier-decline retry, else null. */
+function classifierDeclinedParentId(
+  input: ChainStartRequestWithLongLived,
+  services: Services,
+): string | null {
+  if (!input.parent_handoff_id || !input.task_type) return null;
+  return parentClassifierDeclined(services, input.parent_handoff_id)
+    ? input.parent_handoff_id
+    : null;
+}
+
 function applyClassifierDeclineFallback(
   input: ChainStartRequestWithLongLived,
   services: Services,
+  declinedParentId: string | null,
 ): { fallbackAgent: string | undefined; response: Response | null } {
-  if (
-    !input.parent_handoff_id ||
-    !input.task_type ||
-    !parentClassifierDeclined(services, input.parent_handoff_id)
-  ) {
+  if (declinedParentId === null) {
     return { fallbackAgent: undefined, response: null };
   }
-  if (hasClassifierDeclinedAncestor(services, input.parent_handoff_id)) {
+  if (hasClassifierDeclinedAncestor(services, declinedParentId)) {
     return {
       fallbackAgent: undefined,
       response: json(
@@ -900,6 +955,12 @@ function applyClassifierDeclineFallback(
   }
   const cfg = services.agentchatConfig;
   const fallback = cfg ? maybeSelectClassifierDeclineFallback({ services, input, cfg }) : null;
+  if (!fallback && input.inference_scope === "local_only") {
+    return {
+      fallbackAgent: undefined,
+      response: noLocalSeat({ reason: "classifier_decline_no_local_fallback" }),
+    };
+  }
   if (!fallback) {
     return {
       fallbackAgent: undefined,
@@ -983,6 +1044,12 @@ function handlePressureGateOutcome(opts: {
     if (fallback.selectedAgent) {
       return { fallbackAgent: fallback.selectedAgent, continueLoop: true };
     }
+    if (opts.input.inference_scope === "local_only") {
+      return {
+        response: noLocalSeat({ reason: "pressure_fallback_no_local_seat" }),
+        continueLoop: false,
+      };
+    }
   }
 
   const earliest_resets_at = earliestResetsAtForRefusals([outcome, ...fallbackRefusedOutcomes]);
@@ -1024,13 +1091,15 @@ function handlePressureGateOutcome(opts: {
 function enforceSubscriptionPressureGate(
   input: ChainStartRequestWithLongLived,
   services: Services,
+  gateServices: Services,
 ): { response?: Response; fallbackAgent?: string } {
   if (!input.parent_handoff_id) return {};
   const parentToAgent = services.handoffReader.get(input.parent_handoff_id)?.to_agent;
   if (!parentToAgent) return {};
   const cfg = services.agentchatConfig;
-  const maestroAgent = cfg?.agents?.find((agent) => agent.name === parentToAgent);
-  const subAgent = cfg?.agents?.find((agent) => agent.name === input.initial_agent);
+  const gateAgents = gateServices.agentchatConfig?.agents;
+  const maestroAgent = gateAgents?.find((agent) => agent.name === parentToAgent);
+  const subAgent = gateAgents?.find((agent) => agent.name === input.initial_agent);
   if (!cfg || !maestroAgent || !subAgent) return {};
   const providerCaps = buildProviderCaps(services.providerQuotas);
   const gateChecks = [
@@ -1369,6 +1438,17 @@ function applyParentProfileInheritance(
   return null;
 }
 
+// Every later hop of a withheld chain stays withheld: from its parent, or from
+// any earlier hop of a conversation the start joins.
+function applyExpiringCreditInheritance(
+  input: ChainStartRequestWithLongLived,
+  services: Services,
+): void {
+  if (resolveHandoffExpiringCredit(services, input, input.expiring_credit) === "withhold") {
+    input.expiring_credit = "withhold";
+  }
+}
+
 function rejectUnsupportedPermissionProfile(
   input: ChainStartRequestWithLongLived,
 ): Response | null {
@@ -1467,9 +1547,24 @@ interface PersistChainStartArgs {
   branchName: string | null;
   idempotency: StartIdempotencyClaim | null;
   continuation: HandoffContinuation | null;
+  postImplementationReview?: PostImplementationReviewLink;
 }
 
-function persistChainStart(args: PersistChainStartArgs): void {
+// A post-implementation review start links its reviewer to the lane inside
+// the start transaction; any other start has nothing to link.
+function linkReviewerIfRequested(
+  services: Services,
+  link: PostImplementationReviewLink | undefined,
+  routedAgent: string,
+  handoffId: string,
+  ts: string,
+): boolean {
+  return (
+    link === undefined || linkPostImplementationReviewer(services, link, routedAgent, handoffId, ts)
+  );
+}
+
+function persistChainStart(args: PersistChainStartArgs): boolean {
   const {
     services,
     input,
@@ -1493,8 +1588,12 @@ function persistChainStart(args: PersistChainStartArgs): void {
     branchName,
     idempotency,
     continuation,
+    postImplementationReview,
   } = args;
-  services.db.transaction(() => {
+  return services.db.transaction(() => {
+    if (!linkReviewerIfRequested(services, postImplementationReview, routedAgent, handoff_id, ts)) {
+      return false;
+    }
     services.t0Writer.write({
       event_id: user_prompt_event_id,
       ts,
@@ -1522,6 +1621,7 @@ function persistChainStart(args: PersistChainStartArgs): void {
     // and the worker dispatches from that SSE row, so the requirement event has
     // to be visible to the emit — record it first, inside this transaction.
     recordIsolationRequirement(services, handoff_id, isolationRequirement, ts);
+    recordInferenceScope(services, handoff_id, input.inference_scope ?? null, ts);
     // The worker reads the continuation plan off the same emitted row.
     if (continuation !== null) recordContinuation(services, handoff_id, continuation, ts);
     // #713 r16: the user-prompt event above lands under the conversation id,
@@ -1543,7 +1643,7 @@ function persistChainStart(args: PersistChainStartArgs): void {
       routing_resolution_reason: routingResolutionReason,
       message: handoffMessage,
       triggered_by_event_id: user_prompt_event_id,
-      resolved_by: "chain-start",
+      resolved_by: postImplementationReview ? POST_IMPLEMENTATION_REVIEW_RESOLVER : "chain-start",
       resolved_at: null,
       chain_max_hops: input.max_hops ?? null,
       chain_trust_mode: input.trust_mode ?? null,
@@ -1567,6 +1667,7 @@ function persistChainStart(args: PersistChainStartArgs): void {
         input.attribution,
       ),
       idempotency,
+      expiring_credit: input.expiring_credit ?? null,
     });
     if (openPrOnReviewBool !== undefined) {
       services.db
@@ -1604,6 +1705,7 @@ function persistChainStart(args: PersistChainStartArgs): void {
         recalled_query,
       });
     }
+    return true;
   })();
 }
 
@@ -1706,11 +1808,40 @@ function rerouteForAgent(
   };
 }
 
-// eslint-disable-next-line sonarjs/cognitive-complexity -- Preserve routing fallback resolution while grandfathering its pre-existing complexity.
+// A local_only start routes, and re-picks in every fallback, among local seats only.
 function resolveRoutingWithFallbacks(
   input: ChainStartRequestWithLongLived,
   services: Services,
   applyMaestroBudgetGate: boolean,
+): RoutingResolution {
+  const scope = chainStartInferenceScope(input, services);
+  if (scope.response) {
+    return {
+      response: scope.response,
+      route: null,
+      routedAgent: "",
+      routedRole: null,
+      requestedAgent: null,
+      routingResolutionReason: null,
+      routingDecision: null,
+    };
+  }
+  return resolveRoutingForSeats(
+    input,
+    scope.scope === "local_only" ? localSeatsOnly(services) : services,
+    applyMaestroBudgetGate,
+    services,
+  );
+}
+
+// `services` may be the local-seat view, which narrows candidate selection
+// only; the pressure gate looks the parent and target seats up in `gateServices`.
+// eslint-disable-next-line sonarjs/cognitive-complexity -- Preserve routing fallback resolution while grandfathering its pre-existing complexity.
+function resolveRoutingForSeats(
+  input: ChainStartRequestWithLongLived,
+  services: Services,
+  applyMaestroBudgetGate: boolean,
+  gateServices: Services,
 ): RoutingResolution {
   const stripped = stripAgentPrefixes(input);
   if (stripped.response) {
@@ -1728,6 +1859,7 @@ function resolveRoutingWithFallbacks(
   const { forceExactAgent } = stripped;
   const requestedAgent = initialAgent;
   let routingResolutionReason: string | null = null;
+  const declinedParentId = classifierDeclinedParentId(input, services);
 
   const {
     route: initialRoute,
@@ -1745,6 +1877,7 @@ function resolveRoutingWithFallbacks(
       dispatchKind: input.dispatch_kind,
       tool_free: input.tool_free,
       permission_profile: input.permission_profile,
+      ...creditWithheldHint(input, declinedParentId),
     },
   });
   let route = initialRoute;
@@ -1795,7 +1928,7 @@ function resolveRoutingWithFallbacks(
     routingResolutionReason = "role_route";
   }
 
-  const classifierFallback = applyClassifierDeclineFallback(input, services);
+  const classifierFallback = applyClassifierDeclineFallback(input, services, declinedParentId);
   if (classifierFallback.response) {
     return {
       response: classifierFallback.response,
@@ -1830,7 +1963,7 @@ function resolveRoutingWithFallbacks(
     }
   }
 
-  const pressureOutcome = enforceSubscriptionPressureGate(input, services);
+  const pressureOutcome = enforceSubscriptionPressureGate(input, services, gateServices);
   if (pressureOutcome.response) {
     return {
       response: pressureOutcome.response,
@@ -1958,10 +2091,15 @@ function rejectRetiredAgent(agentId?: string | null): Response | null {
   );
 }
 
+function postImplementationReviewUnavailable(): Response {
+  return json({ error: { code: "post_implementation_review_no_longer_eligible" } }, 409);
+}
+
 interface ChainStartInternalOpts {
   applyMaestroBudgetGate?: boolean;
   idempotency?: StartIdempotencyClaim | null;
   continuation?: HandoffContinuation | null;
+  postImplementationReview?: PostImplementationReviewLink;
 }
 
 export async function chainStartInternal(
@@ -1974,7 +2112,18 @@ export async function chainStartInternal(
   if (retirementResponse) return retirementResponse;
   const drainResponse = chainStartAdmissionDrainGuard(services, input);
   if (drainResponse) return drainResponse;
-  return await startActiveChain(input, services, opts);
+  // prefer_expiring_credit: from routing until its handoff row is written, a
+  // start counts against its routed seat so parallel starts see it.
+  const creditSlot: CreditSlotHold = { reservation: null };
+  try {
+    return await startActiveChain(input, services, { ...opts, creditSlot });
+  } finally {
+    creditSlot.reservation?.release();
+  }
+}
+
+interface CreditSlotHold {
+  reservation: CreditSlotReservation | null;
 }
 
 function rejectCooledAnalyzer(
@@ -2015,24 +2164,28 @@ function chainSeatGate(
   services: Services,
   routedAgent: string,
   input: ChainStartRequestWithLongLived,
-  continuation?: HandoffContinuation | null,
+  opts?: Pick<ChainStartInternalOpts, "continuation" | "postImplementationReview">,
 ): Response | null {
   const seatResponse =
+    routedSeatScopeRefusal(services, input.inference_scope ?? null, routedAgent) ??
     scopedSeatGate(services, routedAgent, input.project_id) ??
     rejectRetiredAgent(routedAgent) ??
     enforcePermissionProfileSeatGate(services, routedAgent, input.permission_profile) ??
     rejectCooledAnalyzer(services, input, routedAgent) ??
-    continuationForRoutedAgent(continuation ?? null, routedAgent).response;
+    continuationForRoutedAgent(opts?.continuation ?? null, routedAgent).response;
   if (seatResponse) return seatResponse;
 
   // A profiled dispatch also requires at least one live worker that declared
   // enforcement at registration — otherwise the approved handoff is
   // unclaimable-by-design and starves in the queue instead of failing here.
+  // A post-implementation reviewer is only claimable by a worker that reports
+  // completion evidence, so admission counts only those workers.
   if (input.permission_profile !== undefined) {
     const profileWorkerResponse = profiledLiveWorkerGateResponse(
       services,
       input.permission_profile,
       input.project_id ?? null,
+      opts?.postImplementationReview !== undefined,
     );
     if (profileWorkerResponse) return profileWorkerResponse;
   }
@@ -2050,18 +2203,31 @@ function chainSeatGate(
   return null;
 }
 
+interface StartActiveChainOpts extends ChainStartInternalOpts {
+  creditSlot?: CreditSlotHold;
+}
+
+/** Applies the permission-profile default and inheritance; a Response refuses the start. */
+function resolveStartPermissionProfile(
+  input: ChainStartRequestWithLongLived,
+  services: Services,
+): Response | null {
+  applyPermissionProfileDefault(input);
+  applyExpiringCreditInheritance(input, services);
+  return (
+    applyParentProfileInheritance(input, services) ?? rejectUnsupportedPermissionProfile(input)
+  );
+}
+
 // eslint-disable-next-line sonarjs/cognitive-complexity -- Preserve chain-start orchestration while grandfathering its pre-existing complexity.
 async function startActiveChain(
   input: ChainStartRequestWithLongLived,
   services: Services,
-  opts?: ChainStartInternalOpts,
+  opts?: StartActiveChainOpts,
 ): Promise<Response> {
   const applyMaestroBudgetGate = opts?.applyMaestroBudgetGate ?? false;
-  applyPermissionProfileDefault(input);
-  const parentInheritanceResponse = applyParentProfileInheritance(input, services);
-  if (parentInheritanceResponse) return parentInheritanceResponse;
-  const unsupportedProfileResponse = rejectUnsupportedPermissionProfile(input);
-  if (unsupportedProfileResponse) return unsupportedProfileResponse;
+  const profileResponse = resolveStartPermissionProfile(input, services);
+  if (profileResponse) return profileResponse;
 
   const explicitProjectIdResponse = enforceExplicitProjectIdGate(input, services);
   if (explicitProjectIdResponse) return explicitProjectIdResponse;
@@ -2130,12 +2296,13 @@ async function startActiveChain(
     routingResolutionReason,
     routingDecision,
   } = routing;
+  if (opts?.creditSlot) opts.creditSlot.reservation = reserveCreditSlot(services, routedAgent);
 
   const scope = services.agentchatConfig?.agents?.find(
     (a) => a.name === routedAgent,
   )?.allowed_project_ids;
 
-  const gate = chainSeatGate(services, routedAgent, input, opts?.continuation);
+  const gate = chainSeatGate(services, routedAgent, input, opts);
   if (gate) return gate;
   const depthResponse = enforceRecursionDepthGuard(input, services);
   if (depthResponse) return depthResponse;
@@ -2275,7 +2442,7 @@ async function startActiveChain(
   const handoffMessage = autoRecall.handoffMessage;
   const { recalled_memory_ids, recalled_memories, recalled_query } = autoRecall;
 
-  persistChainStart({
+  const persisted = persistChainStart({
     services,
     input,
     user_prompt_event_id,
@@ -2297,7 +2464,9 @@ async function startActiveChain(
     recalled_query,
     branchName,
     ...persistStartOpts(opts, routedAgent),
+    postImplementationReview: opts?.postImplementationReview,
   });
+  if (!persisted) return postImplementationReviewUnavailable();
 
   maybeScheduleCapsuleShadow(services, input, projectRegistryEntries, handoff_id, autoRecall);
 
@@ -2901,9 +3070,14 @@ function chainAgentHealth(
 
 export function chainsListAgentsRoute(_req: Request, services: Services): Response {
   const unroutable = chainUnroutableSeats(services);
+  const classifications = chainAgentClassifications(services);
   const agents = (services.agentRegistry ?? []).map((name) => {
     const health = chainAgentHealth(services, name, unroutable);
-    return health === undefined ? { name } : { name, health };
+    return {
+      name,
+      ...(health === undefined ? {} : { health }),
+      ...classifications.get(name),
+    };
   });
   return json({ agents });
 }

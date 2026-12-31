@@ -95,6 +95,7 @@ import { registerExecutor, unregisterExecutor } from "../src/worker/executor-reg
 import { emitHeartbeat } from "../src/worker/heartbeat-emit.js";
 import { startHeartbeatLoop } from "../src/worker/heartbeat-loop.js";
 import { workerInjectRoute } from "../src/worker/inject-route.js";
+import { createHandoffLeaseRecords } from "../src/worker/isolation-event-emit.js";
 import { setupWorkerJobResources } from "../src/worker/job-resources.js";
 import { createMergeReconciler, type MergeResult } from "../src/worker/merge-reconciler.js";
 import { loadNotificationConfig } from "../src/worker/notification-config.js";
@@ -117,6 +118,7 @@ import { resolveDispatchCwdWithReload } from "../src/worker/project-cwd.js";
 import { WorkerProjectRegistry } from "../src/worker/project-registry.js";
 import { RecallEnricher } from "../src/worker/recall-enricher.js";
 import { createAgentchatWorkerRemoteHeavy } from "../src/worker/remote-heavy-wiring.js";
+import { createLeaseRecordSupport } from "../src/worker/sandbox-lease-record.js";
 import {
   resolveScratchDispatch,
   type ScratchDispatchResolution,
@@ -261,6 +263,7 @@ const workerMetadata = {
   // Scratch-worktree dispatches (P6 review lane): the claim gate refuses
   // cwd_override rows to workers that never declared this.
   supports_scratch_worktrees: true,
+  supports_completion_evidence: true,
   // This build implements the delegated sensitive-read gate (read_policy
   // seats): worktree isolation, git-metadata write fence, and the calibrated
   // content scanner. The daemon claim gate keeps read_policy seats away from
@@ -661,7 +664,9 @@ async function tryAutoRetrySilentFailure(
     //  - activeBiases honors operator usage-steering excludes so the retry does
     //    not bypass a steer the first-pass route obeyed.
     // Both degrade open: an empty registry/bias set just relaxes the guard.
-    const { validAgents, agentProviders, agentAdapters } = buildRetryRoutingMaps(config.agents);
+    const { validAgents, agentProviders, agentAdapters, localSeats } = buildRetryRoutingMaps(
+      config.agents,
+    );
     let activeBiases: RoutingBiasLike[] = [];
     try {
       activeBiases = await client.listRoutingBiases();
@@ -680,6 +685,9 @@ async function tryAutoRetrySilentFailure(
       agentProviders,
       agentAdapters,
       activeBiases,
+      // A local_only chain retries only on a local seat, or not at all.
+      inferenceScope: failedHandoff.inference_scope ?? null,
+      localSeats,
     });
   } catch (err) {
     log.warn(
@@ -690,7 +698,11 @@ async function tryAutoRetrySilentFailure(
   }
   if (!nextAgent) {
     log.warn(
-      { handoff_id: failedHandoff.handoff_id, failed_agent: failedHandoff.to_agent },
+      {
+        handoff_id: failedHandoff.handoff_id,
+        failed_agent: failedHandoff.to_agent,
+        ...(failedHandoff.inference_scope === "local_only" ? { reason: "no_local_seat" } : {}),
+      },
       "silent-failure retry: no eligible alternate agent found in agent_rank",
     );
     return;
@@ -710,6 +722,7 @@ async function tryAutoRetrySilentFailure(
       chain_max_hops: failedHandoff.chain_max_hops ?? null,
       message: failedHandoff.message,
       next_agent: nextAgent,
+      inference_scope: failedHandoff.inference_scope ?? null,
     });
     if (retryPayload === null) {
       console.error(
@@ -1096,8 +1109,20 @@ const thoughtAnalyzerDeps: ThoughtAnalyzerDeps = {
   },
 };
 
+// Lease records live in the worker's own state directory, never in a dispatch worktree.
+const leaseRecordsForHandoff = createHandoffLeaseRecords({
+  dir: join(storageRoot, "sandbox-lease-records", workerId),
+  supports: createLeaseRecordSupport(),
+  workerId,
+  post: (events) => client.postDispatchEvents(events),
+  onWarn: () => {
+    log.warn({ event: "sandbox_lease.event_post_failed" }, "lease event post failed");
+  },
+});
+
 const workerRemoteHeavy = createAgentchatWorkerRemoteHeavy(() => config.heavy_jobs, {
   log,
+  leaseRecordsForHandoff,
   channel: {
     available: (signal) => client.probeShadowPairs(workerId, signal),
     record: (pair, signal) => client.postShadowPair(workerId, pair, signal),
@@ -1235,6 +1260,7 @@ function buildDispatchExecutor(
         heavyJobGate: jobResources.heavyStageGate,
         remoteHeavy: workerRemoteHeavy.terminalConfig,
         remoteShadow: workerRemoteHeavy.shadow,
+        leaseRecordsForHandoff,
       },
     ),
   );

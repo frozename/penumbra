@@ -1,0 +1,15 @@
+shadow soak eligibility
+window: 2026-01-05T00:00:00Z to 2026-01-11T23:59:59Z
+shadow leases compared: 200
+criteria:
+  soak window: 6.99 days (minimum 7.00 days) FAIL
+  containment failures: 1 (maximum 0) FAIL
+  unexplained lease retirements: 1 (maximum 0) FAIL
+  host match: 199 of 200 (99.50%, minimum 99.00%) PASS
+mismatches: 1 (0 unexplained)
+  lease-0007 at 2026-01-05T08:00:00Z: exit host 0 shadow none, digest differs, explained: shadow lease timed out while the host check finished
+lease retirements: 1 (1 unexplained)
+  lease-0031 at 2026-01-06T12:00:00Z: slot reset failed, unexplained
+containment failures: 1
+  lease-0050 at 2026-01-07T18:30:00Z: disk-fill workload wrote past its quota
+verdict: NOT ELIGIBLE (3 of 4 criteria failed)

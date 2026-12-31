@@ -217,6 +217,8 @@ test("a deadline during the diff returns the snapshot head, branch and dirty fla
       branch_name: handle.branchName,
       dirty: true,
       base_ref: "main",
+      base_sha: gitOutput(harness, harness.repoRoot, ["rev-parse", "main"]).trim(),
+      merge_base_sha: gitOutput(harness, harness.repoRoot, ["rev-parse", "main"]).trim(),
       base_scope: "task",
       base_fallback: false,
       base_attempted_ref: "main",
@@ -272,6 +274,8 @@ test("a deadline during the diff after a base fallback returns the fallback fiel
       branch_name: handle.branchName,
       dirty: false,
       base_ref: "main",
+      base_sha: gitOutput(harness, harness.repoRoot, ["rev-parse", "main"]).trim(),
+      merge_base_sha: gitOutput(harness, harness.repoRoot, ["rev-parse", "main"]).trim(),
       base_scope: "fallback",
       base_fallback: true,
       base_attempted_ref: "feature/base",
@@ -308,6 +312,59 @@ test("a deadline while falling back to main returns partial data without base fi
   }
 });
 
+test("a deadline after a non-main base resolved returns that base's revision as partial base_sha", async () => {
+  const harness = createWorktreeInspectionHarness();
+  try {
+    gitOutput(harness, harness.repoRoot, ["checkout", "-b", "feature/base"]);
+    writeFileSync(join(harness.repoRoot, "feature-only.txt"), "feature only\n");
+    gitOutput(harness, harness.repoRoot, ["add", "feature-only.txt"]);
+    gitOutput(harness, harness.repoRoot, ["commit", "-m", "feature only"]);
+    gitOutput(harness, harness.repoRoot, ["checkout", "main"]);
+    const handle = await createInspectionWorktree(harness, { branchBase: "feature/base" });
+    const featureBase = gitOutput(harness, harness.repoRoot, ["rev-parse", "feature/base"]).trim();
+    expect(featureBase).not.toBe(
+      gitOutput(harness, harness.repoRoot, ["rev-parse", "main"]).trim(),
+    );
+
+    const afterBase = await inspectWorktreeForHandoff(harness.services, handle.handoffId, {
+      expectedProjectId: "project-a",
+      runGit: killOnMatch(harness, "diff"),
+    });
+    expect(afterBase.ok).toBe(false);
+    if (afterBase.ok) throw new Error("expected inspection failure");
+    expect(afterBase.partial).toMatchObject({
+      base_ref: "feature/base",
+      base_sha: featureBase,
+      merge_base_sha: featureBase,
+      base_scope: "task",
+      base_fallback: false,
+      base_attempted_ref: "feature/base",
+      base_fallback_reason: null,
+    });
+
+    const duringBase = await inspectWorktreeForHandoff(harness.services, handle.handoffId, {
+      expectedProjectId: "project-a",
+      runGit: killOnMatch(harness, "--verify"),
+    });
+    expect(duringBase.ok).toBe(false);
+    if (duringBase.ok) throw new Error("expected inspection failure");
+    expect(duringBase.partial).toBeDefined();
+    for (const field of [
+      "base_ref",
+      "base_sha",
+      "merge_base_sha",
+      "base_scope",
+      "base_fallback",
+      "base_attempted_ref",
+      "base_fallback_reason",
+    ]) {
+      expect(duringBase.partial).not.toHaveProperty(field);
+    }
+  } finally {
+    harness.cleanup();
+  }
+});
+
 test("a deadline during the recheck still returns the first snapshot as partial data", async () => {
   const harness = createWorktreeInspectionHarness();
   try {
@@ -327,6 +384,8 @@ test("a deadline during the recheck still returns the first snapshot as partial 
       branch_name: handle.branchName,
       dirty: false,
       base_ref: "main",
+      base_sha: gitOutput(harness, harness.repoRoot, ["rev-parse", "main"]).trim(),
+      merge_base_sha: gitOutput(harness, harness.repoRoot, ["rev-parse", "main"]).trim(),
       base_scope: "task",
       base_fallback: false,
       base_attempted_ref: "main",
@@ -403,6 +462,8 @@ test("the inspect route returns the partial data in its 500 error body", async (
       branch_name: handle.branchName,
       dirty: false,
       base_ref: "main",
+      base_sha: gitOutput(harness, harness.repoRoot, ["rev-parse", "main"]).trim(),
+      merge_base_sha: gitOutput(harness, harness.repoRoot, ["rev-parse", "main"]).trim(),
       base_scope: "task",
       base_fallback: false,
       base_attempted_ref: "main",

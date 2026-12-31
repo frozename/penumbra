@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "label": "before-cutover",
+  "workloads": [
+    {
+      "workload": "check-standard/test",
+      "runs": 400,
+      "errors": 2,
+      "windowSeconds": 3600,
+      "latencyP50Ms": 1200,
+      "latencyP90Ms": 2100
+    },
+    {
+      "workload": "check-standard/lint",
+      "runs": 120,
+      "errors": 0,
+      "windowSeconds": 3600,
+      "latencyP50Ms": 800,
+      "latencyP90Ms": 1500
+    }
+  ]
+}

@@ -79,7 +79,14 @@ Idempotency-Key: <optional, see PENUMBRA_START_IDEMPOTENCY>
   chain start key namespace. The request hash covers the conversation id as
   well as the body. A replay answers `200` with the original body and
   `"idempotent": true`. The same key on `POST /chains/start`, or on this route
-  for another conversation, answers `409 idempotency_key_reuse`.
+  for another conversation, answers `409 idempotency_key_reuse`. When the
+  daemon stopped before it stored the response, the replay is rebuilt from
+  the new handoff: its `continuation` from the turn's `dispatch.continuation`
+  event and the handoff's `branch_base`. Dispatch-events retention never
+  prunes that event, so the rebuild is complete for as long as the key
+  exists. Only a turn whose event was pruned before that exemption (by an
+  older daemon) is rebuilt without `continuation`; the daemon then logs
+  `start_idempotency.replay_without_continuation`.
 
 ### The plan
 
@@ -114,7 +121,9 @@ out on its own: the rest of the batch is recorded, the answer is `200` with
 daemon logs `dispatch_events.session_start_refused`.
 
 Dispatch events are pruned after `PENUMBRA_DISPATCH_EVENTS_RETENTION_DAYS`
-(14 by default). A conversation whose last turn is older than that has no
+(14 by default). The `dispatch.continuation` plan is exempt: the daemon writes
+one per follow-up turn and the worker reads it off the handoff whenever the
+turn is claimed. A conversation whose last turn is older than the window has no
 recorded session and replays (`no_agent_session`). The landing evidence ages
 out too: worktree-gc's `worktree.gc` event with the dispatch events, and the
 `dispatch.landed` event with the t0 events of an ended session
@@ -165,7 +174,7 @@ instead of running without them.
 | Value | Behaviour |
 | --- | --- |
 | `0` or unset (default) | The route answers `404` like an unknown route. Nothing is recorded, and `acp.session.start` posts are not bound to the holding worker. Rows created while the flag was on still present their `continuation`, and workers still honour it. |
-| `1` | The route, the session-start binding and `features.chain_continue: true`. |
+| `1` | The route, the session-start binding and `features.chain_continue: true`; with `PENUMBRA_CONTRACT_HANDSHAKE=1`, `/health` also lists `chain_continue` in `contract.features` (`docs/operations/contract-handshake.md`). |
 
 Use exactly `0` or `1`. The env registry rejects any other value wherever a
 process parses its environment through it. The daemon setting reads anything

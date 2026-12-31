@@ -11,7 +11,7 @@ heavy_jobs:
   remote:
     enabled: true
     backend: testhost
-    command: ["/usr/bin/python3", "-I", "/Volumes/AI-DATA/maestro/scripts/testhost/testhost-run"]
+    command: ["/usr/bin/python3", "-I", "<operator scripts dir>/testhost/testhost-run"]
     terminals: true
     reconciler: true
     deadline_slack_s: 420
@@ -25,11 +25,11 @@ Defaults: `enabled: false`, `backend: testhost`, `terminals: true`, `reconciler:
 
 Terminal commands route only when they are a single safe `test`, `typecheck`, or `lint` command, are not backgrounded, run inside the worktree, require no unforwarded environment override, and `bun` resolves in the sandbox environment. Shell strings are eligible only when they contain no shell expansion, quoting, redirection, globbing, or control operators.
 
-Decision DEC-6 scopes the routing by backend: with `backend: llamactl` the project-build typecheck (`tsc -b` / `tsc --build`, including `bun tsc -b` and shell-wrapped forms) stays on the local heavy path with fallback reason `tsc_build_local` — only typecheck-without-emit, test and lint route to the cell client. The `testhost` backend still sends `bun tsc -b` to the runner first, where it correctly defers (`tsc_build_emits`).
+Decision DEC-6 scopes terminal routing by backend: with `backend: llamactl` a terminal's project-build typecheck (`tsc -b` / `tsc --build`, including `bun tsc -b` and shell-wrapped forms) stays on the local heavy path with fallback reason `tsc_build_local` — only typecheck-without-emit, test and lint route to the cell client. The `testhost` backend still sends `bun tsc -b` to the runner first, where it correctly defers (`tsc_build_emits`). The merge reconciler's remote path applies the same guard: under `llamactl` its typecheck-stage `bun tsc -b` (shell-wrapped forms included) stays on the local heavy path and logs fallback reason `tsc_build_local`, while its tests stage still routes to the cell client. The reconciler guard fails closed: a reconciler runner sends project builds remotely only under `testhost` or `shadow`, so a runner with any other or missing backend keeps them local.
 
 For heavy-command classification, `bun` or `npm` followed directly by `tsc`, `eslint`, `vitest`, `jest`, or `vue-tsc` is treated the same as invoking that tool directly. This intentional broadening is part of the remote-heavy integration: it lets the reconciler's `bun tsc -b` reach the testhost runner first (where it correctly defers because build mode emits) and otherwise keeps those forms inside the local heavy-job gate.
 
-The merge reconciler routes branch-scoped `bun test` commands in the tests stage. The typecheck stage still runs locally in practice because its `bun tsc -b` invocation is a build-mode command and `testhost-run` correctly defers `tsc_build_emits`; do not add `--noEmit` to that invocation. The merge-base baseline, isolated install, root test-shard gate script, git operations, rebase, and PR stages stay local.
+The merge reconciler routes branch-scoped `bun test` commands in the tests stage. With the `testhost` and `shadow` backends, the typecheck stage still runs locally in practice because its `bun tsc -b` invocation is a build-mode command and `testhost-run` correctly defers `tsc_build_emits`; do not add `--noEmit` to that invocation. Under `llamactl` the `tsc_build_local` guard keeps that stage local instead (see above), and the tests stage still routes remotely. The merge-base baseline, isolated install, root test-shard gate script, git operations, rebase, and PR stages stay local.
 
 ## Fallback and final results
 
@@ -98,6 +98,17 @@ Two hardening changes are not gated on the requirement:
 
 The feature is additive and off by default. With default config and no requirement set, heavy-command routing behaves exactly as before. To revert behaviour without reverting code, leave `isolation_requirement` unset and `on_refusal` at `local`. Reverting the feature's commits is safe: no schema migration was added, and older daemons ignore the extra dispatch-event kinds (`sandbox.refused`, `sandbox.blocked`, `dispatch.isolation_requirement`) left in storage. One exception: the offline evals ingest script parses dispatch-event kinds strictly and rejects those rows after a code rollback, as it already does for some existing source values. Exclude those kinds from its query before running it on a rolled-back install.
 
+## Lease identity events
+
+Under `backend: llamactl`, the worker reports which sandbox lease each heavy command used. It does this for agent terminal commands and for the merge reconciler's remote runs. Nothing changes under `testhost` or `shadow`, and the shadow leg's cell run is not covered.
+
+- Each `<sandbox_command> run` gets `--lease-record <file>`, placed right after `run`. The file is a fresh `<uuid>.json` in `<storage root>/sandbox-lease-records/<worker id>/` (mode `0700`), so it is never inside a dispatch worktree. If that directory resolves inside the worktree, or cannot be created, the command runs without the option.
+- After the command exits, the worker reads the file once, removes it, and posts the record's events in one batch. Each lease posts `sandbox.lease_acquired` (`lease_id`, `node`, `class`, `flavour`, `expires_at` in epoch seconds) and then `sandbox.lease_released` (`lease_id`, `outcome`: `released`, `expired` or `preempted`, and `rc` when llamactl reported one).
+- Nothing is ever taken from the command's stdout or stderr. Those carry the child's own output, so a `LEASE` line printed by the child produces no event. Posts nothing, and leaves the command's own result unchanged: a missing or unreadable record, one that is not a regular file, one over 64 KiB, one that is not JSON, or one that is not exactly `{v: 1, leases: [...]}` with 1 to 16 strict entries. A platform then reads that attempt's lease as unknown.
+- The daemon accepts the two kinds only from the credential of the worker holding the handoff, as it does for the other `sandbox.*` events, and refuses a batch whose lease payload has a missing, extra, overlong or mistyped field (`400 invalid_payload`). `/health` reports `features.sandbox_lease_events: true`, and the contract handshake lists `sandbox_lease_events`.
+- **Older llamactl.** Before it passes the option, the worker runs `<sandbox_command> --help` once per configured command and `PATH`, and passes the option only if the `sandbox run` usage names `--lease-record`. An older llamactl's usage does not, so its commands run exactly as before and post no lease events. The answer is kept for the worker's lifetime. A probe that fails to start or times out (10 s) is not kept. After upgrading llamactl, restart the worker so it asks again.
+- Rollback: revert the commits. The option is not configurable. Lease events already stored stay readable as ordinary dispatch events. An older daemon refuses the whole batch that carries them (`400 invalid_payload`, unknown kind); the worker logs `sandbox_lease.event_post_failed` and the command's result is unaffected.
+
 ## Backgrounded commands
 
 `nohup` and background `&` heavy commands are never routed remotely. Without `setsid`, Penumbra keeps the local heavy gate held after the shell exits until the background process group is empty, bounded by the terminal timeout. A `setsid` heavy command is refused before spawning because it escapes process-group tracking and therefore the heavy-job gate.
@@ -110,11 +121,62 @@ The worker sends pair evidence over authenticated worker telemetry. Only the dae
 
 Pair rows distinguish local skip reasons from protocol deferrals and flag truncated output. Cache-hit evidence requires a column-zero stderr line of the form `testhost-run: CACHE_HIT 0|1` or `llamactl sandbox: CACHE_HIT 0|1`. If bounded retries cannot deliver a pair, the worker counts and logs the drop. The daemon prunes pairs older than `PENUMBRA_SHADOW_PAIRS_RETENTION_DAYS` (default 30).
 
+The offline baseline comparison and the eligibility check for the shadow soak before the cell cutover are described in [shadow-soak.md](../shadow-soak.md). The cutover itself is described in [Cutover to the cell executor](#cutover-to-the-cell-executor).
+
 Instant kill switches:
 
-- create `~/.penumbra/remote-heavy.disabled` or `/Volumes/AI-DATA/maestro/scripts/testhost/DISABLED`;
+- create `~/.penumbra/remote-heavy.disabled` or `<operator scripts dir>/testhost/DISABLED`;
 - set `PENUMBRA_REMOTE_HEAVY=0` or `TESTHOST_DISABLE=1` in the worker environment.
 
 All cause testhost-run to defer and Penumbra to fall back locally. For a configuration rollback, set `heavy_jobs.remote.enabled: false` and reload the daemon config so the worker receives `agentchat_reload`.
 
 Local fallback relies on `HeavyJobLock` finding `flock(1)`. On the mini it is `/opt/homebrew/bin/flock`; the worker PATH must include `/opt/homebrew/bin`. Otherwise Penumbra can fall back to the SQLite lease, which does not exclude testhost-run's `fcntl` lock on the same `heavy-job.lock`.
+
+## Cutover to the cell executor
+
+The cutover moves remote heavy checks from the testhost runner to the cell sandbox client. It is a configuration change on the operator host: `heavy_jobs.remote.backend` goes from `shadow` to `llamactl`. Terminal test, lint and typecheck-without-emit checks and the merge reconciler's tests stage move to the cell; project-build typechecks, including the reconciler's typecheck stage, stay local with `tsc_build_local`. The worker must run a build that includes the reconciler `tsc_build_local` guard (#769); on an older build, also set `heavy_jobs.remote.reconciler: false` so merge reconciles stay local. No other code changes are needed, and merging this page changes nothing. Run it only in a scheduled maintenance window, after the shadow soak has closed and the owner has signed it off.
+
+### Preconditions
+
+All of these must hold for the same soak window:
+
+1. The schema 49 to 50 cutover in [schema-49-cutover.md](schema-49-cutover.md#schema-49-to-50-cutover) is complete, so the daemon has stored shadow pairs for the whole window.
+2. `penumbra heavy-jobs shadow-report --strict --repo NAME [--repo NAME ...] --since UTC --until UTC --gufo-json FILE` exits 0 for every required repository. See [shadow-report.md](../shadow-report.md).
+3. `bun scripts/shadow-soak/baseline-compare.ts --before before.json --during soak.json --thresholds thresholds.json` exits 0. See [shadow-soak.md](../shadow-soak.md).
+4. `bun scripts/shadow-soak/eligibility.ts --annotations soak.jsonl` exits 0 (`ELIGIBLE for owner sign-off`), and the owner has signed the soak off. Eligibility alone is not acceptance.
+
+If any of these fails, do not cut over. Keep `backend: shadow` and record the result with the private soak record.
+
+### Switch
+
+1. Back up `agents.yaml`.
+2. In `heavy_jobs.remote`, change `backend: shadow` to `backend: llamactl`. Keep `sandbox_command` as it was during the soak. The `command` and `shadow_*` keys are ignored under `llamactl`; leaving them in place makes rollback a one-line change.
+
+   Leave `reconciler` as it was during the soak (the default is `true`). Under `llamactl` the reconciler's tests stage runs on the cell, and its typecheck stage keeps `bun tsc -b <packages>` on the local heavy path with fallback reason `tsc_build_local`, as terminal project builds do. DEC-6 keeps project builds local at the first cutover. The soak never exercised this command class on the cell either: the shadow leg skips it with `tsc_build_local`. `shard_pilot` does not resolve under `llamactl`, so the tests stage runs unsharded. To keep every reconcile stage local instead, tests included, set `reconciler: false`; that is required on a worker build without the reconciler guard.
+
+   ```yaml
+   heavy_jobs:
+     remote:
+       enabled: true
+       backend: llamactl
+       command: ["/usr/bin/python3", "-I", "<operator scripts dir>/testhost/testhost-run"]
+       sandbox_command: ["/usr/local/bin/llamactl", "sandbox"]
+       terminals: true
+       reconciler: true
+   ```
+
+3. Leave `on_refusal` unset (`local`), so a refusal or deferral still falls back to the local heavy path. The exception is handoffs with `isolation_requirement: t1_required`: they never fall back to the host, and they block with `sandbox.blocked` when no T1 lease is available. After the switch a `llamactl` lease can satisfy them. See [Isolation requirements (t1)](#isolation-requirements-t1).
+4. Reload the daemon config. The worker picks the change up on its normal reload path and applies it to new checks. Checks already running finish on the backend they started with.
+
+### Verify
+
+- Each remote check logs `remote heavy execution (mode=llamactl, executor=cell)`, and `terminal.exited` records carry `executor: cell`.
+- Terminal project-build typechecks (`tsc -b`) stay local with fallback reason `tsc_build_local`, except for `t1_required` handoffs, which block with `no_build_class_offered` (see the t1 section). Terminal test, lint and typecheck without emit run on the cell.
+- A merge reconcile's typecheck stage runs `bun tsc -b` locally and logs `remote heavy check did not run; falling back to local execution` with `stage: typecheck` and reason `tsc_build_local`. No remote execution carries a `penumbra:reconcile:<id>:typecheck` tag; if one appears, the worker build lacks the reconciler guard: roll back, or set `reconciler: false` and reload. The tests stage runs on the cell under `penumbra:reconcile:<id>:tests`. With `reconciler: false`, no remote execution carries any `penumbra:reconcile:` tag.
+- `t1_required` handoffs behave as described in [Isolation requirements (t1)](#isolation-requirements-t1): a `llamactl` lease now satisfies them, so their terminal heavy commands stop blocking with `no_t1_backend`, and they still never fall back to the host.
+- No new `:shadow` audit tags or `shadow_pairs` rows appear, because shadow comparisons run only under `backend: shadow`.
+- Deferrals fall back locally with a `defer:<reason>` fallback reason. A sustained rise in deferrals or local fallbacks is a reason to roll back.
+
+### Rollback
+
+Set `backend: shadow` again (testhost stays authoritative and comparisons resume) or `backend: testhost`, restore the `reconciler` value from before the cutover if you changed it (the `agents.yaml` backup from the Switch step holds it), and reload the daemon config. Under `testhost` or `shadow` the reconciler's typecheck stage goes back to the runner, where `bun tsc -b` defers `tsc_build_emits`, and its tests stage goes back to the testhost client. Note that `reconciler: true` with a backend other than `llamactl` also re-enables `shard_pilot` resolution. For a full stop, set `heavy_jobs.remote.enabled: false` and reload. These changes apply to new checks without a restart. No schema or stored state changes with the cutover, so nothing else needs undoing.

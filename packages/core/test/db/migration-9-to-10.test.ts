@@ -117,6 +117,7 @@ test("migration applies cleanly to a v14 db", () => {
     "attribution_run",
     "idempotency_key",
     "idempotency_request_hash",
+    "expiring_credit",
   ]);
   expect(columnNames(db, "task_events")).toEqual([
     "id",

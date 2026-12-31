@@ -31,7 +31,7 @@ The current authoritative recommendation is [system-one-judge-recommendation.md]
 | Item | Location / state |
 | --- | --- |
 | Repository | `frozename/penumbra` |
-| Working checkout | `/Users/aimastermind/work/penumbra-system-one-judges` |
+| Working checkout | `~/work/penumbra-system-one-judges` |
 | Branch | `codex/system-one-judge-evaluation` |
 | PR | [#613 — Evaluate self-hosted judges and add bounded local shadow support](https://github.com/frozename/penumbra/pull/613) |
 | PR verification during handoff preparation | Open, draft, unmerged; research head `6385db78c` before this handoff document |
@@ -267,7 +267,7 @@ The initial grouped-query benchmark changed populated queries from 3.2–7.1 sec
 | --- | --- |
 | Managed LaunchAgent | `gui/501/dev.penumbra.local-judges`; `~/Library/LaunchAgents/dev.penumbra.local-judges.plist` |
 | Agent roster | `~/.config/penumbra/agents.yaml`; contains sensitive configuration, do not dump it |
-| Actual llamactl registry | `/Users/aimastermind/DevStorage/config`, current `llamactl/v1` active-context node format; resolve through `DEV_STORAGE` / `LLAMACTL_CONFIG`, not a guessed legacy path |
+| Actual llamactl registry | `$DEV_STORAGE/config`, current `llamactl/v1` active-context node format; resolve through `DEV_STORAGE` / `LLAMACTL_CONFIG`, not a guessed legacy path |
 | Native runtime source | llama.cpp `2cbe0ec429b849a88664e0f62388fc92a5abd699`, HTTP-only Metal build, OpenSSL disabled |
 | Active runtime executable | `~/.local/share/penumbra/inference/system-one-llama/2cbe0ec-http-only/bin/llama-server` |
 | Executable SHA-256 | `a9990314838bafcbaa2601c41a375eb764489084ff2469b0770a7d47a33da104` |
@@ -324,13 +324,13 @@ Public machine-readable artifacts live under `docs/benchmarks/results/system-one
 Existing private roots found during handoff preparation:
 
 ```text
-/Volumes/AI-DATA/maestro/bench/system-one-judges-20261111
-/Volumes/AI-DATA/maestro/bench/system-one-judges-20261113-generation
-/Volumes/AI-DATA/maestro/bench/system-one-judges-20261113-source-input
-/Volumes/AI-DATA/maestro/bench/system-one-judges-20261113-span-selection
-/Volumes/AI-DATA/maestro/bench/system-one-judges-20261113-granite-q4
-/Volumes/AI-DATA/maestro/bench/system-one-judges-20261113-rewriter-validation
-/Volumes/AI-DATA/maestro/bench/system-one-judges-20261113-routing-repair
+<private bench dir>/system-one-judges-20261111
+<private bench dir>/system-one-judges-20261113-generation
+<private bench dir>/system-one-judges-20261113-source-input
+<private bench dir>/system-one-judges-20261113-span-selection
+<private bench dir>/system-one-judges-20261113-granite-q4
+<private bench dir>/system-one-judges-20261113-rewriter-validation
+<private bench dir>/system-one-judges-20261113-routing-repair
 ```
 
 NPU machine-specific locations and older nested private paths are recorded by their runners/manifests. Do not infer absence from a different directory layout. A 35 MB P4 snapshot is a scoped export, **not a complete DB backup**; an attempted multi-GB full backup timed out and was not completed.
@@ -383,4 +383,4 @@ Practical priorities remain: **mini Q8 on demand for availability; Nano Q8 as th
 
 ## 14. Copy-paste continuation brief
 
-> Continue the self-hosted judge investigation in `/Users/aimastermind/work/penumbra-system-one-judges`, branch `codex/system-one-judge-evaluation`, draft PR #613. Read this handoff, the latest recommendation and the report for the specific workload. Research snapshot is `6385db78c`; source CI is `ccccb49f8` (7 gates passed, 16,789 passing executions including repeats). Preserve on-demand mini Q8 (~249 MiB warmed idle), existing Jev authority and all Kapitsa/Gufo services. No tested specialist/generator is accepted for production. Latest repaired Q8 rewriter has five critical query pairs versus four old-policy pairs and safe enriched yield 2/16 versus 3/16, so no new rewriter shadow/catalog activation. Runtime state and PIDs are November 13 snapshots: inspect current state read-only before acting. All published corpora are now DEV/regression; any new acceptance study needs a fresh family-separated cohort and independent AI source review. Reuse existing tools, hold the heavy-job lock, preserve aborted runs and private-text permissions, and do not change thresholds on TEST. Branch schema 49 is not the last observed live schema 47; plan idle index/migration and compatible rollback before any source cutover. Work autonomously within these boundaries, and do not turn operational improvements into unsupported quality or authority claims.
+> Continue the self-hosted judge investigation in `~/work/penumbra-system-one-judges`, branch `codex/system-one-judge-evaluation`, draft PR #613. Read this handoff, the latest recommendation and the report for the specific workload. Research snapshot is `6385db78c`; source CI is `ccccb49f8` (7 gates passed, 16,789 passing executions including repeats). Preserve on-demand mini Q8 (~249 MiB warmed idle), existing Jev authority and all Kapitsa/Gufo services. No tested specialist/generator is accepted for production. Latest repaired Q8 rewriter has five critical query pairs versus four old-policy pairs and safe enriched yield 2/16 versus 3/16, so no new rewriter shadow/catalog activation. Runtime state and PIDs are November 13 snapshots: inspect current state read-only before acting. All published corpora are now DEV/regression; any new acceptance study needs a fresh family-separated cohort and independent AI source review. Reuse existing tools, hold the heavy-job lock, preserve aborted runs and private-text permissions, and do not change thresholds on TEST. Branch schema 49 is not the last observed live schema 47; plan idle index/migration and compatible rollback before any source cutover. Work autonomously within these boundaries, and do not turn operational improvements into unsupported quality or authority claims.

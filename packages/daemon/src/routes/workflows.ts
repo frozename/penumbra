@@ -46,6 +46,8 @@ import { json } from "./_helpers.js";
 import { admissionDrainGuard } from "./admission-drain.js";
 import { chainStartFromInput } from "./chains.js";
 import { conversationsCancelRoute } from "./conversations.js";
+import { withAmbientExpiringCredit } from "./expiring-credit-withhold.js";
+import { inferenceScopeOf, withAmbientInferenceScope } from "./inference-scope.js";
 import {
   ambientHandoffIdFromRequest,
   ambientStarterRequirement,
@@ -906,7 +908,16 @@ function buildDaemonTsWorkflowCtx(opts: WorkflowExecOpts): DaemonWorkflowCtx {
   const chainStart = (input: ChainStartRequest): Promise<Response> | Response =>
     chainStartFromInput(
       {
-        ...withAmbientIsolationRequirement(input, opts.ambientIsolationRequirement ?? null),
+        ...withAmbientInferenceScope(
+          withAmbientExpiringCredit(
+            withAmbientIsolationRequirement(input, opts.ambientIsolationRequirement ?? null),
+            opts.services,
+            opts.ambientHandoffId,
+          ),
+          opts.ambientHandoffId === undefined
+            ? null
+            : inferenceScopeOf(opts.services, opts.ambientHandoffId),
+        ),
         workflow_run_id: opts.workflowRunId ?? undefined,
       },
       opts.services,

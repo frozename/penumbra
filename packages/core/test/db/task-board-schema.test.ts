@@ -80,6 +80,7 @@ test("applySchema creates task board tables and indexes", () => {
     "attribution_run",
     "idempotency_key",
     "idempotency_request_hash",
+    "expiring_credit",
   ]);
   expect(tasksCols.map((col) => col.type)).toEqual([
     "TEXT",
@@ -112,6 +113,7 @@ test("applySchema creates task board tables and indexes", () => {
     "TEXT",
     "TEXT",
     "INTEGER",
+    "TEXT",
     "TEXT",
     "TEXT",
     "TEXT",

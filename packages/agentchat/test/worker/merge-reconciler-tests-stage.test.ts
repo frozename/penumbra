@@ -1349,6 +1349,7 @@ test("RED branch reports a resource error when lazy baseline admission is denied
     ...deps,
     heavyStageGate: { enter },
     remoteHeavyRunner: () => ({
+      backend: "testhost",
       run: ({ jobClass }): Promise<RemoteHeavyRunResult> => {
         const isTest = jobClass === "test";
         return Promise.resolve({

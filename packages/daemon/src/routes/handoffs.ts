@@ -1,4 +1,13 @@
-import { HandoffFailRequestSchema, type IsolationRequirement } from "@penumbra/api-contract";
+import {
+  COMPLETION_EVIDENCE_EVENT,
+  type ExpiringCredit,
+  type HandoffCompletionEvidence,
+  HandoffCompletionEvidenceSchema,
+  HandoffFailRequestSchema,
+  type InferenceScope,
+  type IsolationRequirement,
+  POST_IMPLEMENTATION_REVIEW_RESOLVER,
+} from "@penumbra/api-contract";
 import {
   agentEnforcesPermissionProfile,
   ApproveHandoffRequestSchema,
@@ -38,7 +47,14 @@ import { workerHeartbeatStaleMs } from "../worker-heartbeat-stale.js";
 import { json } from "./_helpers.js";
 import { admissionDrainGuardUnlessContinuation } from "./admission-drain.js";
 import { enforceRecursionDepthGuard, getNearestAgents } from "./chains.js";
+import { resolveHandoffExpiringCredit, withheldCreditReason } from "./expiring-credit-withhold.js";
 import { claimCancelRequestedResponse, completeCancelFallback } from "./handoffs-cancel.js";
+import {
+  hopInferenceScope,
+  localSeatsOnly,
+  recordInferenceScope,
+  routedSeatScopeRefusal,
+} from "./inference-scope.js";
 import {
   ambientStarterRequirement,
   type IsolationRequirementResolution,
@@ -538,6 +554,7 @@ function resolveCreateRoute(
   },
   effectiveProfile: PermissionProfile | null,
   services: Services,
+  expiringCredit: ExpiringCredit | null = null,
 ): { route: ReturnType<typeof resolveSingleRoute> | null; response: Response | null } {
   try {
     const route = input.to_role
@@ -553,6 +570,7 @@ function resolveCreateRoute(
             ? undefined
             : { permission_profile: effectiveProfile, projectId: input.project_id ?? undefined },
           input.project_id ?? undefined,
+          withheldCreditReason(expiringCredit),
         )
       : null;
     return { route, response: null };
@@ -595,6 +613,29 @@ function resolveCreateRoute(
     }
     throw err;
   }
+}
+
+// A local_only hop routes among local seats only and never lands elsewhere.
+function resolveScopedCreateRoute(
+  req: Request,
+  data: Parameters<typeof hopInferenceScope>[1] & Parameters<typeof resolveCreateRoute>[0],
+  effectiveProfile: PermissionProfile | null,
+  services: Services,
+  expiringCredit: ExpiringCredit | null,
+): ReturnType<typeof resolveCreateRoute> & { inferenceScope: InferenceScope | null } {
+  const scope = hopInferenceScope(req, data, services);
+  if (scope.response) return { route: null, response: scope.response, inferenceScope: null };
+  const localOnly = scope.scope === "local_only";
+  const resolved = resolveCreateRoute(
+    data,
+    effectiveProfile,
+    localOnly ? localSeatsOnly(services) : services,
+    expiringCredit,
+  );
+  const refusal =
+    resolved.response ??
+    routedSeatScopeRefusal(services, scope.scope, resolved.route?.agent ?? data.to);
+  return { ...resolved, response: refusal, inferenceScope: scope.scope };
 }
 
 // The create route cannot carry cwd_override at all — it is set only by the
@@ -665,14 +706,16 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
   if (depthResponse) return depthResponse;
 
   const effectiveProfile = resolveEffectivePermissionProfile(parsed.data, services);
+  // Hops only inherit the chain's withhold; no hop body can set or clear it.
+  const expiringCredit = resolveHandoffExpiringCredit(services, parsed.data, null, req);
 
   const handoff_id = services.uuid();
   const ts = services.clock().toISOString();
-  const { route, response: routeResponse } = resolveCreateRoute(
-    parsed.data,
-    effectiveProfile,
-    services,
-  );
+  const {
+    route,
+    inferenceScope,
+    response: routeResponse,
+  } = resolveScopedCreateRoute(req, parsed.data, effectiveProfile, services, expiringCredit);
   if (routeResponse) return routeResponse;
   const routedAgent = route?.agent ?? parsed.data.to;
   const scopedResponse = scopedSeatGate(services, routedAgent, parsed.data.project_id);
@@ -770,6 +813,7 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
     // resolves the handoff — including one reached through a later emit — sees
     // the same event the daemon wrote beside it.
     recordIsolationRequirement(services, handoff_id, requirement, ts);
+    recordInferenceScope(services, handoff_id, inferenceScope, ts);
     // #713 r16: the hop's conversation id is caller-supplied and names the
     // session its content lands under; a t1 hop stamps that session's
     // provenance like a t1 chain start does.
@@ -801,6 +845,7 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
         chainHop(parsed.data, parsed.data.conversation_id),
         null,
       ),
+      expiring_credit: expiringCredit,
     });
   })();
 
@@ -1419,6 +1464,42 @@ function claimCapabilityGateResponse(
   return null;
 }
 
+function supportsCompletionEvidence(services: Services, handoff: HandoffRow): boolean {
+  if (handoff.resolved_by === POST_IMPLEMENTATION_REVIEW_RESOLVER) return true;
+  return (
+    handoff.project_id !== null &&
+    handoff.use_worktree === true &&
+    handoff.chain_task_type === "implement_small" &&
+    services.projectRegistry?.get(handoff.project_id)?.post_implementation_reviewer !== undefined
+  );
+}
+
+// The attempt a worker must echo back in its completion evidence. Only sent to
+// a worker that asked for it, and only for handoffs whose completion can feed
+// the post-implementation review flow.
+function claimedAttemptField(
+  services: Services,
+  handoff: HandoffRow,
+  acceptsAttempt: boolean,
+): { dispatch_attempt?: number } {
+  return acceptsAttempt && supportsCompletionEvidence(services, handoff)
+    ? { dispatch_attempt: handoff.dispatch_attempts + 1 }
+    : {};
+}
+
+function claimCompatibilityResponse(
+  services: DaemonServices,
+  row: HandoffRow,
+  workerId: string,
+  tokenHash: string,
+  acceptsAttempt: boolean,
+): Response | null {
+  if (row.resolved_by === POST_IMPLEMENTATION_REVIEW_RESOLVER && !acceptsAttempt) {
+    return json({ error: { code: "worker_requires_completion_evidence" } }, 403);
+  }
+  return claimCapabilityGateResponse(services, row, workerId, tokenHash);
+}
+
 function noteFleetReceiptClaim(
   services: DaemonServices,
   authority: FleetReceiptAuthority | undefined,
@@ -1447,7 +1528,9 @@ export async function handoffsClaimRoute(
       400,
     );
 
-  const body = z.object({ worker_id: z.string().min(1) }).safeParse(raw);
+  const body = z
+    .object({ worker_id: z.string().min(1), completion_evidence: z.literal(true).optional() })
+    .safeParse(raw);
   if (!body.success) {
     return json(
       {
@@ -1502,11 +1585,12 @@ export async function handoffsClaimRoute(
   // A profiled or scratch-routed handoff may only be claimed by a worker
   // that declared the matching capability at registration; otherwise it must
   // stay unclaimed rather than run unconstrained.
-  const capabilityGate = claimCapabilityGateResponse(
+  const capabilityGate = claimCompatibilityResponse(
     services,
     cur,
     body.data.worker_id,
     principal.token_hash,
+    body.data.completion_evidence === true,
   );
   if (capabilityGate) return capabilityGate;
 
@@ -1551,7 +1635,10 @@ export async function handoffsClaimRoute(
     handoff_id,
     cur.dispatch_attempts + 1,
   );
-  return json(claimedResponseBody(services, handoff_id, cur.dispatch_attempts, posture));
+  return json({
+    ...claimedResponseBody(services, handoff_id, cur.dispatch_attempts, posture),
+    ...claimedAttemptField(services, cur, body.data.completion_evidence === true),
+  });
 }
 
 // The claim response also states the seat's required read policy, so the
@@ -1657,16 +1744,73 @@ function resolveExpectedWorkerForCompletion(
   };
 }
 
-export async function handoffsCompleteRoute(
-  _req: Request,
-  handoff_id: string,
-  services: Services,
-): Promise<Response> {
-  // Atomic: try the dispatched→completed transition first, then explain the failure if it didn't happen.
-  const raw = await safeJson(_req);
-  const body = z.object({ worker_id: z.string().optional() }).safeParse(raw);
+const CompleteBodySchema = z.object({
+  worker_id: z.string().optional(),
+  evidence: HandoffCompletionEvidenceSchema.optional(),
+});
 
-  const resolved = resolveExpectedWorkerForCompletion(_req, body);
+function completionEvidenceMatches(
+  handoff: HandoffRow,
+  evidence: HandoffCompletionEvidence,
+): boolean {
+  if (evidence.result === null) return true;
+  if (evidence.result.kind === "review") {
+    return (
+      handoff.resolved_by === POST_IMPLEMENTATION_REVIEW_RESOLVER &&
+      handoff.chain_task_type === "review_adversarial" &&
+      handoff.permission_profile === "review_readonly"
+    );
+  }
+  return handoff.chain_task_type === "implement_small" && handoff.use_worktree === true;
+}
+
+function completeWithEvidence(
+  services: Services,
+  handoffId: string,
+  workerId: string,
+  ts: string,
+  evidence: HandoffCompletionEvidence,
+): boolean {
+  return services.db
+    .transaction(() => {
+      const cur = services.handoffReader.get(handoffId);
+      if (cur?.dispatch_attempts !== evidence.attempt) return false;
+      if (
+        !completionEvidenceMatches(cur, evidence) ||
+        !services.handoffWriter.markCompleted(handoffId, { ts, expected_worker_id: workerId })
+      ) {
+        return false;
+      }
+      if (evidence.result === null) return true;
+      services.dispatchEventLog.record({
+        handoff_id: handoffId,
+        worker_id: workerId,
+        source: "daemon",
+        kind: COMPLETION_EVIDENCE_EVENT,
+        ts,
+        meta: evidence,
+      });
+      return true;
+    })
+    .immediate();
+}
+
+type CompletionOptions =
+  | { expectedWorkerId: string; evidence: HandoffCompletionEvidence }
+  | { expectedWorkerId?: string; evidence?: undefined };
+
+function parseCompletionOptions(req: Request, raw: unknown): CompletionOptions | Response {
+  const body = CompleteBodySchema.safeParse(raw);
+  if (!body.success && raw && typeof raw === "object" && "evidence" in raw) {
+    return json({ error: { code: "invalid_completion_evidence" } }, 400);
+  }
+  const evidence = body.success ? body.data.evidence : undefined;
+  const principal = getPrincipal(req);
+  if (evidence && principal?.kind !== "worker") {
+    return json({ error: { code: "worker_token_required" } }, 403);
+  }
+
+  const resolved = resolveExpectedWorkerForCompletion(req, body);
   if (resolved.kind === "mismatch") {
     return json(
       {
@@ -1678,12 +1822,57 @@ export async function handoffsCompleteRoute(
       403,
     );
   }
+  if (evidence && principal?.kind === "worker") {
+    return { expectedWorkerId: principal.worker_id, evidence };
+  }
+  return { expectedWorkerId: resolved.expected_worker_id };
+}
 
+function completeCancelRequested(handoff: HandoffRow, options: CompletionOptions): boolean {
+  return (
+    handoff.status === "dispatched" &&
+    handoff.cancel_requested_at !== null &&
+    (!options.evidence ||
+      (handoff.dispatch_attempts === options.evidence.attempt &&
+        handoff.worker_id === options.expectedWorkerId))
+  );
+}
+
+function requireReviewCompletionAttempt(
+  services: Services,
+  handoffId: string,
+  options: CompletionOptions,
+): Response | null {
+  if (options.evidence) return null;
+  const row = services.handoffReader.get(handoffId);
+  if (row?.status !== "dispatched" || row.resolved_by !== POST_IMPLEMENTATION_REVIEW_RESOLVER)
+    return null;
+  return json({ error: { code: "completion_attempt_required" } }, 400);
+}
+
+export async function handoffsCompleteRoute(
+  req: Request,
+  handoff_id: string,
+  services: Services,
+): Promise<Response> {
+  // Atomic: try the dispatched→completed transition first, then explain the failure if it didn't happen.
+  const input = parseCompletionOptions(req, await safeJson(req));
+  if (input instanceof Response) return input;
+  const missingAttempt = requireReviewCompletionAttempt(services, handoff_id, input);
+  if (missingAttempt) return missingAttempt;
   const completedAtIso = services.clock().toISOString();
-  const won = services.handoffWriter.markCompleted(handoff_id, {
-    ts: completedAtIso,
-    expected_worker_id: resolved.expected_worker_id,
-  });
+  const won = input.evidence
+    ? completeWithEvidence(
+        services,
+        handoff_id,
+        input.expectedWorkerId,
+        completedAtIso,
+        input.evidence,
+      )
+    : services.handoffWriter.markCompleted(handoff_id, {
+        ts: completedAtIso,
+        expected_worker_id: input.expectedWorkerId,
+      });
   if (won) {
     const completed = services.handoffReader.get(handoff_id);
     if (completed) {
@@ -1704,7 +1893,7 @@ export async function handoffsCompleteRoute(
       { error: { code: "not_found", message: `handoff ${handoff_id} does not exist` } },
       404,
     );
-  if (cur.status === "dispatched" && cur.cancel_requested_at !== null) {
+  if (completeCancelRequested(cur, input)) {
     return completeCancelFallback(services, handoff_id);
   }
   return json(

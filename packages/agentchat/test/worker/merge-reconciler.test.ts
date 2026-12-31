@@ -1130,6 +1130,7 @@ test("truncated remote typecheck output falls back locally and cannot pass the s
   const reconcileWithRemote = createMergeReconciler({
     ...mockDeps,
     remoteHeavyRunner: () => ({
+      backend: "testhost",
       run(request): Promise<RemoteHeavyRunResult> {
         remoteCalls.push(request.argv);
         return Promise.resolve({

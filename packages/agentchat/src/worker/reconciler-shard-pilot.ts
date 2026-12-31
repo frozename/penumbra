@@ -7,7 +7,7 @@ import {
 } from "@penumbra/core/db/shadow-pairs";
 import { join } from "node:path";
 
-import type { RemoteHeavyRunner, RemoteHeavyRunResult } from "./testhost-executor.js";
+import type { RemoteHeavyClientRunner, RemoteHeavyRunResult } from "./testhost-executor.js";
 
 import {
   DEFAULT_SNAPSHOT_BUDGET,
@@ -80,7 +80,7 @@ export interface ShardPilotPort {
 
 export interface ReconcilerShardPilotDeps {
   config: () => ResolvedShardPilotConfig | null;
-  runner: RemoteHeavyRunner;
+  runner: RemoteHeavyClientRunner;
   slotProbe: (cfg: ResolvedShardPilotConfig, signal: AbortSignal) => Promise<SlotProbeResult>;
   listTestFiles: (root: string, paths: readonly string[], signal: AbortSignal) => Promise<string[]>;
   /** Bounds the test file listing so a hung lister yields a skip instead of holding the job. */

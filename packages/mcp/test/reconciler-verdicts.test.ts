@@ -66,3 +66,42 @@ test("reconciler.verdicts forwards to daemon and returns results", async () => {
     srv.stop(true);
   }
 });
+
+test("DaemonClient.reconcilerVerdicts sends handoff_id and cursor only when given (#767)", async () => {
+  const searches: string[] = [];
+  const srv = Bun.serve({
+    port: 0,
+    fetch: (req) => {
+      searches.push(new URL(req.url).search);
+      return Response.json({ verdicts: [], next_cursor: null });
+    },
+  }) as unknown as { port: number; stop(closeActiveConnections?: boolean): void };
+
+  try {
+    const daemon = new DaemonClient({
+      baseUrl: `http://localhost:${String(srv.port)}`,
+      token: "t",
+    });
+
+    const out = await daemon.reconcilerVerdicts({
+      since: "2026-05-07T00:00:00.000Z",
+      limit: 5,
+      handoff_id: "h 1/&x",
+      cursor: "abc_-123",
+    });
+    await daemon.reconcilerVerdicts({ limit: 5 });
+    await daemon.reconcilerVerdicts();
+
+    expect(out).toEqual({ verdicts: [], next_cursor: null });
+    expect(Object.fromEntries(new URLSearchParams(searches[0]))).toEqual({
+      since: "2026-05-07T00:00:00.000Z",
+      limit: "5",
+      handoff_id: "h 1/&x",
+      cursor: "abc_-123",
+    });
+    expect(searches[1]).toBe("?limit=5");
+    expect(searches[2]).toBe("");
+  } finally {
+    srv.stop(true);
+  }
+});

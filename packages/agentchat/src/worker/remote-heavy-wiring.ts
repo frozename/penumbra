@@ -2,6 +2,7 @@ import type { HeavyJobsConfig } from "@penumbra/config";
 import type { Logger } from "@penumbra/core";
 import type { WriteShadowPairInput } from "@penumbra/core/db/shadow-pairs";
 
+import type { SandboxLeaseRecords } from "./sandbox-lease-record.js";
 import type { ShardPilotRecord } from "./shard-pilot-evidence.js";
 
 import { ReconcilerShardPilot } from "./reconciler-shard-pilot.js";
@@ -41,6 +42,8 @@ export interface AgentchatWorkerRemoteHeavyDeps {
   clock?: () => number;
   emitShardPilot?: (record: ShardPilotRecord) => Promise<void>;
   pilotFingerprint?: (root: string, signal: AbortSignal) => Promise<{ digest: string }>;
+  /** Lease records for a reconciled handoff's llamactl sandbox runs. */
+  leaseRecordsForHandoff?: (handoffId: string) => SandboxLeaseRecords;
 }
 
 const RECONCILE_TAG_RE = /^penumbra:reconcile:(.+):(?:tests|typecheck)$/;
@@ -137,9 +140,16 @@ export function createAgentchatWorkerRemoteHeavy(
     reconcilerRunner(): RemoteHeavyRunner | null {
       const cfg = resolveRemoteHeavyConfig(getHeavyJobs());
       if (cfg?.reconciler !== true) return null;
-      const runner = createTesthostRunner(() => cfg, deps);
+      const runner = createTesthostRunner(() => cfg, {
+        ...deps,
+        leaseRecordsFor: (req) => {
+          const handoffId = RECONCILE_TAG_RE.exec(req.tag)?.[1];
+          return handoffId === undefined ? undefined : deps.leaseRecordsForHandoff?.(handoffId);
+        },
+      });
       let preparation: ReturnType<typeof shadow.prepare>;
       return {
+        backend: cfg.backend,
         prepare(root, signal) {
           const active = shadow.prepare(cfg, root, signal);
           preparation = active;

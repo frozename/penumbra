@@ -1,5 +1,5 @@
 import type { WorkerAdmission } from "@penumbra/api-contract";
-import type { ModelAliasMap, TaskRouterConfig } from "@penumbra/config";
+import type { ModelAliasMap, PreferExpiringCreditConfig, TaskRouterConfig } from "@penumbra/config";
 
 import { Database } from "bun:sqlite";
 import { resolve as pathResolve } from "node:path";
@@ -314,6 +314,8 @@ export interface Services {
       enforces_permission_profiles?: readonly string[];
       read_policy?: "deny_sensitive";
     }[];
+    // routing.yaml#prefer_expiring_credit; absent means off.
+    prefer_expiring_credit?: PreferExpiringCreditConfig;
   };
   providerQuotas: ProviderQuota[];
   subscriptionPressureCache: SubscriptionPressureCache;

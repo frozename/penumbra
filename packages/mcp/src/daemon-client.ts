@@ -807,6 +807,8 @@ export class DaemonClient {
     diff_against_main: string;
     branch_log: string;
     base_ref: string;
+    base_sha?: string;
+    merge_base_sha?: string;
     base_scope?: "task" | "stack" | "fallback";
     base_fallback: boolean;
     base_attempted_ref: string;
@@ -987,6 +989,10 @@ export class DaemonClient {
       since?: string;
       limit?: number;
       only_unverified?: boolean;
+      // #767: handoff_id keeps only that handoff's verdicts; cursor is a
+      // next_cursor from a previous response (null there means a complete read).
+      handoff_id?: string;
+      cursor?: string;
     } = {},
   ): Promise<unknown> {
     const qs = new URLSearchParams();
@@ -994,6 +1000,8 @@ export class DaemonClient {
     if (input.limit !== undefined) qs.set("limit", String(input.limit));
     if (input.only_unverified !== undefined)
       qs.set("only_unverified", String(input.only_unverified));
+    if (input.handoff_id !== undefined) qs.set("handoff_id", input.handoff_id);
+    if (input.cursor !== undefined) qs.set("cursor", input.cursor);
     const q = qs.toString();
     return await this.get(q ? `/reconciler/verdicts?${q}` : "/reconciler/verdicts");
   }
@@ -1005,6 +1013,17 @@ export class DaemonClient {
       // #360: routable is false when routing excludes the seat; a never-probed seat that
       // routing excludes reads { state: "unknown", routable: false } with no checked_at.
       health?: { state: string; checked_at?: string; http_status?: number; routable?: boolean };
+      // #771: read-only pricing classification, present only for seats with a config entry.
+      pricing_mode?: "api" | "subscription";
+      pricing_kind?: "paid" | "subscription" | "included" | "local";
+      provider?: string | null;
+      api_provider?: string | null;
+      subscription_provider?: string | null;
+      capacity_group?: string | null;
+      credit_pool?: string | null;
+      project_scope?: "ambient" | "scoped";
+      text_only?: boolean;
+      tool_allowlist_empty?: boolean;
     }[];
   }> {
     return await this.get("/chains/agents");

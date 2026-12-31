@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "label": "soak-week-1",
+  "workloads": [
+    {
+      "workload": "check-standard/lint",
+      "runs": 228,
+      "errors": 0,
+      "windowSeconds": 7200,
+      "latencyP50Ms": 840,
+      "latencyP90Ms": 1600
+    },
+    {
+      "workload": "check-standard/test",
+      "runs": 720,
+      "errors": 5,
+      "windowSeconds": 7200,
+      "latencyP50Ms": 1320,
+      "latencyP90Ms": 2415
+    }
+  ]
+}

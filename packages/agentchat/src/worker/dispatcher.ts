@@ -1,5 +1,11 @@
 import type { CommitIntegrityEvidence, DispatchEventInput, Logger } from "@penumbra/core";
 
+import {
+  type HandoffCompletionEvidence,
+  HandoffCompletionEvidenceSchema,
+  POST_IMPLEMENTATION_REVIEW_RESOLVER,
+} from "@penumbra/api-contract";
+
 import type { DispatchHandoffResult } from "../cli/dispatch-handoff.js";
 import type { AutocommitResult } from "./autocommit-on-chain-end.js";
 import type { DiscordNotificationEvent } from "./discord-events.js";
@@ -26,6 +32,7 @@ export interface DispatcherHandoff {
   use_worktree?: boolean | null;
   isolated_install?: boolean | null;
   chain_task_type?: string | null;
+  resolved_by?: string | null;
   /** From the claim response on a re-claim; see WorkerDispatcherDeps.claim. */
   prior_attempt_dead?: boolean | null;
   /** The seat's required read policy from the claim response; see
@@ -44,6 +51,8 @@ export interface WorkerDispatcherDeps<H extends DispatcherHandoff = DispatcherHa
     prior_attempt_dead?: boolean;
     /** The seat's required read policy, per the daemon's claim gate. */
     seat_read_policy?: "deny_sensitive";
+    /** The claimed dispatch attempt, echoed back in completion evidence. */
+    dispatch_attempt?: number;
   }>;
   dispatch: (
     handoff: H,
@@ -206,6 +215,7 @@ interface DispatchOutcomeState {
 interface DispatchLifecycleContext {
   abort: AbortController;
   dispatchStart: number;
+  dispatchAttempt?: number;
   snapshot: DispatchSnapshotState;
   outcome: DispatchOutcomeState;
   progress: ProgressState;
@@ -466,6 +476,7 @@ interface ClaimOutcome {
   ok: true;
   priorAttemptDead?: boolean;
   seatReadPolicy?: "deny_sensitive";
+  attempt?: number;
 }
 
 // The claim response contract only knows 'deny_sensitive'. A present but
@@ -496,6 +507,20 @@ async function failClaimClosedOnUnknownReadPolicy(
   }
 }
 
+function claimOutcomeOf(claimed: Awaited<ReturnType<WorkerDispatcherDeps["claim"]>>): ClaimOutcome {
+  const attempt = claimed.dispatch_attempt;
+  return {
+    ok: true,
+    ...(typeof claimed.prior_attempt_dead === "boolean"
+      ? { priorAttemptDead: claimed.prior_attempt_dead }
+      : {}),
+    ...(claimed.seat_read_policy === "deny_sensitive"
+      ? { seatReadPolicy: claimed.seat_read_policy }
+      : {}),
+    ...(attempt !== undefined && Number.isSafeInteger(attempt) && attempt > 0 ? { attempt } : {}),
+  };
+}
+
 async function attemptClaim(
   deps: WorkerDispatcherDeps,
   handoff: DispatcherHandoff,
@@ -509,15 +534,7 @@ async function attemptClaim(
       await failClaimClosedOnUnknownReadPolicy(deps, handoff, unrecognized);
       return { ok: false };
     }
-    return {
-      ok: true,
-      ...(typeof claimed.prior_attempt_dead === "boolean"
-        ? { priorAttemptDead: claimed.prior_attempt_dead }
-        : {}),
-      ...(claimed.seat_read_policy === "deny_sensitive"
-        ? { seatReadPolicy: claimed.seat_read_policy }
-        : {}),
-    };
+    return claimOutcomeOf(claimed);
   } catch (err: unknown) {
     const status = err instanceof PenumbraHttpError ? err.status : null;
     const isTerminal = status !== null && isTerminalHttpStatus(status);
@@ -1207,6 +1224,63 @@ async function finalizeDispatch(
   }
 }
 
+// A reviewer's final reply is its verdict when it is a bare JSON object or
+// exactly one fenced code block (untagged or tagged json) holding one. Any
+// surrounding prose leaves the review inconclusive.
+function unfencedReply(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("```") || !trimmed.endsWith("```")) return trimmed;
+  const infoEnd = trimmed.indexOf("\n");
+  if (infoEnd === -1) return trimmed;
+  const info = trimmed.slice(3, infoEnd).trim();
+  const body = trimmed.slice(infoEnd + 1, -3);
+  if ((info !== "" && info !== "json") || body.includes("```")) return trimmed;
+  return body;
+}
+
+function parseReviewVerdict(text: string | undefined): unknown {
+  if (!text || text.length > 4096) return null;
+  try {
+    return JSON.parse(unfencedReply(text)) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+function completionResult(handoff: DispatcherHandoff, ctx: DispatchLifecycleContext): unknown {
+  if (handoff.resolved_by === POST_IMPLEMENTATION_REVIEW_RESOLVER) {
+    return { kind: "review", review: parseReviewVerdict(ctx.outcome.result?.text) };
+  }
+  const snapshot = snapshotOrNull(ctx.snapshot);
+  const integrity = snapshot.commitIntegrity;
+  if (
+    handoff.chain_task_type !== "implement_small" ||
+    !snapshot.committed ||
+    snapshot.dirty !== false ||
+    !integrity?.base_is_ancestor ||
+    integrity.mismatched_total !== 0 ||
+    integrity.mismatched_commits.length !== 0
+  )
+    return null;
+  return { kind: "implementation", target: { base: integrity.base_sha, head: integrity.head_sha } };
+}
+
+function completionEvidenceFields(
+  handoff: DispatcherHandoff,
+  ctx: DispatchLifecycleContext,
+): Pick<TerminalReport, "evidence"> {
+  if (ctx.outcome.status !== "ok" || ctx.dispatchAttempt === undefined) return {};
+  const attempt = ctx.dispatchAttempt;
+  const parsed = HandoffCompletionEvidenceSchema.safeParse({
+    attempt,
+    result: completionResult(handoff, ctx),
+  });
+  const evidence: HandoffCompletionEvidence = parsed.success
+    ? parsed.data
+    : { attempt, result: null };
+  return { evidence };
+}
+
 // The durable reporter owns the terminal outcome: pending observations,
 // dispatch.end, and the complete/fail call travel as one persisted report so
 // a transient daemon outage cannot lose them. dispatch.end goes in the
@@ -1224,6 +1298,7 @@ async function reportTerminal(
     // a cancel must never be upgraded to a completion by the outbox.
     outcome: ctx.outcome.status === "ok" ? "complete" : "fail",
     ...(ctx.outcome.status !== "ok" ? { reason: failureReasonOf(ctx) } : {}),
+    ...completionEvidenceFields(handoff, ctx),
     observations: [...ctx.pendingObservations, ...(ctx.outcome.result?.pendingObservations ?? [])],
     dispatch_end: dispatchEnd,
   };
@@ -1373,6 +1448,7 @@ async function handleOne(state: DispatcherState, handoff: DispatcherHandoff): Pr
     const ctx: DispatchLifecycleContext = {
       abort,
       dispatchStart: Date.now(),
+      dispatchAttempt: claim.attempt,
       snapshot: { captured: null },
       outcome: { status: "ok", result: null, errorText: null },
       autocommit: { committed: false, sha: null },

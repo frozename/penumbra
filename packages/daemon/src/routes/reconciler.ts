@@ -1,9 +1,16 @@
 import type { Services } from "@penumbra/core";
 
+import { HandoffIdFilterSchema } from "@penumbra/api-contract";
 import { z } from "zod";
 
 import { runPrOrphanSweepForDaemon } from "../services/pr-orphan-sweep.js";
 import { bodyJson, json } from "./_helpers.js";
+import {
+  decodePageCursor,
+  encodePageCursor,
+  PAGE_CURSOR_ERROR_MESSAGE,
+  type PagePosition,
+} from "./_page-cursor.js";
 
 const SweepInputSchema = z.object({
   dry_run: z.boolean().optional(),
@@ -22,6 +29,17 @@ const VerdictsQuerySchema = z.object({
     .enum(["true", "false"])
     .optional()
     .transform((value) => value === "true"),
+  handoff_id: HandoffIdFilterSchema.optional(),
+  cursor: z
+    .string()
+    .optional()
+    .transform((value, ctx): PagePosition | undefined => {
+      if (value === undefined) return undefined;
+      const position = decodePageCursor("verdicts", value);
+      if (position) return position;
+      ctx.addIssue({ code: "custom", message: PAGE_CURSOR_ERROR_MESSAGE });
+      return z.NEVER;
+    }),
 });
 
 function parsePayloadJson(raw: string): Record<string, unknown> {
@@ -52,12 +70,24 @@ interface VerdictRow {
 
 type VerdictQueryParam = string | number;
 
+// GET /reconciler/verdicts: reconciler.verdict events newest first, ordered by
+// (ts DESC, event_id DESC).
+//
+// handoff_id returns the verdicts whose payload handoff_id equals it; an event
+// whose payload carries none is excluded while the filter is set.
+//
+// The response's next_cursor is null when no older verdict matches the filters,
+// so a caller can tell a complete read from a truncated one. Otherwise it is an
+// opaque position: send it back as `cursor` with the same filters to read the
+// next older page.
 export function reconcilerVerdictsRoute(req: Request, services: Services): Response {
   const url = new URL(req.url);
   const parsed = VerdictsQuerySchema.safeParse({
     since: url.searchParams.get("since") ?? undefined,
     limit: url.searchParams.get("limit") ?? undefined,
     only_unverified: url.searchParams.get("only_unverified") ?? undefined,
+    handoff_id: url.searchParams.get("handoff_id") ?? undefined,
+    cursor: url.searchParams.get("cursor") ?? undefined,
   });
   if (!parsed.success) {
     return json({ error: { code: "invalid_params", issues: parsed.error.issues } }, 400);
@@ -73,9 +103,21 @@ export function reconcilerVerdictsRoute(req: Request, services: Services): Respo
   if (parsed.data.only_unverified) {
     clauses.push(`json_extract(e.payload_json, '$.pr_url') IS NULL`);
   }
-  params.push(parsed.data.limit);
+  if (parsed.data.handoff_id !== undefined) {
+    clauses.push(`CAST(json_extract(e.payload_json, '$.handoff_id') AS TEXT) = ?`);
+    params.push(parsed.data.handoff_id);
+  }
+  if (parsed.data.cursor) {
+    // Keyset form of (ts, event_id) < (?, ?); the leading <= lets t0_by_type_ts
+    // bound the range.
+    clauses.push("e.ts <= ? AND (e.ts < ? OR e.event_id < ?)");
+    params.push(parsed.data.cursor.ts, parsed.data.cursor.ts, parsed.data.cursor.id);
+  }
+  // One row past the page shows whether an older verdict remains.
+  const limit = parsed.data.limit;
+  params.push(limit + 1);
 
-  const rows = services.db
+  const fetched = services.db
     .query<VerdictRow, VerdictQueryParam[]>(
       `SELECT
          e.event_id,
@@ -99,6 +141,12 @@ export function reconcilerVerdictsRoute(req: Request, services: Services): Respo
        LIMIT ?`,
     )
     .all(...params);
+  const rows = fetched.slice(0, limit);
+  const last = rows.at(-1);
+  const next_cursor =
+    fetched.length > limit && last
+      ? encodePageCursor("verdicts", { ts: last.ts, id: last.event_id })
+      : null;
 
   const verdicts = rows.map((row) => {
     const verdict = parsePayloadJson(row.payload_json);
@@ -121,7 +169,7 @@ export function reconcilerVerdictsRoute(req: Request, services: Services): Respo
     };
   });
 
-  return json({ verdicts });
+  return json({ verdicts, next_cursor });
 }
 
 export async function reconcilerSweepOrphanPrsRoute(

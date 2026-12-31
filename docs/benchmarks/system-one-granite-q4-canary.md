@@ -21,7 +21,7 @@ There is an important retained failure outside inference. Full package CI passes
 
 **Decision:** keep Q4 as the next low-memory Granite profile for workload-specific offline validation; do not activate a universal generator swap. Prioritize rewriter and brief evaluation with recovered or newly independently labeled real inputs. Resolve the approved-refiner failure, extraction misses, source fidelity and injection risk on a fresh held-out cohort before relying on it. Keep Q8 on demand as rollback; its observed injection failure and missing positive extractions also need repair. Equal 6/7 totals with different failures are not equivalent quality.
 
-Raw responses/logs/samples stay private at `/Volumes/AI-DATA/maestro/bench/system-one-judges-20261113-granite-q4` (mode0700, files0600). The [machine-readable results](results/system-one-judges-2026-11-13-granite-q4/quantization-summary.json) contain hashes, per-control outcomes and resource measurements. Reproduce on the verified mini with fresh run labels; the runner pauses only its authorized idle router and rejects overwrites:
+Raw responses/logs/samples stay private at `<private bench dir>/system-one-judges-20261113-granite-q4` (mode0700, files0600). The [machine-readable results](results/system-one-judges-2026-11-13-granite-q4/quantization-summary.json) contain hashes, per-control outcomes and resource measurements. Reproduce on the verified mini with fresh run labels; the runner pauses only its authorized idle router and rejects overwrites:
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 docs/benchmarks/results/system-one-judges-2026-11-13-granite-q4/run-canary.py --live --target granite --run fresh-q8

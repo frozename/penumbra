@@ -1,4 +1,4 @@
-import type { IsolationRequirement } from "@penumbra/api-contract";
+import type { InferenceScope, IsolationRequirement } from "@penumbra/api-contract";
 import type {
   AgentDescriptor,
   ChainStartRequest,
@@ -40,6 +40,8 @@ export interface CreateOrchestrateReactorOpts {
   now?: () => number;
   log?: Pick<Logger, "warn">;
   isolationRequirementOf?: (task_id: string) => IsolationRequirement | null;
+  inferenceScopeOf?: (task_id: string) => InferenceScope | null;
+  isLocalSeat?: (agent_name: string) => boolean;
 }
 
 interface SpawnedRow {
@@ -233,6 +235,8 @@ async function handleFiled(
     routeAgent: opts.routeAgent ?? routeAgent,
     now: nowFn,
     isolationRequirementOf: opts.isolationRequirementOf,
+    inferenceScopeOf: opts.inferenceScopeOf,
+    isLocalSeat: opts.isLocalSeat,
   });
   if (result.status === "short_circuited") {
     if (

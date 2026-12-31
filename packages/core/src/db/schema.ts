@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 
+import { EXPIRING_CREDIT_ADDITIVE_COLUMNS } from "../expiring-credit/index.js";
 import { ATTRIBUTION_ADDITIVE_COLUMNS, ensureAttributionIndexes } from "./attribution-columns.js";
 import { ensureControlPlaneIndexes } from "./control-plane-indexes.js";
 import {
@@ -1151,6 +1152,7 @@ const HANDOFFS_ADDITIVE_COLUMNS: [string, string][] = [
   ["cwd_override", "TEXT"],
   ...ATTRIBUTION_ADDITIVE_COLUMNS,
   ...HANDOFFS_IDEMPOTENCY_COLUMNS,
+  ...EXPIRING_CREDIT_ADDITIVE_COLUMNS,
 ];
 
 const TASKS_ADDITIVE_COLUMNS: [string, string][] = [
@@ -1163,6 +1165,7 @@ const TASKS_ADDITIVE_COLUMNS: [string, string][] = [
   ["gh_create_error", "TEXT"],
   ...ATTRIBUTION_ADDITIVE_COLUMNS,
   ...TASKS_IDEMPOTENCY_COLUMNS,
+  ...EXPIRING_CREDIT_ADDITIVE_COLUMNS,
 ];
 
 const AGENT_PERFORMANCE_ADDITIVE_COLUMNS: [string, string][] = [
@@ -1290,6 +1293,7 @@ function applyHandoffsMigration(db: Database): void {
 
 function applyTasksMigration(db: Database): void {
   addColumnsIfMissing(db, "tasks", TASKS_ADDITIVE_COLUMNS);
+  addColumnsIfMissing(db, "plans", EXPIRING_CREDIT_ADDITIVE_COLUMNS);
   db.run(
     `CREATE INDEX IF NOT EXISTS tasks_by_gh ON tasks(gh_issue_repo, gh_issue_number) WHERE gh_issue_number IS NOT NULL;`,
   );

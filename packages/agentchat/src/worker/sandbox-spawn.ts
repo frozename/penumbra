@@ -6,6 +6,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 
 import type { RemoteAttempt } from "./remote-heavy-routing.js";
+import type { SandboxLeaseRecords } from "./sandbox-lease-record.js";
 import type { ShadowHeavyRunner, ShadowPreparation, ShadowResult } from "./shadow-heavy.js";
 
 import {
@@ -64,6 +65,10 @@ export interface SpawnSandboxedOpts {
    * sandbox-exec is unavailable; an unsandboxed profile spawn is never run.
    */
   sandboxProfile?: string;
+  /** Parameter values referenced by `(param "NAME")` in sandboxProfile; passed as sandbox-exec -D pairs. */
+  sandboxProfileParams?: Record<string, string>;
+  /** Keep the command on the local sandboxed path instead of remote heavy execution. */
+  forceLocalReason?: string;
   /**
    * When the command classifies as heavy (see classifyHeavyCommand), the spawn
    * first waits on the host-wide heavy-job lock and the memory floor, so
@@ -92,6 +97,8 @@ export interface SpawnSandboxedOpts {
   isolationEvents?: IsolationEmit | undefined;
   /** #713: fake-clock seam for the isolation retry loop (tests only). */
   isolationRetryTiming?: { nowMs: () => number; sleepMs: (ms: number) => Promise<void> };
+  /** Lease records for llamactl runs: each run gets a fresh record, read once after exit. */
+  leaseRecords?: SandboxLeaseRecords | undefined;
 }
 
 export const SANDBOX_EXEC_PATH = "/usr/bin/sandbox-exec";
@@ -131,9 +138,13 @@ export function wrapSandboxExecArgv(
   argv: string[],
   profile: string,
   deps?: { platform?: NodeJS.Platform; exists?: (path: string) => boolean },
+  params?: Record<string, string>,
 ): string[] {
   assertSandboxExecAvailable(deps);
-  return [SANDBOX_EXEC_PATH, "-p", profile, ...argv];
+  const paramArgv = Object.entries(params ?? {})
+    .sort(([left], [right]) => left.localeCompare(right))
+    .flatMap(([key, value]) => ["-D", `${key}=${value}`]);
+  return [SANDBOX_EXEC_PATH, "-p", profile, ...paramArgv, ...argv];
 }
 
 /**
@@ -282,7 +293,7 @@ function prepareSandboxSpawn(opts: SpawnSandboxedOpts): SandboxSpawnContext {
   // coexist on one host today, but the order keeps the cap outermost.
   const argv = wrapResourceScopeArgv(
     opts.sandboxProfile !== undefined
-      ? wrapSandboxExecArgv(innerArgv, opts.sandboxProfile)
+      ? wrapSandboxExecArgv(innerArgv, opts.sandboxProfile, undefined, opts.sandboxProfileParams)
       : innerArgv,
     { label: "terminal", childEnv: env },
   );
@@ -365,7 +376,9 @@ function remoteTerminalLeg(
   return createRemoteHeavyLegRunner(
     () => attempt.cfg,
     async (cfg, req, leg) => {
-      const argv = buildTesthostArgv(cfg, req, leg);
+      const { worktreeRoot, cwd } = req;
+      const lease = await opts.leaseRecords?.open({ cfg, leg, env, cwd, worktreeRoot });
+      const argv = buildTesthostArgv(cfg, { ...req, leaseRecord: lease?.path }, leg);
       const result = await runSpawned(
         { ...opts, cwd: req.cwd, signal: req.signal },
         argv,
@@ -377,6 +390,7 @@ function remoteTerminalLeg(
           timeoutMs: req.maxDurationMs ?? opts.timeoutMs + cfg.deadlineSlackMs,
         },
       );
+      await lease?.collect();
       const verdict = terminalRemoteVerdict(result, req.jobClass);
       const evidence = terminalEvidence(result, verdict);
       const audit: RemoteHeavyRunResult = evidence.ran
@@ -551,7 +565,10 @@ export async function spawnSandboxed(opts: SpawnSandboxedOpts): Promise<SpawnSan
       envKeys: context.envKeys,
       emit: opts.isolationEvents,
     });
-  const routing = await routeRemoteHeavy(opts, context.analysis, cfg);
+  const routing =
+    opts.forceLocalReason === undefined || context.analysis === null
+      ? await routeRemoteHeavy(opts, context.analysis, cfg)
+      : { kind: "local" as const, reason: opts.forceLocalReason };
   const gateBlock = isolationGateBlock({
     ...gateInput,
     ...(routing.kind === "remote"

@@ -1,0 +1,57 @@
+diff --git a/script/install.js b/script/install.js
+index 7fdaeb9586278a47ec8415f6d89eca152d1c9a20..3cfc9263da42384750aa6869fb4b99aa62abe61d 100644
+--- a/script/install.js
++++ b/script/install.js
+@@ -21,6 +21,8 @@ const os = require('os');
+ const fs = require('fs');
+ const https = require('https');
+ const path = require('path');
++const { Readable } = require('stream');
++const { pipeline } = require('stream/promises');
+ const tar = require('tar');
+ const { execFileSync } = require('child_process');
+ const { bootstrap: globalAgentBootstrap } = require('global-agent');
+@@ -118,26 +120,23 @@ Use "--onnxruntime-node-install-cuda=skip" to skip the installation. You will st
+         throw new Error(`unexpected content type: ${contentType}`);
+       }
+ 
+-      res
+-        .pipe(
+-          tar.t({
+-            strict: true,
+-            onentry: (entry) => {
+-              const filename = path.basename(entry.path);
+-              if (entry.type === 'File' && files.has(filename)) {
+-                console.log(`Extracting "${filename}" to "${dest}"...`);
+-                entry.pipe(fs.createWriteStream(path.join(dest, filename)));
+-                entry.on('finish', () => {
+-                  console.log(`Finished extracting "${filename}".`);
+-                });
+-              }
+-            },
+-          }),
+-        )
+-        .on('error', (err) => {
+-          throw new Error(`Failed to extract the binaries: ${err.message}.
+-
+-Use "--onnxruntime-node-install-cuda=skip" to skip the installation. You will still be able to use ONNX Runtime, but the CUDA EP will not be available.`);
++      tar
++        .t({
++          input: res,
++          strict: true,
++          onEntry: async (entry) => {
++            const filename = path.basename(entry.path);
++            if (entry.type === 'File' && files.has(filename)) {
++              console.log(`Extracting "${filename}" to "${dest}"...`);
++              await pipeline(Readable.fromWeb(entry.body), fs.createWriteStream(path.join(dest, filename)));
++              console.log(`Finished extracting "${filename}".`);
++            }
++          },
++        })
++        .then(resolve, (err) => {
++          reject(new Error(`Failed to extract the binaries: ${err.message}.
++
++Use "--onnxruntime-node-install-cuda=skip" to skip the installation. You will still be able to use ONNX Runtime, but the CUDA EP will not be available.`));
+         });
+     });
+   });

@@ -1,0 +1,21 @@
+{
+  "conversation_id": "conv-6f1c2b9e-4d3a-4f7e-9b8a-1c2d3e4f5a6b",
+  "handoff_id": "8e2a4c6b-1d3f-4a5e-8b7c-9d0e1f2a3b4c",
+  "attribution": {
+    "v": 1,
+    "workspace": "wsp_01",
+    "project": "prj_01",
+    "session": "ses_01",
+    "run": "run_01",
+    "task": "tsk_01",
+    "attempt": null
+  },
+  "continuation": {
+    "continues_handoff_id": "3b9d7c1e-5a2f-4e8b-9c6d-7f1a2b3c4d5e",
+    "resume": "prefer",
+    "planned": "replay",
+    "agent_session_id": null,
+    "reason": "no_agent_session",
+    "branch_base": "task/platform-subset_3b9d7c1e"
+  }
+}

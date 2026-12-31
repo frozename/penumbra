@@ -130,3 +130,61 @@ test("follow-up turns are off by default and only PENUMBRA_CHAIN_CONTINUE_ENABLE
   expect(settings.chainContinue).toBe(false);
   expect(warnings).toEqual(["invalid PENUMBRA_CHAIN_CONTINUE_ENABLED=yes, using default"]);
 });
+
+test("on-demand reviews are off by default and only PENUMBRA_ON_DEMAND_REVIEW=1 turns them on", () => {
+  expect(SettingsDefaults.build({ env: {}, input: {} }).onDemandReview).toBe(false);
+  expect(
+    SettingsDefaults.build({ env: { PENUMBRA_ON_DEMAND_REVIEW: "1" }, input: {} }).onDemandReview,
+  ).toBe(true);
+  const { settings, warnings } = SettingsDefaults.buildWithWarnings({
+    env: { PENUMBRA_ON_DEMAND_REVIEW: "true" },
+    input: {},
+  });
+  expect(settings.onDemandReview).toBe(false);
+  expect(warnings).toEqual(["invalid PENUMBRA_ON_DEMAND_REVIEW=true, using default"]);
+});
+
+test("the contract handshake is off by default and only PENUMBRA_CONTRACT_HANDSHAKE=1 turns it on", () => {
+  expect(SettingsDefaults.build({ env: {}, input: {} }).contractHandshake).toBe(false);
+  expect(
+    SettingsDefaults.build({ env: { PENUMBRA_CONTRACT_HANDSHAKE: "1" }, input: {} })
+      .contractHandshake,
+  ).toBe(true);
+  expect(
+    SettingsDefaults.build({ env: { PENUMBRA_CONTRACT_HANDSHAKE: "0" }, input: {} })
+      .contractHandshake,
+  ).toBe(false);
+  const { settings, warnings } = SettingsDefaults.buildWithWarnings({
+    env: { PENUMBRA_CONTRACT_HANDSHAKE: "on" },
+    input: {},
+  });
+  expect(settings.contractHandshake).toBe(false);
+  expect(warnings).toEqual(["invalid PENUMBRA_CONTRACT_HANDSHAKE=on, using default"]);
+});
+
+test("the artifact manifest is off by default and only PENUMBRA_ARTIFACT_MANIFEST=1 turns it on", () => {
+  expect(SettingsDefaults.build({ env: {}, input: {} }).artifactManifest).toBe(false);
+  expect(
+    SettingsDefaults.build({ env: { PENUMBRA_ARTIFACT_MANIFEST: "1" }, input: {} })
+      .artifactManifest,
+  ).toBe(true);
+  const { settings, warnings } = SettingsDefaults.buildWithWarnings({
+    env: { PENUMBRA_ARTIFACT_MANIFEST: "on" },
+    input: {},
+  });
+  expect(settings.artifactManifest).toBe(false);
+  expect(warnings).toEqual(["invalid PENUMBRA_ARTIFACT_MANIFEST=on, using default"]);
+});
+
+test("the content review is off by default and only PENUMBRA_CONTENT_REVIEW=1 turns it on", () => {
+  expect(SettingsDefaults.build({ env: {}, input: {} }).contentReview).toBe(false);
+  expect(
+    SettingsDefaults.build({ env: { PENUMBRA_CONTENT_REVIEW: "1" }, input: {} }).contentReview,
+  ).toBe(true);
+  const { settings, warnings } = SettingsDefaults.buildWithWarnings({
+    env: { PENUMBRA_CONTENT_REVIEW: "on" },
+    input: {},
+  });
+  expect(settings.contentReview).toBe(false);
+  expect(warnings).toEqual(["invalid PENUMBRA_CONTENT_REVIEW=on, using default"]);
+});

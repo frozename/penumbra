@@ -319,8 +319,8 @@ test("redact: an identifier outside the home path is still redacted and counted 
   if (!mod) {
     return;
   }
-  const res = redactLessonDraft()(draft({ root_cause: "cd /home/alex/repo and ping alex" }), {
-    production_identifiers: ["alex"],
+  const res = redactLessonDraft()(draft({ root_cause: "cd /home/jdoe/repo and ping jdoe" }), {
+    production_identifiers: ["jdoe"],
   });
   expect(res.draft.root_cause).toBe("cd ~/repo and ping [REDACTED:production_identifier]");
   expect(res.redactions).toEqual([

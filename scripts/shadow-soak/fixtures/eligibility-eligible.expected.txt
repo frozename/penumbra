@@ -1,0 +1,15 @@
+shadow soak eligibility
+window: 2026-01-05T00:00:00Z to 2026-01-12T00:00:00Z
+shadow leases compared: 200
+criteria:
+  soak window: 7.00 days (minimum 7.00 days) PASS
+  containment failures: 0 (maximum 0) PASS
+  unexplained lease retirements: 0 (maximum 0) PASS
+  host match: 198 of 200 (99.00%, minimum 99.00%) PASS
+mismatches: 2 (1 unexplained)
+  lease-0042 at 2026-01-06T09:15:00Z: exit host 1 shadow 0, digest differs, unexplained
+  lease-0117 at 2026-01-08T14:02:30Z: exit host 0 shadow 0, digest differs, explained: test output includes the wall-clock time
+lease retirements: 1 (0 unexplained)
+  lease-0090 at 2026-01-07T03:40:00Z: workspace cleanup could not be proven, explained: node restarted during the window and retired the lease on recovery
+containment failures: 0
+verdict: ELIGIBLE for owner sign-off

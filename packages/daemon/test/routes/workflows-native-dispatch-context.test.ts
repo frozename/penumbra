@@ -17,6 +17,7 @@ import { join } from "node:path";
 
 import { setPrincipalForTest } from "@src/auth.js";
 import { chainStartFromInput } from "@src/routes/chains.js";
+import { inferenceScopeOf, recordInferenceScope } from "@src/routes/inference-scope.js";
 import {
   isolationRequirementOf,
   recordIsolationRequirement,
@@ -452,4 +453,142 @@ test("a worker holding a constrained dispatch raises its workflow's child chains
     db.close();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+// A workflow_run from inside a withheld dispatch (a fan-out, say) declares that
+// dispatch as its ambient handoff: every chain the workflow context starts
+// keeps the expiring-credit withhold.
+async function startAmbientChain(
+  services: Services,
+  extra: { expiring_credit?: "withhold" },
+): Promise<string> {
+  const res = await chainStartFromInput(
+    {
+      initial_agent: "fixture-agent",
+      message: "fan the work out",
+      use_worktree: false,
+      task_type: "implement_substantial",
+      ...extra,
+    },
+    services,
+  );
+  expect(res.status).toBe(200);
+  return ((await res.json()) as { handoff_id: string }).handoff_id;
+}
+
+async function runWorkflowUnder(
+  services: Services,
+  root: string,
+  ambientHandoffId: string,
+): Promise<Response> {
+  return await workflowsRunRoute(
+    new Request("http://localhost/workflows/run", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-penumbra-handoff-id": ambientHandoffId },
+      body: JSON.stringify({
+        name: "native-dispatch-context",
+        cwd: root,
+        wait: true,
+        args: { count: 1 },
+      }),
+    }),
+    services,
+  );
+}
+
+function handoffCredit(db: Database, handoffId: string): string | null | undefined {
+  return db
+    .query<
+      { expiring_credit: string | null },
+      [string]
+    >("SELECT expiring_credit FROM handoffs WHERE handoff_id = ?")
+    .get(handoffId)?.expiring_credit;
+}
+
+test("a workflow run inside a withheld dispatch starts withheld chains", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wf-native-dispatch-withhold-"));
+  const { services, db } = await setupHarness(root, { withRunRegistry: false });
+  try {
+    const ambient = await startAmbientChain(services, { expiring_credit: "withhold" });
+    const response = await runWorkflowUnder(services, root, ambient);
+    expect(response.status).toBe(200);
+    const children = readHandoffs(db).filter((row) => row.handoff_id !== ambient);
+    expect(children).toHaveLength(1);
+    expect(handoffCredit(db, children[0]?.handoff_id ?? "")).toBe("withhold");
+  } finally {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a workflow run inside an unwithheld dispatch starts unwithheld chains", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wf-native-dispatch-no-withhold-"));
+  const { services, db } = await setupHarness(root, { withRunRegistry: false });
+  try {
+    const ambient = await startAmbientChain(services, {});
+    const response = await runWorkflowUnder(services, root, ambient);
+    expect(response.status).toBe(200);
+    const children = readHandoffs(db).filter((row) => row.handoff_id !== ambient);
+    expect(children).toHaveLength(1);
+    expect(handoffCredit(db, children[0]?.handoff_id ?? "")).toBeNull();
+  } finally {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// A workflow run from inside a local_only dispatch starts sub-dispatches of it:
+// every chain its context starts is local_only, so a non-local seat is refused.
+async function runWorkflowUnderLocalOnly(
+  initialAgent: string,
+): Promise<{ statuses: number[]; children: HandoffRow[]; services: Services }> {
+  const root = mkdtempSync(join(tmpdir(), "wf-native-dispatch-local-only-"));
+  const { services, db } = await setupHarness(root, { withRunRegistry: false });
+  try {
+    services.agentRegistry = [...(services.agentRegistry ?? []), "local-seat"];
+    services.agentchatConfig = {
+      agents: [
+        ...(services.agentchatConfig?.agents ?? []),
+        { name: "local-seat", adapter: "stdio-acp", roles: [], api_provider: "local" },
+      ],
+    };
+    recordInferenceScope(services, "h-local-ambient", "local_only", "2026-09-12T12:00:00.000Z");
+    const response = await workflowsRunRoute(
+      new Request("http://localhost/workflows/run", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-penumbra-handoff-id": "h-local-ambient" },
+        body: JSON.stringify({
+          name: "native-dispatch-context",
+          cwd: root,
+          wait: true,
+          args: { count: 1, initial_agent: initialAgent },
+        }),
+      }),
+      services,
+    );
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { runResult?: { results?: { status: number }[] } };
+    return {
+      statuses: body.runResult?.results?.map((result) => result.status) ?? [],
+      children: readHandoffs(db),
+      services,
+    };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("a workflow run inside a local_only dispatch starts local_only chains", async () => {
+  const { statuses, children, services } = await runWorkflowUnderLocalOnly("local-seat");
+  expect(statuses).toEqual([200]);
+  expect(children).toHaveLength(1);
+  expect(inferenceScopeOf(services, children[0]?.handoff_id ?? "")).toBe("local_only");
+  services.db.close();
+});
+
+test("a workflow run inside a local_only dispatch cannot start a chain on a non-local seat", async () => {
+  const { statuses, children, services } = await runWorkflowUnderLocalOnly("codex");
+  expect(statuses).toEqual([422]);
+  expect(children).toHaveLength(0);
+  services.db.close();
 });

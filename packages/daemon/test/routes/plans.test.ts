@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { setPrincipalForTest } from "@src/auth.js";
+import { inferenceScopeOf, recordInferenceScope } from "@src/routes/inference-scope.js";
 import {
   isolationRequirementOf,
   recordIsolationRequirement,
@@ -502,6 +503,76 @@ test("POST /plans without an ambient dispatch records no requirement", async () 
     expect(res.status).toBe(201);
     const body = (await res.json()) as { plan_id: string };
     expect(isolationRequirementOf(daemon.services, body.plan_id)).toBeNull();
+  } finally {
+    daemon.stop();
+  }
+});
+
+// The plan-runtime sweeper fires a plan's tasks long after the request, so the
+// registering caller's expiring-credit withhold is stored on the plan row.
+function planCredit(services: Services, planId: string): string | null | undefined {
+  return services.db
+    .query<
+      { expiring_credit: string | null },
+      [string]
+    >("SELECT expiring_credit FROM plans WHERE plan_id = ?")
+    .get(planId)?.expiring_credit;
+}
+
+async function registerPlanUnder(
+  daemon: ReturnType<typeof startTestDaemon>,
+  name: string,
+  ambientHandoffId: string | null,
+): Promise<string> {
+  // Distinct task ids: the plan id derives from the file bytes.
+  const planPath = writePlanFile(daemon.root, name, fixturePlan({ tasks: [{ id: name }] }));
+  const req = makeRegisterRequest(planPath);
+  if (ambientHandoffId !== null) req.headers.set("x-penumbra-handoff-id", ambientHandoffId);
+  setPrincipalForTest(req, { kind: "shared", via: "config" });
+  const res = await plansRegisterRoute(req, daemon.services);
+  expect(res.status).toBe(201);
+  return ((await res.json()) as { plan_id: string }).plan_id;
+}
+
+test("POST /plans inside a withheld dispatch stores the withhold on the plan", async () => {
+  const daemon = startTestDaemon();
+  try {
+    daemon.services.db
+      .query(
+        `INSERT INTO handoffs
+           (handoff_id, ts, conversation_id, from_agent, to_agent, message, status, expiring_credit)
+         VALUES ('h-withheld', '2026-01-01T00:00:00Z', 'c-1', 'maestro', 'fixture-agent',
+                 'fan out', 'dispatched', 'withhold'),
+                ('h-plain', '2026-01-01T00:00:00Z', 'c-2', 'maestro', 'fixture-agent',
+                 'fan out', 'dispatched', NULL)`,
+      )
+      .run();
+    const withheld = await registerPlanUnder(daemon, "plan-withheld.md", "h-withheld");
+    const plain = await registerPlanUnder(daemon, "plan-plain.md", "h-plain");
+    const bare = await registerPlanUnder(daemon, "plan-bare.md", null);
+    expect(planCredit(daemon.services, withheld)).toBe("withhold");
+    expect(planCredit(daemon.services, plain)).toBeNull();
+    expect(planCredit(daemon.services, bare)).toBeNull();
+  } finally {
+    daemon.stop();
+  }
+});
+
+// The plan's tasks fire long after the request, so the starter's local_only
+// inference scope is recorded on the plan id for the sweeper to copy.
+test("POST /plans records the starter's local_only inference scope on the plan id", async () => {
+  const daemon = startTestDaemon();
+  try {
+    recordInferenceScope(
+      daemon.services,
+      "h-local-ambient",
+      "local_only",
+      daemon.services.clock().toISOString(),
+    );
+    const scoped = await registerPlanUnder(daemon, "plan-local.md", "h-local-ambient");
+    const bare = await registerPlanUnder(daemon, "plan-unscoped.md", null);
+    expect(inferenceScopeOf(daemon.services, scoped)).toBe("local_only");
+    expect(inferenceScopeOf(daemon.services, bare)).toBeNull();
   } finally {
     daemon.stop();
   }

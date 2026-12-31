@@ -23,6 +23,7 @@ const CarrierToolOptionsShape = AgentOptionsSchema.pick({
   terminal_max_concurrent: true,
   terminal_output_max_bytes: true,
   terminal_path: true,
+  terminal_sandbox: true,
   terminal_timeout_s: true,
 } satisfies Record<(typeof CARRIER_TOOL_OPTION_KEYS)[number], true>).shape;
 

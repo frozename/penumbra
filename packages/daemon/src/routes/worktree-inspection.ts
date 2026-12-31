@@ -21,6 +21,93 @@ const WORKTREE_STATUS_PATHS = [
   ":(exclude).test-storage",
 ] as const;
 
+// The inspection commands run under the Git configuration the daemon runs with
+// (system, user and the repository's own), and their output is parsed or
+// returned. Each command is therefore pinned to Git's default output format, so
+// that the settings listed below change neither the response nor what a saved
+// diff applies to. Every value is Git's default, which keeps the output under
+// default configuration byte for byte what it was, and every option exists in
+// Git 2.31, the oldest version the hook fence works on.
+//
+// Settings covered, by command, with the pin where it is not the obvious one:
+//   diff:   diff.noprefix, diff.mnemonicPrefix, diff.srcPrefix, diff.dstPrefix;
+//           color.ui, color.diff; diff.context; diff.interHunkContext;
+//           diff.renames (--find-renames: renames, not copies); diff.algorithm;
+//           diff.indentHeuristic; diff.submodule; diff.orderFile (-O/dev/null);
+//           diff.external; textconv filters; diff.suppressBlankEmpty,
+//           diff.ignoreSubmodules, diff.default.binary, core.quotePath,
+//           core.abbrev and core.bigFileThreshold (-c); the GIT_DIFF_OPTS
+//           environment variable (emptied by the default runner).
+//   status: color.ui, color.status (-c color.status); status.branch;
+//           status.renames, diff.renames (-c status.renames: renames, not
+//           copies); status.showUntrackedFiles; core.quotePath,
+//           diff.ignoreSubmodules (-c).
+//   log:    color.ui; log.decorate; log.showSignature; i18n.logOutputEncoding,
+//           i18n.commitEncoding (--encoding); core.abbrev (-c).
+//   reflog: log.showSignature.
+// rev-parse, symbolic-ref and merge-base print object ids, a ref name and a
+// path, which none of the settings above changes; they carry no pin.
+//
+// Not pinned: diff.renameLimit and status.renameLimit; diff.default.xfuncname
+// and diff.default.funcname, the hunk header pattern of the built-in default
+// diff driver, which no value sets back to Git's own rule; Git attributes and
+// the diff drivers they select; a submodule's own ignore setting, from
+// .gitmodules or submodule.<name>.ignore: "all" leaves the submodule out of
+// the diff, and "all", "dirty" and "untracked" hide changes from git status
+// and so from dirty. Not examined: settings that decide which files git status
+// reports as changed or untracked, and any setting not named here.
+//
+// Settings with no command-line switch are pinned with -c, which outranks the
+// configuration files and the GIT_CONFIG_* environment entries. core.fsmonitor
+// is the one entry that is not a format pin: it keeps Git from running a
+// configured fsmonitor command. status.renames is pinned here and not with
+// --find-renames, which only raises rename detection to renames and leaves a
+// configured copy detection on; it outranks diff.renames in git status.
+// diff.default.binary configures the built-in default diff driver, which
+// every path without a diff attribute uses. diff.ignoreSubmodules is pinned
+// here and not with --ignore-submodules, which would also override a
+// submodule's own ignore setting and so change the diff under default
+// configuration.
+const PINNED_GIT_CONFIG = [
+  "core.fsmonitor=false",
+  "core.quotePath=true",
+  "core.abbrev=auto",
+  "core.bigFileThreshold=512m",
+  "color.status=false",
+  "status.renames=true",
+  "diff.suppressBlankEmpty=false",
+  "diff.ignoreSubmodules=none",
+  "diff.default.binary=auto",
+].flatMap((setting) => ["-c", setting]);
+
+// Explicit prefixes rather than --default-prefix, which needs Git 2.41; they
+// override the prefix settings on older versions too.
+const DIFF_FORMAT_ARGS = [
+  "--no-ext-diff",
+  "--no-textconv",
+  "--no-color",
+  "--src-prefix=a/",
+  "--dst-prefix=b/",
+  "--unified=3",
+  "--inter-hunk-context=0",
+  "--find-renames",
+  "--diff-algorithm=myers",
+  "--indent-heuristic",
+  "--submodule=short",
+  "-O/dev/null",
+] as const;
+
+const LOG_FORMAT_ARGS = [
+  "--oneline",
+  "--no-color",
+  "--no-decorate",
+  "--no-show-signature",
+  "--encoding=UTF-8",
+] as const;
+
+// status.branch would add a "## <branch>" line, which reads as a dirty worktree.
+const STATUS_FORMAT_ARGS = ["--short", "--no-branch", "--untracked-files=all"] as const;
+
 export type WorktreeInspection = {
   worktree: WorktreeHandle;
   diff_against_main: string;
@@ -28,6 +115,50 @@ export type WorktreeInspection = {
   head_sha: string;
   branch_name: string;
   base_ref: string;
+  /**
+   * Full object id base_ref resolved to at inspection time. The log is
+   * base_sha..head_sha; the diff starts at merge_base_sha, not here.
+   */
+  base_sha: string;
+  /**
+   * Merge base of base_sha and head_sha: the revision diff_against_main is
+   * taken from, so the one a saved diff applies to. It differs from base_sha
+   * once base_ref has advanced past the fork point. Omitted when the
+   * merge-base lookup failed.
+   *
+   * diff_against_main is a usable patch on top of it only when all four hold:
+   * - dirty is false. The diff holds committed changes only; a dirty
+   *   worktree's uncommitted changes are listed after it in an appended
+   *   "# git status --short" block, as paths without content, so the diff then
+   *   reproduces head_sha and not the files in the worktree.
+   * - truncation.diff_against_main is false. A diff over the size limit is
+   *   cut, and git apply does not always reject a cut diff: it can apply and
+   *   leave out everything after the cut, and a cut inside an added line that
+   *   ends a hunk also writes that line short.
+   * - The diff has no "Binary files ... differ" line. It is taken without
+   *   --binary, so a binary change is that one line with no content and no
+   *   field reports it. git apply rejects such a diff, because its index
+   *   lines hold abbreviated object ids.
+   * - The text the diff covers is valid UTF-8. Git's output is decoded as
+   *   UTF-8, so any other byte sequence becomes U+FFFD and no field reports
+   *   it. git apply rejects the diff only when a context or removed line held
+   *   such bytes; in an added line the diff applies and writes U+FFFD where
+   *   head_sha has the original bytes.
+   *
+   * For the settings the comment on PINNED_GIT_CONFIG lists as covered, the
+   * four conditions are enough whatever the Git configuration the daemon runs
+   * with (system, user and the repository's own) says: the diff format is
+   * pinned to Git's defaults. The paths carry the a/ and b/ prefixes, there
+   * are no colour escape sequences and each hunk has three lines of context,
+   * so diff.noprefix, diff.srcPrefix, diff.dstPrefix, color.ui, color.diff
+   * and diff.context no longer change what git apply does with the diff.
+   * That comment also lists the settings not pinned and what was not
+   * examined. One of those not pinned makes the four conditions not enough,
+   * without an error: a submodule whose own ignore setting is "all"
+   * (.gitmodules or submodule.<name>.ignore) is left out of the diff, and
+   * out of git status, so its uncommitted changes do not set dirty.
+   */
+  merge_base_sha?: string;
   base_scope: "task" | "stack" | "fallback";
   base_fallback: boolean;
   base_attempted_ref: string;
@@ -46,13 +177,17 @@ export type WorktreeInspection = {
  * `verified` is always false: the post-diff recheck did not complete, so the
  * worktree may have moved since these values were read.
  * The base fields are present together and only once the base resolved;
- * a deadline during base resolution returns none of them.
+ * a deadline during base resolution returns none of them. merge_base_sha
+ * comes only with them, and is absent when the deadline hit during the
+ * merge-base lookup or that lookup failed.
  */
 export type WorktreeInspectionPartial = {
   head_sha: string;
   branch_name: string;
   dirty: boolean;
   base_ref?: string;
+  base_sha?: string;
+  merge_base_sha?: string;
   base_scope?: WorktreeInspection["base_scope"];
   base_fallback?: boolean;
   base_attempted_ref?: string;
@@ -112,11 +247,12 @@ const defaultRunGit: WorktreeInspectionCommandRunner = async (args, opts) => {
   // Inspection runs `git status` inside the agent worktree, which refreshes a
   // stale index and can fire post-index-change, so the default env carries
   // the hook fence; optional locks are skipped to not block on a concurrent
-  // agent write.
+  // agent write. GIT_DIFF_OPTS outranks even an explicit --unified, so it is
+  // emptied, which Git reads as unset.
   return await execFile("git", [...args], {
     ...opts,
     encoding: "utf8",
-    env: { ...hooklessGitEnv(), GIT_OPTIONAL_LOCKS: "0" },
+    env: { ...hooklessGitEnv(), GIT_OPTIONAL_LOCKS: "0", GIT_DIFF_OPTS: "" },
   });
 };
 
@@ -129,7 +265,7 @@ class InspectionDeadlineError extends Error {
   }
 }
 
-type InspectionPhase = "snapshot" | "base" | "diff" | "log" | "recheck";
+type InspectionPhase = "snapshot" | "base" | "merge-base" | "diff" | "log" | "recheck";
 
 function deadlineMessage(step: string, elapsedMs: number, budgetMs: number): string {
   return `worktree inspection deadline expired during ${step} after ${String(elapsedMs)} ms (budget ${String(budgetMs)} ms)`;
@@ -161,11 +297,18 @@ function projectMatchesExpected(actual: string | null, expected: string | undefi
 }
 
 const INSPECTION_BASE_REF_RE = /^[\w.][\w./+@-]{0,199}$/;
+const FULL_OBJECT_ID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const MAX_BASE_CHAIN = 16;
 
 type InspectionBaseFields = Pick<
   WorktreeInspection,
-  "base_ref" | "base_scope" | "base_fallback" | "base_attempted_ref" | "base_fallback_reason"
+  | "base_ref"
+  | "base_sha"
+  | "merge_base_sha"
+  | "base_scope"
+  | "base_fallback"
+  | "base_attempted_ref"
+  | "base_fallback_reason"
 >;
 
 type InspectionGit = {
@@ -242,7 +385,7 @@ async function runInspectionGit(
   const timeout = remainingMs();
   if (timeout <= 0) throw new InspectionDeadlineError(step);
   try {
-    const result = await runGit(["-c", "core.fsmonitor=false", "-C", canonicalPath, ...args], {
+    const result = await runGit([...PINNED_GIT_CONFIG, "-C", canonicalPath, ...args], {
       timeout,
       maxBuffer: COMMAND_MAX_BUFFER_BYTES,
     });
@@ -307,6 +450,37 @@ async function resolveInspectionBase(
   return await fallbackToMain(git, attemptedRef, "unresolvable", [root.ref]);
 }
 
+// `git diff A...B` is `git diff $(git merge-base A B) B`, so this is the revision
+// the returned diff starts from. Git computes it inside the diff without printing
+// it, so reporting it takes one more spawn; both arguments are full object ids.
+// The lookup never fails the inspection: no merge base (exit 1), any other Git
+// error or an output that is not a full object id leaves the field out, and the
+// diff that follows reports a real problem as before. Only a command killed by
+// the timeout is a deadline. A budget already spent does not start the lookup,
+// so the diff step still reports that deadline.
+async function tryMergeBase(
+  git: InspectionGit,
+  baseSha: string,
+  headSha: string,
+): Promise<string | undefined> {
+  if (git.budgetSpent()) return undefined;
+  try {
+    const mergeBase = (await git.run(["merge-base", baseSha, headSha])).trim();
+    return FULL_OBJECT_ID_RE.test(mergeBase) ? mergeBase : undefined;
+  } catch (err) {
+    if (err instanceof InspectionDeadlineError) throw err;
+    if (git.budgetSpent() || killedByTimeout(err)) throw new InspectionDeadlineError();
+    return undefined;
+  }
+}
+
+function withMergeBase(
+  base: InspectionBaseFields,
+  mergeBaseSha: string | undefined,
+): InspectionBaseFields {
+  return mergeBaseSha === undefined ? base : { ...base, merge_base_sha: mergeBaseSha };
+}
+
 function truncateUtf8(value: string, maxBytes: number): { value: string; truncated: boolean } {
   const input = Buffer.from(value);
   if (input.byteLength <= maxBytes) return { value, truncated: false };
@@ -362,7 +536,7 @@ function initialSnapshotFailure(
   if (snapshot.canonicalTopLevel !== canonicalPath) {
     return "worktree path is not the canonical Git top-level";
   }
-  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(snapshot.headSha)) {
+  if (!FULL_OBJECT_ID_RE.test(snapshot.headSha)) {
     return "worktree HEAD is not a full Git object id";
   }
   if (snapshot.branchName !== worktree.branchName) {
@@ -501,16 +675,12 @@ export async function inspectWorktreeForHandoff(
     const canonicalTopLevel = await realpath(topLevel);
     const headSha = (await git(["rev-parse", "HEAD"])).trim();
     const branchName = (await git(["symbolic-ref", "--quiet", "--short", "HEAD"])).trim();
+    // log.showSignature would put the verdict on a signed head commit ahead of
+    // the line the identity check reads.
     const branchReflog = (
-      await git(["reflog", "show", "-1", "--format=%H:%gD:%gs", branchName])
+      await git(["reflog", "show", "-1", "--no-show-signature", "--format=%H:%gD:%gs", branchName])
     ).trim();
-    const status = await git([
-      "status",
-      "--short",
-      "--untracked-files=all",
-      "--",
-      ...WORKTREE_STATUS_PATHS,
-    ]);
+    const status = await git(["status", ...STATUS_FORMAT_ARGS, "--", ...WORKTREE_STATUS_PATHS]);
     return { canonicalTopLevel, headSha, branchName, branchReflog, status };
   };
 
@@ -522,34 +692,40 @@ export async function inspectWorktreeForHandoff(
     verifiedBefore = before;
 
     phase = "base";
+    const inspectionGit: InspectionGit = { run: git, budgetSpent: () => remainingMs() <= 0 };
     const { baseRef, baseSha, attemptedRef, fallbackReason } = await resolveInspectionBase(
-      { run: git, budgetSpent: () => remainingMs() <= 0 },
+      inspectionGit,
       rootInspectionBase(
         services,
         refreshedHandoff.branch_base,
         refreshedHandoff.project_id ?? null,
       ),
     );
-    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(baseSha)) {
+    if (!FULL_OBJECT_ID_RE.test(baseSha)) {
       return inspectionFailure(`${baseRef} is not a full Git object id`);
     }
     resolvedBase = {
       base_ref: baseRef,
+      base_sha: baseSha,
       base_scope: inspectionScope(baseRef, refreshedHandoff.branch_base ?? "main", fallbackReason),
       base_fallback: fallbackReason !== null,
       base_attempted_ref: attemptedRef,
       base_fallback_reason: fallbackReason,
     };
+    phase = "merge-base";
+    resolvedBase = withMergeBase(
+      resolvedBase,
+      await tryMergeBase(inspectionGit, baseSha, before.headSha),
+    );
     const comparisonRange = `${baseSha}..${before.headSha}`;
     phase = "diff";
     const diff = await captureGitOutput([
       "diff",
-      "--no-ext-diff",
-      "--no-textconv",
+      ...DIFF_FORMAT_ARGS,
       `${baseSha}...${before.headSha}`,
     ]);
     phase = "log";
-    const log = await captureGitOutput(["log", "--oneline", comparisonRange]);
+    const log = await captureGitOutput(["log", ...LOG_FORMAT_ARGS, comparisonRange]);
     phase = "recheck";
     const after = await readSnapshot();
     const finalCanonicalPath = await realpath(worktree.path);

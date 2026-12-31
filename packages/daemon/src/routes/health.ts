@@ -1,4 +1,4 @@
-import type { StartIdempotencyMode } from "@penumbra/api-contract";
+import type { HealthContract, StartIdempotencyMode } from "@penumbra/api-contract";
 import type { Database } from "bun:sqlite";
 
 import { SCHEMA_VERSION } from "@penumbra/core/db/schema";
@@ -150,34 +150,48 @@ type HealthRouteOpts = {
     attribution: boolean;
     start_idempotency: StartIdempotencyMode;
     chain_continue: boolean;
+    expiring_credit_withhold: boolean;
+    isolation_requirement: boolean;
+    on_demand_review: boolean;
+    on_demand_review_isolation: boolean;
+    inference_scope: boolean;
+    sandbox_lease_events: boolean;
+    artifact_manifest: boolean;
+    content_review: boolean;
   };
+  /** The contract handshake (HealthContractSchema); absent while PENUMBRA_CONTRACT_HANDSHAKE is off. */
+  contract?: HealthContract | undefined;
 };
+
+function reviewBacklog(db: Database, now?: () => Date): Record<string, number> {
+  const openLanes = db
+    .query(
+      `SELECT COUNT(*) AS n, MIN(ts_opened) AS oldest
+       FROM lane_ledger
+       WHERE gate_status = 'open'`,
+    )
+    .get() as { n: number; oldest: string | null };
+  return {
+    open_lanes_count: openLanes.n,
+    open_boundary_lanes_count: (
+      db
+        .query(
+          `SELECT COUNT(*) AS n
+         FROM lane_ledger
+         WHERE gate_status = 'open' AND task_class = 'BOUNDARY'`,
+        )
+        .get() as { n: number }
+    ).n,
+    oldest_open_lane_age_ms: openLanes.oldest
+      ? Math.max(0, (now?.() ?? new Date()).getTime() - new Date(openLanes.oldest).getTime())
+      : 0,
+  };
+}
 
 export function healthRoute(opts: HealthRouteOpts = {}): Response {
   const payload: Record<string, unknown> = { status: "ok", version: "0.0.0" };
   if (opts.db) {
-    const openLanes = opts.db
-      .query(
-        `SELECT COUNT(*) AS n, MIN(ts_opened) AS oldest
-         FROM lane_ledger
-         WHERE gate_status = 'open'`,
-      )
-      .get() as { n: number; oldest: string | null };
-    payload.reviewBacklog = {
-      open_lanes_count: openLanes.n,
-      open_boundary_lanes_count: (
-        opts.db
-          .query(
-            `SELECT COUNT(*) AS n
-           FROM lane_ledger
-           WHERE gate_status = 'open' AND task_class = 'BOUNDARY'`,
-          )
-          .get() as { n: number }
-      ).n,
-      oldest_open_lane_age_ms: openLanes.oldest
-        ? Math.max(0, (opts.now?.() ?? new Date()).getTime() - new Date(openLanes.oldest).getTime())
-        : 0,
-    };
+    payload.reviewBacklog = reviewBacklog(opts.db, opts.now);
   }
   if (opts.sampler) {
     payload.lagMs = opts.sampler.maxLagMs;
@@ -199,6 +213,9 @@ export function healthRoute(opts: HealthRouteOpts = {}): Response {
   }
   if (opts.features) {
     payload.features = opts.features;
+  }
+  if (opts.contract) {
+    payload.contract = opts.contract;
   }
   return Response.json(payload);
 }

@@ -14,11 +14,13 @@ export * from "./bias-schemas.js";
 export * from "./calibration.js";
 export * from "./constraint-filter.js";
 export * from "./decision-log.js";
+export * from "./expiring-credit.js";
 export * from "./fleet-evidence.js";
 export * from "./fleet-policy.js";
 export * from "./replay.js";
 export * from "./router.js";
 export * from "./schemas.js";
+export * from "./seat-pricing.js";
 export {
   type CodingV2BenchExclusion,
   type CodingV2BenchIngestOptions,

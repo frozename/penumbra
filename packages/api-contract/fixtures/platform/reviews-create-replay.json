@@ -1,0 +1,7 @@
+{
+  "lane_id": "lane-4e2a9c1b-7d3f-4b8e-a5c6-9f0e1d2c3b4a",
+  "reviewer_handoff": "8c1d2e3f-4a5b-4c6d-8e7f-0a1b2c3d4e5f",
+  "reviewer_agent": "reviewer-seat",
+  "conversation_id": "conv-2d4f6a8c-1e3b-4d5f-8a7c-9e0b1d2f3a4c",
+  "idempotent": true
+}

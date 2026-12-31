@@ -1,6 +1,7 @@
 import type { AgentOptions } from "@penumbra/config";
 import type { DispatchEventInput, HandoffRow } from "@penumbra/core";
 
+import type { SandboxLeaseRecords } from "./sandbox-lease-record.js";
 import type { WriteToolsExecutorOpts } from "./write-tools-executor.js";
 
 import { createDispatchIsolationEmit } from "./isolation-event-emit.js";
@@ -16,6 +17,8 @@ export interface DispatchExecutorDeps {
   heavyJobGate?: WriteToolsExecutorOpts["heavyJobGate"];
   remoteHeavy?: WriteToolsExecutorOpts["remoteHeavy"];
   remoteShadow?: WriteToolsExecutorOpts["remoteShadow"];
+  /** Lease records for the handoff's llamactl sandbox runs. */
+  leaseRecordsForHandoff?: (handoffId: string) => SandboxLeaseRecords;
 }
 
 export function summarizeAuditPayload(eventType: string, payload: unknown): string {
@@ -84,6 +87,9 @@ export function buildDispatchExecutorOptions(
     ...(deps.heavyJobGate === undefined ? {} : { heavyJobGate: deps.heavyJobGate }),
     ...(deps.remoteHeavy === undefined ? {} : { remoteHeavy: deps.remoteHeavy }),
     ...(deps.remoteShadow === undefined ? {} : { remoteShadow: deps.remoteShadow }),
+    ...(deps.leaseRecordsForHandoff === undefined
+      ? {}
+      : { leaseRecords: deps.leaseRecordsForHandoff(handoff.handoff_id) }),
     remoteLog: deps.log,
     ...(handoff.project_id === null ? {} : { remoteRepo: handoff.project_id }),
   };
