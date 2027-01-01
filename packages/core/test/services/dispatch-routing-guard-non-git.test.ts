@@ -79,6 +79,33 @@ describe("dispatch routing guard with non-git projects", () => {
     expect(spy.calls.map((c) => c.root)).toEqual(["/srv/app"]);
   });
 
+  test("an absolute path under a non-git project is a mismatch with no suggestion", async () => {
+    const spy = gitSpy();
+    const result = await inspectPromptVsProject(
+      { prompt: "edit /srv/docs/a.md", project_id: "app", registry, branch_base: "main" },
+      { existsSync: () => false, runGit: spy.runGit },
+    );
+    expect(result).toEqual({
+      status: "mismatch",
+      mentioned_paths: ["/srv/docs/a.md"],
+      missing_in_project: [],
+    });
+    expect(spy.calls).toEqual([]);
+  });
+
+  test("an absolute path under a git project is still suggested", async () => {
+    const result = await inspectPromptVsProject(
+      { prompt: "edit /srv/app/b.ts", project_id: "docs", registry, branch_base: "main" },
+      { existsSync: () => false, runGit: gitSpy().runGit },
+    );
+    expect(result).toEqual({
+      status: "mismatch",
+      mentioned_paths: ["/srv/app/b.ts"],
+      missing_in_project: [],
+      suggested_project_id: "app",
+    });
+  });
+
   test("a scratch entry contributes no root to mention matching", () => {
     expect(collectMentionedPaths("see /srv/docs/a.md and /srv/app/b.ts", registry)).toEqual([
       "/srv/app/b.ts",

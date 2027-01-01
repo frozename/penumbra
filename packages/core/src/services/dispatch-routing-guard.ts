@@ -59,12 +59,23 @@ function analyzeAbsoluteMentions(
       sawCurrentProjectPath = true;
       continue;
     }
+    // A path under a non-git project is still outside the current one, but the
+    // guard never suggests a non-git project: report it like an ambiguous hit.
+    if (isNonGitProjectId(projectResolution.project_id, input.registry)) {
+      ambiguousAbsoluteMentions += 1;
+      continue;
+    }
     absoluteProjectMentions.set(
       projectResolution.project_id,
       (absoluteProjectMentions.get(projectResolution.project_id) ?? 0) + 1,
     );
   }
   return { absoluteProjectMentions, sawCurrentProjectPath, ambiguousAbsoluteMentions };
+}
+
+function isNonGitProjectId(projectId: string, registry: ResolvedProjectEntry[]): boolean {
+  const entry = registry.find((candidate) => candidate.project_id === projectId);
+  return entry !== undefined && isNonGit(entry);
 }
 
 function resolveAbsoluteMismatch(
