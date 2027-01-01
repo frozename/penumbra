@@ -137,8 +137,9 @@ note records each answer with its reasoning; in brief:
   start, on hops and in role routing.
 - **D7, default reconcile level.** `outputs`, a verdict with no commands.
 - **D8, verdict statuses.** Reuse `verified`, `test_failed` and `no_changes`.
-- **D9, entry points.** `POST /chains/start` and hops only; every other entry point answers 409
-  for a non-git project and from inside a non-git attempt.
+- **D9, entry points.** `POST /chains/start` and hops only. Follow-up turns, board tasks,
+  orchestrate sessions, workflow runs, plans and reviewer seeding answer 409, both for a non-git
+  project and from inside a non-git attempt.
 - **D10, retention.** 72 hours after the handoff is terminal, configurable, with the GC stopped
   while the flag is `off`.
 - **D11, task types.** Add `research`, `analysis`, `document` and `ask` as the last slice of this
