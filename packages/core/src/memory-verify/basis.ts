@@ -5,6 +5,7 @@ import { z } from "zod";
 
 import type { Services } from "../services.js";
 
+import { isKnownNonGitProject } from "../projects/composed-registry.js";
 import { hooklessGitEnv } from "../worktree/git-hooks.js";
 
 const LaneCloseBasisSchema = z.object({
@@ -82,6 +83,18 @@ async function validateAdversarialReviewPath(
   return { ok: true, realpath: canonicalPath };
 }
 
+export interface BasisDeps {
+  gitCatFile?: (repoDir: string, commit: string) => boolean;
+}
+
+function defaultGitCatFile(repoDir: string, commit: string): boolean {
+  const proc = spawnSync("git", ["-C", repoDir, "cat-file", "-e", commit], {
+    encoding: "utf8",
+    env: hooklessGitEnv(),
+  });
+  return proc.status === 0;
+}
+
 type ValidateResult = { ok: true } | { ok: false; status: 400 | 403 | 404; reason: string };
 
 function validateLaneClose(
@@ -112,6 +125,7 @@ function validateLaneClose(
 function validateDispatchLand(
   services: Services,
   basis: Extract<Basis, { kind: "dispatch_land" }>,
+  gitCatFile: NonNullable<BasisDeps["gitCatFile"]>,
 ): ValidateResult {
   const mainRepoDir = getMainRepoDir(services);
   const handoff = services.db
@@ -119,19 +133,26 @@ function validateDispatchLand(
       {
         from_agent: string;
         to_agent: string;
+        project_id: string | null;
       },
       [string]
-    >(`SELECT from_agent, to_agent FROM handoffs WHERE handoff_id = ?`)
+    >(`SELECT from_agent, to_agent, project_id FROM handoffs WHERE handoff_id = ?`)
     .get(basis.reviewer_handoff);
   if (!handoff) return { ok: false, status: 404, reason: "handoff not found" };
   if (handoff.from_agent === handoff.to_agent) {
     return { ok: false, status: 403, reason: "reviewer must differ from implementer" };
   }
-  const proc = spawnSync("git", ["-C", mainRepoDir, "cat-file", "-e", basis.merge_commit], {
-    encoding: "utf8",
-    env: hooklessGitEnv(),
-  });
-  if (proc.status !== 0) return { ok: false, status: 404, reason: "merge commit not found" };
+  // A non-git project lands nothing, so there is no merge commit to look up.
+  if (isKnownNonGitProject(services.projectRegistry, handoff.project_id)) {
+    return {
+      ok: false,
+      status: 400,
+      reason: "dispatch_land basis is not available for a non-git project",
+    };
+  }
+  if (!gitCatFile(mainRepoDir, basis.merge_commit)) {
+    return { ok: false, status: 404, reason: "merge commit not found" };
+  }
   return { ok: true };
 }
 
@@ -163,12 +184,16 @@ function validateManualOverride(
   return { ok: true };
 }
 
-export async function validateBasis(services: Services, basis: Basis): Promise<ValidateResult> {
+export async function validateBasis(
+  services: Services,
+  basis: Basis,
+  deps: BasisDeps = {},
+): Promise<ValidateResult> {
   switch (basis.kind) {
     case "lane_close":
       return validateLaneClose(services, basis);
     case "dispatch_land":
-      return validateDispatchLand(services, basis);
+      return validateDispatchLand(services, basis, deps.gitCatFile ?? defaultGitCatFile);
     case "adversarial_review":
       return await validateAdversarialReview(services, basis);
     case "manual_override":

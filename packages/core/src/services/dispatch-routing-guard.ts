@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 
 import type { ResolvedProjectEntry } from "../projects/schema.js";
 
+import { isNonGit, kindOf } from "../projects/kind.js";
 import { hooklessGitEnv } from "../worktree/git-hooks.js";
 
 const execFile = promisify(execFileCb);
@@ -26,6 +27,13 @@ export type DispatchRoutingGuardResult =
       missing_in_project: string[];
       suggested_project_id?: string;
     };
+
+export type GuardGitRunner = (root: string, args: string[]) => Promise<string | null>;
+
+interface GuardDeps {
+  memoizedExistsSync: (path: string) => boolean;
+  runGit: GuardGitRunner;
+}
 
 interface AbsoluteMentionAnalysis {
   absoluteProjectMentions: Map<string, number>;
@@ -93,14 +101,14 @@ function collectSuggestionsForToken(
   suggestedCounts: Map<string, number>,
 ): void {
   for (const entry of input.registry) {
-    if (entry.project_id === input.project_id) continue;
+    if (entry.project_id === input.project_id || isNonGit(entry)) continue;
     if (memoizedExistsSync(join(entry.root_path, token))) {
       suggestedCounts.set(entry.project_id, (suggestedCounts.get(entry.project_id) ?? 0) + 1);
     }
   }
 }
 
-async function runGit(root: string, args: string[]): Promise<string | null> {
+async function defaultRunGit(root: string, args: string[]): Promise<string | null> {
   try {
     const { stdout } = await execFile("git", ["-C", root, ...args], {
       encoding: "utf8",
@@ -115,14 +123,16 @@ async function runGit(root: string, args: string[]): Promise<string | null> {
 
 // The home checkout's working tree can lag the dispatch base or have already
 // dropped a retired package, so a token absent on disk still belongs to the
-// target when the target's git knows the path.
+// target when the target's git knows the path. A non-git target has no git to ask.
 async function isKnownToProject(
-  root: string,
+  target: { root: string; git: boolean },
   token: string,
   branchBase: string | undefined,
-  memoizedExistsSync: (path: string) => boolean,
+  { memoizedExistsSync, runGit }: GuardDeps,
 ): Promise<boolean> {
+  const { root } = target;
   if (memoizedExistsSync(join(root, token))) return true;
+  if (!target.git) return false;
   if (branchBase !== undefined) {
     const objectSpec = `${branchBase}:./${token}`;
     const atBase = await runGit(root, ["cat-file", "-e", "--end-of-options", objectSpec]);
@@ -135,15 +145,18 @@ async function isKnownToProject(
 async function analyzePackageTokens(
   packageTokens: string[],
   input: DispatchRoutingGuardInput,
-  currentRoot: string | undefined,
-  memoizedExistsSync: (path: string) => boolean,
+  current: ResolvedProjectEntry | undefined,
+  deps: GuardDeps,
 ): Promise<PackageMismatchAnalysis> {
+  const { memoizedExistsSync } = deps;
   const suggestedCounts = new Map<string, number>();
-  if (currentRoot === undefined) return { missing_in_project: packageTokens, suggestedCounts };
+  const currentRoot = current === undefined ? undefined : effectiveRoots(current)[0];
+  if (current === undefined || currentRoot === undefined) {
+    return { missing_in_project: packageTokens, suggestedCounts };
+  }
+  const target = { root: currentRoot, git: !isNonGit(current) };
   const known = await Promise.all(
-    packageTokens.map((token) =>
-      isKnownToProject(currentRoot, token, input.branch_base, memoizedExistsSync),
-    ),
+    packageTokens.map((token) => isKnownToProject(target, token, input.branch_base, deps)),
   );
   const missing_in_project: string[] = [];
   for (const [index, token] of packageTokens.entries()) {
@@ -167,14 +180,14 @@ function makeMemoizedExists(existsSync: (p: string) => boolean): (path: string) 
 
 export async function inspectPromptVsProject(
   input: DispatchRoutingGuardInput,
-  opts?: { existsSync?: (p: string) => boolean },
+  opts?: { existsSync?: (p: string) => boolean; runGit?: GuardGitRunner },
 ): Promise<DispatchRoutingGuardResult> {
   const memoizedExistsSync = makeMemoizedExists(opts?.existsSync ?? defaultExistsSync);
+  const deps: GuardDeps = { memoizedExistsSync, runGit: opts?.runGit ?? defaultRunGit };
   const mentioned_paths = collectMentionedPaths(input.prompt, input.registry);
   if (mentioned_paths.length === 0) return { status: "ok", mentioned_paths };
 
-  const registryById = new Map(input.registry.map((entry) => [entry.project_id, entry] as const));
-  const currentRoot = registryById.get(input.project_id)?.root_path;
+  const current = input.registry.find((entry) => entry.project_id === input.project_id);
 
   const absoluteMentions = mentioned_paths.filter((value) => value.startsWith("/"));
   const absoluteAnalysis = analyzeAbsoluteMentions(absoluteMentions, input);
@@ -187,8 +200,8 @@ export async function inspectPromptVsProject(
   const { missing_in_project, suggestedCounts } = await analyzePackageTokens(
     packageTokens,
     input,
-    currentRoot,
-    memoizedExistsSync,
+    current,
+    deps,
   );
   if (missing_in_project.length === 0) return { status: "ok", mentioned_paths };
 
@@ -336,6 +349,7 @@ function dedupe(values: string[]): string[] {
 }
 
 function effectiveRoots(entry: ResolvedProjectEntry): string[] {
+  if (kindOf(entry) === "scratch") return [];
   if (entry.canonical_root_path && entry.canonical_root_path !== entry.root_path) {
     return [entry.root_path, entry.canonical_root_path];
   }
