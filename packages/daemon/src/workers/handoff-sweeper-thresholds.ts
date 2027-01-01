@@ -10,6 +10,10 @@ const DISPATCHED_TTL_MS: Record<string, number> = {
   debug_diagnose: 45 * 60_000,
   smoke_test: 10 * 60_000,
   health_check: 5 * 60_000,
+  research: 90 * 60_000,
+  analysis: 60 * 60_000,
+  document: 45 * 60_000,
+  ask: 10 * 60_000,
 };
 
 export const MIN_DISPATCHED_TTL_MS = Math.min(

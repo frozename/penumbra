@@ -22,6 +22,10 @@ test.each([
   ["debug_diagnose", 2_700_000],
   ["smoke_test", 600_000],
   ["health_check", 300_000],
+  ["research", 5_400_000],
+  ["analysis", 3_600_000],
+  ["document", 2_700_000],
+  ["ask", 600_000],
 ] as const)("resolveDispatchedTtlMs(%s) is %i ms", (taskType, expectedMs) => {
   expect(resolveDispatchedTtlMs(taskType)).toBe(expectedMs);
 });

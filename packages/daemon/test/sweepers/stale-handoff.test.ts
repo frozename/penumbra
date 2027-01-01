@@ -528,6 +528,22 @@ test("task-type thresholds include Phase 1 uplift while keeping health and smoke
   expect(resolveStaleAfterMs("smoke_test")).toBe(10 * 60_000);
 });
 
+test.each([
+  ["research", 90],
+  ["analysis", 60],
+  ["document", 45],
+  ["ask", 10],
+] as const)("the %s task type goes stale after %i minutes", (taskType, minutes) => {
+  expect(resolveStaleAfterMs(taskType)).toBe(minutes * 60_000);
+});
+
+test("the existing task-type thresholds are unchanged", () => {
+  expect(resolveStaleAfterMs("review_adversarial")).toBe(45 * 60_000);
+  expect(resolveStaleAfterMs("docs_mechanical")).toBe(20 * 60_000);
+  expect(resolveStaleAfterMs("debug_diagnose")).toBe(45 * 60_000);
+  expect(resolveStaleAfterMs("unknown")).toBe(30 * 60_000);
+});
+
 test("resolveSweeperSqlCutoffMs uses the smallest configured threshold for function resolvers", () => {
   expect(resolveSweeperSqlCutoffMs(resolveStaleAfterMs)).toBe(5 * 60_000);
   expect(resolveSweeperSqlCutoffMs(15 * 60_000)).toBe(15 * 60_000);
