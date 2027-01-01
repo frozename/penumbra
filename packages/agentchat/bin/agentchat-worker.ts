@@ -98,6 +98,7 @@ import { workerInjectRoute } from "../src/worker/inject-route.js";
 import { createHandoffLeaseRecords } from "../src/worker/isolation-event-emit.js";
 import { setupWorkerJobResources } from "../src/worker/job-resources.js";
 import { createMergeReconciler, type MergeResult } from "../src/worker/merge-reconciler.js";
+import { guardNonGitDispatch } from "../src/worker/non-git-guard.js";
 import { loadNotificationConfig } from "../src/worker/notification-config.js";
 import { resolveNotificationRoute } from "../src/worker/notification-router.js";
 import { createNotificationScheduler } from "../src/worker/notification-scheduler.js";
@@ -1495,6 +1496,7 @@ async function runDispatch(
   }
   // The claim-required read policy fails closed before any worktree setup or prompt.
   assertClaimReadPolicy(handoff.to_agent, agentCfg?.read_policy, handoff.seat_read_policy);
+  await guardNonGitDispatch(handoff, projectRegistry);
   const dispatchCwd = await resolveDispatchCwdWithReload({
     project_id: handoff.project_id ?? undefined,
     defaultCwd: process.cwd(),
