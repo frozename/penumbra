@@ -51,6 +51,16 @@ describe("dispatch event contract", () => {
     expect(parsed.success).toBe(true);
   });
 
+  it("DispatchEventKindSchema accepts the non-git workspace lifecycle events", () => {
+    for (const kind of [
+      "dispatch.workspace_ready",
+      "dispatch.workspace_failed",
+      "dispatch.workspace_closed",
+    ]) {
+      expect(DispatchEventKindSchema.safeParse(kind).success).toBe(true);
+    }
+  });
+
   it("DispatchEventKindSchema accepts claim.reoffer and claim.provider_cap_refused", () => {
     expect(DispatchEventKindSchema.safeParse("claim.reoffer").success).toBe(true);
     expect(DispatchEventKindSchema.safeParse("claim.provider_cap_refused").success).toBe(true);

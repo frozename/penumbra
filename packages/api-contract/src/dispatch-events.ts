@@ -20,6 +20,10 @@ export const DispatchEventKindSchema = z.enum([
   "dispatch.start",
   "dispatch.worktree_setup",
   "dispatch.worktree_ready",
+  // Non-git attempt directory lifecycle (docs/non-git-project-contexts.md section 6.1).
+  "dispatch.workspace_ready",
+  "dispatch.workspace_failed",
+  "dispatch.workspace_closed",
   "dispatch.end",
   "dispatch.completion_evidence",
   "dispatch.review_target",
