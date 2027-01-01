@@ -13,6 +13,10 @@ export const WORKLOADS = [
   "debug_diagnose",
   "smoke_test",
   "health_check",
+  "research",
+  "analysis",
+  "document",
+  "ask",
   "unknown",
 ] as const;
 

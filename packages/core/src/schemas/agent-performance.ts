@@ -9,6 +9,16 @@ export const NON_MUTATING_TASK_TYPES = [
   "health_check",
   "smoke_test",
   "plan_refine",
+  "ask",
+] as const satisfies readonly AgentTaskType[];
+
+// Task types whose root worktree turn may end with no tool calls and no
+// worktree change without counting as no_progress (#261).
+export const TEXT_ONLY_TASK_TYPES = [
+  "smoke_test",
+  "health_check",
+  "plan_refine",
+  "ask",
 ] as const satisfies readonly AgentTaskType[];
 
 export const AgentOutcomeSchema = z.enum([

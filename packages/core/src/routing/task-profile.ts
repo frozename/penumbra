@@ -129,6 +129,18 @@ function deriveTaskTypes(
     case "health_check":
       selected.add("tool_use");
       break;
+    case "research":
+      selected.add("research");
+      break;
+    case "analysis":
+      selected.add("analysis");
+      break;
+    case "document":
+      selected.add("writing");
+      break;
+    case "ask":
+      selected.add("other");
+      break;
     case "unknown":
       break;
   }
@@ -306,6 +318,10 @@ function applyLegacyTaskTypeAxes(axes: DemandAxes, taskType: AgentTaskType): voi
         reliabilityDemand: 0.8,
       });
       break;
+    case "research":
+    case "analysis":
+    case "document":
+    case "ask":
     case "unknown":
       break;
   }

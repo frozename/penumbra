@@ -125,3 +125,11 @@ test("chain_start schema accepts task_type/workload and marks task_type deprecat
   expect(taskTypeDescription).toMatch(/deprecat/i);
   expect(taskTypeDescription).toMatch(/workload/i);
 });
+
+test.each(["research", "analysis", "document", "ask"])(
+  "chain_start schema accepts the %s task type as task_type and workload",
+  (taskType) => {
+    expect(ChainStartInputShape.task_type.safeParse(taskType).success).toBe(true);
+    expect(ChainStartInputShape.workload.safeParse(taskType).success).toBe(true);
+  },
+);
