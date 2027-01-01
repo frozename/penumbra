@@ -37,6 +37,7 @@
         "agentchat-worker": "./bin/agentchat-worker.ts",
       },
       "dependencies": {
+        "@penumbra/api-contract": "workspace:*",
         "@penumbra/config": "workspace:*",
         "@penumbra/core": "workspace:*",
         "js-yaml": "^4.3.3",
@@ -44,7 +45,6 @@
         "zod": "^4.6.7",
       },
       "devDependencies": {
-        "@penumbra/api-contract": "workspace:*",
         "@penumbra/daemon": "workspace:*",
         "@types/js-yaml": "^4.0.9",
         "@types/node": "^25.6.0",
