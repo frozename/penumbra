@@ -43,7 +43,7 @@ function mixedRegistry(): ProjectRegistry {
 }
 
 type RootProbe = {
-  repoRootFor(project_id?: string): string | null;
+  repoRootFor(project_id?: string): string;
 };
 
 function servicesManager(mainRepoDir: string, rootDir: string): WorktreeManager {
@@ -63,12 +63,12 @@ function servicesManager(mainRepoDir: string, rootDir: string): WorktreeManager 
 }
 
 describe("WorktreeManager root resolution for non-git projects (services wiring)", () => {
-  test("repoRootFor answers null for a non-git id and never the main repo or cwd", () => {
+  test("repoRootFor refuses a non-git id and never answers the main repo or cwd", () => {
     const mainRepoDir = tempDir("penumbra-nongit-main-");
     const manager = servicesManager(mainRepoDir, tempDir("penumbra-nongit-root-"));
     const probe = manager as unknown as RootProbe;
     for (const id of ["docs", "notes"]) {
-      expect(probe.repoRootFor(id)).toBeNull();
+      expect(() => probe.repoRootFor(id)).toThrow(/project_kind_unsupported/);
       expect(manager.projectRootFor(id)).toBeUndefined();
     }
     expect(probe.repoRootFor("app")).toBe("/srv/app-not-real");
@@ -94,7 +94,7 @@ describe("WorktreeManager root resolution for non-git projects (services wiring)
 });
 
 describe("WorktreeManager git calls for non-git projects", () => {
-  function spyManager(): { manager: WorktreeManager; calls: string[][] } {
+  function spyManager(): { manager: WorktreeManager; calls: string[][]; rootDir: string } {
     const calls: string[][] = [];
     const runner: WorktreeCommandRunner = (
       _cmd,
@@ -104,8 +104,9 @@ describe("WorktreeManager git calls for non-git projects", () => {
       return Promise.resolve({ stdout: "", stderr: "" });
     };
     const registry = mixedRegistry();
+    const rootDir = tempDir("penumbra-nongit-root-");
     const manager = new WorktreeManager({
-      rootDir: tempDir("penumbra-nongit-root-"),
+      rootDir,
       mainRepoDir: tempDir("penumbra-nongit-main-"),
       resolveProjectRoot: (id): string | undefined => {
         const entry = registry.get(id);
@@ -115,7 +116,7 @@ describe("WorktreeManager git calls for non-git projects", () => {
       requireKnownProjectId: (): boolean => true,
       runner,
     });
-    return { manager, calls };
+    return { manager, calls, rootDir };
   }
 
   test("createWorktree refuses a non-git id with zero git calls", async () => {
@@ -142,5 +143,26 @@ describe("WorktreeManager git calls for non-git projects", () => {
     }
     expect(message).toContain("project_kind_unsupported");
     expect(calls).toEqual([]);
+  });
+
+  test("teardownWorktree refuses a non-git handle with zero git calls", async () => {
+    const { manager, calls, rootDir } = spyManager();
+    const wtPath = path.join(rootDir, "h-docs");
+    fs.mkdirSync(wtPath, { recursive: true });
+    const attempts: (() => Promise<unknown>)[] = [
+      (): Promise<unknown> => manager.teardownWorktree("h-docs", false, "docs"),
+      (): Promise<unknown> => manager.teardownWorktree("h-docs", true, "docs", true, wtPath, false),
+    ];
+    for (const attempt of attempts) {
+      let message = "";
+      try {
+        await attempt();
+      } catch (err) {
+        message = err instanceof Error ? err.message : String(err);
+      }
+      expect(message).toContain("project_kind_unsupported");
+    }
+    expect(calls).toEqual([]);
+    expect(fs.existsSync(wtPath)).toBe(true);
   });
 });

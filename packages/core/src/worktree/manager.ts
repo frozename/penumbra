@@ -403,7 +403,9 @@ export class WorktreeManager {
     this.mainBranch = opts?.mainBranch ?? process.env["PENUMBRA_MAIN_BRANCH"] ?? "main";
     this.now = opts?.now ?? ((): number => Date.now());
     this.rootDir =
-      opts?.rootDir ?? process.env["PENUMBRA_WORKTREE_ROOT"] ?? `${this.#mainRepoDir}-worktrees`;
+      opts?.rootDir ??
+      process.env["PENUMBRA_WORKTREE_ROOT"] ??
+      `${this.repoRootFor(undefined)}-worktrees`;
     this.rediscoverWorktrees();
   }
 
@@ -448,19 +450,15 @@ export class WorktreeManager {
     return this.rootDir;
   }
 
-  private repoRootFor(project_id?: string): string | null {
-    if (project_id && this.isNonGitProject?.(project_id)) return null;
+  private repoRootFor(project_id?: string): string {
+    if (project_id && this.isNonGitProject?.(project_id)) {
+      throw new Error(`project_kind_unsupported: ${project_id}`);
+    }
     if (project_id && this.resolveProjectRoot) {
       const root = this.resolveProjectRoot(project_id);
       if (root !== undefined) return root;
     }
     return this.#mainRepoDir;
-  }
-
-  private gitRepoRootFor(project_id?: string): string {
-    const root = this.repoRootFor(project_id);
-    if (root === null) throw new Error(`project_kind_unsupported: ${project_id ?? ""}`);
-    return root;
   }
 
   public projectRootFor(project_id?: string): string | undefined {
@@ -482,7 +480,7 @@ export class WorktreeManager {
   /** Project repo root with the same fallback `repoRootFor` uses internally —
    *  unknown/absent project ids resolve to the daemon main repo. */
   public repoRootForProject(project_id?: string): string {
-    return this.gitRepoRootFor(project_id);
+    return this.repoRootFor(project_id);
   }
 
   private branchNameFor(handoffId: string): string {
@@ -703,7 +701,7 @@ export class WorktreeManager {
     this.assertNotTracked(handoffId, opts);
 
     const project_id = opts?.project_id;
-    const repoRoot = this.gitRepoRootFor(project_id);
+    const repoRoot = this.repoRootFor(project_id);
     if (
       project_id &&
       this.resolveProjectRoot &&
@@ -1162,7 +1160,7 @@ export class WorktreeManager {
     }
     if (ancestorRefs.length === 1) return firstRef;
 
-    const repoRoot = this.gitRepoRootFor(opts?.project_id);
+    const repoRoot = this.repoRootFor(opts?.project_id);
     const base = this.baseFor(opts?.project_id);
     const scratchPath = path.join(base, `.stage-${handoffId}`);
     const stageBranch = `stage/${handoffId}`;
@@ -1217,7 +1215,7 @@ export class WorktreeManager {
   }
 
   getWorktree(handoffId: string, project_id?: string): WorktreeHandle | null {
-    if (this.repoRootFor(project_id) === null) return null;
+    if (project_id && this.isNonGitProject?.(project_id)) return null;
     const cached = this.worktrees.get(handoffId);
     if (cached) return cached;
     // Fallback: the daemon and worker each hold their own WorktreeManager
@@ -1536,7 +1534,7 @@ export class WorktreeManager {
     fallbackProjectId: string | undefined,
     useGitCommonDir: boolean,
   ): Promise<string> {
-    const fallback = this.gitRepoRootFor(handle.projectId ?? fallbackProjectId);
+    const fallback = this.repoRootFor(handle.projectId ?? fallbackProjectId);
     if (!useGitCommonDir) return fallback;
     try {
       const { stdout } = await this.git(["-C", handle.path, "rev-parse", "--git-common-dir"], {
