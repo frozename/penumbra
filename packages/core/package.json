@@ -35,6 +35,7 @@
     "./readers/conversation-events": "./src/readers/conversation-events.ts",
     "./normalize/shadow-check-output": "./src/normalize/shadow-check-output.ts",
     "./schemas/task-draft": "./src/schemas/task-draft.ts",
+    "./projects/kind": "./src/projects/kind.ts",
     "./evals/*": "./src/evals/*.ts"
   },
   "dependencies": {
