@@ -254,9 +254,9 @@ test("detects deleting agentchat's api-contract declaration in a temporary sourc
   mkdirSync(dirname(join(root, file)), { recursive: true });
   cpSync(join(repoRoot, file), join(root, file));
   expect(findUndeclaredWorkspaceImports(root)).toEqual([]);
-  const { ["@penumbra/api-contract"]: removed, ...remaining } = original.devDependencies ?? {};
+  const { ["@penumbra/api-contract"]: removed, ...remaining } = original.dependencies ?? {};
   expect(removed).toBeDefined();
-  write(root, "packages/agentchat/package.json", { ...original, devDependencies: remaining });
+  write(root, "packages/agentchat/package.json", { ...original, dependencies: remaining });
   expect(findUndeclaredWorkspaceImports(root)).toContainEqual({
     file,
     line: 1,
