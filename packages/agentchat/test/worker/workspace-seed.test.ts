@@ -347,6 +347,39 @@ describe("seedWorkspace", () => {
     expect(result).toMatchObject(changed("a source entry cannot be read (EACCES)"));
   });
 
+  test("blames the attempt directory, not the source, for a destination write fault", async () => {
+    if (process.getuid?.() === 0) return;
+    write("sub/a.txt", "original");
+    const result = await seed(directoryContext(), {
+      // The attempt side turns read-only after the copy directory exists.
+      beforeOpen: () => {
+        fs.chmodSync(path.join(layout.attemptDir, "sub"), 0o500);
+      },
+    });
+    fs.chmodSync(path.join(layout.attemptDir, "sub"), 0o700);
+    expect(result).toEqual({
+      ok: false,
+      code: "workspace_root_unavailable",
+      message: "the attempt directory cannot be written (EACCES)",
+    });
+  });
+
+  test("blames the attempt directory when a copied directory cannot be created", async () => {
+    if (process.getuid?.() === 0) return;
+    write("sub/a.txt", "original");
+    const result = await seed(directoryContext(), {
+      afterLstat: (rel) => {
+        if (rel === "sub") fs.chmodSync(layout.attemptDir, 0o500);
+      },
+    });
+    fs.chmodSync(layout.attemptDir, 0o700);
+    expect(result).toMatchObject({
+      ok: false,
+      code: "workspace_root_unavailable",
+      message: "the attempt directory cannot be written (EACCES)",
+    });
+  });
+
   test("names two source names that land on one attempt path", async () => {
     write("a.txt", "original");
     const result = await seed(directoryContext(), {
