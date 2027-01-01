@@ -267,7 +267,9 @@ async function reapStageBranches(
 }
 
 // A non-git handoff has no branch or git worktree to reap, so it never reaches
-// the land probe or a teardown.
+// the land probe or a teardown. This costs one handoff read per candidate, git
+// ones included. Until the workspace GC slice lands, a non-git handoff shows up
+// in non_git_skipped on every tick; that is expected.
 function partitionNonGit<T extends { handoff_id: string }>(
   services: Services,
   candidates: T[],
