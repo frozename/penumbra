@@ -1,10 +1,14 @@
-import type { CommitIntegrityEvidence, DispatchEventInput, Logger } from "@penumbra/core";
-
 import {
   type HandoffCompletionEvidence,
   HandoffCompletionEvidenceSchema,
   POST_IMPLEMENTATION_REVIEW_RESOLVER,
 } from "@penumbra/api-contract";
+import {
+  type CommitIntegrityEvidence,
+  type DispatchEventInput,
+  type Logger,
+  TEXT_ONLY_TASK_TYPES,
+} from "@penumbra/core";
 
 import type { DispatchHandoffResult } from "../cli/dispatch-handoff.js";
 import type { AutocommitResult } from "./autocommit-on-chain-end.js";
@@ -249,11 +253,6 @@ const PROGRESS_BUFFER_TRUNCATION_MARKER = "[... truncated progress ...]\n";
 
 // #261: fail root worktree turns that end with no tool calls and no worktree change.
 const NO_PROGRESS_ERROR = "no_progress: turn ended with no tool calls and no worktree change";
-const TEXT_ONLY_TASK_TYPES: ReadonlySet<string> = new Set([
-  "smoke_test",
-  "health_check",
-  "plan_refine",
-]);
 
 function defaultDelay(ms: number): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -895,15 +894,15 @@ function finalTextOf(result: DispatchHandoffResult | null): string | null {
 
 // #261: fail root worktree turns that end with no tool calls and no worktree change.
 // Scope: root hop (hop_idx === 0), worktree dispatch (use_worktree === true),
-// an adapter that reports tool_calls in meta. Text-only exemptions:
-// smoke_test, health_check, plan_refine. Note: review_adversarial and
+// an adapter that reports tool_calls in meta. Text-only exemptions are
+// TEXT_ONLY_TASK_TYPES from core. Note: review_adversarial and
 // debug_diagnose are NOT exempt — #261 was a review that ran no commands.
 // Known limitation: an untyped text-only worktree answer with zero tools on
 // opencode-acp is failed; later hops are never relabelled.
 function isNoProgressTurn(handoff: DispatcherHandoff, ctx: DispatchLifecycleContext): boolean {
   const snap = snapshotOrNull(ctx.snapshot);
   // Exempt task types skip the no-progress check entirely.
-  if (TEXT_ONLY_TASK_TYPES.has(handoff.chain_task_type ?? "")) {
+  if ((TEXT_ONLY_TASK_TYPES as readonly string[]).includes(handoff.chain_task_type ?? "")) {
     return false;
   }
   if (

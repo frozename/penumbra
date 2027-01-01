@@ -195,7 +195,11 @@ test("the request asks only primary_task_type plus the prompt-answerable axes, o
   expect(primary?.type).toBe("choice");
   const criteriaKeys = Object.keys(primary?.criteria as Record<string, unknown>);
   expect(criteriaKeys).toEqual([...RoutingTaskTypeSchema.options]);
+  // research and analysis are both agent task types and routing task types,
+  // by design; every other agent task type must stay out of the choice set.
+  const routingTypes = new Set<string>(RoutingTaskTypeSchema.options);
   for (const legacyType of AgentTaskTypeSchema.options) {
+    if (routingTypes.has(legacyType)) continue;
     expect(criteriaKeys).not.toContain(legacyType);
   }
   for (const axis of ["codingDemand", "reasoningDemand", "agenticDemand"]) {

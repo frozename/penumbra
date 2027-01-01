@@ -171,7 +171,15 @@ describe("AgentTaskTypeSchema", () => {
       "debug_diagnose",
       "smoke_test",
       "health_check",
+      "research",
+      "analysis",
+      "document",
+      "ask",
       "unknown",
     ]);
+  });
+
+  test.each(["research", "analysis", "document", "ask"])("parses the %s task type", (taskType) => {
+    expect(AgentTaskTypeSchema.parse(taskType)).toBe(taskType);
   });
 });

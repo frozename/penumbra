@@ -9,6 +9,10 @@ export const AgentTaskTypeSchema = z.enum([
   "debug_diagnose",
   "smoke_test",
   "health_check",
+  "research",
+  "analysis",
+  "document",
+  "ask",
   "unknown",
 ]);
 

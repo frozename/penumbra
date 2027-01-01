@@ -81,17 +81,7 @@ export const ChainStartInputShape = {
     .optional()
     .describe("Whether to spawn the worker in an isolated git worktree (default true)"),
   task_type: z
-    .enum([
-      "plan_refine",
-      "implement_small",
-      "implement_substantial",
-      "review_adversarial",
-      "docs_mechanical",
-      "debug_diagnose",
-      "smoke_test",
-      "health_check",
-      "unknown",
-    ])
+    .enum(WORKLOADS)
     .optional()
     .describe(
       "DEPRECATED: optional task type hint for agent performance routing. Prefer 'workload'; if both are provided they must match and workload takes precedence.",
