@@ -14,6 +14,7 @@ import {
   type ProjectEntry,
   type Services,
 } from "@penumbra/core";
+import { isKnownNonGitProject } from "@penumbra/core/projects/composed-registry";
 import { hooklessGitEnv } from "@penumbra/core/worktree/git-hooks";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -399,9 +400,14 @@ export async function runPostImplementationReviewSweep(
   signal: AbortSignal,
   cursor: ReviewSweepCursor,
 ): Promise<void> {
+  // A non-git project has no branch to review; reviews stay git-only in v1.
   const projects = services.projectRegistry
     ?.list()
-    .filter((project) => project.post_implementation_reviewer);
+    .filter(
+      (project) =>
+        project.post_implementation_reviewer &&
+        !isKnownNonGitProject(services.projectRegistry, project.project_id),
+    );
   if (!projects?.length) return;
   const next = await finalizeCompletedReviews(
     services,

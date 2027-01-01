@@ -32,6 +32,7 @@ import {
   taskFileRequirement,
   type WorkerHoldDb,
 } from "./isolation-requirement.js";
+import { kindUnsupportedRefusal } from "./non-git-start-guard.js";
 import {
   readStartAttribution,
   resolveTaskAttribution,
@@ -303,6 +304,8 @@ function fileTaskFromRequest(
     withAcceptedAttribution(raw, accepted.attribution),
   );
   if (!parsed.success) return invalidInput(parsed.error.issues);
+  const kindRefusal = kindUnsupportedRefusal(services, parsed.data.project_id, "POST /tasks");
+  if (kindRefusal) return kindRefusal;
   const {
     attribution,
     expiring_credit: suppliedCredit,

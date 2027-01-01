@@ -29,6 +29,7 @@ import {
   raisedByAmbient,
   resolveIsolationRequirementForServices,
 } from "./isolation-requirement.js";
+import { handoffKindRefusal } from "./non-git-start-guard.js";
 import { type AdmittedReview, checkReviewRequest } from "./review-request-checks.js";
 import { readStartAttribution, withAcceptedAttribution } from "./start-attribution.js";
 import { oneAtATime } from "./start-idempotency.js";
@@ -234,6 +235,8 @@ async function admitAndStart(
   if (stored !== null) return answerStored(services, claim, stored);
   const request = parseRequest(req, raw, services);
   if (request instanceof Response) return request;
+  const kindRefusal = handoffKindRefusal(services, request.implementer_handoff, "reviews");
+  if (kindRefusal) return kindRefusal;
   const signal = req.signal;
   const { target } = request;
   const admitted =

@@ -18,6 +18,7 @@ import {
   isolationRequirementOf,
   raiseChainStartRequirementForStarter,
 } from "./isolation-requirement.js";
+import { kindUnsupportedRefusal } from "./non-git-start-guard.js";
 import { readStartAttribution, withAcceptedAttribution } from "./start-attribution.js";
 import { startIdempotently } from "./start-idempotency.js";
 
@@ -196,6 +197,8 @@ async function startTurn(
   }
   const prior = priorRefusal(services, conversation_id);
   if (prior instanceof Response) return prior;
+  const kindRefusal = kindUnsupportedRefusal(services, prior.project_id, "follow-up turns");
+  if (kindRefusal) return kindRefusal;
   const plan = planContinuation({
     prior,
     resume: parsed.data.resume,

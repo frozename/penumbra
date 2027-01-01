@@ -226,6 +226,7 @@ import {
   memoryWriteT2Route,
 } from "./routes/memory.js";
 import { metricsRoute } from "./routes/metrics.js";
+import { kindUnsupportedRefusal } from "./routes/non-git-start-guard.js";
 import { observationsRoute } from "./routes/observations.js";
 import { otlpLogsRoute, otlpMetricsRoute, otlpTracesRoute } from "./routes/otlp.js";
 import { permissionsEventsRoute } from "./routes/permissions-events.js";
@@ -2544,9 +2545,9 @@ export async function chainStartForOrchestrate(
   services: Services,
   request: ChainStartRequest,
 ): Promise<{ handoff_id: string; conversation_id: string }> {
-  const response = await chainStartInternal(request, services, {
-    applyMaestroBudgetGate: false,
-  });
+  const response =
+    kindUnsupportedRefusal(services, request.project_id, "orchestrate") ??
+    (await chainStartInternal(request, services, { applyMaestroBudgetGate: false }));
   if (!response.ok) {
     const bodyText = await response.text();
     let body: Record<string, unknown> | null = null;
@@ -2592,6 +2593,13 @@ export async function spawnLongLivedTick(
   if (!agentRow) {
     throw new Error(`unknown long-lived agent: ${req.agent_id}`);
   }
+  const kindRefusal = kindUnsupportedRefusal(
+    services,
+    agentRow.project_id ?? "penumbra",
+    "long-lived ticks",
+  );
+  if (kindRefusal)
+    throw new Error(`long-lived chain_start failed (409): ${await kindRefusal.text()}`);
   const response = await chainStartInternal(
     {
       initial_agent: agentRow.agent_name,

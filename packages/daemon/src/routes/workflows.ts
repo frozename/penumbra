@@ -57,6 +57,7 @@ import {
   strongestIsolationRequirement,
   withAmbientIsolationRequirement,
 } from "./isolation-requirement.js";
+import { workflowRunKindRefusal } from "./non-git-start-guard.js";
 import { lookupSessionStart } from "./sessions.js";
 import { inspectWorktreeForHandoff, type WorktreeInspection } from "./worktree-inspection.js";
 const SESSION_START_FALLBACK_MS = 8 * 60 * 60 * 1000;
@@ -1066,7 +1067,7 @@ export async function workflowsRunRoute(req: Request, services: Services): Promi
   if (!prepared.ok) return prepared.response;
   const { entry, name, args, cwd } = prepared;
 
-  const scope = resolveWorkflowScopeOrReject(cwd, services);
+  const scope = workflowRunKindRefusal(services, resolveWorkflowScopeOrReject(cwd, services), args);
   if (!scope.ok) return scope.response;
   const { project, repoRoot } = scope;
 

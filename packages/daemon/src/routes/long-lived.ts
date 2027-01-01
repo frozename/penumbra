@@ -19,6 +19,7 @@ import { reconcileOrphanTickRows } from "../long-lived/tick-gate.js";
 import { json } from "./_helpers.js";
 import { SSE_HEADERS } from "./_sse.js";
 import { ambientStarterRequirement } from "./isolation-requirement.js";
+import { longLivedKindRefusal } from "./non-git-start-guard.js";
 interface LongLivedAgentListRow {
   id: string;
   display_name: string;
@@ -310,7 +311,9 @@ export function longLivedRetireRoute(_req: Request, id: string, services: Servic
 
 export function longLivedTickRoute(req: Request, id: string, services: Services): Response {
   try {
-    const refusal = ambientIsolationTickRefusal(req, services);
+    const refusal =
+      ambientIsolationTickRefusal(req, services) ??
+      longLivedKindRefusal(services, id, "long-lived ticks");
     if (refusal) return refusal;
     const row = services.db
       .query<{ status: string }, [string]>("SELECT status FROM long_lived_agents WHERE id = ?")
@@ -472,7 +475,9 @@ export async function longLivedInjectGoalRoute(
   services: Services,
 ): Promise<Response> {
   try {
-    const refusal = ambientIsolationTickRefusal(req, services);
+    const refusal =
+      ambientIsolationTickRefusal(req, services) ??
+      longLivedKindRefusal(services, id, "goal injection");
     if (refusal) return refusal;
     const injectedGoalTick = services.longLivedReactor
       ? (services.longLivedReactor as { injectedGoalTick?: (agentId: string) => unknown })

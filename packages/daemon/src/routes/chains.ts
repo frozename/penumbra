@@ -78,6 +78,7 @@ import {
   resolveIsolationRequirementForServices,
   strongestIsolationRequirement,
 } from "./isolation-requirement.js";
+import { startProjectRefusal } from "./non-git-start-guard.js";
 import {
   linkPostImplementationReviewer,
   type PostImplementationReviewLink,
@@ -631,10 +632,14 @@ async function startChainFromRequest(
   });
 }
 
+// A non-git project is refused first, ahead of every project gate, so an
+// internal hop can never drop its id and run in the default checkout.
 function enforceExplicitProjectIdGate(
   input: ChainStartRequestWithLongLived,
   services: Services,
 ): Response | null {
+  const nonGitRefusal = startProjectRefusal(services, input.project_id);
+  if (nonGitRefusal) return nonGitRefusal;
   const requireExplicitProjectId = isEnvTruthy(
     process.env.PENUMBRA_DAEMON_REQUIRE_EXPLICIT_PROJECT_ID,
   );
