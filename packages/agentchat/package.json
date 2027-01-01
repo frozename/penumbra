@@ -22,7 +22,7 @@
   "dependencies": {
     "@penumbra/config": "workspace:*",
     "@penumbra/core": "workspace:*",
-    "js-yaml": "^4.3.2",
+    "js-yaml": "^4.3.3",
     "picomatch": "^4.0.4",
     "zod": "^4.6.7"
   },
