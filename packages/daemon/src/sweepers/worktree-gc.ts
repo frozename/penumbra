@@ -6,6 +6,7 @@ import {
   type Services,
   type WorktreeManager as WorktreeManagerLocal,
 } from "@penumbra/core";
+import { isKnownNonGitProject } from "@penumbra/core/projects/composed-registry";
 import { hooklessGitEnv } from "@penumbra/core/worktree/git-hooks";
 import { execFile as execFileCb } from "node:child_process";
 import { promisify } from "node:util";
@@ -59,6 +60,7 @@ export interface WorktreeGcTickResult {
   failed: string[];
   deferred: string[];
   unlanded_skipped: string[];
+  non_git_skipped: string[];
   stage_reaped: string[];
   stage_deferred: string[];
   scratch_reaped: string[];
@@ -264,6 +266,25 @@ async function reapStageBranches(
   return { reaped, deferred };
 }
 
+// A non-git handoff has no branch or git worktree to reap, so it never reaches
+// the land probe or a teardown.
+function partitionNonGit<T extends { handoff_id: string }>(
+  services: Services,
+  candidates: T[],
+): { git: T[]; nonGit: string[] } {
+  const git: T[] = [];
+  const nonGit: string[] = [];
+  for (const candidate of candidates) {
+    const projectId = services.handoffReader.get(candidate.handoff_id)?.project_id;
+    if (isKnownNonGitProject(services.projectRegistry, projectId)) {
+      nonGit.push(candidate.handoff_id);
+    } else {
+      git.push(candidate);
+    }
+  }
+  return { git, nonGit };
+}
+
 function teardownDeferred(opts: WorktreeGcOpts, handoffId: string, nowMs: number): boolean {
   if (lifecycleLock.isHeld()) {
     opts.log?.debug?.(
@@ -307,8 +328,9 @@ export async function runWorktreeGcTick(
   const failed: string[] = [];
   const deferred: string[] = [];
   const unlanded_skipped: string[] = [];
+  const { git: gitCandidates, nonGit: non_git_skipped } = partitionNonGit(services, gcCandidates);
 
-  for (const candidate of gcCandidates) {
+  for (const candidate of gitCandidates) {
     try {
       if (teardownDeferred(opts, candidate.handoff_id, nowMs)) {
         deferred.push(candidate.handoff_id);
@@ -391,6 +413,7 @@ export async function runWorktreeGcTick(
     failed,
     deferred,
     unlanded_skipped,
+    non_git_skipped,
     stage_reaped: stageResult.reaped,
     stage_deferred: stageResult.deferred,
     scratch_reaped: scratchResult.reaped,
