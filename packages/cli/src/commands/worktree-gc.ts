@@ -1,16 +1,12 @@
-import { parseEnv } from "@penumbra/config";
 import {
   createWorktreeGcDispatchLivenessProbe,
-  defaultProjectRegistryPath,
   HandoffReader,
   type HandoffStatus,
-  loadProjectRegistry,
   loadSqliteVec,
   resolveStorageDbPath,
   selectWorktreeGcCandidates,
   type WorktreeGcCandidate,
   type WorktreeHandle,
-  WorktreeManager,
 } from "@penumbra/core";
 import { hooklessGitArgv } from "@penumbra/core/worktree/git-hooks";
 import { Database } from "bun:sqlite";
@@ -19,6 +15,7 @@ import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
+import { createGcWorktreeManager } from "./worktree-gc-manager.js";
 import {
   assertGitfileGitdirResolves,
   defaultWorktreeRemovabilityProbe,
@@ -27,6 +24,7 @@ import {
   type WorktreeRemovabilityProbe,
 } from "./worktree-gc-probes.js";
 
+export { createGcWorktreeManager } from "./worktree-gc-manager.js";
 export { GcProbeError } from "./worktree-gc-probes.js";
 
 const execFileAsync = promisify(execFile);
@@ -237,72 +235,6 @@ export interface WorktreeGcResult {
   n_failed: number;
   dry_run: boolean;
   skipped: WorktreeGcSkip[];
-}
-
-// Builds the GC worktree manager with the same project-root resolution the
-// daemon uses (services.ts): a projects.yaml registry maps project ids to
-// roots, and discovery scans every `<root>-worktrees` and
-// `<root>-controller-worktrees` base, not just the daemon's default one.
-// Construction is discovery-only: GC must never mirror or rewrite node_modules
-// of discovered (possibly foreign) worktrees, even on a dry run.
-export function createGcWorktreeManager(
-  opts: {
-    mainRepoDir?: string;
-    projectRegistryPath?: string;
-    rootDir?: string;
-  } = {},
-): WorktreeManager {
-  const registry = loadProjectRegistry(opts.projectRegistryPath ?? defaultProjectRegistryPath());
-  const { discoveryBases, protectedRoots } = resolveGcDiscoveryAndProtection(opts, registry);
-  const projectIdByBase = new Map<string, string>();
-  for (const entry of registry.list()) {
-    for (const suffix of ["-worktrees", "-controller-worktrees"]) {
-      projectIdByBase.set(`${entry.root_path}${suffix}`, entry.project_id);
-    }
-  }
-  return new WorktreeManager({
-    ...(opts.mainRepoDir !== undefined ? { mainRepoDir: opts.mainRepoDir } : {}),
-    ...(opts.rootDir !== undefined ? { rootDir: opts.rootDir } : {}),
-    resolveProjectRoot: (project_id: string): string | undefined =>
-      registry.get(project_id)?.root_path,
-    discoveryBases,
-    protectedRoots,
-    discoveryOnly: true,
-    resolveProjectIdForBase: (base: string): string | undefined => projectIdByBase.get(base),
-  });
-}
-
-// GC discovery is registry-derived: only the registry's own worktree bases
-// (plus an explicitly configured PENUMBRA_WORKTREE_ROOT / rootDir) are
-// scanned — never a cwd-relative `<cwd>-worktrees` guess. Registry roots
-// and the main checkout are protected against adoption.
-function resolveGcDiscoveryAndProtection(
-  opts: { mainRepoDir?: string; rootDir?: string },
-  registry: ReturnType<typeof loadProjectRegistry>,
-): { discoveryBases: string[]; protectedRoots: Set<string> } {
-  const discoveryBases: string[] = [];
-  const protectedRoots = new Set<string>();
-  for (const entry of registry.list()) {
-    for (const suffix of ["-worktrees", "-controller-worktrees"]) {
-      discoveryBases.push(`${entry.root_path}${suffix}`);
-    }
-    protectedRoots.add(entry.root_path);
-    if (entry.canonical_root_path !== undefined) protectedRoots.add(entry.canonical_root_path);
-  }
-  if (opts.mainRepoDir !== undefined) {
-    protectedRoots.add(opts.mainRepoDir);
-    try {
-      protectedRoots.add(realpathSync(opts.mainRepoDir));
-    } catch {
-      // unreadable main repo dir; raw path guard still applies
-    }
-  }
-  const envRoot = parseEnv().PENUMBRA_WORKTREE_ROOT;
-  const explicitRoot = opts.rootDir ?? (typeof envRoot === "string" ? envRoot : undefined);
-  if (typeof explicitRoot === "string" && explicitRoot.length > 0) {
-    discoveryBases.push(explicitRoot);
-  }
-  return { discoveryBases: [...new Set(discoveryBases)], protectedRoots };
 }
 
 function resolveGcWorktreeManager(opts: WorktreeGcOpts): WorktreeGcManager {

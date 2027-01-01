@@ -18,6 +18,7 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 
+import { gitProjectEntries } from "./git-projects.js";
 import { collectLiveProcessCwds, isLiveProcessCwd, type LiveCwdProbe } from "./worktree-gc.js";
 
 try {
@@ -87,7 +88,7 @@ function resolveStripBases(opts: WorktreeStripNodeModulesOpts): string[] {
   // arbitrary directory into the scan surface.
   const bases = new Set<string>();
   const registry = loadProjectRegistry(opts.projectRegistryPath ?? defaultProjectRegistryPath());
-  for (const entry of registry.list()) {
+  for (const entry of gitProjectEntries(registry)) {
     bases.add(`${entry.root_path}-worktrees`);
     bases.add(`${entry.root_path}-controller-worktrees`);
   }
@@ -98,6 +99,7 @@ function resolveStripBases(opts: WorktreeStripNodeModulesOpts): string[] {
 }
 
 function resolveProtectedRoots(opts: WorktreeStripNodeModulesOpts): Set<string> {
+  // A non-git root has no worktree base but stays protected all the same.
   const protectedRoots = new Set<string>();
   const registry = loadProjectRegistry(opts.projectRegistryPath ?? defaultProjectRegistryPath());
   for (const entry of registry.list()) {
