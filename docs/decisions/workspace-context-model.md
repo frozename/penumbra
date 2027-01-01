@@ -1,6 +1,7 @@
 # Workspace-context model for non-git projects
 
-Date: 2026-12-23. Status: proposed, for owner review. Records the decision WP-023 of the platform
+Date: 2026-12-23. Status: accepted (2027-01-01). The owner accepted the design note's proposals
+for all fourteen decisions, D1 to D14, listed under [Owner decisions](#owner-decisions). Records the decision WP-023 of the platform
 plan (release R3, #720) needs before any code. The full design, with routes, schemas, migration,
 tests and the open questions, is in [the design note](../non-git-project-contexts.md).
 
@@ -49,8 +50,8 @@ such a project without editing an operator file.
 5. **A chain started inside a non-git attempt stays in its project.** If the parent handoff or the
    declared ambient handoff has a workspace context, a start that names no project inherits that
    project, and a start that passes `project_id: null` is refused. A start from inside an attempt
-   can therefore never fall through to the default checkout. The design proposes that v1 also
-   refuses a start that names another project (open decision D13).
+   can therefore never fall through to the default checkout. V1 also refuses a start that names
+   another project (decision D13).
 6. **Git-shaped stages refuse non-git handoffs.** Rebase, pull request creation, `dispatch_land`,
    plan stacking and worktree GC answer with typed errors. They are never emulated, for example
    with a throwaway repository.
@@ -118,15 +119,37 @@ such a project without editing an operator file.
   but the package needs a schema change anyway, and an event carrier would add another kind to the
   retention exemption list. Rejected.
 
-## Open decisions
+## Owner decisions
 
-Section 11 of the design note lists fourteen owner decisions as proposals: kind names, the flag
-shape, where the workspaces root lives, what the API may register, which host directories it may
-point at, seat exposure of registered projects, the default reconcile level, verdict statuses,
-entry points in v1, retention, task types, seed limits and the seed walk, starts from inside an
-attempt that name another project, and what a registration retry must match. This ADR stands
-under any of the proposed answers; if the owner rejects one, the design note changes and this
-record is amended to say so.
+The owner accepted the proposal for every decision in section 11 of the design note. The design
+note records each answer with its reasoning; in brief:
+
+- **D1, kind names.** `git`, `directory` and `scratch`; the internal module names
+  (`workspace-context`) stay apart from the scratch-worktree code.
+- **D2, flag shape.** One tri-state flag, `PENUMBRA_NON_GIT_PROJECTS`, with `off`, `yaml` and `on`.
+- **D3, workspaces root.** No default: `PENUMBRA_WORKSPACES_ROOT` must be set, outside the storage
+  root, the config directory and every project.
+- **D4, what the API may register.** Only `directory` and `scratch`, with no `reconcile` or
+  `verify`; git projects and projects that run commands stay in `projects.yaml`.
+- **D5, host directories.** Only inside `PENUMBRA_PROJECT_REGISTRATION_ROOTS`; unset means
+  `scratch` only.
+- **D6, seat exposure.** A non-empty `eligible_agents` is required on registration and enforced at
+  start, on hops and in role routing.
+- **D7, default reconcile level.** `outputs`, a verdict with no commands.
+- **D8, verdict statuses.** Reuse `verified`, `test_failed` and `no_changes`.
+- **D9, entry points.** `POST /chains/start` and hops only; every other entry point answers 409
+  for a non-git project and from inside a non-git attempt.
+- **D10, retention.** 72 hours after the handoff is terminal, configurable, with the GC stopped
+  while the flag is `off`.
+- **D11, task types.** Add `research`, `analysis`, `document` and `ask` as the last slice of this
+  package.
+- **D12, seed limits and walk.** 1 GiB and 10,000 files per attempt, the listed skips, copies from
+  descriptors checked against the walk, and an `openat` walk before inputs come from anyone other
+  than the operator.
+- **D13, cross-project starts from an attempt.** Refused in v1 with 400
+  `workspace_lineage_project_mismatch`.
+- **D14, registration retry match.** `kind`, the canonical root path and the set of
+  `eligible_agents`; the first caller's `attribution` and `display_name` are kept.
 
 ## References
 
