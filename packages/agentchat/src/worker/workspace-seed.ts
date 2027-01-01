@@ -9,7 +9,7 @@ import type { WorkspaceLayout } from "./workspace-context.js";
 import { fileStamp } from "./shadow-snapshot.js";
 
 // The seed walk for a non-git dispatch (docs/non-git-project-contexts.md section 6.1, steps 3
-// and 4). Nothing calls this yet.
+// and 4).
 //
 // node:fs has no openat, so directories and files are checked by realpath and by
 // device/inode stamps around each listing and open. Decision D12 accepts the residual race

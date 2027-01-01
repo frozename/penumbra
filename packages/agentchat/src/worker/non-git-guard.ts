@@ -26,31 +26,29 @@ export class WorkspaceContextMissingError extends Error {
   }
 }
 
-export class WorkspaceContextUnsupportedError extends Error {
-  readonly code = "project_kind_unsupported" as const;
+export type DispatchRoute = "git" | "workspace";
 
-  constructor(
-    public readonly project_id: string,
-    public readonly kind: ProjectKind,
-  ) {
-    super(
-      `project_kind_unsupported: project ${project_id} is kind ${kind} and this worker cannot run a workspace context`,
-    );
-    this.name = "WorkspaceContextUnsupportedError";
-  }
+/** The handoff's workspace context, read non-strictly: null and undefined both mean none. */
+export function workspaceContextOf(handoff: NonGitGuardHandoff): unknown {
+  const context = handoff.workspace_context;
+  return context === null ? undefined : context;
 }
 
 // Runs before any cwd, worktree or reconcile step, so a non-git entry is never
-// treated as a git root or a shared cwd. The reload-on-miss happens here, not
-// in the cwd resolver, so a registry loaded before the entry appeared cannot
-// resolve a non-git id to its root. An id still unknown after the reload fails
-// as the cwd resolver would, without reloading a second time.
+// treated as a git root or a shared cwd. A handoff that carries a context takes
+// the workspace branch before the registry is read, so it never reaches the
+// reload-on-miss path; the context itself is validated on that branch. The
+// reload-on-miss happens here, not in the cwd resolver, so a registry loaded
+// before the entry appeared cannot resolve a non-git id to its root. An id
+// still unknown after the reload fails as the cwd resolver would, without
+// reloading a second time.
 export async function guardNonGitDispatch(
   handoff: NonGitGuardHandoff,
   registry: NonGitGuardRegistry,
-): Promise<void> {
+): Promise<DispatchRoute> {
+  if (workspaceContextOf(handoff) !== undefined) return "workspace";
   const projectId = handoff.project_id;
-  if (!projectId) return;
+  if (!projectId) return "git";
   let entry = registry.get(projectId);
   if (entry === undefined) {
     await registry.reload();
@@ -58,9 +56,6 @@ export async function guardNonGitDispatch(
   }
   if (entry === undefined) throw new UnknownProjectError(projectId);
   const kind = kindOf(entry);
-  if (kind === "git") return;
-  if (handoff.workspace_context === undefined || handoff.workspace_context === null) {
-    throw new WorkspaceContextMissingError(projectId, kind);
-  }
-  throw new WorkspaceContextUnsupportedError(projectId, kind);
+  if (kind === "git") return "git";
+  throw new WorkspaceContextMissingError(projectId, kind);
 }

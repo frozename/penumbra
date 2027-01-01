@@ -98,7 +98,7 @@ import { workerInjectRoute } from "../src/worker/inject-route.js";
 import { createHandoffLeaseRecords } from "../src/worker/isolation-event-emit.js";
 import { setupWorkerJobResources } from "../src/worker/job-resources.js";
 import { createMergeReconciler, type MergeResult } from "../src/worker/merge-reconciler.js";
-import { guardNonGitDispatch } from "../src/worker/non-git-guard.js";
+import { guardNonGitDispatch, workspaceContextOf } from "../src/worker/non-git-guard.js";
 import { loadNotificationConfig } from "../src/worker/notification-config.js";
 import { resolveNotificationRoute } from "../src/worker/notification-router.js";
 import { createNotificationScheduler } from "../src/worker/notification-scheduler.js";
@@ -144,6 +144,11 @@ import { runThoughtAnalyzer, type ThoughtAnalyzerDeps } from "../src/worker/thou
 import { ThoughtCapture } from "../src/worker/thought-capture.js";
 import { loadThoughtsConfig } from "../src/worker/thought-config.js";
 import { invalidateChangedWarmPools } from "../src/worker/warm-pool-reload.js";
+import {
+  operatorConfigDir,
+  reportInterimFilesResult,
+  setUpWorkspaceDispatch,
+} from "../src/worker/workspace-dispatch.js";
 import {
   applyWorktreeOverride,
   rewriteWorktreeHandoffMessage,
@@ -1239,6 +1244,14 @@ const reconcileWorktree = createMergeReconciler({
   },
 });
 
+const interimFilesResultDeps: Parameters<typeof reportInterimFilesResult>[1] = {
+  postProgress: (id, payload) => client.postProgress(id, payload),
+  captureResult: (id, result) =>
+    client.captureAgentPerformanceFromReconciler({ handoff_id: id, result: { ...result } }),
+  notifyResult: (id, result) => maybePostDiscordMergeResult(id, result),
+  log,
+};
+
 function buildDispatchExecutor(
   handoff: HandoffRow,
   agentOptions: AgentOptions,
@@ -1348,6 +1361,48 @@ function setUpScratchDispatch(
     executor,
     sandboxDenyRoots: scratch.sandboxDenyRoots,
   };
+}
+
+// A handoff that carries a workspace context runs in its attempt directory: no
+// worktree, cwd resolution, branch or warm pool. The workspaces root is not read
+// from the environment yet, so every such dispatch fails closed for now.
+async function setUpWorkspaceWorker(
+  handoff: HandoffRow,
+  agentOptions: AgentOptions,
+  requestPermission: ReturnType<typeof createPermissionCallback>,
+): Promise<DispatchSetup> {
+  const workspace = await setUpWorkspaceDispatch(handoff, config, {
+    workspacesRoot: undefined,
+    storageRoot,
+    configDir: operatorConfigDir(),
+    workerCwd: process.cwd(),
+    workerId,
+    onEvent,
+  });
+  const { executorRoot, sandboxDenyRoots } = workspace;
+  const executor = buildDispatchExecutor(
+    handoff,
+    agentOptions,
+    executorRoot,
+    requestPermission,
+    sandboxDenyRoots,
+  );
+  registerExecutor(handoff.handoff_id, executor);
+  const overrideConfig = applyOrchestrateToolsToConfig(
+    workspace.overrideConfig,
+    handoff.to_agent,
+    handoff.dispatch_kind ?? null,
+  );
+  const { dispatchedHandoff, close } = workspace;
+  return { overrideConfig, dispatchedHandoff, executor, sandboxDenyRoots, close };
+}
+
+interface DispatchSetup {
+  overrideConfig: AgentChatConfig;
+  dispatchedHandoff: HandoffRow;
+  executor: WriteToolsExecutor;
+  sandboxDenyRoots?: readonly string[];
+  close?: () => Promise<void>;
 }
 
 async function setUpDispatchWorktree(
@@ -1496,13 +1551,17 @@ async function runDispatch(
   }
   // The claim-required read policy fails closed before any worktree setup or prompt.
   assertClaimReadPolicy(handoff.to_agent, agentCfg?.read_policy, handoff.seat_read_policy);
-  await guardNonGitDispatch(handoff, projectRegistry);
-  const dispatchCwd = await resolveDispatchCwdWithReload({
-    project_id: handoff.project_id ?? undefined,
-    defaultCwd: process.cwd(),
-    projectRegistry,
-  });
-  const scopedConfig = applyAgentCwdOverride(config, handoff.to_agent, dispatchCwd);
+  const route = await guardNonGitDispatch(handoff, projectRegistry);
+  const dispatchCwd =
+    route === "workspace"
+      ? null
+      : await resolveDispatchCwdWithReload({
+          project_id: handoff.project_id ?? undefined,
+          defaultCwd: process.cwd(),
+          projectRegistry,
+        });
+  const scopedConfig =
+    dispatchCwd === null ? config : applyAgentCwdOverride(config, handoff.to_agent, dispatchCwd);
   const transcript = await loadConversationTranscript(handoff.conversation_id);
   // Count prior hops: non-user entries in the full transcript (each represents one completed
   // hop's output; the current handoff's row counts because it carries the previous hop's reply).
@@ -1539,21 +1598,19 @@ async function runDispatch(
     log,
   });
 
-  let setup: {
-    overrideConfig: AgentChatConfig;
-    dispatchedHandoff: HandoffRow;
-    executor: WriteToolsExecutor;
-    sandboxDenyRoots?: readonly string[];
-  };
+  let setup: DispatchSetup;
   try {
-    setup = await setUpDispatchWorktree(
-      handoff,
-      scopedConfig,
-      agentOptions,
-      dispatchCwd,
-      requestPermission,
-      signal,
-    );
+    setup =
+      dispatchCwd === null
+        ? await setUpWorkspaceWorker(handoff, agentOptions, requestPermission)
+        : await setUpDispatchWorktree(
+            handoff,
+            scopedConfig,
+            agentOptions,
+            dispatchCwd,
+            requestPermission,
+            signal,
+          );
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
     await client.markFailed(handoff.handoff_id, reason, workerId);
@@ -1597,6 +1654,7 @@ async function runDispatch(
       signal,
     });
   } finally {
+    await setup.close?.();
     await setup.executor.dispose().catch((err: unknown) => {
       log.warn({ handoff_id: handoff.handoff_id, err: String(err) }, "executor dispose failed");
     });
@@ -1628,6 +1686,8 @@ const dispatcher = createWorkerDispatcher({
   // warm_pool flag survives hot-reload, mirroring computePrewarmTargetsNow.
   claimGraceMs: (rawHandoff): number => {
     const handoff = rawHandoff as HandoffRow;
+    // A workspace dispatch has no repo affinity: its attempt directory is new.
+    if (workspaceContextOf(handoff) !== undefined) return 0;
     return computeClaimGraceMs({
       toAgent: handoff.to_agent,
       handoffProjectId: handoff.project_id ?? null,
@@ -1685,10 +1745,12 @@ const dispatcher = createWorkerDispatcher({
       finalResponseText,
     );
     if (reason === "completed") {
-      // Trigger the merge reconciler asynchronously without blocking completion
-      const reconciliation = reconcileWorktree(
-        typedHandoff.handoff_id,
-        reconcileAbort.signal,
+      // Trigger the reconciler asynchronously without blocking completion. A
+      // workspace dispatch bypasses the merge reconciler and never merges.
+      const reconciliation = (
+        workspaceContextOf(typedHandoff) !== undefined
+          ? reportInterimFilesResult(typedHandoff.handoff_id, interimFilesResultDeps)
+          : reconcileWorktree(typedHandoff.handoff_id, reconcileAbort.signal)
       ).catch((err: unknown) => {
         log.error(
           { handoff_id: typedHandoff.handoff_id, err: String(err) },
