@@ -126,7 +126,9 @@ which needs it, the on-demand review features, `inference_scope` and
 `0.12.0` adds the project and workspace-context types in
 `packages/api-contract/src/projects.ts` (docs/non-git-project-contexts.md).
 No route serves them yet, no feature is added, and the subset routes and
-schemas are unchanged; only `contract_version` moves in the manifest.
+schemas are unchanged; only `contract_version` moves in
+`fixtures/platform/manifest.json` and `contract.version` in
+`fixtures/platform/health.json`.
 To change the subset on purpose, bump `API_CONTRACT_VERSION`, update the
 fixtures, and regenerate the manifest:
 
