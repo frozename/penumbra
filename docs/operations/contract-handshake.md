@@ -12,7 +12,7 @@ With the flag on, `GET /health` adds one block:
 ```json
 {
   "contract": {
-    "version": "0.11.0",
+    "version": "0.12.0",
     "features": [
       "attribution",
       "start_idempotency",
@@ -123,6 +123,10 @@ answers bytes, not JSON, and is not in the subset.
 `POST /reviews` with a content target (route id `reviews.create.content`),
 which needs it, the on-demand review features, `inference_scope` and
 `artifact_manifest`. The answer is the patch target's.
+`0.12.0` adds the project and workspace-context types in
+`packages/api-contract/src/projects.ts` (docs/non-git-project-contexts.md).
+No route serves them yet, no feature is added, and the subset routes and
+schemas are unchanged; only `contract_version` moves in the manifest.
 To change the subset on purpose, bump `API_CONTRACT_VERSION`, update the
 fixtures, and regenerate the manifest:
 
@@ -153,7 +157,7 @@ curl -fsS "http://localhost:$PORT/health" | jq '{features, contract}'
 #               "on_demand_review": false, "on_demand_review_isolation": false,
 #               "inference_scope": true, "sandbox_lease_events": true,
 #               "artifact_manifest": false, "content_review": false},
-#  "contract": {"version": "0.11.0",
+#  "contract": {"version": "0.12.0",
 #               "features": ["expiring_credit_withhold", "isolation_requirement",
 #                            "inference_scope", "sandbox_lease_events"]}}
 ```
