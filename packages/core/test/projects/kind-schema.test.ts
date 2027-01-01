@@ -212,6 +212,12 @@ describe("findProjectIdByCwd", () => {
     expect(findProjectIdByCwd(r, sub)).toBeUndefined();
   });
 
+  test("an explicit kind git root still matches", () => {
+    const root = mkdir("penumbra-kind-cwd-git-");
+    const r = registry([{ project_id: "app", kind: "git", root_path: root }]);
+    expect(findProjectIdByCwd(r, root)).toBe("app");
+  });
+
   test("a git root around a non-git root still matches", () => {
     const outer = mkdir("penumbra-kind-cwd-outer-");
     const inner = join(outer, "inner");

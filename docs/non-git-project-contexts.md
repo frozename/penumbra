@@ -212,8 +212,8 @@ Entry points that are git-shaped or not yet designed for files answer 409
 workflow runs, `plan_start`, and follow-up turns (`POST /conversations/:id/turns`). They answer the
 same 409 when they name a non-git project and when the lineage rule finds a lineage project, so
 none of them can be used from inside an attempt to reach a git checkout. `dispatch_land` answers
-409 `land_unsupported_for_kind` (section 6.4). Decision D9 covers whether v1 should support any of
-these.
+409 `land_unsupported_for_kind` (section 6.4). Decision D9 keeps all of these refused in v1; a
+later slice that adds `seed_from_handoff` can open them.
 
 ## 4. Registration API
 
@@ -522,7 +522,8 @@ path. New module `packages/agentchat/src/worker/workspace-context.ts`:
      closes the window between a check and the read that follows it. `node:fs` has no `openat`.
      With the stamp checks alone, an attacker who can write the source and wins several races in
      a row could still have one file read through a swapped parent directory. Decision D12
-     proposes how to treat this residual.
+     accepts this residual for v1 and requires an `openat` walk before inputs come from anyone
+     other than the operator.
    - v1 copies the content from the checked descriptor. A copy-on-write clone by path cannot be
      tied to that descriptor, so clones are left to a later change that can clone from one.
    - Setuid and setgid bits are dropped. Skipped entries are counted by reason (`symlink`,
@@ -551,7 +552,7 @@ dispatch starts its agent cold and the pool is never mixed with git sessions.
 
 New sweeper `packages/daemon/src/sweepers/workspace-gc.ts` removes
 `<workspaces root>/<project_id>/<handoff_id>` once the handoff has been terminal for
-`PENUMBRA_WORKSPACE_GC_GRACE_MS` (proposed 72 hours, decision D10). It runs only while the flag is
+`PENUMBRA_WORKSPACE_GC_GRACE_MS` (72 hours by default, decision D10). It runs only while the flag is
 not `off`, refuses to act if the workspaces root's realpath changed, removes entries by `lstat`
 walk (a symlink is removed as a link, its target is untouched), never touches a source root, and
 emits `workspace.gc`. WP-024 can hold a directory longer until its manifest has been fetched.
@@ -665,11 +666,11 @@ PRs has nothing to do for them.
 
 `AgentTaskTypeSchema` gains `research`, `analysis`, `document` and `ask` in the last slice, with
 their own stale thresholds and TTLs, so non-engineering work stops landing in the `unknown`
-bucket. Proposed thresholds: `ask` 10 minutes, `document` 45, `analysis` 60, `research` 90.
+bucket. Thresholds: `ask` 10 minutes, `document` 45, `analysis` 60, `research` 90.
 `ask` joins `NON_MUTATING_TASK_TYPES`; the others produce files. They map to the existing routing
 task types `research`, `analysis`, `writing` and `other`. New types start with no routing history,
-so routing falls back to its defaults until outcomes accumulate. This slice is independent of the
-rest and can be split into its own issue (decision D11).
+so routing falls back to its defaults until outcomes accumulate. Decision D11 makes this the last
+slice of this package; it is independent of the rest.
 
 ## 7. Security
 
