@@ -1,4 +1,4 @@
-The dependency audit requires minimatch 11 and glob 14 for
+The dependency audit requires minimatch 11 and glob 15 for
 [GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249) and
 [GHSA-3g3m-2fjr-6pw4](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4).
 ESLint 10 removes the legacy minimatch 3 consumers; the existing `@eslint/js` 9
