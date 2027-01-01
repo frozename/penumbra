@@ -11,13 +11,8 @@ import { ensureShadowPairsTable } from "./shadow-pairs.js";
 
 export const ALLOW_MIGRATE_ENV = "PENUMBRA_ALLOW_MIGRATE";
 export const SCHEMA_CUTOVER_RUNBOOK = "docs/operations/schema-49-cutover.md";
-const SCHEMA_50_CUTOVER_RUNBOOK = `${SCHEMA_CUTOVER_RUNBOOK}#schema-49-to-50-cutover`;
 
 const COMMIT_PATTERN = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
-
-function schemaVersionAtLeast(version: number, minimum: number): boolean {
-  return version >= minimum;
-}
 
 export const DEFAULT_SOURCE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../../..");
 
@@ -61,8 +56,8 @@ export function resolveBuildCommit(sourceRoot: string = DEFAULT_SOURCE_ROOT): st
 function assertSchemaBumpAllowed(
   from: number,
   gate: MigrationGate,
-  to = SCHEMA_VERSION,
-  runbook = SCHEMA_CUTOVER_RUNBOOK,
+  to: number,
+  runbook: string,
 ): void {
   const resolveBuild = gate.resolveBuildCommit ?? ((): string | null => resolveBuildCommit());
   const commit = resolveBuild();
@@ -99,15 +94,44 @@ function applySchema49To50(db: Database): void {
   }
 }
 
-export function migrateSchema49To50(db: Database, gate: MigrationGate): void {
+export interface MigrationStep {
+  readonly from: number;
+  readonly to: number;
+  readonly apply: (db: Database) => void;
+  readonly runbookAnchor: string;
+}
+
+// Every step runs, in order, on every migrate after applySchema, so each apply
+// must be idempotent on a store already past its `to`.
+export const MIGRATION_STEPS: readonly MigrationStep[] = [
+  { from: 49, to: 50, apply: applySchema49To50, runbookAnchor: "schema-49-to-50-cutover" },
+];
+
+function stepFrom(from: number | undefined): MigrationStep | undefined {
+  return MIGRATION_STEPS.find((step) => step.from === from);
+}
+
+function runbookFor(from: number | undefined): string {
+  const step = stepFrom(from);
+  return step === undefined
+    ? SCHEMA_CUTOVER_RUNBOOK
+    : `${SCHEMA_CUTOVER_RUNBOOK}#${step.runbookAnchor}`;
+}
+
+function runStep(db: Database, from: number, to: number, gate: MigrationGate): void {
   const stamped = readStampedSchemaVersion(db);
-  if (stamped !== 49) {
+  const step = stepFrom(from);
+  if (step?.to !== to || stamped !== from) {
     throw new Error(
-      `refusing schema_version ${String(stamped)} -> 50 migration: expected schema 49`,
+      `refusing schema_version ${String(stamped)} -> ${String(to)} migration: expected schema ${String(from)}`,
     );
   }
-  assertSchemaBumpAllowed(49, gate, 50, SCHEMA_50_CUTOVER_RUNBOOK);
-  applySchema49To50(db);
+  assertSchemaBumpAllowed(from, gate, to, runbookFor(from));
+  step.apply(db);
+}
+
+export function migrateSchema49To50(db: Database, gate: MigrationGate): void {
+  runStep(db, 49, 50, gate);
 }
 
 export function assertEmbedderDim(db: Database, embedderDim: number, embedderName?: string): void {
@@ -147,10 +171,8 @@ export function assertSchemaNotNewer(db: Database): void {
 export function migrate(db: Database, opts: MigrateOpts): void {
   assertSchemaNotNewer(db);
   const stamped = readStampedSchemaVersion(db);
-  const migratingTo50 =
-    schemaVersionAtLeast(SCHEMA_VERSION, 50) && stamped !== undefined && stamped < SCHEMA_VERSION;
-  if (migratingTo50) {
-    const runbook = stamped === 49 ? SCHEMA_50_CUTOVER_RUNBOOK : SCHEMA_CUTOVER_RUNBOOK;
+  if (stamped !== undefined && stamped < SCHEMA_VERSION) {
+    const runbook = runbookFor(stamped);
     if (opts.migrationGate === undefined) {
       throw new Error(
         `refusing schema_version ${String(stamped)} -> ${String(SCHEMA_VERSION)} migration: ${ALLOW_MIGRATE_ENV} is not set. ` +
@@ -158,15 +180,11 @@ export function migrate(db: Database, opts: MigrateOpts): void {
       );
     }
     assertSchemaBumpAllowed(stamped, opts.migrationGate, SCHEMA_VERSION, runbook);
-  } else if (
-    opts.migrationGate !== undefined &&
-    stamped !== undefined &&
-    stamped < SCHEMA_VERSION
-  ) {
-    assertSchemaBumpAllowed(stamped, opts.migrationGate);
   }
   applySchema(db, { embeddingDim: opts.embeddingDim });
-  if (schemaVersionAtLeast(SCHEMA_VERSION, 50)) applySchema49To50(db);
+  for (const step of MIGRATION_STEPS) {
+    if (step.to <= SCHEMA_VERSION) step.apply(db);
+  }
   const meta = new DbMeta(db);
   const storedDim = meta.getNumber("embedding_dim");
   if (storedDim !== undefined && storedDim !== opts.embeddingDim) {
