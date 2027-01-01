@@ -143,6 +143,21 @@ describe("checkRegistrationPath refuses", (): void => {
       "root_path_overlaps_project",
     ],
     [
+      "another project's worktree base itself",
+      (): string => dir("proj", "other-worktrees"),
+      "root_path_overlaps_project",
+    ],
+    [
+      "another project's controller worktree base itself",
+      (): string => dir("proj", "other-controller-worktrees"),
+      "root_path_overlaps_project",
+    ],
+    [
+      "a path inside another project's controller worktree base",
+      (): string => dir("proj", "other-controller-worktrees", "wt"),
+      "root_path_overlaps_project",
+    ],
+    [
       "a directory with a .git entry",
       (): string => {
         const p = dir("home", "inputs", "repo");
@@ -172,6 +187,24 @@ describe("checkRegistrationPath refuses", (): void => {
     expect(refusalOf(dir("home", "inputs", "wrap"), ctx)).toBe("root_path_overlaps_daemon_path");
   });
 
+  test("a path containing the config dir or the workspaces root", (): void => {
+    const wrap = join(base, "home", "inputs", "wrap");
+    const config = context({ configDir: join(wrap, "config") });
+    expect(refusalOf(dir("home", "inputs", "wrap"), config)).toBe("root_path_overlaps_daemon_path");
+    const ws = context({ workspacesRoot: join(wrap, "ws") });
+    expect(refusalOf(wrap, ws)).toBe("root_path_overlaps_daemon_path");
+  });
+
+  test("a path containing another project's worktree base", (): void => {
+    const outer = join(base, "home", "inputs", "outer");
+    const ctx = context({
+      projects: [
+        { project_id: "p", root_path: join(base, "proj", "p"), worktree_base: join(outer, "wt") },
+      ],
+    });
+    expect(refusalOf(dir("home", "inputs", "outer"), ctx)).toBe("root_path_overlaps_project");
+  });
+
   test("a path containing another project's root", (): void => {
     const ctx = context({
       projects: [{ project_id: "nested", root_path: join(base, "home", "inputs", "outer", "in") }],
@@ -183,6 +216,59 @@ describe("checkRegistrationPath refuses", (): void => {
     const ctx = context({ workspacesRoot: join(base, "home", "inputs", "later-ws") });
     const p = dir("home", "inputs", "later-ws");
     expect(refusalOf(p, ctx)).toBe("root_path_overlaps_daemon_path");
+  });
+
+  test("a storage root given through a symlink matches its real path", (): void => {
+    const real = dir("home", "inputs", "real-storage");
+    const alias = join(base, "outside", "storage-alias");
+    symlinkSync(real, alias);
+    expect(refusalOf(real, context({ storageRoot: alias }))).toBe("root_path_overlaps_daemon_path");
+    expect(
+      refusalOf(dir("home", "inputs", "real-storage", "sub"), context({ storageRoot: alias })),
+    ).toBe("root_path_overlaps_daemon_path");
+  });
+
+  test("a project root given through a symlink matches its real path", (): void => {
+    const real = dir("home", "inputs", "real-proj");
+    const alias = join(base, "outside", "proj-alias");
+    symlinkSync(real, alias);
+    const ctx = context({ projects: [{ project_id: "aliased", root_path: alias }] });
+    expect(refusalOf(real, ctx)).toBe("root_path_overlaps_project");
+  });
+
+  test("a missing daemon path under a symlinked parent matches through the parent's realpath", (): void => {
+    const realParent = dir("home", "inputs", "real-parent");
+    const aliasParent = join(base, "outside", "parent-alias");
+    symlinkSync(realParent, aliasParent);
+    const ctx = context({ workspacesRoot: join(aliasParent, "not-yet", "ws") });
+    expect(refusalOf(dir("home", "inputs", "real-parent", "not-yet"), ctx)).toBe(
+      "root_path_overlaps_daemon_path",
+    );
+  });
+
+  test("a home or registration root given through a symlink is resolved", (): void => {
+    const alias = join(base, "outside", "home-alias");
+    symlinkSync(join(base, "home"), alias);
+    expect(refusalOf(join(base, "home"), context({ homeDir: alias }))).toBe("root_path_protected");
+    const rootAlias = join(base, "outside", "inputs-alias");
+    symlinkSync(join(base, "home", "inputs"), rootAlias);
+    const p = dir("home", "inputs", "via-alias");
+    expect(checkRegistrationPath(p, context({ registrationRoots: [rootAlias] })).ok).toBe(true);
+  });
+
+  test("a path that vanishes between realpath and stat is unresolvable, not a throw", (): void => {
+    const p = dir("home", "inputs", "racy");
+    const racyFs = {
+      realpath: (q: string): string => realpathSync(q),
+      isDirectory: (): boolean => {
+        throw new Error("ENOENT");
+      },
+      exists: (): boolean => false,
+    };
+    expect(checkRegistrationPath(p, context(), {}, racyFs)).toMatchObject({
+      ok: false,
+      code: "root_path_unresolvable",
+    });
   });
 
   test("every directory when no registration root is configured (D5: scratch only)", (): void => {

@@ -19,7 +19,10 @@ export type RegistrationPathRefusalCode = (typeof REGISTRATION_PATH_REFUSAL_CODE
 export interface RegistrationPathProject {
   project_id: string;
   root_path: string;
-  /** Defaults to `<root_path>-worktrees`, the worktree manager's layout. */
+  /**
+   * An extra worktree base. `<root_path>-worktrees` and
+   * `<root_path>-controller-worktrees` are always checked too.
+   */
   worktree_base?: string;
 }
 
@@ -51,7 +54,13 @@ export interface RegistrationFs {
 
 export const nodeRegistrationFs: RegistrationFs = {
   realpath: (p) => fs.realpathSync(p),
-  isDirectory: (p) => fs.statSync(p).isDirectory(),
+  isDirectory: (p) => {
+    try {
+      return fs.statSync(p).isDirectory();
+    } catch {
+      return false;
+    }
+  },
   exists: (p) => {
     try {
       fs.lstatSync(p);
@@ -144,9 +153,13 @@ function checkProjects(
 ): Refusal | undefined {
   for (const project of ctx.projects) {
     if (project.project_id === self) continue;
-    const root = canonicalize(project.root_path, rfs);
-    const base = canonicalize(project.worktree_base ?? `${project.root_path}-worktrees`, rfs);
-    if (overlaps(real, root) || overlaps(real, base)) {
+    const guarded = [
+      project.root_path,
+      `${project.root_path}-worktrees`,
+      `${project.root_path}-controller-worktrees`,
+      ...(project.worktree_base === undefined ? [] : [project.worktree_base]),
+    ];
+    if (guarded.some((p) => overlaps(real, canonicalize(p, rfs)))) {
       return refuse(
         "root_path_overlaps_project",
         `root_path overlaps the root or worktree base of project ${project.project_id}`,
@@ -193,7 +206,14 @@ export function checkRegistrationPath(
   } catch {
     return refuse("root_path_unresolvable", "root_path does not resolve");
   }
-  if (!rfs.isDirectory(real)) {
+  let isDir: boolean;
+  try {
+    isDir = rfs.isDirectory(real);
+  } catch {
+    // The path vanished between realpath and stat.
+    return refuse("root_path_unresolvable", "root_path does not resolve");
+  }
+  if (!isDir) {
     return refuse("root_path_not_a_directory", "root_path is not a directory");
   }
   const refusal =
