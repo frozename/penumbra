@@ -103,8 +103,9 @@ describe("content_review contract feature", () => {
     expect(HealthFeaturesSchema.safeParse({ content_review: "on" }).success).toBe(false);
   });
 
-  test("the contract version moves to 0.11.0 with the content review", () => {
-    expect(API_CONTRACT_VERSION).toBe("0.11.0");
+  test("the contract version is at least 0.11.0, the version that added the content review", () => {
+    const [major = 0, minor = 0] = API_CONTRACT_VERSION.split(".").map(Number);
+    expect(major > 0 || minor >= 11).toBe(true);
   });
 
   test("the /health subset requires features.content_review", () => {

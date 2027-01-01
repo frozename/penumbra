@@ -1,4 +1,4 @@
-export const API_CONTRACT_VERSION = "0.11.0" as const;
+export const API_CONTRACT_VERSION = "0.12.0" as const;
 
 export * from "./agent-performance.js";
 export * from "./artifact-manifest.js";
@@ -23,6 +23,7 @@ export * from "./paging.js";
 export * from "./permissions.js";
 export * from "./platform-subset.js";
 export * from "./project-id.js";
+export * from "./projects.js";
 export * from "./registrar.js";
 export * from "./reviews.js";
 export * from "./session-events.js";
