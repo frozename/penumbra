@@ -53,6 +53,10 @@ function listing(): SeedListing {
   ) as SeedListing;
 }
 
+function changed(message: string): object {
+  return { ok: false, code: "workspace_source_changed", message };
+}
+
 function seed(context = directoryContext(), hooks?: SeedHooks): Promise<SeedResult> {
   return seedWorkspace({ context, layout, ...(hooks ? { hooks } : {}) });
 }
@@ -215,7 +219,10 @@ describe("seedWorkspace", () => {
     fs.renameSync(source, moved);
     fs.symlinkSync(moved, source);
     const result = await seed();
-    expect(result).toMatchObject({ ok: false, code: "workspace_source_changed" });
+    // Without the realpath check the lstat reports a symlink with a different message.
+    expect(result).toMatchObject(
+      changed("a source directory no longer resolves to its expected path"),
+    );
   });
 
   test("fails when a directory is swapped for a symlink between its check and its listing", async () => {
@@ -230,7 +237,7 @@ describe("seedWorkspace", () => {
         fs.symlinkSync(decoy, path.join(source, "sub"));
       },
     });
-    expect(result).toMatchObject({ ok: false, code: "workspace_source_changed" });
+    expect(result).toMatchObject(changed("a source directory was replaced while it was listed"));
     expect(fs.existsSync(path.join(layout.attemptDir, "sub", "stolen.txt"))).toBe(false);
   });
 
@@ -243,7 +250,10 @@ describe("seedWorkspace", () => {
         fs.writeFileSync(path.join(source, "a.txt"), "replaced");
       },
     });
-    expect(result).toMatchObject({ ok: false, code: "workspace_source_changed" });
+    // An equal-size regular file with one link: only the stamp comparison before the copy
+    // reports this message; without it the recheck after the copy fires instead.
+    expect(result).toMatchObject(changed("a source file changed between its lstat and its open"));
+    expect(fs.existsSync(path.join(layout.attemptDir, "a.txt"))).toBe(false);
   });
 
   test("fails when a file is swapped for a symlink between lstat and open", async () => {
@@ -256,7 +266,9 @@ describe("seedWorkspace", () => {
         fs.symlinkSync(path.join(base, "target.txt"), path.join(source, "a.txt"));
       },
     });
-    expect(result).toMatchObject({ ok: false, code: "workspace_source_changed" });
+    // O_NOFOLLOW makes the open fail; without it the open follows the link and the stamp
+    // check before the copy reports a different message.
+    expect(result).toMatchObject(changed("a source path became a symlink during the seed walk"));
   });
 
   test("a file renamed away after open never yields the new file", async () => {
@@ -268,9 +280,86 @@ describe("seedWorkspace", () => {
         fs.writeFileSync(path.join(source, "a.txt"), "the new file");
       },
     });
-    // A rename may move the inode's change time, which the post-copy recheck reports.
-    if (result.ok) expect(copied("a.txt")).toBe("original");
-    else expect(result.code).toBe("workspace_source_changed");
+    // A rename moves the inode's change time, so the recheck after the copy reports it. The
+    // bytes already written to the attempt still come from the open descriptor.
+    if (!result.ok) expect(result).toMatchObject(changed("a source file changed during the copy"));
+    expect(copied("a.txt")).toBe("original");
+  });
+
+  test("fails when a file is edited in place during the copy", async () => {
+    write("a.txt", "original");
+    fs.utimesSync(path.join(source, "a.txt"), 1_700_000_000, 1_700_000_000);
+    const result = await seed(directoryContext(), {
+      afterOpen: (rel) => {
+        // Same inode, same size: the checks before the copy have already passed.
+        if (rel === "a.txt") fs.writeFileSync(path.join(source, "a.txt"), "ORIGINAL");
+      },
+    });
+    expect(result).toMatchObject(changed("a source file changed during the copy"));
+  });
+
+  test("fails when a file's directory becomes a symlink to itself before the open", async () => {
+    write("sub/a.txt", "original");
+    const result = await seed(directoryContext(), {
+      beforeOpen: (rel) => {
+        if (rel !== "sub/a.txt") return;
+        // The file keeps its inode and stamp, so only the parent realpath check sees this.
+        fs.renameSync(path.join(source, "sub"), path.join(base, "sub-away"));
+        fs.symlinkSync(path.join(base, "sub-away"), path.join(source, "sub"));
+      },
+    });
+    expect(result).toMatchObject(
+      changed("a source file's directory no longer resolves to its expected path"),
+    );
+    expect(fs.existsSync(path.join(layout.attemptDir, "sub", "a.txt"))).toBe(false);
+  });
+
+  test("fails when a directory is replaced by another directory while it is listed", async () => {
+    write("sub/a.txt", "original");
+    const result = await seed(directoryContext(), {
+      beforeList: (rel) => {
+        if (rel !== "sub") return;
+        fs.renameSync(path.join(source, "sub"), path.join(base, "sub-away"));
+        write("sub/planted.txt", "planted");
+      },
+    });
+    expect(result).toMatchObject(changed("a source directory was replaced while it was listed"));
+    expect(fs.existsSync(path.join(layout.attemptDir, "sub", "planted.txt"))).toBe(false);
+  });
+
+  test("fails when a directory is replaced by another directory after its parent's lstat", async () => {
+    write("sub/a.txt", "original");
+    const result = await seed(directoryContext(), {
+      afterLstat: (rel) => {
+        if (rel !== "sub") return;
+        fs.renameSync(path.join(source, "sub"), path.join(base, "sub-away"));
+        write("sub/planted.txt", "planted");
+      },
+    });
+    expect(result).toMatchObject(changed("a source directory was replaced during the seed walk"));
+    expect(fs.existsSync(path.join(layout.attemptDir, "sub"))).toBe(false);
+  });
+
+  test("names an unreadable source file in the failure message", async () => {
+    if (process.getuid?.() === 0) return;
+    write("locked.txt", "secret", 0o200);
+    const result = await seed();
+    expect(result).toMatchObject(changed("a source entry cannot be read (EACCES)"));
+  });
+
+  test("names two source names that land on one attempt path", async () => {
+    write("a.txt", "original");
+    const result = await seed(directoryContext(), {
+      // Stands in for "A" and "a" meeting on a case-insensitive attempt volume.
+      beforeOpen: (rel) => {
+        fs.writeFileSync(path.join(layout.attemptDir, rel), "taken");
+      },
+    });
+    expect(result).toMatchObject(
+      changed(
+        "two source names map to one attempt path (EEXIST), as on a case-insensitive attempt volume",
+      ),
+    );
   });
 
   test("refuses to seed over an existing attempt directory", async () => {
