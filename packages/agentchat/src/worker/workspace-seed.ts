@@ -113,7 +113,8 @@ function changed(message: string): SeedFailure {
 
 function sourceError(err: unknown): never {
   const code = (err as NodeJS.ErrnoException).code;
-  if (code === "ENOENT" || code === "ELOOP" || code === "ENOTDIR") {
+  if (code === "ELOOP") throw changed("a source path became a symlink during the seed walk");
+  if (code === "ENOENT" || code === "ENOTDIR") {
     throw changed("a source entry changed during the seed walk");
   }
   throw err;
@@ -142,10 +143,10 @@ function skip(walk: Walk, rel: string, reason: SeedSkipReason): void {
 async function copyFile(walk: Walk, rel: string, info: BigIntStats): Promise<void> {
   const from = path.join(walk.source, rel);
   const parent = path.dirname(from);
-  if ((await fsp.realpath(parent).catch(sourceError)) !== parent) {
-    throw changed("a source directory no longer resolves to its expected path");
-  }
   await walk.hooks.beforeOpen?.(rel);
+  if ((await fsp.realpath(parent).catch(sourceError)) !== parent) {
+    throw changed("a source file's directory no longer resolves to its expected path");
+  }
   const input = await fsp.open(from, OPEN_FLAGS).catch(sourceError);
   try {
     const stamp = fileStamp(info);
@@ -269,17 +270,23 @@ async function prepareDirectories(layout: WorkspaceLayout): Promise<void> {
   }
 }
 
+// Any other error fails closed as workspace_source_changed, the catch-all code for a seed that
+// could not be taken as it stood. The message names the cause when it is a known one.
+function unexpectedMessage(code: string | undefined): string {
+  if (code === "EACCES" || code === "EPERM") return `a source entry cannot be read (${code})`;
+  if (code === "EEXIST") {
+    return "two source names map to one attempt path (EEXIST), as on a case-insensitive attempt volume";
+  }
+  return `the seed walk failed (${code ?? "unknown error"})`;
+}
+
 function toFailure(err: unknown): { ok: false; code: SeedFailureCode; message: string } {
   if (err instanceof SeedFailure) return { ok: false, code: err.code, message: err.message };
   const code = (err as NodeJS.ErrnoException).code;
   if (code === "ENOSPC" || code === "EDQUOT") {
     return { ok: false, code: "workspace_disk_full", message: "no space left for the seed" };
   }
-  return {
-    ok: false,
-    code: "workspace_source_changed",
-    message: `the seed walk failed (${code ?? "unknown error"})`,
-  };
+  return { ok: false, code: "workspace_source_changed", message: unexpectedMessage(code) };
 }
 
 /**
