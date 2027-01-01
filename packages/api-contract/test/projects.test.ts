@@ -69,6 +69,24 @@ const view: ProjectView = {
   attribution: null,
 };
 
+function without(obj: object, key: string): Record<string, unknown> {
+  const copy: Record<string, unknown> = { ...obj };
+  delete copy[key];
+  return copy;
+}
+
+const CONTEXT_REQUIRED_KEYS = [
+  "v",
+  "kind",
+  "project_id",
+  "source_root",
+  "workspaces_root",
+  "expected_outputs",
+  "seed_limits",
+  "reconcile",
+  "verify_sha256",
+] as const;
+
 describe("project kinds", () => {
   test("are git, directory and scratch; only directory and scratch are registrable", () => {
     expect(ProjectKindSchema.options).toEqual(["git", "directory", "scratch"]);
@@ -176,9 +194,16 @@ describe("ProjectRegistrationRequestSchema", () => {
           .success,
       ).toBe(ok);
     }
-    expect(
-      ProjectRegistrationRequestSchema.safeParse({ ...scratchBody, eligible_agents: [""] }).success,
-    ).toBe(false);
+    for (const [name, ok] of [
+      ["", false],
+      ["a".repeat(128), true],
+      ["a".repeat(129), false],
+    ] as const) {
+      expect(
+        ProjectRegistrationRequestSchema.safeParse({ ...scratchBody, eligible_agents: [name] })
+          .success,
+      ).toBe(ok);
+    }
   });
 
   test("refuses a bad project_id, a blank display_name and an oversized root_path", () => {
@@ -219,6 +244,21 @@ describe("ProjectViewSchema", () => {
     expect(ProjectViewSchema.parse({ ...view, later: 1 })).toMatchObject({ later: 1 });
   });
 
+  test("refuses a view with a required field missing", () => {
+    const required = Object.keys(view).filter((key) => key !== "attribution");
+    expect(required).toContain("eligible_agents");
+    expect(required).toContain("dispatchable");
+    for (const key of required) {
+      expect(ProjectViewSchema.safeParse(without(view, key)).success).toBe(false);
+    }
+    for (const key of ["mode", "explicit"]) {
+      expect(
+        ProjectViewSchema.safeParse({ ...view, reconcile: without(view.reconcile, key) }).success,
+      ).toBe(false);
+    }
+    expect(ProjectViewSchema.safeParse(without(view, "attribution")).success).toBe(true);
+  });
+
   test("refuses an unknown source, reconcile mode or not-dispatchable reason", () => {
     for (const patch of [
       { source: "api" },
@@ -257,6 +297,8 @@ describe("RelativeOutputPathSchema", () => {
     ["*.md", false],
     ["out/?.csv", false],
     ["out/[ab].csv", false],
+    ["out/{a,b}.csv", false],
+    ["report[1].md", false],
   ];
   for (const [path, ok] of cases) {
     test(`${ok ? "accepts" : "refuses"} ${JSON.stringify(path.slice(0, 20))}`, () => {
@@ -275,6 +317,20 @@ describe("WorkspaceContextSchema", () => {
       source_root: null,
     };
     expect(WorkspaceContextSchema.parse(scratch)).toEqual(scratch);
+  });
+
+  test("refuses a context with a required field missing", () => {
+    for (const key of CONTEXT_REQUIRED_KEYS) {
+      expect(WorkspaceContextSchema.safeParse(without(context, key)).success).toBe(false);
+    }
+    for (const key of ["max_bytes", "max_files"]) {
+      expect(
+        WorkspaceContextSchema.safeParse({
+          ...context,
+          seed_limits: without(context.seed_limits, key),
+        }).success,
+      ).toBe(false);
+    }
   });
 
   test("refuses unknown fields, at the top and in seed_limits", () => {
@@ -313,9 +369,11 @@ describe("WorkspaceContextSchema", () => {
     for (const reconcile of ["git-only", "partial"]) {
       expect(WorkspaceContextSchema.safeParse({ ...context, reconcile }).success).toBe(false);
     }
-    expect(
-      WorkspaceContextSchema.safeParse({ ...context, verify_sha256: "A".repeat(64) }).success,
-    ).toBe(false);
+    for (const verify_sha256 of ["A".repeat(64), "a".repeat(63), "a".repeat(65)]) {
+      expect(
+        WorkspaceContextSchema.safeParse({ ...context, reconcile: "full", verify_sha256 }).success,
+      ).toBe(false);
+    }
   });
 
   test("takes at most 32 exact expected outputs", () => {
@@ -337,7 +395,10 @@ describe("WorkspaceContextSchema", () => {
     expect(WORKSPACE_SEED_LIMITS_DEFAULT).toEqual({ max_bytes: 1073741824, max_files: 10000 });
     for (const seed_limits of [
       { max_bytes: 0, max_files: 1 },
+      { max_bytes: 1.5, max_files: 1 },
+      { max_bytes: 1, max_files: 0 },
       { max_bytes: 1, max_files: 1.5 },
+      { max_bytes: -1, max_files: 1 },
     ]) {
       expect(WorkspaceContextSchema.safeParse({ ...context, seed_limits }).success).toBe(false);
     }
@@ -363,9 +424,35 @@ describe("WorkspaceContextPresentedSchema", () => {
       const { [key]: _dropped, ...rest } = presented;
       expect(WorkspaceContextPresentedSchema.safeParse(rest).success).toBe(false);
     }
-    expect(WorkspaceContextPresentedSchema.safeParse({ ...presented, attempt: 0 }).success).toBe(
-      false,
-    );
+    for (const attempt of [0, 1.5, -1]) {
+      expect(WorkspaceContextPresentedSchema.safeParse({ ...presented, attempt }).success).toBe(
+        false,
+      );
+    }
+  });
+
+  test("refuses a presented context with a stored field missing", () => {
+    for (const key of CONTEXT_REQUIRED_KEYS) {
+      expect(WorkspaceContextPresentedSchema.safeParse(without(presented, key)).success).toBe(
+        false,
+      );
+    }
+  });
+
+  test("is a loose read shape: keeps later fields, at the top and in seed_limits", () => {
+    expect(WorkspaceContextPresentedSchema.parse({ ...presented, later: 1 })).toMatchObject({
+      later: 1,
+    });
+    const seed_limits = { ...presented.seed_limits, max_depth: 3 };
+    expect(WorkspaceContextPresentedSchema.parse({ ...presented, seed_limits })).toMatchObject({
+      seed_limits: { max_depth: 3 },
+    });
+    expect(
+      WorkspaceContextPresentedSchema.safeParse({
+        ...presented,
+        seed_limits: { ...presented.seed_limits, max_files: 0 },
+      }).success,
+    ).toBe(false);
   });
 
   test("keeps the context rules", () => {
@@ -417,6 +504,10 @@ describe("project error codes", () => {
     expect(
       ProjectRefusalSchema.safeParse({ error: { code: "project_exists", message: "m" } }).success,
     ).toBe(false);
+    for (const error of [{ code: "project_not_dispatchable" }, { message: "m" }]) {
+      expect(ProjectRefusalSchema.safeParse({ error }).success).toBe(false);
+    }
+    expect(ProjectRefusalSchema.safeParse({}).success).toBe(false);
     expect(
       ProjectRefusalSchema.safeParse({
         error: { code: "project_not_dispatchable", message: "m", reason: "paused" },

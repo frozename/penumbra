@@ -24,12 +24,17 @@ export const RELATIVE_OUTPUT_PATH_MAX = 256;
 
 export const WORKSPACE_SEED_LIMITS_DEFAULT = { max_bytes: 1073741824, max_files: 10000 } as const;
 
+// A leading "/" yields an empty first segment, so the segment check refuses it.
 function isExactRelativePath(path: string): boolean {
-  if (path.startsWith("/") || /[\\\0*?[\]{}]/.test(path)) return false;
+  if (/[\\\0*?[\]{}]/.test(path)) return false;
   return path.split("/").every((seg) => seg !== "" && seg !== "." && seg !== "..");
 }
 
-/** An exact POSIX relative path; v1 takes no globs. */
+/**
+ * An exact POSIX relative path; v1 takes no globs. Stricter than the design text:
+ * the glob characters * ? [ ] { } are refused too, so `report[1].md` is refused.
+ * Relaxing this later stays compatible.
+ */
 export const RelativeOutputPathSchema = z
   .string()
   .min(1)
@@ -91,6 +96,11 @@ export type ProjectView = z.infer<typeof ProjectViewSchema>;
 export const WorkspaceReconcileSchema = z.enum(["off", "outputs", "full"]);
 export type WorkspaceReconcile = z.infer<typeof WorkspaceReconcileSchema>;
 
+const seedLimitsShape = {
+  max_bytes: z.number().int().positive(),
+  max_files: z.number().int().positive(),
+};
+
 const workspaceContextShape = {
   v: z.literal(1),
   kind: RegistrableProjectKindSchema,
@@ -98,10 +108,7 @@ const workspaceContextShape = {
   source_root: z.string().nullable(),
   workspaces_root: z.string(),
   expected_outputs: z.array(RelativeOutputPathSchema).max(EXPECTED_OUTPUTS_MAX),
-  seed_limits: z.strictObject({
-    max_bytes: z.number().int().positive(),
-    max_files: z.number().int().positive(),
-  }),
+  seed_limits: z.strictObject(seedLimitsShape),
   reconcile: WorkspaceReconcileSchema,
   verify_sha256: z
     .string()
@@ -134,6 +141,8 @@ export type WorkspaceContext = z.infer<typeof WorkspaceContextSchema>;
 export const WorkspaceContextPresentedSchema = z
   .object({
     ...workspaceContextShape,
+    // Loose all the way down, so a later seed_limits key does not break a reader.
+    seed_limits: z.object(seedLimitsShape).loose(),
     attempt: z.number().int().positive(),
     attempt_dir: z.string(),
     ready_at: z.string().nullable(),
