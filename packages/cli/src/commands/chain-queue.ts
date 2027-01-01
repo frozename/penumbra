@@ -1,4 +1,3 @@
-import { loadProjectRegistry } from "@penumbra/core";
 import { loadAgentChatConfig } from "@penumbra/daemon/agentchat-config";
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
@@ -14,6 +13,7 @@ import { recoverDeadClaims } from "./dead-claims.js";
 import { validateCorrection } from "./delivery-correction-policy.js";
 import { deliveryPolicies, validatePolicy } from "./delivery-policy.js";
 import { validateRevision } from "./delivery-revision.js";
+import { gitProjectRoot } from "./git-projects.js";
 import { poolProbe } from "./pool-busy.js";
 import { workAlerts } from "./work-alerts.js";
 
@@ -510,6 +510,18 @@ function validateCommand(verb: string, arg?: string): void {
       "Expected submit FILE, work-status [ID], work-alerts, withdraw ID or drain [GROUP]",
     );
 }
+type WatchRule = ReturnType<typeof policies>[number];
+
+export function watchedWork(root: string, rule: WatchRule): ReturnType<typeof observe> {
+  const project = rule.work.project_id;
+  const registered = gitProjectRoot(project) ?? "";
+  if (rule.pinnedBase === undefined) return observe(rule, registered);
+  const destination = deliveryPolicies(root).find((p) => p.project_id === project);
+  if (!destination) throw new Error("Missing implementation destination");
+  validatePolicy(destination);
+  return observe(rule, registered, destination);
+}
+
 export async function queueCommand(root: string, verb: string, arg?: string): Promise<unknown> {
   validateCommand(verb, arg);
   const queue = openWorkQueue(root);
@@ -542,15 +554,7 @@ export async function queueCommand(root: string, verb: string, arg?: string): Pr
     };
     if (verb === "submit") return queue.detail(queue.submit(readWork(arg ?? ""), lane));
     const config = join(realpathSync(root), "scoped-work", "watches.json");
-    const current = (rule: ReturnType<typeof policies>[number]): ReturnType<typeof observe> => {
-      const project = rule.work.project_id;
-      const registered = loadProjectRegistry().get(project)?.root_path ?? "";
-      if (rule.pinnedBase === undefined) return observe(rule, registered);
-      const destination = deliveryPolicies(root).find((p) => p.project_id === project);
-      if (!destination) throw new Error("Missing implementation destination");
-      validatePolicy(destination);
-      return observe(rule, registered, destination);
-    };
+    const current = (rule: WatchRule): ReturnType<typeof observe> => watchedWork(root, rule);
     if (verb === "pickup" || verb === "watch-preview") {
       return policies(config).map((rule) => {
         try {
