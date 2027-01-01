@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { PACKAGE_MANAGERS } from "../worktree/install-command.js";
+import { isNonGit, kindOf, ProjectKindSchema } from "./kind.js";
 
 export const GithubRemoteSchema = z.object({
   kind: z.literal("github"),
@@ -33,12 +34,15 @@ export const VerifyCommandsSchema = z.strictObject({
 });
 export type VerifyCommands = z.infer<typeof VerifyCommandsSchema>;
 
-export const ProjectEntrySchema = z.object({
+const ProjectEntryObjectSchema = z.object({
   project_id: z
     .string()
     .min(1)
     .regex(/^[a-z][a-z0-9_-]*$/, "invalid project_id"),
-  root_path: z.string().min(1),
+  // Unset means git. The projects.yaml parser does not read this key yet.
+  kind: ProjectKindSchema.optional(),
+  // Required for git and directory, absent for scratch (checkKindRules).
+  root_path: z.string().min(1).optional(),
   gh_repo: z
     .string()
     .min(1)
@@ -62,11 +66,71 @@ export const ProjectEntrySchema = z.object({
   verify: VerifyCommandsSchema.optional(),
 });
 
+type ParsedProjectEntry = z.infer<typeof ProjectEntryObjectSchema>;
+
+const GIT_ONLY_KEYS = ["gh_repo", "remote", "auto_rebase", "package_manager"] as const;
+
+type Fail = (path: string, message: string) => void;
+
+function checkRootPath(entry: ParsedProjectEntry, fail: Fail): void {
+  const kind = kindOf(entry);
+  if (kind === "scratch") {
+    if (entry.root_path !== undefined)
+      fail("root_path", `root_path is not allowed for kind ${kind}`);
+  } else if (entry.root_path === undefined) {
+    fail("root_path", `root_path is required for kind ${kind}`);
+  }
+}
+
+function checkNonGitKeys(entry: ParsedProjectEntry, fail: Fail): void {
+  const kind = kindOf(entry);
+  if (entry.reconcile === "git-only") {
+    fail("reconcile", `reconcile git-only is not allowed for kind ${kind} (use off or full)`);
+  }
+  if (entry.reconcile === "full" && !entry.verify) {
+    fail("verify", `reconcile full for kind ${kind} requires verify`);
+  }
+  if (entry.verify && entry.reconcile === undefined) {
+    fail("reconcile", `verify for kind ${kind} requires an explicit reconcile`);
+  }
+  for (const key of GIT_ONLY_KEYS) {
+    if (entry[key] !== undefined) fail(key, `${key} is not allowed for kind ${kind}`);
+  }
+}
+
+// Rules per kind. A git entry (kind unset or `git`) only needs its root_path,
+// so every kind-less entry validates exactly as before. A non-git entry takes
+// reconcile off or full, must pair full with verify and verify with an explicit
+// reconcile, and may not declare the git-only keys.
+function checkKindRules(entry: ParsedProjectEntry, ctx: z.RefinementCtx): void {
+  const fail: Fail = (path, message) => {
+    ctx.addIssue({ code: "custom", path: [path], message });
+  };
+  checkRootPath(entry, fail);
+  if (isNonGit(entry)) checkNonGitKeys(entry, fail);
+}
+
+export const ProjectEntrySchema = ProjectEntryObjectSchema.superRefine(checkKindRules);
+
+// The registry's view of an entry. The projects.yaml parser still rejects the
+// `kind` line, so every entry it can load is a git entry with a root_path. The
+// file schema enforces that, so a scratch entry can never reach a consumer that
+// reads root_path as a string; accepting the kind line widens this type.
+export type ProjectEntry = ParsedProjectEntry & { root_path: string };
+
+function hasRootPath(entry: ParsedProjectEntry): entry is ProjectEntry {
+  return entry.root_path !== undefined;
+}
+
 export const ProjectRegistryFileSchema = z.object({
-  projects: z.array(ProjectEntrySchema),
+  projects: z.array(
+    ProjectEntrySchema.refine(hasRootPath, {
+      path: ["root_path"],
+      message: "the registry cannot load an entry without root_path yet",
+    }),
+  ),
 });
 
-export type ProjectEntry = z.infer<typeof ProjectEntrySchema>;
 export type ProjectRegistryFile = z.infer<typeof ProjectRegistryFileSchema>;
 export type ResolvedProjectEntry = ProjectEntry & { canonical_root_path?: string };
 

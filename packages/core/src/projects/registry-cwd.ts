@@ -3,6 +3,8 @@ import { dirname } from "node:path";
 
 import type { ProjectRegistry } from "./registry.js";
 
+import { isNonGit } from "./kind.js";
+
 export function findProjectIdByCwd(registry: ProjectRegistry, cwd: string): string | undefined {
   const entries = registry.list();
   if (entries.length === 0) return undefined;
@@ -27,6 +29,9 @@ function collectResolvedRoots(
 ): { id: string; root: string }[] {
   const out: { id: string; root: string }[] = [];
   for (const e of entries) {
+    // A non-git root is never inferred from a cwd: a directory source is
+    // read-only input, and work on it runs in an attempt dir, not under it.
+    if (isNonGit(e)) continue;
     const root = safeRealpath(e.root_path);
     if (root !== undefined) out.push({ id: e.project_id, root });
   }
