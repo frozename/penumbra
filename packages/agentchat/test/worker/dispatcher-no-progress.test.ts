@@ -284,7 +284,7 @@ test("guard: smoke_test text-only root hop is completed", async () => {
   await expectCompleted(handoffWith({ chain_task_type: "smoke_test" }));
 });
 
-test.each(["health_check", "plan_refine"] as const)(
+test.each(["health_check", "plan_refine", "ask"] as const)(
   "guard: %s text-only root hop is completed",
   async (chainTaskType) => {
     await expectCompleted(handoffWith({ chain_task_type: chainTaskType }));
