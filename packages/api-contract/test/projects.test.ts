@@ -70,9 +70,7 @@ const view: ProjectView = {
 };
 
 function without(obj: object, key: string): Record<string, unknown> {
-  const copy: Record<string, unknown> = { ...obj };
-  delete copy[key];
-  return copy;
+  return Object.fromEntries(Object.entries(obj).filter(([k]) => k !== key));
 }
 
 const CONTEXT_REQUIRED_KEYS = [
