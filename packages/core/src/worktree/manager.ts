@@ -144,6 +144,8 @@ interface WorktreeManagerOpts {
   mainRepoDir?: string;
   log?: Logger;
   resolveProjectRoot?: ResolveProjectRoot;
+  // A known non-git project has no repo root: it never falls back to mainRepoDir.
+  isNonGitProject?: (project_id: string) => boolean;
   // Consulted per createWorktree call: when it returns false an unresolvable
   // project_id falls through to the default root instead of throwing
   // unknown_project_id. Lets a live-reloaded registry treat "zero entries" as
@@ -369,6 +371,7 @@ export class WorktreeManager {
   #mainRepoDir: string;
   private log: Logger;
   private resolveProjectRoot?: ResolveProjectRoot;
+  private isNonGitProject?: (project_id: string) => boolean;
   private requireKnownProjectId?: () => boolean;
   private resolvePackageManager?: ResolvePackageManager;
   private resolveBranchName?: ResolveHandoffBranchNameById;
@@ -386,6 +389,7 @@ export class WorktreeManager {
     this.#mainRepoDir = opts?.mainRepoDir ?? process.cwd();
     this.log = opts?.log ?? NOOP_LOG;
     this.resolveProjectRoot = opts?.resolveProjectRoot;
+    this.isNonGitProject = opts?.isNonGitProject;
     this.requireKnownProjectId = opts?.requireKnownProjectId;
     this.resolvePackageManager = opts?.resolvePackageManager;
     this.resolveBranchName = opts?.resolveBranchName;
@@ -447,6 +451,9 @@ export class WorktreeManager {
   }
 
   private repoRootFor(project_id?: string): string {
+    if (project_id && this.isNonGitProject?.(project_id)) {
+      throw new Error(`project_kind_unsupported: ${project_id}`);
+    }
     if (project_id && this.resolveProjectRoot) {
       const root = this.resolveProjectRoot(project_id);
       if (root !== undefined) return root;
@@ -694,6 +701,7 @@ export class WorktreeManager {
     this.assertNotTracked(handoffId, opts);
 
     const project_id = opts?.project_id;
+    const repoRoot = this.repoRootFor(project_id);
     if (
       project_id &&
       this.resolveProjectRoot &&
@@ -703,7 +711,6 @@ export class WorktreeManager {
       throw new Error(`unknown_project_id: ${project_id}`);
     }
     const base = this.baseFor(project_id);
-    const repoRoot = this.repoRootFor(project_id);
 
     if (!fs.existsSync(base)) {
       fs.mkdirSync(base, { recursive: true });
@@ -1208,6 +1215,7 @@ export class WorktreeManager {
   }
 
   getWorktree(handoffId: string, project_id?: string): WorktreeHandle | null {
+    if (project_id && this.isNonGitProject?.(project_id)) return null;
     const cached = this.worktrees.get(handoffId);
     if (cached) return cached;
     // Fallback: the daemon and worker each hold their own WorktreeManager
