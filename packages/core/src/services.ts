@@ -29,6 +29,11 @@ import {
 import { MaestroSessionWriter } from "./maestro/writer.js";
 import { PidRegistry } from "./pid/registry.js";
 import { PlanWriter } from "./plans/writer.js";
+import {
+  composeProjectRegistry,
+  gitRootOf,
+  isKnownNonGitProject,
+} from "./projects/composed-registry.js";
 import { ChainReader } from "./readers/chain.js";
 import { HandoffReader } from "./readers/handoff.js";
 import { PermissionReader } from "./readers/permission.js";
@@ -362,7 +367,7 @@ export interface BuildServicesOpts {
 
 // chain_start falls back to the manager's mapping when the registry cannot be
 // read (daemon routes/chains.ts), so an unreadable live registry must not
-// break that fallback.
+// break that fallback. Only a git entry has a repo root.
 function liveProjectRoot(
   liveRegistry: () => ProjectRegistry | undefined,
   bootRegistry: ProjectRegistry | undefined,
@@ -370,13 +375,25 @@ function liveProjectRoot(
   id: string,
 ): string | undefined {
   try {
-    return liveRegistry()?.get(id)?.root_path;
+    return gitRootOf(composeProjectRegistry(liveRegistry()), id);
   } catch (err) {
     log.warn(
       { project_id: id, err: err instanceof Error ? err.message : String(err) },
       "live project registry unreadable; resolving through the boot registry",
     );
-    return bootRegistry?.get(id)?.root_path;
+    return gitRootOf(composeProjectRegistry(bootRegistry), id);
+  }
+}
+
+function liveIsNonGit(
+  liveRegistry: () => ProjectRegistry | undefined,
+  bootRegistry: ProjectRegistry | undefined,
+  id: string,
+): boolean {
+  try {
+    return isKnownNonGitProject(composeProjectRegistry(liveRegistry()), id);
+  } catch {
+    return isKnownNonGitProject(composeProjectRegistry(bootRegistry), id);
   }
 }
 
@@ -402,6 +419,7 @@ function createServicesWorktreeManager(
     log,
     resolveProjectRoot: (id: string): string | undefined =>
       liveProjectRoot(liveRegistry, opts.projectRegistry, log, id),
+    isNonGitProject: (id: string): boolean => liveIsNonGit(liveRegistry, opts.projectRegistry, id),
     requireKnownProjectId: (): boolean => liveRegistrySize(liveRegistry, opts.projectRegistry) > 0,
     resolveBranchName: (handoff_id: string): string | null | undefined =>
       opts.db
