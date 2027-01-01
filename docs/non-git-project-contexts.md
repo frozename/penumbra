@@ -1,13 +1,14 @@
 # Non-git project contexts and project registration (design note)
 
-Date: 2026-12-23. Status: draft for owner review. Nothing described here is implemented.
+Date: 2026-12-23. Status: accepted (2027-01-01); the owner accepted the proposals for decisions D1 to D14 in
+section 11. Nothing described here is implemented.
 
 This note is the design for WP-023 of the platform plan (release R3, tracked in #720): run a
 session whose workspace is a directory of files with no repository, and register such projects
 through the daemon API instead of only by editing `projects.yaml`. The decision it rests on is
 recorded in [the workspace-context model ADR](decisions/workspace-context-model.md). WP-023 needs
-WP-007, which is merged (#714 to #717). Section 11 lists the questions that need an owner
-decision; everything else is a proposal that the implementation PRs can follow.
+WP-007, which is merged (#714 to #717). Section 11 records the owner's decisions; everything
+else is a proposal that the implementation PRs can follow.
 
 ## 1. Summary
 
@@ -853,26 +854,27 @@ here:
 - **Flags.** `PENUMBRA_ARTIFACT_MANIFEST` stays independent. Git handoffs get manifests whatever
   this flag says; non-git handoffs need both flags on.
 
-## 11. Open decisions for the owner
+## 11. Owner decisions
 
-Each item states a proposal. None is decided.
+Each item was put to the owner as a proposal. The owner accepted every proposal; each row records
+the decision.
 
-| # | Question | Proposal |
+| # | Question | Decision |
 | --- | --- | --- |
 | D1 | Kind names. The plan catalogue says `files`; the platform API design says `directory` and `scratch`. Penumbra already uses "scratch" for workflow scratch worktrees. | Use `git`, `directory` and `scratch`, as the platform API design does, and keep the internal module names (`workspace-context`) apart from the scratch-worktree code. |
 | D2 | One flag or two. | One tri-state flag, `PENUMBRA_NON_GIT_PROJECTS` with `off`, `yaml` and `on`, in the shape of `PENUMBRA_START_IDEMPOTENCY`. |
-| D3 | Where attempt directories live. | No default: `PENUMBRA_WORKSPACES_ROOT` must be set, outside the storage root (which holds the bearer token and the database), the config directory and every project. The alternative is a default under the storage root. |
+| D3 | Where attempt directories live. | No default: `PENUMBRA_WORKSPACES_ROOT` must be set, outside the storage root (which holds the bearer token and the database), the config directory and every project. The rejected alternative was a default under the storage root. |
 | D4 | What the API may register in v1. | Only `directory` and `scratch`, with no `reconcile` or `verify`. Git projects, and any project that runs commands, stay operator-written in `projects.yaml`. A later git registration route must require `reconcile` explicitly. |
 | D5 | Which host directories the API may point at. | Only inside `PENUMBRA_PROJECT_REGISTRATION_ROOTS`; unset means `scratch` only. |
 | D6 | Seat exposure of a registered project. | Require a non-empty `eligible_agents` on registration, enforced at start, on hops and in role routing. Required now can become optional later without breaking a client; the reverse cannot. |
 | D7 | Default reconcile level for non-git kinds. | `outputs`: a verdict with no commands. The platform API design proposed `off`. |
-| D8 | Statuses for files verdicts. | Reuse `verified`, `test_failed` and `no_changes`. The alternative is a new `outputs_missing` status, which touches outcome capture and routing. |
+| D8 | Statuses for files verdicts. | Reuse `verified`, `test_failed` and `no_changes`. The rejected alternative was a new `outputs_missing` status, which touches outcome capture and routing. |
 | D9 | Entry points in v1. | `POST /chains/start` and hops only. Follow-up turns, board tasks, orchestrate sessions, workflow runs, plans and reviewer seeding answer 409, both for a non-git project and from inside a non-git attempt, until a later slice adds `seed_from_handoff`, the files counterpart of `branch_base`. |
 | D10 | Attempt directory retention. | 72 hours after the handoff is terminal, configurable, with the GC stopped while the flag is `off`. |
-| D11 | Task types. | Add `research`, `analysis`, `document` and `ask` with the thresholds in section 6.6, as the last slice of this package; or move them to their own issue if the owner prefers. |
-| D12 | Seed limits and walk. | 1 GiB and 10,000 files per attempt. Skip and count symlinks, special files, `.git` entries, files with more than one hard link and entries on another device. Copy from descriptors checked against the walk's `lstat`. In v1, accept the residual race that only descriptor-relative opens close, because R3 inputs are operator-approved and the attacker must already be able to write the source. Before inputs come from anyone else, add an `openat` walk (through `bun:ffi` or a small native helper). The alternative is to require the `openat` walk in slice 4. |
+| D11 | Task types. | Add `research`, `analysis`, `document` and `ask` with the thresholds in section 6.6, as the last slice of this package. |
+| D12 | Seed limits and walk. | 1 GiB and 10,000 files per attempt. Skip and count symlinks, special files, `.git` entries, files with more than one hard link and entries on another device. Copy from descriptors checked against the walk's `lstat`. In v1, accept the residual race that only descriptor-relative opens close, because R3 inputs are operator-approved and the attacker must already be able to write the source. Before inputs come from anyone else, add an `openat` walk (through `bun:ffi` or a small native helper). The rejected alternative was to require the `openat` walk in slice 4. |
 | D13 | Starts from inside a non-git attempt that name another project. | Refuse them in v1 (400 `workspace_lineage_project_mismatch`): an attempt's chains stay in its project. A prompt written inside an attempt can carry the private inputs to seats outside the project's `eligible_agents`, and a git child would leave work that is not traceable to the files workspace. Allowing named cross-project hops later does not break a client; refusing them after allowing them would. |
-| D14 | What a registration retry must match. | `kind`, the canonical root path and the set of `eligible_agents`. `attribution` and `display_name` are not compared, and the first caller's values are kept. The alternative is to compare `display_name` as well, which makes a relabelled retry a conflict. |
+| D14 | What a registration retry must match. | `kind`, the canonical root path and the set of `eligible_agents`. `attribution` and `display_name` are not compared, and the first caller's values are kept. The rejected alternative was to compare `display_name` as well, which makes a relabelled retry a conflict. |
 
 ## 12. Out of scope
 
