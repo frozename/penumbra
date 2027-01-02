@@ -8,7 +8,11 @@ import {
   HANDOFFS_IDEMPOTENCY_COLUMNS,
   TASKS_IDEMPOTENCY_COLUMNS,
 } from "./idempotency-columns.js";
+import { ensureRegisteredProjectsTable } from "./registered-projects.js";
+import { WORKSPACE_CONTEXT_ADDITIVE_COLUMNS } from "./workspace-context-column.js";
 
+// 51 = registered_projects (API-registered non-git projects) and handoffs.workspace_context_json
+//      (applySchema50To51).
 // 50 = caller attribution columns on handoffs and tasks, the start Idempotency-Key columns and
 //      their unique partial indexes, plus the shadow_pairs store for testhost-versus-sandbox
 //      reconciler shadow comparisons (applySchema49To50).
@@ -21,7 +25,7 @@ import {
 // 43 = session_note_drafts approval state table.
 // 42 = registrar entry_transition event kind.
 // 41 = registrar entries, phases, and event journal.
-export const SCHEMA_VERSION = 50;
+export const SCHEMA_VERSION = 51;
 const LANE_LEDGER_OPEN_DEDUPE_SCHEMA_META_KEY = "lane_ledger_open_dedupe_schema_version";
 const T0_FTS_EXTERNAL_CONTENT_SCHEMA_META_KEY = "t0_fts_external_content_v1";
 
@@ -1153,6 +1157,7 @@ const HANDOFFS_ADDITIVE_COLUMNS: [string, string][] = [
   ...ATTRIBUTION_ADDITIVE_COLUMNS,
   ...HANDOFFS_IDEMPOTENCY_COLUMNS,
   ...EXPIRING_CREDIT_ADDITIVE_COLUMNS,
+  ...WORKSPACE_CONTEXT_ADDITIVE_COLUMNS,
 ];
 
 const TASKS_ADDITIVE_COLUMNS: [string, string][] = [
@@ -1262,7 +1267,11 @@ const T1_ROLLUPS_LATE_ADDITIVE_COLUMNS: [string, string][] = [
   ["promotion_retry_exhausted_at", "INTEGER"],
 ];
 
-function addColumnsIfMissing(db: Database, table: string, cols: [string, string][]): void {
+export function addColumnsIfMissing(
+  db: Database,
+  table: string,
+  cols: readonly [string, string][],
+): void {
   for (const [name, type] of cols) {
     addColumnIfMissing(db, table, name, type);
   }
@@ -1475,6 +1484,7 @@ export function applySchema(db: Database, opts: { embeddingDim?: number } = {}):
     applyTasksMigration(db);
     ensureAttributionIndexes(db);
     ensureIdempotencyIndexes(db);
+    ensureRegisteredProjectsTable(db);
     addColumnsIfMissing(db, "agent_performance", AGENT_PERFORMANCE_ADDITIVE_COLUMNS);
     addColumnIfMissing(db, "subsystem_health", "last_skip_ts", "TEXT");
     applyWorkflowsMigration(db);

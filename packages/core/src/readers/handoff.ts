@@ -1,8 +1,10 @@
+import type { WorkspaceContext } from "@penumbra/api-contract";
 import type { Database } from "bun:sqlite";
 
 import type { HandoffRow, HandoffStatus } from "../schemas/handoff.js";
 
 import { attributionFilterClauses } from "../attribution/store.js";
+import { parseStoredWorkspaceContext } from "../db/workspace-context-column.js";
 import { workerHeartbeatStaleMs } from "../worker-heartbeat-stale.js";
 import { WORKTREE_GC_LIVE_DISPATCH_HARD_BOUND_MS } from "../worktree/gc-candidates.js";
 
@@ -228,6 +230,17 @@ export class HandoffReader {
       .query<HandoffRow, [string]>(`SELECT * FROM handoffs WHERE handoff_id=?`)
       .get(handoff_id);
     return row ? normalizeHandoffRow(row) : null;
+  }
+
+  /** The stored non-git context, or null for a git handoff or an unknown id. */
+  getWorkspaceContext(handoff_id: string): WorkspaceContext | null {
+    const row = this.db
+      .query<
+        { workspace_context_json: string | null },
+        [string]
+      >(`SELECT workspace_context_json FROM handoffs WHERE handoff_id=?`)
+      .get(handoff_id);
+    return parseStoredWorkspaceContext(handoff_id, row?.workspace_context_json);
   }
 
   findByBranchName(branch_name: string): HandoffRow | null {

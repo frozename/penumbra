@@ -73,6 +73,8 @@ export const HandoffRowSchema = z.object({
   permission_profile: PermissionProfileSchema.nullable().optional(),
   caller_cwd: z.string().nullable().optional(),
   cwd_override: z.string().nullable().optional(),
+  /** The raw stored WorkspaceContext; NULL on git handoffs and on rows from before schema 51. */
+  workspace_context_json: z.string().nullable().optional(),
   /**
    * #713: NOT a handoffs column. The daemon reconstructs it from the
    * creation-time `dispatch.isolation_requirement` event and completes the row
