@@ -700,4 +700,7 @@ forward on a schema-51-compatible build, or restore the backup from step 2
 together with a schema-50 build: stop all writers as in step 1, copy the
 backup over `$DB`, remove `$DB-wal` and `$DB-shm`, and point the services back
 at the schema-50 build. Every write made since the window opened is lost,
-including any project registrations.
+including any project registrations. If that schema-50 build predates the
+`projects.yaml` `kind` key, remove every `kind` line and every non-git entry
+from `projects.yaml` first: such a build rejects the line and fails to load the
+registry.
