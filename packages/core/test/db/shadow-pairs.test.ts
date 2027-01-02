@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { beforeEach, expect, test } from "bun:test";
 
 import { migrate, migrateSchema49To50 } from "@src/db/migrations.js";
+import { SCHEMA_VERSION } from "@src/db/schema.js";
 import {
   isReconcilerShardPilotTag,
   readShadowPairs,
@@ -429,7 +430,7 @@ test("booting a schema-49 store creates shadow_pairs only through the migration 
     old
       .query<{ value: string }, []>("SELECT value FROM db_meta WHERE key = 'schema_version'")
       .get(),
-  ).toEqual({ value: "50" });
+  ).toEqual({ value: String(SCHEMA_VERSION) });
 });
 
 test("round-trips skipped and truncated evidence independently of a protocol defer", () => {

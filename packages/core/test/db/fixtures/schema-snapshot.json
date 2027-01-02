@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 50,
+  "schemaVersion": 51,
   "tables": {
     "agent_performance": [
       "agent_kind",
@@ -172,7 +172,8 @@
       "ts",
       "use_worktree",
       "worker_id",
-      "workflow_run_id"
+      "workflow_run_id",
+      "workspace_context_json"
     ],
     "judge_decisions": [
       "applied",
@@ -384,6 +385,19 @@
       "project_id"
     ],
     "recall_audit": ["project_id", "query_text", "recall_id", "result_ids", "ts", "user_id"],
+    "registered_projects": [
+      "attribution_json",
+      "canonical_root_path",
+      "created_at",
+      "disabled_at",
+      "display_name",
+      "eligible_agents_json",
+      "kind",
+      "project_id",
+      "request_hash",
+      "root_path",
+      "updated_at"
+    ],
     "registrar_entries": [
       "created_at",
       "home_project",
