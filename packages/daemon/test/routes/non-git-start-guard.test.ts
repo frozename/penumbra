@@ -1,6 +1,7 @@
 import { ProjectRefusalSchema } from "@penumbra/api-contract";
 import {
   buildServices,
+  loadProjectRegistry,
   loadSqliteVec,
   migrate,
   type ProjectEntry,
@@ -12,7 +13,7 @@ import {
 import { TestEmbedder } from "@penumbra/core/testing";
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -22,7 +23,11 @@ import { conversationTurnsRoute } from "@src/routes/conversation-turns.js";
 import { handoffsCreateRoute } from "@src/routes/handoffs.js";
 import { longLivedInjectGoalRoute, longLivedTickRoute } from "@src/routes/long-lived.js";
 import { maestroSessionStartAdhocRoute, maestroSessionStartRoute } from "@src/routes/maestro.js";
-import { kindUnsupportedRefusal, startProjectRefusal } from "@src/routes/non-git-start-guard.js";
+import {
+  kindUnsupportedRefusal,
+  startProjectRefusal,
+  workflowRunKindRefusal,
+} from "@src/routes/non-git-start-guard.js";
 import { plansRegisterRoute } from "@src/routes/plans.js";
 import { reviewsCreateRoute } from "@src/routes/reviews.js";
 import { tasksFileRoute } from "@src/routes/tasks.js";
@@ -42,14 +47,26 @@ const SHA = "a".repeat(40);
 const TASK = { prompt: "p", created_by_kind: "human", created_by_id: "cli" };
 let scratchDir = "";
 
-// In memory only: the projects.yaml parser still rejects the kind line.
+// Loaded from projects.yaml, as the daemon loads it.
 function mixedRegistry(docsRoot: string): ProjectRegistry {
-  const entries: ProjectEntry[] = [
-    { project_id: "app", root_path: "/srv/app-not-real" },
-    { project_id: "docs", kind: "directory", root_path: docsRoot },
-    { project_id: "notes", kind: "scratch" } as unknown as ProjectEntry,
-  ];
-  return new ProjectRegistry(new Map(entries.map((e) => [e.project_id, e])));
+  const appRoot = join(docsRoot, "app");
+  mkdirSync(appRoot, { recursive: true });
+  const path = join(docsRoot, "projects.yaml");
+  writeFileSync(
+    path,
+    [
+      "projects:",
+      "  - project_id: app",
+      `    root_path: ${appRoot}`,
+      "  - project_id: docs",
+      "    kind: directory",
+      `    root_path: ${docsRoot}`,
+      "  - project_id: notes",
+      "    kind: scratch",
+      "",
+    ].join("\n"),
+  );
+  return loadProjectRegistry(path);
 }
 
 type Spied = { services: Services; worktreeCalls: string[] };
@@ -176,6 +193,16 @@ describe("guard helpers", () => {
     expect(
       kindUnsupportedRefusal(services, ["app", null, undefined, "unknown"], "plans"),
     ).toBeNull();
+  });
+
+  test("a workflow run is refused when its resolved scope is a non-git project", async () => {
+    const { services } = tempServices();
+    const refused = workflowRunKindRefusal(services, { ok: true, project: "docs" }, {});
+    expect(refused.ok).toBe(false);
+    if (refused.ok) throw new Error("expected a refusal");
+    await expectRefusal(refused.response, "project_kind_unsupported");
+    const scope = { ok: true as const, project: "app" };
+    expect(workflowRunKindRefusal(services, scope, { project_id: "app" })).toBe(scope);
   });
 });
 
@@ -308,19 +335,38 @@ describe("git-only entry points answer project_kind_unsupported", () => {
     expect(registered).toBe(0);
   });
 
-  test("plans whose home project is non-git", async () => {
-    const { services } = tempServices();
+  function writePlan(home: string, taskProject?: string): string {
     const file = join(scratchDir, "plan.md");
     const meta = [
       ...["id: '1.1'", "files:", "  - notes/1.1.md", "file_scope: new", "depends_on: []"],
       ...["parallel_with: []", "preferred_agent: planner", "fallback_agent: planner"],
       ...["task_size: small", "risk_class: paste-ready"],
+      ...(taskProject === undefined ? [] : [`project: ${taskProject}`]),
     ];
-    const header = ["---", "plan_id: p", "home_project: docs", "---", ""];
+    const header = ["---", "plan_id: p", `home_project: ${home}`, "---", ""];
     const plan = [...header, "```yaml meta", ...meta, "```", ""];
     writeFileSync(file, plan.join("\n"));
-    const res = await plansRegisterRoute(post("/plans", { file_path: file }), services);
+    return file;
+  }
+
+  test("plans whose home project is non-git", async () => {
+    const { services } = tempServices();
+    const res = await plansRegisterRoute(
+      post("/plans", { file_path: writePlan("docs") }),
+      services,
+    );
     await expectRefusal(res, "project_kind_unsupported");
+  });
+
+  test("plans with a task in a non-git project", async () => {
+    const { services } = tempServices();
+    const res = await plansRegisterRoute(
+      post("/plans", { file_path: writePlan("app", "notes") }),
+      services,
+    );
+    expect(res.status).toBe(409);
+    const body = ProjectRefusalSchema.parse(await res.json());
+    expect(body.error).toMatchObject({ code: "project_kind_unsupported", project_id: "notes" });
   });
 
   test("follow-up turns on a non-git conversation", async () => {

@@ -8,6 +8,7 @@ import {
 import {
   agentEnforcesPermissionProfile,
   getClosedLaneRoundCountForHandoffLineage,
+  type GitProjectEntry,
   type HandoffRow,
   isTextOnlyAdapter,
   PERMISSION_PROFILE_REVIEW_READONLY,
@@ -16,6 +17,7 @@ import {
   seatAllowsProject,
   type Services,
 } from "@penumbra/core";
+import { isNonGit } from "@penumbra/core/projects/kind";
 
 import {
   baseIsAncestorOfHead,
@@ -55,7 +57,7 @@ export function reviewRefusal(
 function implementerRefusal(
   services: Services,
   implementer: HandoffRow | null,
-): { implementer: PatchImplementer; project: ProjectEntry } | Response {
+): { implementer: PatchImplementer; project: GitProjectEntry } | Response {
   const projectId = implementer?.project_id ?? null;
   const branchName = implementer?.branch_name ?? null;
   const project = projectId === null ? undefined : services.projectRegistry?.get(projectId);
@@ -65,7 +67,8 @@ function implementerRefusal(
     !implementer.use_worktree ||
     branchName === null ||
     projectId === null ||
-    project === undefined
+    project === undefined ||
+    isNonGit(project)
   ) {
     return reviewRefusal(
       "not_eligible",
@@ -175,7 +178,7 @@ export function chooseReviewer(
 
 async function targetRefusal(
   services: Services,
-  admitted: { implementer: PatchImplementer; project: ProjectEntry },
+  admitted: { implementer: PatchImplementer; project: GitProjectEntry },
   target: ReviewTarget,
   signal: AbortSignal,
 ): Promise<Response | string> {

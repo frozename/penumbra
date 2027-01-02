@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 
 import type { ResolvedProjectEntry } from "../projects/schema.js";
 
-import { isNonGit, kindOf } from "../projects/kind.js";
+import { isNonGit } from "../projects/kind.js";
 import { hooklessGitEnv } from "../worktree/git-hooks.js";
 
 const execFile = promisify(execFileCb);
@@ -360,7 +360,7 @@ function dedupe(values: string[]): string[] {
 }
 
 function effectiveRoots(entry: ResolvedProjectEntry): string[] {
-  if (kindOf(entry) === "scratch") return [];
+  if (entry.kind === "scratch") return [];
   if (entry.canonical_root_path && entry.canonical_root_path !== entry.root_path) {
     return [entry.root_path, entry.canonical_root_path];
   }

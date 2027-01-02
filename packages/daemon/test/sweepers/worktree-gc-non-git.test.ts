@@ -24,7 +24,7 @@ try {
 const NOW = new Date("2026-05-19T10:00:00.000Z");
 const RESOLVED_AT = new Date(NOW.getTime() - 3 * 60 * 60_000).toISOString();
 
-// In memory only: the projects.yaml parser still rejects the kind line.
+// In memory; registry-kind.test.ts covers the same kinds loaded from YAML.
 function mixedRegistry(): ProjectRegistry {
   const entries: ProjectEntry[] = [
     { project_id: "app", root_path: "/srv/app-not-real" },

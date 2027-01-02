@@ -8,9 +8,11 @@ import { promisify } from "node:util";
 
 import type { Logger } from "../logger.js";
 import type { ProjectRegistry } from "../projects/registry.js";
+import type { ResolvedProjectEntry } from "../projects/schema.js";
 import type { WorktreeManager } from "../worktree/manager.js";
 import type { DispatchEventLog } from "./dispatch-event-log.js";
 
+import { isNonGit } from "../projects/kind.js";
 import { hooklessGitEnv } from "../worktree/git-hooks.js";
 import {
   DEFAULT_SCRATCH_FOREIGN_GRACE_MS,
@@ -256,7 +258,7 @@ export class ScratchWorktreesService {
     const gitDir = resolveWorktreeGitDir(cwd);
     const common = gitDir === null ? null : realpathOrNull(resolveCommonGitDir(gitDir));
     if (common === null) return { status: "not_git" };
-    for (const entry of this.opts.projectRegistry?.()?.list() ?? []) {
+    for (const entry of this.gitEntries()) {
       if (realpathOrNull(this.commonDirForRepoRoot(entry.root_path)) === common) {
         return { status: "matched", project_id: entry.project_id };
       }
@@ -283,7 +285,7 @@ export class ScratchWorktreesService {
 
   private projectIdForRoot(repoRoot: string): string | null {
     const realRoot = realpathOrNull(repoRoot);
-    for (const entry of this.opts.projectRegistry?.()?.list() ?? []) {
+    for (const entry of this.gitEntries()) {
       if (realpathOrNull(entry.root_path) === realRoot) return entry.project_id;
     }
     return null;
@@ -368,10 +370,16 @@ export class ScratchWorktreesService {
   private configuredRepoRoots(): string[] {
     const roots = new Set<string>();
     if (this.opts.mainRepoDir !== undefined) roots.add(this.opts.mainRepoDir);
-    for (const entry of this.opts.projectRegistry?.()?.list() ?? []) {
+    for (const entry of this.gitEntries()) {
       roots.add(entry.root_path);
     }
     return [...roots];
+  }
+
+  /** Registered git projects: a non-git root has no git lineage to match or sweep. */
+  private gitEntries(): (ResolvedProjectEntry & { root_path: string })[] {
+    const entries = this.opts.projectRegistry?.()?.list() ?? [];
+    return entries.filter((entry) => !isNonGit(entry));
   }
 
   private scratchBases(): string[] {

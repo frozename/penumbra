@@ -8,9 +8,7 @@ import {
 import { ProjectRegistry } from "@src/projects/registry.js";
 import type { ResolvedProjectEntry } from "@src/projects/schema.js";
 
-// The projects.yaml parser still rejects the kind line, so these entries only
-// exist in memory. A scratch entry has no root_path, which the entry type does
-// not allow yet.
+// In memory; registry-kind.test.ts covers the same kinds loaded from YAML.
 function mixedEntries(): Map<string, ResolvedProjectEntry> {
   const entries: ResolvedProjectEntry[] = [
     { project_id: "app", root_path: "/srv/app" },

@@ -39,7 +39,7 @@ const ProjectEntryObjectSchema = z.object({
     .string()
     .min(1)
     .regex(/^[a-z][a-z0-9_-]*$/, "invalid project_id"),
-  // Unset means git. The projects.yaml parser does not read this key yet.
+  // Unset means git.
   kind: ProjectKindSchema.optional(),
   // Required for git and directory, absent for scratch (checkKindRules).
   root_path: z.string().min(1).optional(),
@@ -112,26 +112,29 @@ function checkKindRules(entry: ParsedProjectEntry, ctx: z.RefinementCtx): void {
 
 export const ProjectEntrySchema = ProjectEntryObjectSchema.superRefine(checkKindRules);
 
-// The registry's view of an entry. The projects.yaml parser still rejects the
-// `kind` line, so every entry it can load is a git entry with a root_path. The
-// file schema enforces that, so a scratch entry can never reach a consumer that
-// reads root_path as a string; accepting the kind line widens this type.
-export type ProjectEntry = ParsedProjectEntry & { root_path: string };
+type EntryFields = Omit<ParsedProjectEntry, "kind" | "root_path">;
+export type GitProjectEntry = EntryFields & { kind?: "git"; root_path: string };
+export type DirectoryProjectEntry = EntryFields & { kind: "directory"; root_path: string };
+export type ScratchProjectEntry = EntryFields & { kind: "scratch"; root_path?: undefined };
 
-function hasRootPath(entry: ParsedProjectEntry): entry is ProjectEntry {
-  return entry.root_path !== undefined;
+// The registry's view of an entry: only a scratch entry lacks a root_path, so
+// narrowing on kind (or isNonGit) yields a root_path string for the rest.
+export type ProjectEntry = GitProjectEntry | DirectoryProjectEntry | ScratchProjectEntry;
+
+// checkKindRules already enforces the pairing; this narrows the parsed type.
+function isProjectEntry(entry: ParsedProjectEntry): entry is ProjectEntry {
+  return (kindOf(entry) === "scratch") === (entry.root_path === undefined);
 }
 
 export const ProjectRegistryFileSchema = z.object({
   projects: z.array(
-    ProjectEntrySchema.refine(hasRootPath, {
+    ProjectEntrySchema.refine(isProjectEntry, {
       path: ["root_path"],
-      message: "the registry cannot load an entry without root_path yet",
+      message: "root_path does not match the entry's kind",
     }),
   ),
 });
 
-export type ProjectRegistryFile = z.infer<typeof ProjectRegistryFileSchema>;
 export type ResolvedProjectEntry = ProjectEntry & { canonical_root_path?: string };
 
 export function getGithubRepo(entry: ProjectEntry | undefined): string | undefined {

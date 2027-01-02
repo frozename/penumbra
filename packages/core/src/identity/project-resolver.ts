@@ -10,7 +10,7 @@ export type ProjectScope =
   | { kind: "global"; project_id: null; repo_root: null };
 
 type ProjectRegistryLike = {
-  list: () => { readonly project_id: string; readonly root_path: string }[];
+  list: () => { readonly project_id: string; readonly root_path?: string }[];
 };
 
 type ResolveProjectScopeOpts = {

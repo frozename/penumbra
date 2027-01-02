@@ -7,8 +7,7 @@ import {
   resolveProjectIdFromAbsolutePath,
 } from "@src/services/dispatch-routing-guard.js";
 
-// In memory only: the projects.yaml parser still rejects the kind line, and a
-// scratch entry has no root_path, which the entry type does not allow yet.
+// In memory; registry-kind.test.ts covers the same kinds loaded from YAML.
 const registry: ResolvedProjectEntry[] = [
   { project_id: "app", root_path: "/srv/app" },
   { project_id: "docs", kind: "directory", root_path: "/srv/docs" },

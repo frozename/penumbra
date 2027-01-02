@@ -24,8 +24,8 @@ try {
   /* sqlite already loaded */
 }
 
-// The projects.yaml parser still rejects the kind line, so the fixture
-// registry is served in memory through the registry's own lookups.
+// The fixture registry is served in memory through the registry's own
+// lookups, so a case can also inject an entry the schema would refuse.
 let fixture = "";
 let entries = new Map<string, ProjectEntry>();
 let gitCalls: string[][] = [];

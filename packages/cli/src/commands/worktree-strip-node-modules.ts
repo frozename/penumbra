@@ -103,7 +103,7 @@ function resolveProtectedRoots(opts: WorktreeStripNodeModulesOpts): Set<string> 
   const protectedRoots = new Set<string>();
   const registry = loadProjectRegistry(opts.projectRegistryPath ?? defaultProjectRegistryPath());
   for (const entry of registry.list()) {
-    protectedRoots.add(entry.root_path);
+    if (entry.root_path !== undefined) protectedRoots.add(entry.root_path);
     if (entry.canonical_root_path !== undefined) protectedRoots.add(entry.canonical_root_path);
   }
   const mainRepoDir = opts.mainRepoDir ?? process.cwd();

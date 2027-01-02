@@ -10,6 +10,12 @@ export function kindOf(entry: { kind?: ProjectKind } | undefined): ProjectKind {
   return entry?.kind ?? "git";
 }
 
-export function isNonGit(entry: { kind?: ProjectKind } | undefined): boolean {
+type NonGitKind = Exclude<ProjectKind, "git">;
+
+// A type guard: on a kind-discriminated union (ProjectEntry) the false branch
+// is the git member, whose root_path is a string.
+export function isNonGit<T extends { kind?: ProjectKind }>(
+  entry: T | undefined,
+): entry is T & { kind: NonGitKind } {
   return kindOf(entry) !== "git";
 }

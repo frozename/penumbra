@@ -7,8 +7,13 @@ type EntryLookup = { get(project_id: string): ProjectEntry | undefined };
 // must never see it: these lookups treat it like an unregistered id.
 export function gitProjectEntries<T extends ProjectEntry>(
   registry: EntryLookup & { list(): T[] },
-): T[] {
-  return registry.list().filter((entry) => gitRootOf(registry, entry.project_id) !== undefined);
+): (T & { root_path: string })[] {
+  return registry
+    .list()
+    .filter(
+      (entry): entry is T & { root_path: string } =>
+        gitRootOf(registry, entry.project_id) !== undefined,
+    );
 }
 
 export function gitProjectRoot(

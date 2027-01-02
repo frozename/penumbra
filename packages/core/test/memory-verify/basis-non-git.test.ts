@@ -16,7 +16,7 @@ afterEach(() => {
   while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true });
 });
 
-// In memory only: the projects.yaml parser still rejects the kind line.
+// In memory; registry-kind.test.ts covers the same kinds loaded from YAML.
 function mixedRegistry(): ProjectRegistry {
   const entries: ResolvedProjectEntry[] = [
     { project_id: "app", root_path: "/srv/app-not-real" },
