@@ -11,13 +11,17 @@ import type { ResolvedProjectEntry } from "@src/projects/schema.js";
 // The projects.yaml parser still rejects the kind line, so these entries only
 // exist in memory. A scratch entry has no root_path, which the entry type does
 // not allow yet.
-function mixedRegistry(): ProjectRegistry {
+function mixedEntries(): Map<string, ResolvedProjectEntry> {
   const entries: ResolvedProjectEntry[] = [
     { project_id: "app", root_path: "/srv/app" },
     { project_id: "docs", kind: "directory", root_path: "/srv/docs" },
     { project_id: "notes", kind: "scratch" } as unknown as ResolvedProjectEntry,
   ];
-  return new ProjectRegistry(new Map(entries.map((e) => [e.project_id, e])));
+  return new Map(entries.map((e) => [e.project_id, e]));
+}
+
+function mixedRegistry(): ProjectRegistry {
+  return new ProjectRegistry(mixedEntries());
 }
 
 describe("composeProjectRegistry (YAML only)", () => {
@@ -51,6 +55,47 @@ describe("composeProjectRegistry (YAML only)", () => {
     expect(composed.size).toBe(0);
     expect(composed.list()).toEqual([]);
     expect(composed.has("app")).toBe(false);
+  });
+});
+
+// A registry whose list() throws, as a registry that fails to load does.
+// ProjectRegistry freezes itself, so the call count lives outside it.
+function unlistableRegistry(): { yaml: ProjectRegistry; listCalls: () => number } {
+  let calls = 0;
+  const yaml = new (class extends ProjectRegistry {
+    override list(): ReturnType<ProjectRegistry["list"]> {
+      calls += 1;
+      throw new Error("registry unavailable");
+    }
+  })(mixedEntries());
+  return { yaml, listCalls: () => calls };
+}
+
+describe("composeProjectRegistry path checks are lazy", () => {
+  // Kills: computing path refusals eagerly (calling list()) at compose time,
+  // which made every start guard throw when the registry cannot be listed.
+  test("composing and looking up an id never lists the registry without pathChecks", () => {
+    const { yaml, listCalls } = unlistableRegistry();
+    const composed = composeProjectRegistry(yaml);
+    expect(composed.dispatchable("app")).toEqual({ dispatchable: true });
+    expect(composed.dispatchable("docs")).toEqual({ dispatchable: false, reason: "flag_off" });
+    expect(composed.pathRefusals()).toEqual([]);
+    expect(listCalls()).toBe(0);
+  });
+
+  // Kills: running the path checks at compose time even when pathChecks is set.
+  test("with pathChecks, composing does not list the registry until a verdict is asked", () => {
+    const { yaml, listCalls } = unlistableRegistry();
+    const composed = composeProjectRegistry(yaml, {
+      pathChecks: {
+        registrationRoots: [],
+        homeDir: "/nonexistent-home",
+        storageRoot: "/nonexistent-storage",
+        configDir: "/nonexistent-config",
+      },
+    });
+    expect(listCalls()).toBe(0);
+    expect(() => composed.dispatchable("app")).toThrow("registry unavailable");
   });
 });
 
