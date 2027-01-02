@@ -198,13 +198,15 @@ describe("worker dispatch with the non-git guard", () => {
   });
 });
 
-test("agentchat-worker calls the guard before cwd resolution and worktree setup", () => {
+// routeDispatch runs the guard before it resolves a cwd; workspace-dispatch-route.test.ts pins
+// that order by behaviour. This pins where the worker calls it.
+test("agentchat-worker routes through the guard before cwd resolution and worktree setup", () => {
   const source = fs.readFileSync(new URL("../../bin/agentchat-worker.ts", import.meta.url), "utf8");
   const runStart = source.indexOf("async function runDispatch(");
   expect(runStart).toBeGreaterThan(-1);
-  const guardAt = source.indexOf("await guardNonGitDispatch(handoff, projectRegistry)", runStart);
+  const guardAt = source.indexOf("await routeDispatch(handoff, projectRegistry,", runStart);
   const cwdAt = source.indexOf("resolveDispatchCwdWithReload({", runStart);
-  const setupAt = source.indexOf("setUpDispatchWorktree(", runStart);
+  const setupAt = source.indexOf("await setUpDispatch(handoff, target,", runStart);
   expect(guardAt).toBeGreaterThan(runStart);
   expect(guardAt).toBeLessThan(cwdAt);
   expect(guardAt).toBeLessThan(setupAt);

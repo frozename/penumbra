@@ -544,7 +544,8 @@ test("agentchat-worker routes before cwd resolution and leaves the choices to th
   const cwdAt = source.indexOf("resolveDispatchCwdWithReload({", runStart);
   expect(routeAt).toBeGreaterThan(runStart);
   expect(routeAt).toBeLessThan(cwdAt);
-  expect(source.indexOf("setUpRoutedDispatch(target,", runStart)).toBeGreaterThan(routeAt);
+  expect(source.indexOf("await setUpDispatch(handoff, target,", runStart)).toBeGreaterThan(routeAt);
+  expect(source).toContain("return setUpRoutedDispatch(target, {");
   expect(source).toContain("await setup.close?.()");
   expect(source).toContain("return claimGraceMsFor(handoff,");
   const chainEnd = source.indexOf("onChainEnd: (");
