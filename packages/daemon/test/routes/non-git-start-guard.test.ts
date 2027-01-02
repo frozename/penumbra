@@ -1,6 +1,7 @@
 import { ProjectRefusalSchema } from "@penumbra/api-contract";
 import {
   buildServices,
+  insertLane,
   loadProjectRegistry,
   loadSqliteVec,
   migrate,
@@ -20,6 +21,7 @@ import { join } from "node:path";
 import { setPrincipalForTest } from "@src/auth.js";
 import { chainsStartRoute } from "@src/routes/chains.js";
 import { conversationTurnsRoute } from "@src/routes/conversation-turns.js";
+import { type DispatchLandDeps, dispatchLandRoute } from "@src/routes/dispatch-land.js";
 import { handoffsCreateRoute } from "@src/routes/handoffs.js";
 import { longLivedInjectGoalRoute, longLivedTickRoute } from "@src/routes/long-lived.js";
 import { maestroSessionStartAdhocRoute, maestroSessionStartRoute } from "@src/routes/maestro.js";
@@ -29,6 +31,7 @@ import {
   workflowRunKindRefusal,
 } from "@src/routes/non-git-start-guard.js";
 import { plansRegisterRoute } from "@src/routes/plans.js";
+import { checkReviewRequest } from "@src/routes/review-request-checks.js";
 import { reviewsCreateRoute } from "@src/routes/reviews.js";
 import { tasksFileRoute } from "@src/routes/tasks.js";
 import { workflowsRunRoute } from "@src/routes/workflows.js";
@@ -394,6 +397,81 @@ describe("git-only entry points answer project_kind_unsupported", () => {
       services,
     );
     await expectRefusal(res, "project_kind_unsupported");
+  });
+
+  test("review admission itself refuses a non-git implementer", async () => {
+    const { services } = tempServices();
+    const admit = async (handoffId: string, projectId: string): Promise<unknown> => {
+      insertHandoff(services, handoffId, projectId);
+      services.db.run(
+        "UPDATE handoffs SET chain_task_type = 'implement_small' WHERE handoff_id = ?",
+        [handoffId],
+      );
+      insertLane(services.db, {
+        lane_id: `lane-${handoffId}`,
+        ts_opened: "2026-11-30T00:00:00.000Z",
+        task_class: "STANDARD",
+        implementer_handoff: handoffId,
+      });
+      const admitted = await checkReviewRequest(
+        services,
+        handoffId,
+        { base: SHA, head: SHA },
+        new AbortController().signal,
+      );
+      expect(admitted).toBeInstanceOf(Response);
+      return (admitted as Response).json();
+    };
+    // reviews.ts refuses first; this is the admission check's own guard.
+    expect(await admit("h-docs", "docs")).toMatchObject({
+      error: { code: "not_eligible", message: expect.stringContaining("registered project") },
+    });
+    // A git implementer passes it and fails later, on the made-up target.
+    expect(await admit("h-app", "app")).not.toMatchObject({
+      error: { message: expect.stringContaining("registered project") },
+    });
+  });
+
+  test("landing a handoff whose project is non-git answers 409 before any gate or git call", async () => {
+    const { services } = tempServices();
+    const gitCalls: string[][] = [];
+    const deps = {
+      runGit: (args: string[]) => {
+        gitCalls.push(args);
+        return Promise.resolve({ code: 1, stdout: "", stderr: "" });
+      },
+      gh: {},
+      now: () => new Date(),
+    } as unknown as DispatchLandDeps;
+    for (const [handoffId, projectId] of [
+      ["h-docs", "docs"],
+      ["h-notes", "notes"],
+    ] as const) {
+      insertHandoff(services, handoffId, projectId);
+      for (const force of [false, true]) {
+        const res = await dispatchLandRoute(
+          post("/dispatch/land", { handoff_id: handoffId, force }),
+          services,
+          deps,
+        );
+        expect(res.status).toBe(409);
+        const body = ProjectRefusalSchema.parse(await res.json());
+        expect(body.error).toMatchObject({
+          code: "land_unsupported_for_kind",
+          project_id: projectId,
+          kind: projectId === "docs" ? "directory" : "scratch",
+        });
+      }
+    }
+    expect(gitCalls).toEqual([]);
+    insertHandoff(services, "h-app", "app");
+    const git = await dispatchLandRoute(
+      post("/dispatch/land", { handoff_id: "h-app" }),
+      services,
+      deps,
+    );
+    // A git project passes the kind check and reaches the verdict gate.
+    expect(await git.json()).toMatchObject({ error: { code: "verdict_unverified" } });
   });
 
   test("long-lived ticks and goal injection", async () => {

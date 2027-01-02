@@ -23,6 +23,7 @@ import {
 } from "./dispatch-land-concurrent-prs.js";
 import { dispatchLandIsolationRefusal } from "./isolation-requirement.js";
 import { memoryVerifyAuthorizeRoute } from "./memory-verify.js";
+import { landKindRefusal } from "./non-git-handoff-refusals.js";
 import {
   agenticSeatPredicate,
   claimedAgenticPosture,
@@ -626,6 +627,9 @@ export async function dispatchLandRoute(
   if (!handoff) {
     return json({ error: { code: "not_found", message: `handoff ${handoff_id} not found` } }, 404);
   }
+  // Before the verdict gates and any git call; force does not override it.
+  const kindRefusal = landKindRefusal(services, handoff.project_id);
+  if (kindRefusal) return kindRefusal;
   const repoDir = resolveLandRepoDir(services, handoff);
   const routeDeps = deps ?? createDefaultDeps(services, repoDir);
 

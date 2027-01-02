@@ -26,7 +26,10 @@ import {
 } from "@src/routes/isolation-requirement.js";
 import type { DaemonServices } from "@src/serve.js";
 import { runOrphanLanesSweep, startOrphanLanesSweeper } from "@src/sweepers/orphan-lanes.js";
-import { runPostImplementationReviewSweep } from "@src/sweepers/post-implementation-review.js";
+import {
+  finalizeCompletedReviews,
+  runPostImplementationReviewSweep,
+} from "@src/sweepers/post-implementation-review.js";
 
 if (process.platform === "darwin") {
   try {
@@ -728,4 +731,27 @@ test("a reviewer for an isolation-required implementation on a read_policy seat 
     seat_read_policy: "deny_sensitive",
     dispatch_attempt: 1,
   });
+});
+
+test("a completed review of a project reclassified as non-git leaves its lane open", async () => {
+  const fixture = setup(REVIEWER);
+  const { db, services, head, repo } = fixture;
+  await completeImplementation(fixture);
+  await runReviewTick(fixture);
+  const id = getLane(db, LANE_ID)?.reviewer_handoff;
+  expect(id).toBeTruthy();
+  await completeReviewer(fixture, id!, { verdict: "passed", head, notes: "Reviewed." });
+  const reclassify = (kind?: "directory"): void => {
+    const entry = { project_id: PROJECT_ID, kind, root_path: repo };
+    services.projectRegistry = new ProjectRegistry(new Map([[PROJECT_ID, entry]]));
+  };
+  // Called directly: the sweep's own project filter would skip it first.
+  const finalize = (): Promise<string | null> =>
+    finalizeCompletedReviews(services, new AbortController().signal, "", () => REVIEWER);
+  reclassify("directory");
+  await finalize();
+  expect(getLane(db, LANE_ID)?.gate_status).toBe("open");
+  reclassify();
+  await finalize();
+  expect(getLane(db, LANE_ID)?.gate_status).toBe("passed");
 });
