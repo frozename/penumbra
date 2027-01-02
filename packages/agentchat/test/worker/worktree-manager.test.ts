@@ -151,6 +151,50 @@ describe("createWorkerWorktreeManager", () => {
     expect(err instanceof Error && err.message.includes("unknown_project_id")).toBe(true);
   });
 
+  it("gives a non-git project no repo root and refuses its git work", async () => {
+    const gitRoot = fs.mkdtempSync(path.join(os.tmpdir(), "git-worker-"));
+    const docsRoot = fs.mkdtempSync(path.join(os.tmpdir(), "docs-worker-"));
+    const projectsYaml = path.join(registryRoot, "projects.yaml");
+    fs.writeFileSync(
+      projectsYaml,
+      [
+        "projects:",
+        "  - project_id: app",
+        `    root_path: ${gitRoot}`,
+        "  - project_id: docs",
+        "    kind: directory",
+        `    root_path: ${docsRoot}`,
+        "  - project_id: notes",
+        "    kind: scratch",
+        "",
+      ].join("\n"),
+    );
+    const manager = createWorkerWorktreeManager({
+      rootDir: tempRoot,
+      mainRepoDir: process.cwd(),
+      projectRegistry: new WorkerProjectRegistry(projectsYaml),
+    });
+    try {
+      expect(manager.projectRootFor("app")).toBe(gitRoot);
+      expect(manager.repoRootForProject("app")).toBe(gitRoot);
+      expect(manager.worktreeBaseFor("app")).toBe(`${gitRoot}-worktrees`);
+      for (const id of ["docs", "notes"]) {
+        expect(manager.projectRootFor(id)).toBeUndefined();
+        expect(manager.worktreeBaseFor(id)).toBe(tempRoot);
+        expect(() => manager.repoRootForProject(id)).toThrow(`project_kind_unsupported: ${id}`);
+        expect(manager.getWorktree(`h-${id}`, id)).toBeNull();
+        const err = await manager
+          .createWorktree(`wt-${id}-${String(Date.now())}`, { project_id: id })
+          .catch((e: unknown) => e);
+        expect(String(err)).toContain("project_kind_unsupported");
+      }
+      expect(fs.readdirSync(docsRoot)).toEqual([]);
+    } finally {
+      fs.rmSync(gitRoot, { recursive: true, force: true });
+      fs.rmSync(docsRoot, { recursive: true, force: true });
+    }
+  });
+
   it("resolves persisted handoff branch names from the injected cache", () => {
     const projectRegistry = new WorkerProjectRegistry(
       path.join(registryRoot, "missing.yaml"),
