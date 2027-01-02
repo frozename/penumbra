@@ -131,6 +131,8 @@ export const ProjectRegistryFileSchema = z.object({
     ProjectEntrySchema.refine(isProjectEntry, {
       path: ["root_path"],
       message: "root_path does not match the entry's kind",
+      // checkKindRules has already reported the mismatch; do not repeat it.
+      when: (payload) => payload.issues.length === 0,
     }),
   ),
 });

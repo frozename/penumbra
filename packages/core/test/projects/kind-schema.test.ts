@@ -180,7 +180,11 @@ describe("the registry file schema", () => {
       { project_id: "d", kind: "directory" },
       { project_id: "g" },
     ]) {
-      expect(ProjectRegistryFileSchema.safeParse({ projects: [entry] }).success).toBe(false);
+      const result = ProjectRegistryFileSchema.safeParse({ projects: [entry] });
+      expect(result.success).toBe(false);
+      // One issue per mistake: the kind rules report it, the type refine does not repeat it.
+      expect(result.error?.issues).toHaveLength(1);
+      expect(result.error?.issues[0]?.path).toEqual(["projects", 0, "root_path"]);
     }
   });
 });
