@@ -76,11 +76,23 @@ function count(seen: Map<string, Seen>, listing: SeedListing, complete: boolean)
   return changes;
 }
 
+export class AttemptNotDirectoryError extends Error {
+  readonly code = "attempt_not_directory";
+
+  constructor(attemptDir: string) {
+    super(`attempt directory is not a real directory: ${attemptDir}`);
+    this.name = "AttemptNotDirectoryError";
+  }
+}
+
 export async function diffWorkspace(
   attemptDir: string,
   listing: SeedListing,
   maxEntries = CLOSE_WALK_MAX_ENTRIES,
 ): Promise<WorkspaceChanges> {
+  // readdir follows a link, so an attempt directory the agent swapped for a symlink would
+  // count another tree. Only a real directory is walked.
+  if (!(await fsp.lstat(attemptDir)).isDirectory()) throw new AttemptNotDirectoryError(attemptDir);
   const state: CloseWalk = { attemptDir, seen: new Map(), left: maxEntries };
   const complete = await walk(state, "");
   return count(state.seen, listing, complete);

@@ -13,6 +13,7 @@ import type { VolumeDeps } from "@src/worker/workspace-context.js";
 import {
   FILES_RECONCILE_UNAVAILABLE,
   reportInterimFilesResult,
+  rewriteSourcePath,
   setUpWorkspaceDispatch,
   WORKSPACE_GUARD_TEXT_HEAD,
   type WorkspaceDispatchDeps,
@@ -163,6 +164,51 @@ describe("setUpWorkspaceDispatch", () => {
     expect(message).toContain("no branch to commit to");
   });
 
+  test("rewrites only whole source paths, in every spelling of the source", async () => {
+    const message = [
+      source,
+      `${source}/timings.csv`,
+      `${source}-archive/x`,
+      `${source}.bak`,
+      `/x${source}/y`,
+      `"${source}", (${source})`,
+      `/registered/notes/a.md`,
+    ].join("\n");
+    const setup = await setUpWorkspaceDispatch(
+      handoff({ message }),
+      config(),
+      deps({ sourceSpellings: ["/registered/notes/", undefined, null, "relative/notes", "/"] }),
+    );
+    const attempt = attemptDir(1);
+    expect(setup.dispatchedHandoff.message.split("\n\n")[0]).toBe(
+      [
+        attempt,
+        `${attempt}/timings.csv`,
+        `${source}-archive/x`,
+        `${source}.bak`,
+        `/x${source}/y`,
+        `"${attempt}", (${attempt})`,
+        `${attempt}/a.md`,
+      ].join("\n"),
+    );
+  });
+
+  test("rewrites the /tmp spelling of a source under /private, and the reverse", () => {
+    expect(
+      rewriteSourcePath(
+        "read /tmp/notes/a and /private/tmp/notes/b",
+        ["/private/tmp/notes"],
+        "/w/a-1",
+      ),
+    ).toBe("read /w/a-1/a and /w/a-1/b");
+    expect(rewriteSourcePath("read /private/var/n/a", ["/var/n"], "/w/a-1")).toBe("read /w/a-1/a");
+    // Only macOS's /private links get a second spelling.
+    expect(rewriteSourcePath("read /private/data/n", ["/data/n"], "/w")).toBe(
+      "read /private/data/n",
+    );
+    expect(rewriteSourcePath("no source", [], "/w")).toBe("no source");
+  });
+
   test("a scratch context starts empty and keeps the prompt's paths", async () => {
     const setup = await setUpWorkspaceDispatch(
       handoff({
@@ -191,14 +237,17 @@ describe("setUpWorkspaceDispatch", () => {
     expect(fs.readFileSync(path.join(attemptDir(1), "partial.md"), "utf8")).toBe("half");
   });
 
-  test("a profiled dispatch denies the attempt, source, storage, config and the sibling attempts", async () => {
+  test("a profiled dispatch denies the attempt, source, storage, config, sibling attempts and caller cwd", async () => {
+    const callerCwd = path.join(base, "caller");
+    const workerDir = path.join(base, "worker");
+    for (const dir of [callerCwd, workerDir]) fs.mkdirSync(dir);
     const setup = await setUpWorkspaceDispatch(
-      handoff({ permission_profile: "review_readonly" }),
+      handoff({ permission_profile: "review_readonly", caller_cwd: callerCwd }),
       config(),
-      deps(),
+      deps({ workerCwd: workerDir }),
     );
     expect(setup.sandboxDenyRoots).toEqual(
-      [attemptDir(1), source, storage, configDir, root, base].sort(),
+      [attemptDir(1), source, storage, configDir, root, workerDir, callerCwd].sort(),
     );
     const plain = await setUpWorkspaceDispatch(handoff({ dispatch_attempts: 1 }), config(), deps());
     expect(plain.sandboxDenyRoots).toBeUndefined();
@@ -404,6 +453,18 @@ describe("the attempt directory during and after the run", () => {
     });
   });
 
+  test("close refuses an attempt directory swapped for a symlink and counts nothing", async () => {
+    const setup = await setUpWorkspaceDispatch(handoff(), config(), deps());
+    fs.rmSync(setup.layout.attemptDir, { recursive: true });
+    fs.symlinkSync(source, setup.layout.attemptDir);
+    await setup.close();
+    expect(events[1]).toMatchObject({
+      kind: "dispatch.workspace_closed",
+      meta: { attempt: 1, error: "attempt_not_directory" },
+    });
+    expect(events[1]?.meta).not.toHaveProperty("files_created");
+  });
+
   test("close reports an attempt directory that vanished instead of throwing", async () => {
     const setup = await setUpWorkspaceDispatch(handoff(), config(), deps());
     fs.rmSync(setup.layout.attemptDir, { recursive: true });
@@ -476,19 +537,21 @@ test("no step of a workspace dispatch runs git or gh", async () => {
   }
 });
 
-test("agentchat-worker branches to the workspace dispatch before cwd resolution and bypasses the merge reconciler", () => {
+test("agentchat-worker routes before cwd resolution and leaves the choices to the helpers", () => {
   const source = fs.readFileSync(new URL("../../bin/agentchat-worker.ts", import.meta.url), "utf8");
   const runStart = source.indexOf("async function runDispatch(");
-  const routeAt = source.indexOf("await guardNonGitDispatch(handoff, projectRegistry)", runStart);
-  const workspaceAt = source.indexOf("setUpWorkspaceWorker(", runStart);
+  const routeAt = source.indexOf("await routeDispatch(handoff, projectRegistry,", runStart);
   const cwdAt = source.indexOf("resolveDispatchCwdWithReload({", runStart);
   expect(routeAt).toBeGreaterThan(runStart);
   expect(routeAt).toBeLessThan(cwdAt);
-  expect(workspaceAt).toBeGreaterThan(runStart);
+  expect(source.indexOf("setUpRoutedDispatch(target,", runStart)).toBeGreaterThan(routeAt);
   expect(source).toContain("await setup.close?.()");
+  expect(source).toContain("return claimGraceMsFor(handoff,");
   const chainEnd = source.indexOf("onChainEnd: (");
-  const interimAt = source.indexOf("reportInterimFilesResult(", chainEnd);
-  const reconcileAt = source.indexOf("reconcileWorktree(", chainEnd);
-  expect(interimAt).toBeGreaterThan(chainEnd);
-  expect(interimAt).toBeLessThan(reconcileAt);
+  expect(source.indexOf("reconcileCompletedDispatch(typedHandoff,", chainEnd)).toBeGreaterThan(
+    chainEnd,
+  );
+  // The choices themselves are not made in the worker.
+  expect(source).not.toContain("workspaceContextOf(");
+  expect(source).not.toContain('route === "workspace"');
 });

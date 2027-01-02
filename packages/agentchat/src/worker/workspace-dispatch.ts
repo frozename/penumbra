@@ -6,8 +6,14 @@ import * as path from "node:path";
 
 import type { AgentChatConfig } from "../config/types.js";
 import type { MergeResult } from "./merge-reconciler.js";
+import type { WriteToolsExecutor } from "./write-tools-executor.js";
 
-import { workspaceContextOf } from "./non-git-guard.js";
+import {
+  guardNonGitDispatch,
+  type NonGitGuardHandoff,
+  type NonGitGuardRegistry,
+  workspaceContextOf,
+} from "./non-git-guard.js";
 import { diffWorkspace } from "./workspace-close.js";
 import {
   checkWorkspaceVolume,
@@ -33,6 +39,8 @@ export interface WorkspaceDispatchHandoff {
   dispatch_attempts?: number | null;
   permission_profile?: string | null;
   branch_name?: string | null;
+  /** The caller's checkout, denied under a profile exactly as on the git path. */
+  caller_cwd?: string | null;
   workspace_context?: unknown;
 }
 
@@ -47,6 +55,8 @@ export interface WorkspaceDispatchDeps {
   workerId: string;
   onEvent: (event: DispatchEventInput) => void;
   volume?: VolumeDeps;
+  /** Other spellings of the source, such as the registry's pre-realpath root_path. */
+  sourceSpellings?: readonly (string | null | undefined)[];
 }
 
 /** The directory holding projects.yaml and agents.yaml. */
@@ -76,6 +86,51 @@ export interface WorkspaceDispatch<H extends WorkspaceDispatchHandoff> {
   sandboxDenyRoots?: readonly string[];
   /** Walks the attempt again and emits dispatch.workspace_closed. Never throws. */
   close: () => Promise<void>;
+}
+
+// A path-name character: a match followed or preceded by one is part of a longer name
+// (/data/notes-archive, /x/data/notes), so it is not the source.
+const PATH_NAME_CHAR = String.raw`[\w.@+~-]`;
+
+function escapeRegExp(text: string): string {
+  return text.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
+}
+
+// macOS links /tmp, /var and /etc to /private, so a path under them has two spellings.
+const PRIVATE_LINKED = /^\/(?:private\/)?(?:tmp|var|etc)(?:\/|$)/;
+
+// Each spelling, and its other form when it is under a directory macOS links to /private.
+function sourceForms(spellings: readonly (string | null | undefined)[]): string[] {
+  const forms = new Set<string>();
+  for (const raw of spellings) {
+    if (typeof raw !== "string" || !path.isAbsolute(raw)) continue;
+    const form = path.resolve(raw);
+    if (form === path.parse(form).root) continue;
+    forms.add(form);
+    if (!PRIVATE_LINKED.test(form)) continue;
+    forms.add(form.startsWith("/private/") ? form.slice("/private".length) : `/private${form}`);
+  }
+  // Longest first, so a longer spelling wins over its own prefix.
+  return [...forms].sort((a, b) => b.length - a.length);
+}
+
+/**
+ * Rewrites each occurrence of the source, in any of its spellings, to the attempt directory.
+ * Only a whole path matches: it must end the text or be followed by a separator or a character
+ * that cannot be part of a path name.
+ */
+export function rewriteSourcePath(
+  message: string,
+  spellings: readonly (string | null | undefined)[],
+  attemptDir: string,
+): string {
+  const forms = sourceForms(spellings);
+  if (forms.length === 0) return message;
+  const pattern = new RegExp(
+    `(?<!${PATH_NAME_CHAR}|/)(?:${forms.map(escapeRegExp).join("|")})(?!${PATH_NAME_CHAR})`,
+    "g",
+  );
+  return message.replace(pattern, () => attemptDir);
 }
 
 export const WORKSPACE_GUARD_TEXT_HEAD = "This dispatch runs in a workspace directory.";
@@ -245,7 +300,11 @@ export async function setUpWorkspaceDispatch<H extends WorkspaceDispatchHandoff>
   const sourced =
     context.source_root === null
       ? handoff.message
-      : handoff.message.split(context.source_root).join(layout.attemptDir);
+      : rewriteSourcePath(
+          handoff.message,
+          [context.source_root, ...(deps.sourceSpellings ?? [])],
+          layout.attemptDir,
+        );
   const sandboxDenyRoots =
     handoff.permission_profile !== undefined && handoff.permission_profile !== null
       ? resolveSandboxDenyRoots(layout.attemptDir, [
@@ -255,6 +314,7 @@ export async function setUpWorkspaceDispatch<H extends WorkspaceDispatchHandoff>
           // Covers every sibling attempt and state directory.
           layout.root,
           deps.workerCwd,
+          handoff.caller_cwd ?? null,
         ])
       : undefined;
   return {
@@ -309,4 +369,105 @@ export async function reportInterimFilesResult(
     }
   }
   return result;
+}
+
+// The worker's routing between the two dispatch paths. Each choice lives here, behind a small
+// helper, so the worker holds only the calls and the choice is pinned by behavioural tests.
+
+/** Where runDispatch sends a handoff: its attempt directory, or a resolved git cwd. */
+export type DispatchTarget = { route: "workspace" } | { route: "git"; cwd: string };
+
+/** Routes before any cwd resolution: a context handoff never reaches the cwd resolver. */
+export async function routeDispatch(
+  handoff: NonGitGuardHandoff,
+  registry: NonGitGuardRegistry,
+  resolveCwd: () => Promise<string>,
+): Promise<DispatchTarget> {
+  if ((await guardNonGitDispatch(handoff, registry)) === "workspace") return { route: "workspace" };
+  return { route: "git", cwd: await resolveCwd() };
+}
+
+export interface DispatchSetup<H> {
+  overrideConfig: AgentChatConfig;
+  dispatchedHandoff: H;
+  executor: WriteToolsExecutor;
+  sandboxDenyRoots?: readonly string[];
+  /** Set by the workspace path only: emits dispatch.workspace_closed. */
+  close?: () => Promise<void>;
+}
+
+export function setUpRoutedDispatch<S>(
+  target: DispatchTarget,
+  routes: { workspace: () => Promise<S>; git: (cwd: string) => Promise<S> },
+): Promise<S> {
+  return target.route === "workspace" ? routes.workspace() : routes.git(target.cwd);
+}
+
+export interface WorkspaceWorkerDeps extends WorkspaceDispatchDeps {
+  buildExecutor: (root: string, sandboxDenyRoots?: readonly string[]) => WriteToolsExecutor;
+  registerExecutor: (handoffId: string, executor: WriteToolsExecutor) => void;
+  /** The worker's last per-dispatch config edit (the orchestrate tools). */
+  finishConfig: (config: AgentChatConfig) => AgentChatConfig;
+}
+
+/** The workspace path's setup: no worktree, cwd resolution, branch or warm pool. */
+export async function setUpWorkspaceWorker<H extends WorkspaceDispatchHandoff>(
+  handoff: H,
+  config: AgentChatConfig,
+  deps: WorkspaceWorkerDeps,
+): Promise<DispatchSetup<H>> {
+  const workspace = await setUpWorkspaceDispatch(handoff, config, deps);
+  const { executorRoot, sandboxDenyRoots, dispatchedHandoff, close } = workspace;
+  const executor = deps.buildExecutor(executorRoot, sandboxDenyRoots);
+  deps.registerExecutor(handoff.handoff_id, executor);
+  return {
+    overrideConfig: deps.finishConfig(workspace.overrideConfig),
+    dispatchedHandoff,
+    executor,
+    ...(sandboxDenyRoots === undefined ? {} : { sandboxDenyRoots }),
+    close,
+  };
+}
+
+/** A workspace dispatch has no repo affinity (its attempt directory is new), so no grace. */
+export function claimGraceMsFor(handoff: NonGitGuardHandoff, compute: () => number): number {
+  return workspaceContextOf(handoff) === undefined ? compute() : 0;
+}
+
+export interface InterimResultClient {
+  postProgress: (handoffId: string, event: Record<string, unknown>) => Promise<void>;
+  captureAgentPerformanceFromReconciler: (body: {
+    handoff_id: string;
+    result: Record<string, unknown>;
+  }) => Promise<void>;
+}
+
+export function interimResultDepsFor(
+  client: InterimResultClient,
+  notifyResult: (handoffId: string, result: MergeResult) => Promise<void>,
+  log: InterimResultDeps["log"],
+): InterimResultDeps {
+  return {
+    postProgress: (id, payload) => client.postProgress(id, payload),
+    captureResult: (id, result) =>
+      client.captureAgentPerformanceFromReconciler({ handoff_id: id, result: { ...result } }),
+    notifyResult,
+    log,
+  };
+}
+
+/**
+ * The reconciler for a completed dispatch. A workspace dispatch bypasses the merge reconciler
+ * and reports the interim result, so it never merges; a git dispatch is reconciled as before.
+ */
+export function reconcileCompletedDispatch(
+  handoff: NonGitGuardHandoff & { handoff_id: string },
+  deps: {
+    reconcileWorktree: (handoffId: string) => Promise<MergeResult>;
+    interim: InterimResultDeps;
+  },
+): Promise<MergeResult> {
+  return workspaceContextOf(handoff) === undefined
+    ? deps.reconcileWorktree(handoff.handoff_id)
+    : reportInterimFilesResult(handoff.handoff_id, deps.interim);
 }
