@@ -1,4 +1,5 @@
 import { getGithubRepo, loadProjectRegistry, reconcileModeOf, verifyArgvOf } from "@penumbra/core";
+import { isKnownNonGitProject } from "@penumbra/core/projects/composed-registry";
 import { hooklessGitArgv } from "@penumbra/core/worktree/git-hooks";
 import {
   closeSync,
@@ -172,9 +173,11 @@ export function validatePolicy(p: Policy): void {
 
 function validatedTests(p: Policy): readonly string[] {
   if (!valid(p)) throw new Error("Invalid delivery policy");
-  const entry = loadProjectRegistry().get(p.project_id);
+  const registry = loadProjectRegistry();
+  const entry = registry.get(p.project_id);
   if (
     !entry ||
+    isKnownNonGitProject(registry, p.project_id) ||
     reconcileModeOf(entry) === "off" ||
     getGithubRepo(entry) !== p.repo ||
     realpathSync(entry.root_path) !== p.root ||

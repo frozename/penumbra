@@ -1,5 +1,4 @@
 import { getScopedWorkEnv } from "@penumbra/config";
-import { loadProjectRegistry } from "@penumbra/core";
 import { hooklessGitArgv } from "@penumbra/core/worktree/git-hooks";
 import { createHash } from "node:crypto";
 import {
@@ -22,6 +21,7 @@ import {
   executeImplementation,
   type ImplementationPin,
 } from "./chain-implement.js";
+import { gitProjectRoot } from "./git-projects.js";
 import { handoffNonce } from "./included-nonce.js";
 import { parseScopedSeat, type ScopedRole } from "./scoped-seat.js";
 
@@ -499,9 +499,9 @@ export async function runWorkValue(
   linked?: (handoff: string) => void,
   sourceRef: boolean | ImplementationPin = false,
 ): Promise<WorkResult> {
-  const project = loadProjectRegistry().get(job.project_id);
-  if (!project) throw new Error("Unknown project");
-  const root = realpathSync(project.root_path);
+  const projectRoot = gitProjectRoot(job.project_id);
+  if (projectRoot === undefined) throw new Error("Unknown project");
+  const root = realpathSync(projectRoot);
   const files = snapshot(root, job, sourceRef);
   const parent = sessionDirectory();
   const run = (): Promise<Session> =>

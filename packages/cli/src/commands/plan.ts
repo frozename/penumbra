@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
+import { gitProjectRoot } from "./git-projects.js";
 import { renderPlanTree } from "./plan-render.js";
 
 const FALLBACK_AGENTS: string[] = [
@@ -70,6 +71,15 @@ export async function loadKnownAgents(
   return base;
 }
 
+// Plan tasks dispatch into git worktrees, so a non-git project is outside the
+// registry for validation.
+function loadGitProjectIds(): { has(project_id: string): boolean } {
+  const registry = loadProjectRegistry(
+    process.env.PENUMBRA_PROJECTS_YAML ?? defaultProjectRegistryPath(),
+  );
+  return { has: (project_id) => gitProjectRoot(project_id, registry) !== undefined };
+}
+
 export interface RunPlanValidateOpts {
   path: string;
   repoRoot?: string;
@@ -87,10 +97,7 @@ export async function runPlanValidate(opts: RunPlanValidateOpts): Promise<number
     opts.knownAgents ?? (await loadKnownAgents(repoRoot, opts.err, opts.storageRoot));
   const { header, tasks, errors } = await parsePlanMetaFile(opts.path);
   const projectRegistry =
-    opts.noRegistry === true
-      ? undefined
-      : (opts.projectRegistry ??
-        loadProjectRegistry(process.env.PENUMBRA_PROJECTS_YAML ?? defaultProjectRegistryPath()));
+    opts.noRegistry === true ? undefined : (opts.projectRegistry ?? loadGitProjectIds());
 
   let hasIssue = false;
 

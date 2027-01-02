@@ -1,5 +1,4 @@
 import { getScopedWorkEnv } from "@penumbra/config";
-import { loadProjectRegistry } from "@penumbra/core";
 import { hooklessGitArgv } from "@penumbra/core/worktree/git-hooks";
 import { loadAgentChatConfig } from "@penumbra/daemon/agentchat-config";
 import {
@@ -16,6 +15,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { resolveDaemon } from "./chain.js";
+import { gitProjectRoot } from "./git-projects.js";
 import { parseScopedSeat } from "./scoped-seat.js";
 import { buildMatches } from "./verify-build-identity.js";
 
@@ -474,12 +474,12 @@ export async function runChainImplementation(
   const file = lstatSync(jobPath);
   if (!file.isFile() || file.size > 65536) throw new Error("Expected a local job file");
   const job = parseImplementation(JSON.parse(readFileSync(jobPath, "utf8")));
-  const project = loadProjectRegistry().get(job.project_id);
-  if (!project) throw new Error("Unregistered implementation project");
+  const projectRoot = gitProjectRoot(job.project_id);
+  if (projectRoot === undefined) throw new Error("Unregistered implementation project");
   const propose = await createScopedDispatcher(storageRoot, job, "executor");
   return await executeImplementation(
     job,
-    realpathSync(project.root_path),
+    realpathSync(projectRoot),
     join(realpathSync(storageRoot), "implementations"),
     propose,
   );
