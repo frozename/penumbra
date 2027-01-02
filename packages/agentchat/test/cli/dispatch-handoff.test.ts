@@ -1,7 +1,11 @@
 import { expect, mock, test, vi } from "bun:test";
 
 import { registerAdapter } from "@src/adapters/registry.js";
-import { dispatchHandoff, TURN_RETRY_WORKTREE_NOTE } from "@src/cli/dispatch-handoff.js";
+import {
+  dispatchHandoff,
+  TURN_RETRY_WORKSPACE_NOTE,
+  TURN_RETRY_WORKTREE_NOTE,
+} from "@src/cli/dispatch-handoff.js";
 import type { ChatTurnInput, ChatTurnResult } from "@src/cli/loop.js";
 import { PenumbraHttpError } from "@src/penumbra-client.js";
 import type { WriteToolsExecutor } from "@src/worker/write-tools-executor.js";
@@ -2262,6 +2266,35 @@ test("a retried turn's prompt starts with the worktree note and keeps the origin
   expect(retried).not.toContain("900000ms");
   expect(retried).not.toContain("boom-7731");
   expect(markFailed).not.toHaveBeenCalled();
+});
+
+test("a retried workspace-context turn gets the non-git note, never git status", async () => {
+  const runChatTurn = mock<ChatTurnMockFn>()
+    .mockRejectedValueOnce(new Error(STALL_MESSAGE))
+    .mockResolvedValueOnce(okTurn());
+  const res = await dispatchHandoff({
+    handoff: { ...baseHandoff, workspace_context: { v: 1, kind: "scratch" } },
+    config: cfg,
+    conversation: mockConv,
+    transcript: [],
+    transcriptBudget: 1000,
+    hopsSoFar: 0,
+    maxHops: 5,
+    trustMode: "all",
+    observe: observeStub,
+    createHandoff: mock(),
+    approve: mock(),
+    runChatTurn,
+    markFailed: mock(),
+    delay: mock<DelayMockFn>().mockResolvedValue(undefined),
+  });
+  expect(res.terminatedReason).toBe("no_mention");
+  const retried = runChatTurn.mock.calls[1]![0].prompt ?? "";
+  expect(retried.startsWith(TURN_RETRY_WORKTREE_NOTE)).toBe(true);
+  expect(retried).toContain(TURN_RETRY_WORKSPACE_NOTE);
+  expect(retried).not.toContain("git status");
+  expect(retried).not.toContain("git diff");
+  expect(retried.endsWith("\n\nhi")).toBe(true);
 });
 
 test("a retried continuation turn gets the note before its built transcript prompt (#322)", async () => {
