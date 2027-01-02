@@ -491,3 +491,37 @@ test("the 50 to 51 step succeeds on a schema-50-stamped store that already has t
   migrateSchema50To51(db, matchingGate);
   expect(stampedVersion(db)).toBe("51");
 });
+
+test("the 49 to 50 step re-applied alone to a schema-51 store leaves the stamp at 51", () => {
+  const db = storeStampedAt(51);
+  const step = MIGRATION_STEPS.find((s) => s.from === 49 && s.to === 50);
+  expect(step).toBeDefined();
+  step?.apply(db);
+  expect(stampedVersion(db)).toBe("51");
+});
+
+test("a step that fails part way rolls back its objects and its stamp and leaves no open transaction", () => {
+  const db = schema50Store();
+  // The step's DDL runs first; the stamp write is its last statement, so this
+  // aborts the step after the 51 table and column were already created.
+  db.run(
+    `CREATE TRIGGER refuse_stamp_update BEFORE UPDATE ON db_meta
+     WHEN NEW.key = 'schema_version'
+     BEGIN SELECT RAISE(ABORT, 'stamp refused'); END`,
+  );
+  expect(
+    messageOf(() => {
+      migrateSchema50To51(db, matchingGate);
+    }),
+  ).toMatch(/stamp refused/);
+  expect(db.inTransaction).toBe(false);
+  expect(stampedVersion(db)).toBe("50");
+  expect(hasTable(db, "registered_projects")).toBe(false);
+  expect(handoffColumns(db)).not.toContain("workspace_context_json");
+  // Recoverable as designed: once the cause is gone, the same step applies cleanly.
+  db.run("DROP TRIGGER refuse_stamp_update");
+  migrateSchema50To51(db, matchingGate);
+  expect(stampedVersion(db)).toBe("51");
+  expect(hasTable(db, "registered_projects")).toBe(true);
+  expect(handoffColumns(db)).toContain("workspace_context_json");
+});
