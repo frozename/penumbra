@@ -670,7 +670,7 @@ interface ProjectRegistryGuardOutcome {
   response: Response | null;
   routingWarning: RoutingWarningPayload | undefined;
   routingAdvisory: RoutingAdvisoryPayload | undefined;
-  projectRegistryEntries: { project_id: string; root_path: string }[] | undefined;
+  projectRegistryEntries: { project_id: string; root_path?: string }[] | undefined;
 }
 
 function maybeRejectMissingProjectIdForStrictWorkflow(
@@ -1163,7 +1163,7 @@ export function enforceRecursionDepthGuard(
 function guardUnknownProjectId(
   input: ChainStartRequestWithLongLived,
   services: Services,
-  projectRegistryEntries: { project_id: string; root_path: string }[] | undefined,
+  projectRegistryEntries: { project_id: string; root_path?: string }[] | undefined,
 ): { response: Response | null; routingAdvisory: RoutingAdvisoryPayload | undefined } {
   if (
     input.project_id === null ||
@@ -2021,7 +2021,7 @@ function resolveRoutingForSeats(
 function maybeScheduleCapsuleShadow(
   services: Services,
   input: ChainStartRequestWithLongLived,
-  projectRegistryEntries: { project_id: string; root_path: string }[] | undefined,
+  projectRegistryEntries: { project_id: string; root_path?: string }[] | undefined,
   handoffId: string,
   autoRecall: AutoRecallOutcome,
 ): void {
@@ -2047,7 +2047,7 @@ function maybeScheduleCapsuleShadow(
 function projectRootForBranchPrecheck(
   input: ChainStartRequestWithLongLived,
   services: Services,
-  projectRegistryEntries: { project_id: string; root_path: string }[] | undefined,
+  projectRegistryEntries: { project_id: string; root_path?: string }[] | undefined,
 ): string | undefined {
   if (input.project_id) {
     const registryRoot = projectRegistryEntries?.find(

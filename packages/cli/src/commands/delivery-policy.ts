@@ -1,5 +1,5 @@
 import { getGithubRepo, loadProjectRegistry, reconcileModeOf, verifyArgvOf } from "@penumbra/core";
-import { isKnownNonGitProject } from "@penumbra/core/projects/composed-registry";
+import { isNonGit } from "@penumbra/core/projects/kind";
 import { hooklessGitArgv } from "@penumbra/core/worktree/git-hooks";
 import {
   closeSync,
@@ -177,7 +177,7 @@ function validatedTests(p: Policy): readonly string[] {
   const entry = registry.get(p.project_id);
   if (
     !entry ||
-    isKnownNonGitProject(registry, p.project_id) ||
+    isNonGit(entry) ||
     reconcileModeOf(entry) === "off" ||
     getGithubRepo(entry) !== p.repo ||
     realpathSync(entry.root_path) !== p.root ||

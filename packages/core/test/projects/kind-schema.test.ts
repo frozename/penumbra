@@ -1,15 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { isNonGit, kindOf } from "@src/projects/kind.js";
 import { findProjectIdByCwd } from "@src/projects/registry-cwd.js";
-import {
-  loadProjectRegistry,
-  ProjectRegistry,
-  ProjectRegistryParseError,
-} from "@src/projects/registry.js";
+import { ProjectRegistry } from "@src/projects/registry.js";
 import {
   ProjectEntrySchema,
   ProjectRegistryFileSchema,
@@ -170,31 +166,26 @@ describe("non-git entry rules", () => {
   });
 });
 
-describe("the registry cannot load non-git entries yet", () => {
-  test("the projects.yaml parser still rejects a kind line", () => {
-    const dir = mkdir("penumbra-kind-parser-");
-    const path = join(dir, "projects.yaml");
-    writeFileSync(
-      path,
-      [
-        "projects:",
-        "  - project_id: docs",
-        "    kind: directory",
-        `    root_path: ${dir}`,
-        "",
-      ].join("\n"),
-    );
-    expect(() => loadProjectRegistry(path)).toThrow(ProjectRegistryParseError);
-    expect(() => loadProjectRegistry(path)).toThrow(
-      "unrecognized registry yaml line:     kind: directory",
-    );
-  });
-
-  test("the registry file schema refuses an entry without root_path", () => {
+describe("the registry file schema", () => {
+  test("loads a scratch entry without root_path", () => {
     const result = ProjectRegistryFileSchema.safeParse({
       projects: [{ project_id: "s", kind: "scratch" }],
     });
-    expect(result.success).toBe(false);
+    expect(result.success).toBe(true);
+  });
+
+  test("refuses a root_path that does not match the kind", () => {
+    for (const entry of [
+      { project_id: "s", kind: "scratch", root_path: "/tmp/s" },
+      { project_id: "d", kind: "directory" },
+      { project_id: "g" },
+    ]) {
+      const result = ProjectRegistryFileSchema.safeParse({ projects: [entry] });
+      expect(result.success).toBe(false);
+      // One issue per mistake: the kind rules report it, the type refine does not repeat it.
+      expect(result.error?.issues).toHaveLength(1);
+      expect(result.error?.issues[0]?.path).toEqual(["projects", 0, "root_path"]);
+    }
   });
 });
 

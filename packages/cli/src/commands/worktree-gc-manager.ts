@@ -39,6 +39,17 @@ export function createGcWorktreeManager(
   });
 }
 
+// A non-git root has no worktree base but stays protected against adoption.
+function protectRegistryRoots(
+  registry: ReturnType<typeof loadProjectRegistry>,
+  protectedRoots: Set<string>,
+): void {
+  for (const entry of registry.list()) {
+    if (entry.root_path !== undefined) protectedRoots.add(entry.root_path);
+    if (entry.canonical_root_path !== undefined) protectedRoots.add(entry.canonical_root_path);
+  }
+}
+
 // GC discovery is registry-derived: only the registry's own worktree bases
 // (plus an explicitly configured PENUMBRA_WORKTREE_ROOT / rootDir) are
 // scanned — never a cwd-relative `<cwd>-worktrees` guess. Registry roots
@@ -54,11 +65,7 @@ function resolveGcDiscoveryAndProtection(
       discoveryBases.push(`${entry.root_path}${suffix}`);
     }
   }
-  // A non-git root has no worktree base but stays protected against adoption.
-  for (const entry of registry.list()) {
-    protectedRoots.add(entry.root_path);
-    if (entry.canonical_root_path !== undefined) protectedRoots.add(entry.canonical_root_path);
-  }
+  protectRegistryRoots(registry, protectedRoots);
   if (opts.mainRepoDir !== undefined) {
     protectedRoots.add(opts.mainRepoDir);
     try {

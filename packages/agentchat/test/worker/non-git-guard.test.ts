@@ -1,13 +1,20 @@
 import type { DispatchEventInput, Logger } from "@penumbra/core";
 import type { ProjectKind } from "@penumbra/core/projects/kind";
 
-import { describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, mock, test } from "bun:test";
 import fs from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import type { DispatchHandoffResult } from "@src/cli/dispatch-handoff.js";
 import { createWorkerDispatcher, type WorkerDispatcherDeps } from "@src/worker/dispatcher.js";
 import { guardNonGitDispatch, WorkspaceContextMissingError } from "@src/worker/non-git-guard.js";
-import { resolveDispatchCwdWithReload, UnknownProjectError } from "@src/worker/project-cwd.js";
+import {
+  resolveDispatchCwd,
+  resolveDispatchCwdWithReload,
+  UnknownProjectError,
+} from "@src/worker/project-cwd.js";
+import { WorkerProjectRegistry } from "@src/worker/project-registry.js";
 
 type Entry = { project_id: string; root_path: string; kind?: ProjectKind };
 
@@ -210,4 +217,53 @@ test("agentchat-worker routes through the guard before cwd resolution and worktr
   expect(guardAt).toBeGreaterThan(runStart);
   expect(guardAt).toBeLessThan(cwdAt);
   expect(guardAt).toBeLessThan(setupAt);
+});
+
+describe("a projects.yaml with non-git entries, loaded by the worker registry", () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    while (dirs.length > 0) fs.rmSync(dirs.pop()!, { recursive: true, force: true });
+  });
+
+  function loaded(): WorkerProjectRegistry {
+    const dir = fs.mkdtempSync(join(tmpdir(), "non-git-guard-yaml-"));
+    dirs.push(dir);
+    const path = join(dir, "projects.yaml");
+    fs.writeFileSync(
+      path,
+      [
+        "projects:",
+        "  - project_id: app",
+        `    root_path: ${dir}`,
+        "  - project_id: notes",
+        "    kind: directory",
+        `    root_path: ${dir}`,
+        "  - project_id: pad",
+        "    kind: scratch",
+        "",
+      ].join("\n"),
+    );
+    return new WorkerProjectRegistry(path);
+  }
+
+  for (const id of ["pad", "notes"]) {
+    test(`the guard refuses ${id} with workspace_context_missing`, async () => {
+      const err = await guardNonGitDispatch({ project_id: id }, loaded()).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(WorkspaceContextMissingError);
+    });
+
+    test(`the cwd resolver never returns a root for ${id}`, () => {
+      expect(() =>
+        resolveDispatchCwd({ project_id: id, defaultCwd: "/worker", projectRegistry: loaded() }),
+      ).toThrow("project_kind_unsupported");
+    });
+  }
+
+  test("a git entry passes the guard and resolves its root", async () => {
+    const reg = loaded();
+    await guardNonGitDispatch({ project_id: "app" }, reg);
+    expect(
+      resolveDispatchCwd({ project_id: "app", defaultCwd: "/worker", projectRegistry: reg }),
+    ).toBe(reg.get("app")!.root_path!);
+  });
 });

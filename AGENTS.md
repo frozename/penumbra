@@ -501,6 +501,10 @@ Each command is split on single spaces and run without a shell, so quotes, pipes
 
 For a `test/red-*` branch, put lint, typecheck and any other prerequisites before the actual test command in `verify.tests`. Only a failure of the final entry can confirm RED. The verdict names that command and records that no baseline comparison was made.
 
+A `projects.yaml` entry also accepts `kind: git | directory | scratch` (see `docs/non-git-project-contexts.md`). Unset means `git`, so existing entries are unchanged. `directory` needs a `root_path`, which is read-only input; `scratch` must have no `root_path`. A non-git entry may leave `reconcile` unset or set it to `off`, or to `full` together with `verify`; `git-only` fails the load. It needs an explicit `reconcile` when it declares `verify`, and cannot declare `gh_repo`, `remote`, `auto_rebase` or `package_manager`. An unknown kind or any of these mistakes fails the whole registry load. Non-git projects are not dispatchable yet: every start entry point answers 409 (`project_not_dispatchable` with reason `flag_off`, or `project_kind_unsupported`), `dispatch_land` answers 409 `land_unsupported_for_kind`, the worker fails such a handoff with `workspace_context_missing`, and git consumers (GC, cwd resolution, reviews, scratch worktrees) skip them.
+
+**Cross-build warning.** Builds from before `kind` was accepted reject the `kind` line as unrecognized, and that fails the whole load, not just the one entry: in the daemon, the worker, the MCP server and the CLI. Every process that reads `projects.yaml` must run a kind-aware build before any `kind` entry is added. To roll back to an older build, remove every `kind` entry from the file first.
+
 ## Related fleet tools
 
 - **[llamactl](https://github.com/frozename/llamactl)** — runs local llama-server instances (`server start <gguf>`), manages the model catalog, registers cloud nodes (NVIDIA NIM lives here as `nvidia-nim`). The agentchat `local-*` agents talk to whatever model llamactl currently serves at `127.0.0.1:8080`.

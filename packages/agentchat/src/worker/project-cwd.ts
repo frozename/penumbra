@@ -1,5 +1,7 @@
+import { isNonGit, kindOf, type ProjectKind } from "@penumbra/core/projects/kind";
+
 export interface ProjectRegistryLike {
-  get(project_id: string): { root_path: string } | undefined;
+  get(project_id: string): { root_path?: string; kind?: ProjectKind } | undefined;
 }
 
 export class UnknownProjectError extends Error {
@@ -20,6 +22,12 @@ export function resolveDispatchCwd(input: {
 
   const entry = input.projectRegistry?.get(input.project_id);
   if (!entry) throw new UnknownProjectError(input.project_id);
+  // guardNonGitDispatch refuses these first; a non-git root is never a cwd.
+  if (isNonGit(entry) || entry.root_path === undefined) {
+    throw new Error(
+      `project_kind_unsupported: project ${input.project_id} is kind ${kindOf(entry)} and has no git checkout`,
+    );
+  }
   return entry.root_path;
 }
 

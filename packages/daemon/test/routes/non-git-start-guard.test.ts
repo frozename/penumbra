@@ -1,6 +1,8 @@
 import { ProjectRefusalSchema } from "@penumbra/api-contract";
 import {
   buildServices,
+  insertLane,
+  loadProjectRegistry,
   loadSqliteVec,
   migrate,
   type ProjectEntry,
@@ -12,18 +14,24 @@ import {
 import { TestEmbedder } from "@penumbra/core/testing";
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { setPrincipalForTest } from "@src/auth.js";
 import { chainsStartRoute } from "@src/routes/chains.js";
 import { conversationTurnsRoute } from "@src/routes/conversation-turns.js";
+import { type DispatchLandDeps, dispatchLandRoute } from "@src/routes/dispatch-land.js";
 import { handoffsCreateRoute } from "@src/routes/handoffs.js";
 import { longLivedInjectGoalRoute, longLivedTickRoute } from "@src/routes/long-lived.js";
 import { maestroSessionStartAdhocRoute, maestroSessionStartRoute } from "@src/routes/maestro.js";
-import { kindUnsupportedRefusal, startProjectRefusal } from "@src/routes/non-git-start-guard.js";
+import {
+  kindUnsupportedRefusal,
+  startProjectRefusal,
+  workflowRunKindRefusal,
+} from "@src/routes/non-git-start-guard.js";
 import { plansRegisterRoute } from "@src/routes/plans.js";
+import { checkReviewRequest } from "@src/routes/review-request-checks.js";
 import { reviewsCreateRoute } from "@src/routes/reviews.js";
 import { tasksFileRoute } from "@src/routes/tasks.js";
 import { workflowsRunRoute } from "@src/routes/workflows.js";
@@ -42,14 +50,26 @@ const SHA = "a".repeat(40);
 const TASK = { prompt: "p", created_by_kind: "human", created_by_id: "cli" };
 let scratchDir = "";
 
-// In memory only: the projects.yaml parser still rejects the kind line.
+// Loaded from projects.yaml, as the daemon loads it.
 function mixedRegistry(docsRoot: string): ProjectRegistry {
-  const entries: ProjectEntry[] = [
-    { project_id: "app", root_path: "/srv/app-not-real" },
-    { project_id: "docs", kind: "directory", root_path: docsRoot },
-    { project_id: "notes", kind: "scratch" } as unknown as ProjectEntry,
-  ];
-  return new ProjectRegistry(new Map(entries.map((e) => [e.project_id, e])));
+  const appRoot = join(docsRoot, "app");
+  mkdirSync(appRoot, { recursive: true });
+  const path = join(docsRoot, "projects.yaml");
+  writeFileSync(
+    path,
+    [
+      "projects:",
+      "  - project_id: app",
+      `    root_path: ${appRoot}`,
+      "  - project_id: docs",
+      "    kind: directory",
+      `    root_path: ${docsRoot}`,
+      "  - project_id: notes",
+      "    kind: scratch",
+      "",
+    ].join("\n"),
+  );
+  return loadProjectRegistry(path);
 }
 
 type Spied = { services: Services; worktreeCalls: string[] };
@@ -176,6 +196,16 @@ describe("guard helpers", () => {
     expect(
       kindUnsupportedRefusal(services, ["app", null, undefined, "unknown"], "plans"),
     ).toBeNull();
+  });
+
+  test("a workflow run is refused when its resolved scope is a non-git project", async () => {
+    const { services } = tempServices();
+    const refused = workflowRunKindRefusal(services, { ok: true, project: "docs" }, {});
+    expect(refused.ok).toBe(false);
+    if (refused.ok) throw new Error("expected a refusal");
+    await expectRefusal(refused.response, "project_kind_unsupported");
+    const scope = { ok: true as const, project: "app" };
+    expect(workflowRunKindRefusal(services, scope, { project_id: "app" })).toBe(scope);
   });
 });
 
@@ -308,19 +338,38 @@ describe("git-only entry points answer project_kind_unsupported", () => {
     expect(registered).toBe(0);
   });
 
-  test("plans whose home project is non-git", async () => {
-    const { services } = tempServices();
+  function writePlan(home: string, taskProject?: string): string {
     const file = join(scratchDir, "plan.md");
     const meta = [
       ...["id: '1.1'", "files:", "  - notes/1.1.md", "file_scope: new", "depends_on: []"],
       ...["parallel_with: []", "preferred_agent: planner", "fallback_agent: planner"],
       ...["task_size: small", "risk_class: paste-ready"],
+      ...(taskProject === undefined ? [] : [`project: ${taskProject}`]),
     ];
-    const header = ["---", "plan_id: p", "home_project: docs", "---", ""];
+    const header = ["---", "plan_id: p", `home_project: ${home}`, "---", ""];
     const plan = [...header, "```yaml meta", ...meta, "```", ""];
     writeFileSync(file, plan.join("\n"));
-    const res = await plansRegisterRoute(post("/plans", { file_path: file }), services);
+    return file;
+  }
+
+  test("plans whose home project is non-git", async () => {
+    const { services } = tempServices();
+    const res = await plansRegisterRoute(
+      post("/plans", { file_path: writePlan("docs") }),
+      services,
+    );
     await expectRefusal(res, "project_kind_unsupported");
+  });
+
+  test("plans with a task in a non-git project", async () => {
+    const { services } = tempServices();
+    const res = await plansRegisterRoute(
+      post("/plans", { file_path: writePlan("app", "notes") }),
+      services,
+    );
+    expect(res.status).toBe(409);
+    const body = ProjectRefusalSchema.parse(await res.json());
+    expect(body.error).toMatchObject({ code: "project_kind_unsupported", project_id: "notes" });
   });
 
   test("follow-up turns on a non-git conversation", async () => {
@@ -348,6 +397,82 @@ describe("git-only entry points answer project_kind_unsupported", () => {
       services,
     );
     await expectRefusal(res, "project_kind_unsupported");
+  });
+
+  test("review admission itself refuses a non-git implementer", async () => {
+    const { services } = tempServices();
+    const admit = async (
+      handoffId: string,
+      projectId: string,
+    ): Promise<{ error: { code: string; message: string } }> => {
+      insertHandoff(services, handoffId, projectId);
+      services.db.run(
+        "UPDATE handoffs SET chain_task_type = 'implement_small' WHERE handoff_id = ?",
+        [handoffId],
+      );
+      insertLane(services.db, {
+        lane_id: `lane-${handoffId}`,
+        ts_opened: "2026-11-30T00:00:00.000Z",
+        task_class: "STANDARD",
+        implementer_handoff: handoffId,
+      });
+      const admitted = await checkReviewRequest(
+        services,
+        handoffId,
+        { base: SHA, head: SHA },
+        new AbortController().signal,
+      );
+      expect(admitted).toBeInstanceOf(Response);
+      return (await (admitted as Response).json()) as { error: { code: string; message: string } };
+    };
+    // reviews.ts refuses first; this is the admission check's own guard.
+    const docs = await admit("h-docs", "docs");
+    expect(docs.error.code).toBe("not_eligible");
+    expect(docs.error.message).toContain("registered project");
+    // A git implementer passes it and fails later, on the made-up target.
+    expect((await admit("h-app", "app")).error.message).not.toContain("registered project");
+  });
+
+  test("landing a handoff whose project is non-git answers 409 before any gate or git call", async () => {
+    const { services } = tempServices();
+    const gitCalls: string[][] = [];
+    const deps = {
+      runGit: (args: string[]) => {
+        gitCalls.push(args);
+        return Promise.resolve({ code: 1, stdout: "", stderr: "" });
+      },
+      gh: {},
+      now: () => new Date(),
+    } as unknown as DispatchLandDeps;
+    for (const [handoffId, projectId] of [
+      ["h-docs", "docs"],
+      ["h-notes", "notes"],
+    ] as const) {
+      insertHandoff(services, handoffId, projectId);
+      for (const force of [false, true]) {
+        const res = await dispatchLandRoute(
+          post("/dispatch/land", { handoff_id: handoffId, force }),
+          services,
+          deps,
+        );
+        expect(res.status).toBe(409);
+        const body = ProjectRefusalSchema.parse(await res.json());
+        expect(body.error).toMatchObject({
+          code: "land_unsupported_for_kind",
+          project_id: projectId,
+          kind: projectId === "docs" ? "directory" : "scratch",
+        });
+      }
+    }
+    expect(gitCalls).toEqual([]);
+    insertHandoff(services, "h-app", "app");
+    const git = await dispatchLandRoute(
+      post("/dispatch/land", { handoff_id: "h-app" }),
+      services,
+      deps,
+    );
+    // A git project passes the kind check and reaches the verdict gate.
+    expect(await git.json()).toMatchObject({ error: { code: "verdict_unverified" } });
   });
 
   test("long-lived ticks and goal injection", async () => {

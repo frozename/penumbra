@@ -172,8 +172,8 @@ export {
 } from "./projects/registry.js";
 export {
   getGithubRepo,
+  type GitProjectEntry,
   type ProjectEntry,
-  type ProjectRegistryFile,
   type ReconcileMode,
   reconcileModeOf,
   ReconcileModeSchema,

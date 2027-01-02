@@ -1,4 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
   composeProjectRegistry,
@@ -8,9 +11,7 @@ import {
 import { ProjectRegistry } from "@src/projects/registry.js";
 import type { ResolvedProjectEntry } from "@src/projects/schema.js";
 
-// The projects.yaml parser still rejects the kind line, so these entries only
-// exist in memory. A scratch entry has no root_path, which the entry type does
-// not allow yet.
+// In memory; registry-kind.test.ts covers the same kinds loaded from YAML.
 function mixedEntries(): Map<string, ResolvedProjectEntry> {
   const entries: ResolvedProjectEntry[] = [
     { project_id: "app", root_path: "/srv/app" },
@@ -96,6 +97,38 @@ describe("composeProjectRegistry path checks are lazy", () => {
     });
     expect(listCalls()).toBe(0);
     expect(() => composed.dispatchable("app")).toThrow("registry unavailable");
+  });
+});
+
+describe("composeProjectRegistry path checks with a scratch entry", () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    while (dirs.length > 0) fs.rmSync(dirs.pop()!, { recursive: true, force: true });
+  });
+
+  // Kills: passing a scratch entry (no root_path) into the overlap list, which
+  // made the checks of every existing directory entry fail on it.
+  test("a scratch entry is skipped; a real directory entry passes the checks", () => {
+    const docs = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "composed-docs-")));
+    dirs.push(docs);
+    const entries: ResolvedProjectEntry[] = [
+      { project_id: "docs", kind: "directory", root_path: docs },
+      { project_id: "pad", kind: "scratch" },
+    ];
+    const composed = composeProjectRegistry(
+      new ProjectRegistry(new Map(entries.map((e) => [e.project_id, e]))),
+      {
+        pathChecks: {
+          registrationRoots: [],
+          homeDir: "/nonexistent-home",
+          storageRoot: "/nonexistent-storage",
+          configDir: "/nonexistent-config",
+        },
+      },
+    );
+    expect(composed.pathRefusals()).toEqual([]);
+    expect(composed.dispatchable("docs")).toEqual({ dispatchable: false, reason: "flag_off" });
+    expect(composed.dispatchable("pad")).toEqual({ dispatchable: false, reason: "flag_off" });
   });
 });
 

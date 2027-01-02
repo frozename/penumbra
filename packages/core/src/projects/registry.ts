@@ -2,6 +2,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { readFile, realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
 
+import { type ProjectKind, ProjectKindSchema } from "./kind.js";
 import {
   type ProjectEntry,
   ProjectRegistryFileSchema,
@@ -154,6 +155,7 @@ async function canonicalizeRootAsync(
   entry: ProjectEntry,
   filePath: string,
 ): Promise<string | undefined> {
+  if (entry.root_path === undefined) return undefined;
   try {
     const resolved = await realpath(entry.root_path);
     return resolved !== entry.root_path ? resolved : undefined;
@@ -164,6 +166,7 @@ async function canonicalizeRootAsync(
 }
 
 function canonicalizeRoot(entry: ProjectEntry, filePath: string): string | undefined {
+  if (entry.root_path === undefined) return undefined;
   try {
     const resolved = realpathSync(entry.root_path);
     return resolved !== entry.root_path ? resolved : undefined;
@@ -173,7 +176,11 @@ function canonicalizeRoot(entry: ProjectEntry, filePath: string): string | undef
   }
 }
 
-function warnCanonicalizationFailure(entry: ProjectEntry, filePath: string, err: unknown): void {
+function warnCanonicalizationFailure(
+  entry: ProjectEntry & { root_path: string },
+  filePath: string,
+  err: unknown,
+): void {
   const warningKey = `${filePath}\0${entry.project_id}\0${entry.root_path}`;
   if (canonicalizationWarnings.has(warningKey)) return;
   if (canonicalizationWarnings.size >= 256) canonicalizationWarnings.clear();
@@ -207,6 +214,7 @@ const ENTRY_RE = /^\s*-\s+project_id:[ \t]*(\S.*)$/;
 const PROJECT_ID_RE = /^\s*project_id:[ \t]*(\S.*)$/;
 const ROOT_PATH_RE = /^\s*root_path:[ \t]*(\S.*)$/;
 const GH_REPO_RE = /^\s*gh_repo:[ \t]*(\S.*)$/;
+const KIND_RE = /^\s*kind:[ \t]*(\S.*)$/;
 const RECONCILE_RE = /^\s*reconcile:[ \t]*(\S.*)$/;
 const AUTO_REBASE_RE = /^\s*auto_rebase:[ \t]*(\S.*)$/;
 const PACKAGE_MANAGER_RE = /^\s*package_manager:[ \t]*(\S.*)$/;
@@ -239,9 +247,15 @@ function parseProjectRegistryYaml(raw: string): unknown {
   return { projects: state.entries };
 }
 
+// The file schema checks each entry, including the root_path rule per kind.
+type DraftEntry = Partial<Omit<ProjectEntry, "kind" | "root_path">> & {
+  kind?: ProjectKind;
+  root_path?: string;
+};
+
 interface ParserState {
-  entries: ProjectEntry[];
-  current: Partial<ProjectEntry> | null;
+  entries: DraftEntry[];
+  current: DraftEntry | null;
   sawEntry: boolean;
 }
 
@@ -249,7 +263,7 @@ function dispatchLine(line: string, i: number, lines: string[], state: ParserSta
   if (tryApplyScalarLine(line, state)) return i;
 
   if (REMOTE_BLOCK_RE.test(line)) {
-    const consumed = parseRemoteBlock(lines, i + 1, state);
+    const consumed = parseRemoteBlock(line, lines, i + 1, state);
     return i + consumed;
   }
 
@@ -303,7 +317,24 @@ function tryApplyScalarLine(line: string, state: ParserState): boolean {
     return true;
   }
 
-  return tryApplyAutoRebaseLine(line, state) || tryApplyPackageManagerLine(line, state);
+  return (
+    tryApplyAutoRebaseLine(line, state) ||
+    tryApplyPackageManagerLine(line, state) ||
+    tryApplyKindLine(line, state)
+  );
+}
+
+// An unknown kind fails the load. Nested `kind:` lines (remote) never get
+// here: their block parser consumes them.
+function tryApplyKindLine(line: string, state: ParserState): boolean {
+  const match = KIND_RE.exec(line);
+  if (!match) return false;
+  const value = unquote(match[1] ?? "");
+  const kind = ProjectKindSchema.safeParse(value);
+  if (!kind.success) throw new Error(`unsupported project kind: ${value}`);
+  state.current ??= {};
+  state.current.kind = kind.data;
+  return true;
 }
 
 function tryApplyPackageManagerLine(line: string, state: ParserState): boolean {
@@ -329,42 +360,48 @@ function tryApplyAutoRebaseLine(line: string, state: ParserState): boolean {
 }
 
 function flushCurrentEntry(state: ParserState): void {
-  if (state.current?.project_id && state.current.root_path) {
-    state.entries.push(state.current as ProjectEntry);
+  if (state.current?.project_id) {
+    state.entries.push(state.current);
   } else if (state.current) {
     throw new Error("incomplete project entry");
   }
 }
 
-function parseRemoteBlock(lines: string[], start: number, state: ParserState): number {
-  let kind: string | undefined;
-  let repo: string | undefined;
-  let consumed = 0;
-  let j = start;
+type RemoteFields = { kind?: string; repo?: string };
 
-  while (j < lines.length) {
-    const remoteLine = lines[j] ?? "";
-    if (!remoteLine.trim() || COMMENT_RE.test(remoteLine)) {
-      j += 1;
-      consumed += 1;
-      continue;
-    }
-    const kindMatch = REMOTE_KIND_RE.exec(remoteLine);
-    if (kindMatch) {
-      kind = unquote(kindMatch[1] ?? "");
-      j += 1;
-      consumed += 1;
-      continue;
-    }
-    const repoMatch = REMOTE_REPO_RE.exec(remoteLine);
-    if (repoMatch) {
-      repo = unquote(repoMatch[1] ?? "");
-      j += 1;
-      consumed += 1;
-      continue;
-    }
-    break;
+// Applies one remote child line to `fields`; false when the block ends here.
+// Once kind and repo are read, a sibling key ends the block, so an entry-level
+// kind is not the remote's. Before that, children at any indent (same, less,
+// tabs) are read as before kind was accepted.
+function applyRemoteChild(line: string, blockIndent: number, fields: RemoteFields): boolean {
+  const complete = fields.kind !== undefined && fields.repo !== undefined;
+  if (complete && indentOf(line) <= blockIndent) return false;
+  const kindMatch = REMOTE_KIND_RE.exec(line);
+  if (kindMatch) {
+    fields.kind = unquote(kindMatch[1] ?? "");
+    return true;
   }
+  const repoMatch = REMOTE_REPO_RE.exec(line);
+  if (!repoMatch) return false;
+  fields.repo = unquote(repoMatch[1] ?? "");
+  return true;
+}
+
+function parseRemoteBlock(
+  blockLine: string,
+  lines: string[],
+  start: number,
+  state: ParserState,
+): number {
+  const blockIndent = indentOf(blockLine);
+  const fields: RemoteFields = {};
+  let consumed = 0;
+  for (let j = start; j < lines.length; j += 1, consumed += 1) {
+    const remoteLine = lines[j] ?? "";
+    if (!remoteLine.trim() || COMMENT_RE.test(remoteLine)) continue;
+    if (!applyRemoteChild(remoteLine, blockIndent, fields)) break;
+  }
+  const { kind, repo } = fields;
 
   if (kind === undefined || repo === undefined) {
     throw new Error("remote block must contain kind and repo");
@@ -463,7 +500,7 @@ function applyDreamingLine(
   return null;
 }
 
-function applyDreamingFields(current: Partial<ProjectEntry>, fields: DreamingFields): void {
+function applyDreamingFields(current: DraftEntry, fields: DreamingFields): void {
   if (fields.researchProvider === undefined && fields.allowedDomains === undefined) return;
   current.dreaming = {
     ...(fields.allowedDomains !== undefined ? { allowed_domains: fields.allowedDomains } : {}),
@@ -516,10 +553,8 @@ function indentOf(s: string): number {
 
 function finalizeParserState(state: ParserState): void {
   if (state.current) {
-    if (!state.current.project_id || !state.current.root_path) {
-      throw new Error("incomplete project entry");
-    }
-    state.entries.push(state.current as ProjectEntry);
+    if (!state.current.project_id) throw new Error("incomplete project entry");
+    state.entries.push(state.current);
   }
   if (!state.sawEntry && state.entries.length === 0) {
     throw new Error("no project entries found");

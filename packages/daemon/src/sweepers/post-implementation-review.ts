@@ -9,12 +9,12 @@ import {
 } from "@penumbra/api-contract";
 import {
   getClosedLaneRoundCountForHandoffLineage,
+  type GitProjectEntry,
   ORPHAN_SWEEPER_REASON_PREFIX,
   PERMISSION_PROFILE_REVIEW_READONLY,
-  type ProjectEntry,
   type Services,
 } from "@penumbra/core";
-import { isKnownNonGitProject } from "@penumbra/core/projects/composed-registry";
+import { isNonGit } from "@penumbra/core/projects/kind";
 import { hooklessGitEnv } from "@penumbra/core/worktree/git-hooks";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -221,7 +221,7 @@ async function finalizeReview(
   expectedReviewer: string | undefined,
 ): Promise<void> {
   const project = services.projectRegistry?.get(row.project_id);
-  if (project === undefined || expectedReviewer !== row.reviewer_agent) return;
+  if (project === undefined || isNonGit(project) || expectedReviewer !== row.reviewer_agent) return;
   const receipt = HandoffCompletionEvidenceSchema.safeParse(parseJson(row.receipt));
   const pinned = ReviewTargetSchema.safeParse(parseJson(row.pinned_target));
   if (!receipt.success || receipt.data.result?.kind !== "review" || !pinned.success) return;
@@ -252,7 +252,7 @@ async function finalizeReview(
 }
 
 export async function readReviewDiff(
-  project: ProjectEntry,
+  project: GitProjectEntry,
   target: ReviewTarget,
   signal: AbortSignal,
 ): Promise<string | null> {
@@ -288,7 +288,7 @@ export function reviewPrompt(target: ReviewTarget, diff: string): string {
 // False when the lane is not eligible, so the caller moves to the next candidate.
 async function dispatchReview(
   services: Services,
-  project: ProjectEntry,
+  project: GitProjectEntry,
   lane: Candidate,
   reviewer: string,
   signal: AbortSignal,
@@ -345,7 +345,7 @@ async function dispatchReview(
 
 async function dispatchNextReview(
   services: Services,
-  project: ProjectEntry,
+  project: GitProjectEntry,
   cursors: Map<string, string>,
   signal: AbortSignal,
 ): Promise<void> {
@@ -404,9 +404,8 @@ export async function runPostImplementationReviewSweep(
   const projects = services.projectRegistry
     ?.list()
     .filter(
-      (project) =>
-        project.post_implementation_reviewer &&
-        !isKnownNonGitProject(services.projectRegistry, project.project_id),
+      (project): project is GitProjectEntry =>
+        Boolean(project.post_implementation_reviewer) && !isNonGit(project),
     );
   if (!projects?.length) return;
   const next = await finalizeCompletedReviews(
