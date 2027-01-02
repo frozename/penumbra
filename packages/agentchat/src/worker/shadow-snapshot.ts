@@ -188,7 +188,7 @@ function linkStaysInside(root: string, parent: string, target: string): boolean 
   return true;
 }
 
-function fileStamp(info: BigIntStats): string {
+export function fileStamp(info: BigIntStats): string {
   return [info.dev, info.ino, info.mode, info.size, info.mtimeNs, info.ctimeNs].join(":");
 }
 
