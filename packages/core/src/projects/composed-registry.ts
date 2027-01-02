@@ -3,7 +3,7 @@ import type { ProjectNotDispatchableReason } from "@penumbra/api-contract";
 import type { ProjectRegistry } from "./registry.js";
 import type { ResolvedProjectEntry } from "./schema.js";
 
-import { isNonGit, kindOf } from "./kind.js";
+import { isNonGit } from "./kind.js";
 import {
   checkRegistrationPath,
   type RegistrationPathContext,
@@ -63,10 +63,13 @@ function yamlPathRefusals(
   if (pathChecks === undefined) return [];
   const ctx: RegistrationPathContext = {
     ...pathChecks,
-    projects: entries.map((e) => ({ project_id: e.project_id, root_path: e.root_path })),
+    // A scratch entry has no root, so it has nothing to overlap.
+    projects: entries.flatMap((e) =>
+      e.root_path === undefined ? [] : [{ project_id: e.project_id, root_path: e.root_path }],
+    ),
   };
   return entries.flatMap((e) => {
-    if (kindOf(e) !== "directory") return [];
+    if (e.kind !== "directory") return [];
     const result = checkRegistrationPath(e.root_path, ctx, {
       self_project_id: e.project_id,
       requireRegistrationRoot: false,
