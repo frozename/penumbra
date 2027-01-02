@@ -1,4 +1,9 @@
-import type { Attribution, ExpiringCredit, PermissionProfile } from "@penumbra/api-contract";
+import type {
+  Attribution,
+  ExpiringCredit,
+  PermissionProfile,
+  WorkspaceContext,
+} from "@penumbra/api-contract";
 import type { Database } from "bun:sqlite";
 
 import type { HandoffEventBus } from "../events/handoff-events.js";
@@ -6,7 +11,7 @@ import type { HandoffTransitionBus, LeftDispatchedEvent } from "../events/handof
 import type { StartIdempotencyClaim } from "../idempotency/start-keys.js";
 import type { CreateHandoffRequest, HandoffRow, HandoffStatus } from "../schemas/handoff.js";
 
-import { attributionColumns } from "../attribution/schema.js";
+import { attributionValues, boolColumn, workspaceContextValue } from "./handoff-columns.js";
 type SqlParam = string | number | null;
 type DispatchedExitStatus = "approved" | "completed" | "failed" | "expired";
 const CANCELLABLE_HANDOFF_STATUSES = [
@@ -30,6 +35,8 @@ export interface CreateHandoffParams extends CreateHandoffRequest {
   attribution?: Attribution | null;
   /** Already resolved: supplied, or inherited from the parent or the conversation. */
   expiring_credit?: ExpiringCredit | null;
+  /** The daemon-built non-git context; null or absent on every git handoff. */
+  workspace_context?: WorkspaceContext | null;
 }
 export interface CreateApprovedParams {
   handoff_id: string;
@@ -66,6 +73,7 @@ export interface CreateApprovedParams {
   /** #715: the start's Idempotency-Key; a duplicate fails the insert before the row is emitted. */
   idempotency?: StartIdempotencyClaim | null;
   expiring_credit?: ExpiringCredit | null;
+  workspace_context?: WorkspaceContext | null;
 }
 export interface ApproveOpts {
   resolved_by: string;
@@ -75,12 +83,6 @@ export interface ApproveOpts {
 export interface ApproveResult {
   status: "approved" | "redirected" | "rejected";
   redirected_to: string | null;
-}
-function attributionValues(
-  attribution: Attribution | null | undefined,
-): [string | null, string | null, string | null] {
-  const columns = attributionColumns(attribution);
-  return [columns.attribution_json, columns.attribution_session, columns.attribution_run];
 }
 export class HandoffWriter {
   private readonly db: Database;
@@ -125,13 +127,14 @@ export class HandoffWriter {
           string | null,
           string | null,
           string | null,
+          string | null,
         ]
       >(
         `INSERT INTO handoffs (
           handoff_id, ts, project_id, conversation_id,
           from_agent, to_agent, to_role, message, status, triggered_by_event_id, use_worktree, isolated_install, parent_handoff_id, chain_task_type, branch_base, chain_max_hops, branch_name, root_handoff_id, permission_profile, caller_cwd, cwd_override,
-          attribution_json, attribution_session, attribution_run, expiring_credit
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          attribution_json, attribution_session, attribution_run, expiring_credit, workspace_context_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         params.handoff_id,
@@ -143,8 +146,8 @@ export class HandoffWriter {
         params.to_role ?? null,
         params.message,
         params.triggered_by_event_id,
-        params.use_worktree ? 1 : params.use_worktree === false ? 0 : null,
-        params.isolated_install === true ? 1 : params.isolated_install === false ? 0 : null,
+        boolColumn(params.use_worktree),
+        boolColumn(params.isolated_install),
         params.parent_handoff_id ?? null,
         params.chain_task_type ?? null,
         params.branch_base ?? null,
@@ -156,6 +159,7 @@ export class HandoffWriter {
         params.cwd_override ?? null,
         ...attributionValues(params.attribution),
         params.expiring_credit ?? null,
+        workspaceContextValue(params.workspace_context),
       );
     return params.handoff_id;
   }
@@ -206,14 +210,15 @@ export class HandoffWriter {
           string | null,
           string | null,
           string | null,
+          string | null,
         ]
       >(
         `INSERT INTO handoffs (
           handoff_id, ts, project_id, conversation_id,
           from_agent, to_agent, to_role, requested_agent, routing_resolution_reason, message, status,
           resolved_by, resolved_at, dispatch_kind, long_lived_agent_id, long_lived_tick_id, chain_max_hops, chain_trust_mode, triggered_by_event_id, use_worktree, isolated_install, open_pr_on_review, parent_handoff_id, chain_task_type, branch_base, branch_name, root_handoff_id, workflow_run_id, max_dispatch_attempts, permission_profile, caller_cwd, cwd_override,
-          attribution_json, attribution_session, attribution_run, idempotency_key, idempotency_request_hash, expiring_credit
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          attribution_json, attribution_session, attribution_run, idempotency_key, idempotency_request_hash, expiring_credit, workspace_context_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         params.handoff_id,
@@ -234,9 +239,9 @@ export class HandoffWriter {
         params.chain_max_hops,
         params.chain_trust_mode,
         params.triggered_by_event_id,
-        params.use_worktree ? 1 : params.use_worktree === false ? 0 : null,
-        params.isolated_install === true ? 1 : params.isolated_install === false ? 0 : null,
-        params.open_pr_on_review === true ? 1 : params.open_pr_on_review === false ? 0 : null,
+        boolColumn(params.use_worktree),
+        boolColumn(params.isolated_install),
+        boolColumn(params.open_pr_on_review),
         params.parent_handoff_id ?? null,
         params.chain_task_type ?? null,
         params.branch_base ?? null,
@@ -251,6 +256,7 @@ export class HandoffWriter {
         params.idempotency?.key ?? null,
         params.idempotency?.request_hash ?? null,
         params.expiring_credit ?? null,
+        workspaceContextValue(params.workspace_context),
       );
     if (this.events) {
       const row = this.db

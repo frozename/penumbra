@@ -127,17 +127,20 @@ type RawAttributionColumns = {
   attribution_json?: unknown;
   attribution_session?: unknown;
   attribution_run?: unknown;
+  workspace_context_json?: unknown;
 };
 
 function presentRow<T extends object>(
   row: T,
   attribution: Attribution | null | undefined,
 ): WithAttribution<T> {
-  // #715: the Idempotency-Key columns stay internal too.
+  // #715: the Idempotency-Key columns stay internal too, and so does the raw
+  // schema-51 workspace context until it is presented as `workspace_context`.
   const {
     attribution_json: _json,
     attribution_session: _session,
     attribution_run: _run,
+    workspace_context_json: _workspaceContext,
     ...rest
   } = withoutStartKeyColumns(row) as T & RawAttributionColumns;
   const presented =

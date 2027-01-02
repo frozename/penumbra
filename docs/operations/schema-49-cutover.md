@@ -627,3 +627,85 @@ Use this section for the one-way 49 to 50 cutover:
    build against the migrated store and do not edit the version stamp back to
    49. Rollback requires a schema-50-compatible build or restoring the backup
    made before the cutover.
+
+## Schema 50 to 51 cutover
+
+A schema-51 build refuses to open a schema-50 store until
+`PENUMBRA_ALLOW_MIGRATE` names its exact commit. Once the schema-51 change is
+on `main`, every later build of `main` is a schema-51 build: the daemon, every
+worker and every CLI built from `main` refuses to start on the schema-50
+production store until this cutover runs. Hold `penumbra update --apply`,
+service restarts and unit rebuilds from `main` until the approved window, or
+keep every process on a schema-50 build until then.
+
+What the first gated boot does:
+
+| Step | Where | Cost on a large store |
+| --- | --- | --- |
+| `registered_projects` table (API-registered non-git projects) | `applySchema` and `applySchema50To51`, `CREATE TABLE IF NOT EXISTS` | New empty table; no data is copied |
+| `handoffs` gains `workspace_context_json` (nullable `TEXT`) | `applySchema`, additive column list, and `applySchema50To51` | Metadata-only `ALTER TABLE`; existing rows read NULL, nothing is backfilled |
+| `db_meta.schema_version = 51` | `migrate` | One-way (step 4 below) |
+
+Both steps are idempotent: re-running the boot on a store that already has
+the table or the column changes nothing, and no step lowers the stamp. A
+schema-49 store goes to 51 in one boot under the same `PENUMBRA_ALLOW_MIGRATE`
+value; run the checks of the 49 to 50 section as well.
+
+What changes once the store is at 51: nothing that runs. No route reads or
+writes `registered_projects` yet, every handoff stores NULL in
+`workspace_context_json`, and the non-git project setting stays `off`. The
+cutover only makes the storage available to later changes.
+
+Do not set `PENUMBRA_ALLOW_MIGRATE` to authorize this cutover before the
+schema-51 release is approved.
+
+Use this section for the one-way 50 to 51 cutover:
+
+1. Record the full commit of the schema-51 build as `NEW_SHA`. Do not rebuild
+   or restart any service from that commit yet.
+2. Schedule an approved idle window. Stop all Penumbra writers and confirm no
+   process has the database open, following step 1 above. Take and verify a
+   consistent backup before starting the new build, following step 2 above;
+   expect `ok` and `50` from the check. Take it into a fresh `BACKUP_DIR` for
+   this window, for example
+   `BACKUP_DIR="$HOME/.penumbra/backups/schema-51-$(date -u +%Y%m%dT%H%M%SZ)"`,
+   and never reuse the directory of an earlier window: an older backup left
+   there could be mistaken for, or overwritten by, this one. Record the backup
+   path and its checksum. This backup is the only way back to a schema-50
+   build.
+3. Set `PENUMBRA_ALLOW_MIGRATE` to the exact `NEW_SHA` in the daemon
+   environment. A prefix, a different commit, or a build whose commit cannot
+   be determined (no `BUILD_COMMIT` stamp and no git checkout) is refused and
+   leaves the store at 50. Start the schema-51 build once and verify the
+   store:
+
+   ```bash
+   sqlite3 "file:$DB?mode=ro" "
+   SELECT value FROM db_meta WHERE key = 'schema_version';
+   SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'registered_projects';
+   SELECT COUNT(*) FROM registered_projects;
+   SELECT name FROM pragma_table_info('handoffs') WHERE name = 'workspace_context_json';
+   SELECT COUNT(*) FROM handoffs WHERE workspace_context_json IS NOT NULL;"
+   PORT=$(cat "$ROOT/port")
+   curl -fsS "http://127.0.0.1:$PORT/health" | jq .status
+   ```
+
+   Expect `schema_version` `51`, the `registered_projects` table with 0 rows,
+   the `workspace_context_json` column, 0 handoffs with a stored context, and
+   a healthy daemon. Then rebuild the scoped units from the daemon source and
+   start the workers and the other services.
+4. Remove `PENUMBRA_ALLOW_MIGRATE` after verification. Do not start a schema-50
+   build against the migrated store and do not edit the version stamp back to
+   50: a schema-50 build refuses the store with `schema_version 51 is newer
+   than this build supports (50)`, and hand-editing the stamp would hide
+   objects the older build does not know.
+
+Rollback: a schema-51 store cannot be opened by a schema-50 build. Either fix
+forward on a schema-51-compatible build, or restore the backup from step 2
+together with a schema-50 build: stop all writers as in step 1, copy the
+backup over `$DB`, remove `$DB-wal` and `$DB-shm`, and point the services back
+at the schema-50 build. Every write made since the window opened is lost,
+including any project registrations. If that schema-50 build predates the
+`projects.yaml` `kind` key, remove every `kind` line and every non-git entry
+from `projects.yaml` first: such a build rejects the line and fails to load the
+registry.

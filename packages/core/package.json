@@ -19,6 +19,7 @@
     "./projects/composed-registry": "./src/projects/composed-registry.ts",
     "./db/schema": "./src/db/schema.ts",
     "./db/shadow-pairs": "./src/db/shadow-pairs.ts",
+    "./db/registered-projects": "./src/db/registered-projects.ts",
     "./attribution": "./src/attribution/index.ts",
     "./idempotency": "./src/idempotency/index.ts",
     "./expiring-credit": "./src/expiring-credit/index.ts",
