@@ -367,6 +367,26 @@ function flushCurrentEntry(state: ParserState): void {
   }
 }
 
+type RemoteFields = { kind?: string; repo?: string };
+
+// Applies one remote child line to `fields`; false when the block ends here.
+// Once kind and repo are read, a sibling key ends the block, so an entry-level
+// kind is not the remote's. Before that, children at any indent (same, less,
+// tabs) are read as before kind was accepted.
+function applyRemoteChild(line: string, blockIndent: number, fields: RemoteFields): boolean {
+  const complete = fields.kind !== undefined && fields.repo !== undefined;
+  if (complete && indentOf(line) <= blockIndent) return false;
+  const kindMatch = REMOTE_KIND_RE.exec(line);
+  if (kindMatch) {
+    fields.kind = unquote(kindMatch[1] ?? "");
+    return true;
+  }
+  const repoMatch = REMOTE_REPO_RE.exec(line);
+  if (!repoMatch) return false;
+  fields.repo = unquote(repoMatch[1] ?? "");
+  return true;
+}
+
 function parseRemoteBlock(
   blockLine: string,
   lines: string[],
@@ -374,39 +394,14 @@ function parseRemoteBlock(
   state: ParserState,
 ): number {
   const blockIndent = indentOf(blockLine);
-  let kind: string | undefined;
-  let repo: string | undefined;
+  const fields: RemoteFields = {};
   let consumed = 0;
-  let j = start;
-
-  while (j < lines.length) {
+  for (let j = start; j < lines.length; j += 1, consumed += 1) {
     const remoteLine = lines[j] ?? "";
-    if (!remoteLine.trim() || COMMENT_RE.test(remoteLine)) {
-      j += 1;
-      consumed += 1;
-      continue;
-    }
-    // Once kind and repo are read, a sibling key ends the block, so an
-    // entry-level kind is not the remote's. Before that, children at any
-    // indent (same, less, tabs) are read as before kind was accepted.
-    const complete = kind !== undefined && repo !== undefined;
-    if (complete && indentOf(remoteLine) <= blockIndent) break;
-    const kindMatch = REMOTE_KIND_RE.exec(remoteLine);
-    if (kindMatch) {
-      kind = unquote(kindMatch[1] ?? "");
-      j += 1;
-      consumed += 1;
-      continue;
-    }
-    const repoMatch = REMOTE_REPO_RE.exec(remoteLine);
-    if (repoMatch) {
-      repo = unquote(repoMatch[1] ?? "");
-      j += 1;
-      consumed += 1;
-      continue;
-    }
-    break;
+    if (!remoteLine.trim() || COMMENT_RE.test(remoteLine)) continue;
+    if (!applyRemoteChild(remoteLine, blockIndent, fields)) break;
   }
+  const { kind, repo } = fields;
 
   if (kind === undefined || repo === undefined) {
     throw new Error("remote block must contain kind and repo");

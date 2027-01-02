@@ -1,5 +1,6 @@
 import type { ProjectRefusal } from "@penumbra/api-contract";
 import type { ProjectRegistry } from "@penumbra/core";
+
 import { isNonGit } from "@penumbra/core/projects/kind";
 
 import { json } from "./_helpers.js";

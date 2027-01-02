@@ -401,7 +401,10 @@ describe("git-only entry points answer project_kind_unsupported", () => {
 
   test("review admission itself refuses a non-git implementer", async () => {
     const { services } = tempServices();
-    const admit = async (handoffId: string, projectId: string): Promise<unknown> => {
+    const admit = async (
+      handoffId: string,
+      projectId: string,
+    ): Promise<{ error: { code: string; message: string } }> => {
       insertHandoff(services, handoffId, projectId);
       services.db.run(
         "UPDATE handoffs SET chain_task_type = 'implement_small' WHERE handoff_id = ?",
@@ -420,16 +423,14 @@ describe("git-only entry points answer project_kind_unsupported", () => {
         new AbortController().signal,
       );
       expect(admitted).toBeInstanceOf(Response);
-      return (admitted as Response).json();
+      return (await (admitted as Response).json()) as { error: { code: string; message: string } };
     };
     // reviews.ts refuses first; this is the admission check's own guard.
-    expect(await admit("h-docs", "docs")).toMatchObject({
-      error: { code: "not_eligible", message: expect.stringContaining("registered project") },
-    });
+    const docs = await admit("h-docs", "docs");
+    expect(docs.error.code).toBe("not_eligible");
+    expect(docs.error.message).toContain("registered project");
     // A git implementer passes it and fails later, on the made-up target.
-    expect(await admit("h-app", "app")).not.toMatchObject({
-      error: { message: expect.stringContaining("registered project") },
-    });
+    expect((await admit("h-app", "app")).error.message).not.toContain("registered project");
   });
 
   test("landing a handoff whose project is non-git answers 409 before any gate or git call", async () => {
