@@ -31,6 +31,7 @@ import {
   t1AmbientRouteRefusal,
   withAmbientIsolationRequirement,
 } from "./isolation-requirement.js";
+import { kindUnsupportedRefusal } from "./non-git-start-guard.js";
 import {
   readStartAttribution,
   resolveTaskAttribution,
@@ -73,6 +74,14 @@ function resolveMaestroProjectId(opts: {
   }
 
   return { ok: true, project_id: undefined };
+}
+
+function adhocProjectRefusal(
+  services: Services,
+  resolved: ReturnType<typeof resolveMaestroProjectId>,
+): Response | null {
+  if (!resolved.ok && resolved.error) return json({ error: { ...resolved.error } }, 400);
+  return kindUnsupportedRefusal(services, resolved.project_id, "ad-hoc maestro sessions");
 }
 
 export function getMaestroCwd(services: Services): string {
@@ -154,9 +163,9 @@ export async function maestroSessionStartRoute(
 
   const taskRow = services.db
     .query<
-      { id: string; chain_id: string | null },
+      { id: string; chain_id: string | null; project_id: string | null },
       [string]
-    >("SELECT id, chain_id FROM tasks WHERE id = ? LIMIT 1")
+    >("SELECT id, chain_id, project_id FROM tasks WHERE id = ? LIMIT 1")
     .get(parsed.data.task_id);
   if (!taskRow) {
     return json(
@@ -169,6 +178,8 @@ export async function maestroSessionStartRoute(
       404,
     );
   }
+  const kindRefusal = kindUnsupportedRefusal(services, taskRow.project_id, "maestro sessions");
+  if (kindRefusal) return kindRefusal;
 
   const handoffMismatch = validateChainHandoff(
     services,
@@ -346,9 +357,8 @@ async function startAdhocSession(
     providedProjectId: parsed.data.project_id,
     scope: projectScope,
   });
-  if (!resolvedProject.ok && resolvedProject.error) {
-    return json({ error: { ...resolvedProject.error } }, 400);
-  }
+  const projectRefusal = adhocProjectRefusal(services, resolvedProject);
+  if (projectRefusal) return projectRefusal;
 
   if (
     (parsed.data.project_id === null || parsed.data.project_id === undefined) &&

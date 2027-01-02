@@ -64,6 +64,7 @@ import {
   recordSessionContentProvenance,
   resolveIsolationRequirementForServices,
 } from "./isolation-requirement.js";
+import { startProjectRefusal } from "./non-git-start-guard.js";
 import {
   resolveSingleRoute,
   RouterHardConstraintExhaustedError,
@@ -691,7 +692,9 @@ export async function handoffsCreateRoute(req: Request, services: Services): Pro
     );
   }
 
-  const draining = admissionDrainGuardUnlessContinuation(services, parsed.data.parent_handoff_id);
+  const draining =
+    startProjectRefusal(services, parsed.data.project_id) ??
+    admissionDrainGuardUnlessContinuation(services, parsed.data.parent_handoff_id);
   if (draining) return draining;
 
   const gates = createGates(parsed.data, services);

@@ -18,6 +18,7 @@ import { json } from "./_helpers.js";
 import { ambientExpiringCredit } from "./expiring-credit-withhold.js";
 import { ambientInferenceScope, recordInferenceScope } from "./inference-scope.js";
 import { ambientStarterRequirement, recordIsolationRequirement } from "./isolation-requirement.js";
+import { kindUnsupportedRefusal } from "./non-git-start-guard.js";
 
 // Cap the plan file readFile() to bound memory usage. Prevents an attacker
 // pointing file_path at /dev/zero or a multi-GB file and forcing the daemon
@@ -136,6 +137,12 @@ export async function plansRegisterRoute(req: Request, services: Services): Prom
     return json({ error: "missing_home_project" }, 400);
   }
   const home_project = header.home_project;
+  const kindRefusal = kindUnsupportedRefusal(
+    services,
+    [home_project, ...parseResult.tasks.map((t) => t.project)],
+    "plans",
+  );
+  if (kindRefusal) return kindRefusal;
 
   const knownAgents = knownAgentsFromServices(services);
   const validationErrors = await validatePlan(parseResult.tasks, {
