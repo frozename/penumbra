@@ -386,8 +386,11 @@ function parseRemoteBlock(
       consumed += 1;
       continue;
     }
-    // A sibling key ends the block, so an entry-level kind is not the remote's.
-    if (indentOf(remoteLine) <= blockIndent) break;
+    // Once kind and repo are read, a sibling key ends the block, so an
+    // entry-level kind is not the remote's. Before that, children at any
+    // indent (same, less, tabs) are read as before kind was accepted.
+    const complete = kind !== undefined && repo !== undefined;
+    if (complete && indentOf(remoteLine) <= blockIndent) break;
     const kindMatch = REMOTE_KIND_RE.exec(remoteLine);
     if (kindMatch) {
       kind = unquote(kindMatch[1] ?? "");

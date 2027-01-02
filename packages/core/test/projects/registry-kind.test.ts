@@ -108,6 +108,34 @@ describe("the kind line parses", () => {
     expect(entry?.kind).toBe("git");
     expect(entry?.remote).toEqual({ kind: "github", repo: "o/app" });
   });
+
+  // These layouts loaded before the kind key was accepted and must still load.
+  const remoteLayouts: [string, string[]][] = [
+    ["same indent as remote:", ["    remote:", "    kind: github", "    repo: o/a"]],
+    ["less indent than remote:", ["    remote:", "   kind: github", "   repo: o/a"]],
+    ["tab-indented children", ["    remote:", "\tkind: github", "\trepo: o/a"]],
+    ["repo before kind, same indent", ["    remote:", "    repo: o/a", "    kind: github"]],
+  ];
+  for (const [label, remoteLines] of remoteLayouts) {
+    test(`a git-only remote block with ${label} still loads: sync and async`, async () => {
+      const dir = mkdir("penumbra-registry-kind-remote-layout-");
+      const path = writeRegistry(dir, [
+        "  - project_id: app",
+        `    root_path: ${dir}`,
+        ...remoteLines,
+        "  - project_id: other",
+        `    root_path: ${dir}/other`,
+      ]);
+      const sync = loadProjectRegistry(path);
+      const asyncRegistry = await loadProjectRegistryAsync(path);
+      for (const registry of [sync, asyncRegistry]) {
+        const entry = registry.get("app");
+        expect(entry?.remote).toEqual({ kind: "github", repo: "o/a" });
+        expect(entry?.kind).toBeUndefined();
+        expect(registry.get("other")?.root_path).toBe(`${dir}/other`);
+      }
+    });
+  }
 });
 
 describe("a bad kind entry fails the whole load", () => {
