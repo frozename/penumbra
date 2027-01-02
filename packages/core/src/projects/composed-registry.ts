@@ -85,8 +85,18 @@ export function composeProjectRegistry(
   options: ComposeOptions = {},
 ): ComposedProjectRegistry {
   const get = (id: string): ResolvedProjectEntry | undefined => yaml?.get(id);
-  const refusals = yamlPathRefusals(yaml?.list() ?? [], options.pathChecks);
-  const refused = new Set(refusals.map((r) => r.project_id));
+  // Computed on first use, and never without pathChecks: guards compose a
+  // registry per lookup and must not list (or stat) every entry to do so.
+  let checked: { refusals: ProjectPathRefusal[]; refused: Set<string> } | undefined;
+  const pathState = (): { refusals: ProjectPathRefusal[]; refused: Set<string> } => {
+    if (checked !== undefined) return checked;
+    const refusals =
+      options.pathChecks === undefined
+        ? []
+        : yamlPathRefusals(yaml?.list() ?? [], options.pathChecks);
+    checked = { refusals, refused: new Set(refusals.map((r) => r.project_id)) };
+    return checked;
+  };
   return Object.freeze({
     get,
     has: (id: string): boolean => yaml?.has(id) ?? false,
@@ -96,10 +106,10 @@ export function composeProjectRegistry(
     dispatchable: (id: string): ProjectDispatchability | undefined => {
       const entry = get(id);
       if (entry === undefined) return undefined;
-      if (refused.has(id)) return ROOT_UNAVAILABLE;
+      if (pathState().refused.has(id)) return ROOT_UNAVAILABLE;
       return isNonGit(entry) ? FLAG_OFF : DISPATCHABLE;
     },
-    pathRefusals: (): readonly ProjectPathRefusal[] => refusals,
+    pathRefusals: (): readonly ProjectPathRefusal[] => pathState().refusals,
     get size(): number {
       return yaml?.size ?? 0;
     },
