@@ -6,11 +6,7 @@ import fs from "node:fs";
 
 import type { DispatchHandoffResult } from "@src/cli/dispatch-handoff.js";
 import { createWorkerDispatcher, type WorkerDispatcherDeps } from "@src/worker/dispatcher.js";
-import {
-  guardNonGitDispatch,
-  WorkspaceContextMissingError,
-  WorkspaceContextUnsupportedError,
-} from "@src/worker/non-git-guard.js";
+import { guardNonGitDispatch, WorkspaceContextMissingError } from "@src/worker/non-git-guard.js";
 import { resolveDispatchCwdWithReload, UnknownProjectError } from "@src/worker/project-cwd.js";
 
 type Entry = { project_id: string; root_path: string; kind?: ProjectKind };
@@ -59,22 +55,24 @@ describe("guardNonGitDispatch", () => {
     expect(reg.reload).not.toHaveBeenCalled();
   });
 
-  test("a non-git handoff that carries a context still fails closed in this build", async () => {
-    const reg = registry([directory]);
-    const err = await guardNonGitDispatch(
+  test("a handoff that carries a context takes the workspace branch without a registry read", async () => {
+    const reg = registry([]);
+    const get = mock(reg.get);
+    const route = await guardNonGitDispatch(
       { project_id: "notes", workspace_context: { kind: "directory" } },
-      reg,
-    ).catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(WorkspaceContextUnsupportedError);
-    expect((err as WorkspaceContextUnsupportedError).code).toBe("project_kind_unsupported");
+      { get, reload: reg.reload },
+    );
+    expect(route).toBe("workspace");
+    expect(get).not.toHaveBeenCalled();
+    expect(reg.reload).not.toHaveBeenCalled();
   });
 
   test("a git handoff and a project-less handoff pass unchanged", async () => {
     const reg = registry([git, { ...git, project_id: "app2", kind: "git" }]);
-    await guardNonGitDispatch({ project_id: "app" }, reg);
-    await guardNonGitDispatch({ project_id: "app2" }, reg);
-    await guardNonGitDispatch({ project_id: null }, reg);
-    await guardNonGitDispatch({}, reg);
+    expect(await guardNonGitDispatch({ project_id: "app" }, reg)).toBe("git");
+    expect(await guardNonGitDispatch({ project_id: "app2" }, reg)).toBe("git");
+    expect(await guardNonGitDispatch({ project_id: null }, reg)).toBe("git");
+    expect(await guardNonGitDispatch({}, reg)).toBe("git");
     expect(reg.reload).not.toHaveBeenCalled();
   });
 
@@ -200,13 +198,15 @@ describe("worker dispatch with the non-git guard", () => {
   });
 });
 
-test("agentchat-worker calls the guard before cwd resolution and worktree setup", () => {
+// routeDispatch runs the guard before it resolves a cwd; workspace-dispatch-route.test.ts pins
+// that order by behaviour. This pins where the worker calls it.
+test("agentchat-worker routes through the guard before cwd resolution and worktree setup", () => {
   const source = fs.readFileSync(new URL("../../bin/agentchat-worker.ts", import.meta.url), "utf8");
   const runStart = source.indexOf("async function runDispatch(");
   expect(runStart).toBeGreaterThan(-1);
-  const guardAt = source.indexOf("await guardNonGitDispatch(handoff, projectRegistry);", runStart);
+  const guardAt = source.indexOf("await routeDispatch(handoff, projectRegistry,", runStart);
   const cwdAt = source.indexOf("resolveDispatchCwdWithReload({", runStart);
-  const setupAt = source.indexOf("setUpDispatchWorktree(", runStart);
+  const setupAt = source.indexOf("await setUpDispatch(handoff, target,", runStart);
   expect(guardAt).toBeGreaterThan(runStart);
   expect(guardAt).toBeLessThan(cwdAt);
   expect(guardAt).toBeLessThan(setupAt);

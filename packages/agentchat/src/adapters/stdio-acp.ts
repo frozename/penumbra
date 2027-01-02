@@ -1108,14 +1108,14 @@ function registerFsHandlers(ctx: DispatchTurnContext, opts: StdioAcpOptions): vo
           if (!ctx.input.executor)
             throw new Error("fs/write_text_file: no executor in dispatch input");
           if (typeof params.path !== "string") throw new Error("fs/write_text_file: missing path");
-          // Agentic seats fence git metadata / hook automation away from agent
-          // writes: edits there change what trusted automation does with the
-          // agent's other edits. Fenced on the resolved path, so a symlinked
-          // write into .git is caught too.
+          // Agentic seats fence git metadata / hook automation away from agent writes:
+          // edits there change what trusted automation does with the agent's other
+          // edits. Fenced on the resolved path, so a symlinked write into .git is caught.
           if (ctx.input.deny_sensitive_reads === true)
             await assertAgentWritePathAllowed({
               path: params.path,
               worktreeRoot: ctx.input.executor.worktreeRoot,
+              gitWorktree: ctx.input.executor.gitWorktree,
             });
           assertProfileAllowsWriteTool(ctx.input, "fs.write_text_file", {
             path: params.path,

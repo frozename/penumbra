@@ -6,6 +6,7 @@ import { detectQuotaExhaustion } from "../adapters/cli-spawn.js";
 import { classifierDeclineMetaFromUnknown } from "../classifier-decline.js";
 import { isTerminalHttpStatus, PenumbraHttpError } from "../penumbra-client.js";
 import { createDispatchGuard, type DispatchGuard } from "../worker/dispatch-guard.js";
+import { workspaceContextOf } from "../worker/non-git-guard.js";
 import { runChatTurn as realRunChatTurn } from "./loop.js";
 import {
   isNonRetryableStructuralErrorMessage,
@@ -64,6 +65,8 @@ export interface DispatchHandoffOpts {
     long_lived_tick_id?: string | null;
     permission_profile?: ChatTurnInput["permission_profile"];
     attribution?: ChatTurnInput["attribution"];
+    /** Read non-strictly: any context means the turn runs in a workspace attempt directory. */
+    workspace_context?: unknown;
   };
   /** Not read off `handoff`: the row carries the plan but not the worker-built replay. */
   continuation?: ChatTurnInput["continuation"];
@@ -425,6 +428,10 @@ function emitTurnRetry(
 export const TURN_RETRY_WORKTREE_NOTE =
   "[penumbra] In-worker turn retry: an earlier attempt of this turn failed, and this attempt runs in the same worktree.";
 
+/** The retry note for a workspace dispatch: its directory is not a git repository. */
+export const TURN_RETRY_WORKSPACE_NOTE =
+  "The workspace directory may already hold files from the earlier attempt. Before you continue, list the directory and read what is there; do not run git, it is not a git repository. Do not assume a clean base: keep correct work, finish incomplete steps, and revert any temporary deliberate break.";
+
 /**
  * #322: prompt for a retried attempt: the worktree note, then the original prompt
  * (`promptText ?? handoff.message`, which is what runChatTurn sends). Only the attempt
@@ -441,7 +448,9 @@ function turnRetryPrompt(
   return [
     TURN_RETRY_WORKTREE_NOTE,
     `This is attempt ${String(attemptNumber)} of the same turn (previous attempt error class: ${errorClass}).`,
-    "The worktree may already hold uncommitted changes from the earlier attempt. Before you continue, run `git status` and inspect the diff with `git diff`. Do not assume a clean base: keep correct work, finish incomplete steps, and revert any temporary deliberate break, such as an unfinished mutation check.",
+    workspaceContextOf(opts.handoff) === undefined
+      ? "The worktree may already hold uncommitted changes from the earlier attempt. Before you continue, run `git status` and inspect the diff with `git diff`. Do not assume a clean base: keep correct work, finish incomplete steps, and revert any temporary deliberate break, such as an unfinished mutation check."
+      : TURN_RETRY_WORKSPACE_NOTE,
     "",
     original,
   ].join("\n");

@@ -5,6 +5,7 @@ import type { SandboxLeaseRecords } from "./sandbox-lease-record.js";
 import type { WriteToolsExecutorOpts } from "./write-tools-executor.js";
 
 import { createDispatchIsolationEmit } from "./isolation-event-emit.js";
+import { workspaceContextOf } from "./non-git-guard.js";
 import { resolveSandboxConfig } from "./sandbox-config.js";
 
 export interface DispatchExecutorDeps {
@@ -92,5 +93,7 @@ export function buildDispatchExecutorOptions(
       : { leaseRecords: deps.leaseRecordsForHandoff(handoff.handoff_id) }),
     remoteLog: deps.log,
     ...(handoff.project_id === null ? {} : { remoteRepo: handoff.project_id }),
+    // A workspace-context handoff runs in its attempt directory, which is not a git checkout.
+    ...(workspaceContextOf(handoff) === undefined ? {} : { gitWorktree: false }),
   };
 }

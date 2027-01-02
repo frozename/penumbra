@@ -9,7 +9,7 @@ import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 
 // Validation, layout and volume checks for a non-git dispatch
-// (docs/non-git-project-contexts.md section 6.1, steps 1 and 2). Nothing calls this yet.
+// (docs/non-git-project-contexts.md section 6.1, steps 1 and 2).
 
 export type WorkspaceFailureCode = Extract<
   ProjectErrorCode,
@@ -20,7 +20,16 @@ export type WorkspaceFailureCode = Extract<
   | "workspace_disk_full"
 >;
 
-export type WorkspaceCheckFailure = { ok: false; code: WorkspaceFailureCode; message: string };
+// No contract code fits a context that parsed but whose layout was refused, so it shares
+// workspace_context_missing with a context that failed the schema, and `reason` tells the two apart.
+export type WorkspaceFailureReason = "invalid_context" | "layout_refused";
+
+export type WorkspaceCheckFailure = {
+  ok: false;
+  code: WorkspaceFailureCode;
+  message: string;
+  reason?: WorkspaceFailureReason;
+};
 
 export interface WorkspaceLayout {
   root: string;
@@ -39,8 +48,12 @@ export const WORKSPACE_DISK_MARGIN_BYTES = 1024 ** 3;
 // Handoff ids are daemon-minted; this only guards the path segment.
 const HANDOFF_ID_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
-function fail(code: WorkspaceFailureCode, message: string): WorkspaceCheckFailure {
-  return { ok: false, code, message };
+function fail(
+  code: WorkspaceFailureCode,
+  message: string,
+  reason?: WorkspaceFailureReason,
+): WorkspaceCheckFailure {
+  return { ok: false, code, message, ...(reason === undefined ? {} : { reason }) };
 }
 
 function isInside(root: string, candidate: string): boolean {
@@ -116,7 +129,10 @@ export interface ValidateWorkspaceContextInput {
   /** The worker's own PENUMBRA_WORKSPACES_ROOT. */
   workerRoot: string | undefined;
   handoffId: string;
-  /** `dispatch_attempts` of the claimed row; never a number or path from the payload. */
+  /**
+   * The attempt being run, at least 1: the row's pre-claim `dispatch_attempts` plus one, since
+   * the claim increments it. Never a number or path from the payload.
+   */
   dispatchAttempts: number;
 }
 
@@ -125,7 +141,11 @@ export async function validateWorkspaceContext(
 ): Promise<WorkspaceValidation> {
   const parsed = WorkspaceContextSchema.safeParse(input.context);
   if (!parsed.success) {
-    return fail("workspace_context_missing", "the handoff carries no valid workspace context");
+    return fail(
+      "workspace_context_missing",
+      "the handoff carries no valid workspace context",
+      "invalid_context",
+    );
   }
   const context = parsed.data;
   const resolved = await resolveWorkerRoot(input.workerRoot);
@@ -146,7 +166,11 @@ export async function validateWorkspaceContext(
       input.dispatchAttempts,
     );
   } catch (err) {
-    return fail("workspace_context_missing", (err as Error).message);
+    return fail(
+      "workspace_context_missing",
+      `the workspace layout was refused (${(err as Error).message})`,
+      "layout_refused",
+    );
   }
   return { ok: true, context, layout };
 }

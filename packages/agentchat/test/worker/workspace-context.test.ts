@@ -160,7 +160,11 @@ describe("validateWorkspaceContext", () => {
         handoffId: HANDOFF_ID,
         dispatchAttempts: 1,
       });
-      expect(result).toMatchObject({ ok: false, code: "workspace_context_missing" });
+      expect(result).toMatchObject({
+        ok: false,
+        code: "workspace_context_missing",
+        reason: "invalid_context",
+      });
     }
   });
 
@@ -195,7 +199,15 @@ describe("validateWorkspaceContext", () => {
         handoffId,
         dispatchAttempts,
       });
-      expect(result).toMatchObject({ ok: false, code: "workspace_context_missing" });
+      // The context parsed; only the layout was refused, and the failure says so.
+      expect(result).toMatchObject({
+        ok: false,
+        code: "workspace_context_missing",
+        reason: "layout_refused",
+      });
+      expect((result as { message: string }).message).toStartWith(
+        "the workspace layout was refused",
+      );
     }
   });
 

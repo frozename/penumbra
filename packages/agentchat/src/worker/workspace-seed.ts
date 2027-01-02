@@ -9,7 +9,7 @@ import type { WorkspaceLayout } from "./workspace-context.js";
 import { fileStamp } from "./shadow-snapshot.js";
 
 // The seed walk for a non-git dispatch (docs/non-git-project-contexts.md section 6.1, steps 3
-// and 4). Nothing calls this yet.
+// and 4).
 //
 // node:fs has no openat, so directories and files are checked by realpath and by
 // device/inode stamps around each listing and open. Decision D12 accepts the residual race
@@ -120,6 +120,17 @@ function sourceError(err: unknown): never {
   throw err;
 }
 
+// A fault on the attempt side is the workspaces root's, not the source's. ENOSPC and EDQUOT
+// stay disk-full, and EEXIST stays the case-folding collision it means for a copy.
+function destError(err: unknown): never {
+  const code = (err as NodeJS.ErrnoException).code;
+  if (code === "ENOSPC" || code === "EDQUOT" || code === "EEXIST") throw err;
+  throw new SeedFailure(
+    "workspace_root_unavailable",
+    `the attempt directory cannot be written (${code ?? "unknown error"})`,
+  );
+}
+
 async function checkDirectory(from: string): Promise<BigIntStats> {
   const real = await fsp.realpath(from).catch(sourceError);
   if (real !== from) throw changed("a source directory no longer resolves to its expected path");
@@ -156,21 +167,21 @@ async function copyFile(walk: Walk, rel: string, info: BigIntStats): Promise<voi
     }
     await walk.hooks.afterOpen?.(rel);
     const size = Number(info.size);
-    const output = await fsp.open(path.join(walk.dest, rel), "wx", 0o600);
+    const output = await fsp.open(path.join(walk.dest, rel), "wx", 0o600).catch(destError);
     try {
       const chunk = Buffer.allocUnsafe(CHUNK_BYTES);
       for (let copied = 0; copied < size; ) {
         const { bytesRead } = await input.read(chunk, 0, Math.min(CHUNK_BYTES, size - copied));
         if (bytesRead === 0) throw changed("a source file shrank during the copy");
-        await output.write(chunk, 0, bytesRead);
+        await output.write(chunk, 0, bytesRead).catch(destError);
         copied += bytesRead;
       }
       if (fileStamp(await input.stat({ bigint: true })) !== stamp) {
         throw changed("a source file changed during the copy");
       }
-      await output.chmod(Number(info.mode) & PERMISSION_BITS);
-      await output.utimes(info.atime, info.mtime);
-      const copy = await output.stat();
+      await output.chmod(Number(info.mode) & PERMISSION_BITS).catch(destError);
+      await output.utimes(info.atime, info.mtime).catch(destError);
+      const copy = await output.stat().catch(destError);
       walk.listing.entries.push({
         path: rel,
         type: "file",
@@ -230,7 +241,7 @@ async function seedDirectory(walk: Walk, rel: string, expected?: BigIntStats): P
   let entry: SeedListingEntry | undefined;
   const to = path.join(walk.dest, rel);
   if (rel !== "") {
-    await fsp.mkdir(to, { mode: 0o700 });
+    await fsp.mkdir(to, { mode: 0o700 }).catch(destError);
     entry = { path: rel, type: "dir", size: 0, mtime_ms: 0, mode: 0 };
     walk.listing.entries.push(entry);
   }
@@ -243,9 +254,9 @@ async function seedDirectory(walk: Walk, rel: string, expected?: BigIntStats): P
   for (const name of names) await seedEntry(walk, rel === "" ? name : `${rel}/${name}`);
   if (entry) {
     walk.directories += 1;
-    await fsp.chmod(to, (Number(before.mode) & PERMISSION_BITS) | 0o700);
-    await fsp.utimes(to, before.atime, before.mtime);
-    const copy = await fsp.lstat(to);
+    await fsp.chmod(to, (Number(before.mode) & PERMISSION_BITS) | 0o700).catch(destError);
+    await fsp.utimes(to, before.atime, before.mtime).catch(destError);
+    const copy = await fsp.lstat(to).catch(destError);
     Object.assign(entry, { size: copy.size, mtime_ms: copy.mtimeMs, mode: copy.mode & 0o7777 });
   }
 }
@@ -271,7 +282,8 @@ async function prepareDirectories(layout: WorkspaceLayout): Promise<void> {
 }
 
 // Any other error fails closed as workspace_source_changed, the catch-all code for a seed that
-// could not be taken as it stood. The message names the cause when it is a known one.
+// could not be taken as it stood. Attempt-side faults were already mapped by destError. The
+// message names the cause when it is a known one.
 function unexpectedMessage(code: string | undefined): string {
   if (code === "EACCES" || code === "EPERM") return `a source entry cannot be read (${code})`;
   if (code === "EEXIST") {
@@ -315,11 +327,9 @@ export async function seedWorkspace(input: SeedWorkspaceInput): Promise<SeedResu
     if (context.kind === "directory" && context.source_root !== null) {
       await seedDirectory(walk, "");
     }
-    await fsp.writeFile(
-      path.join(layout.stateDir, SEED_LISTING_FILE),
-      `${JSON.stringify(walk.listing)}\n`,
-      { flag: "wx", mode: 0o600 },
-    );
+    const listingFile = path.join(layout.stateDir, SEED_LISTING_FILE);
+    const body = `${JSON.stringify(walk.listing)}\n`;
+    await fsp.writeFile(listingFile, body, { flag: "wx", mode: 0o600 }).catch(destError);
   } catch (err) {
     return toFailure(err);
   }

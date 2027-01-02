@@ -141,6 +141,11 @@ function isInsideDir(dir: string, candidate: string): boolean {
 export async function assertAgentWritePathAllowed(args: {
   path: string;
   worktreeRoot: string;
+  /**
+   * False for a workspace attempt directory. It holds no git metadata, and asking git for its
+   * hooksPath would run git, which walks up into any enclosing repository.
+   */
+  gitWorktree?: boolean;
 }): Promise<void> {
   let resolved: ResolvedInsideWorktree;
   try {
@@ -154,6 +159,7 @@ export async function assertAgentWritePathAllowed(args: {
       `path denied by git-metadata fence: ${args.path} resolves into git metadata or hook automation`,
     );
   }
+  if (args.gitWorktree === false) return;
   const hooksPath = await readConfiguredHooksPath(args.worktreeRoot);
   if (hooksPath !== null) {
     const hooksDir = await resolveHooksDir(resolved.worktreeReal, hooksPath);
