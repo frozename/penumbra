@@ -87,6 +87,8 @@ export interface WriteToolsExecutorOpts {
   remoteRepo?: string;
   /** Lease records for this dispatch's llamactl sandbox runs. */
   leaseRecords?: SandboxLeaseRecords;
+  /** False for a workspace attempt directory: no git metadata, so no gate may ask git. */
+  gitWorktree?: boolean;
 }
 
 export interface ExitStatus {
@@ -192,6 +194,11 @@ export class WriteToolsExecutor {
   /** The dispatch worktree root, for boundary gates that fence on resolved paths. */
   get worktreeRoot(): string {
     return this.opts.worktreeRoot;
+  }
+
+  /** Whether the root is a git checkout. A workspace attempt directory is not. */
+  get gitWorktree(): boolean {
+    return this.opts.gitWorktree !== false;
   }
 
   private async terminalSandboxSpec(): Promise<TerminalSandboxProfileSpec | undefined> {
