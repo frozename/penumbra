@@ -666,8 +666,13 @@ Use this section for the one-way 50 to 51 cutover:
 2. Schedule an approved idle window. Stop all Penumbra writers and confirm no
    process has the database open, following step 1 above. Take and verify a
    consistent backup before starting the new build, following step 2 above;
-   expect `ok` and `50` from the check. Record the backup path and its
-   checksum. This backup is the only way back to a schema-50 build.
+   expect `ok` and `50` from the check. Take it into a fresh `BACKUP_DIR` for
+   this window, for example
+   `BACKUP_DIR="$HOME/.penumbra/backups/schema-51-$(date -u +%Y%m%dT%H%M%SZ)"`,
+   and never reuse the directory of an earlier window: an older backup left
+   there could be mistaken for, or overwritten by, this one. Record the backup
+   path and its checksum. This backup is the only way back to a schema-50
+   build.
 3. Set `PENUMBRA_ALLOW_MIGRATE` to the exact `NEW_SHA` in the daemon
    environment. A prefix, a different commit, or a build whose commit cannot
    be determined (no `BUILD_COMMIT` stamp and no git checkout) is refused and
